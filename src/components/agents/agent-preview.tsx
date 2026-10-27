@@ -12,7 +12,16 @@ import {
   Sparkles,
   Volume2,
 } from "lucide-react";
+import { toast } from "sonner";
 import type { Agent } from "@/lib/types";
+import {
+  createRuntimeSession,
+  endRuntimeSession,
+  runtimeSocketUrl,
+  sendRuntimeMessage,
+  type RuntimeCitation,
+  type RuntimeEvent,
+} from "@/lib/runtime-client";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -41,6 +50,13 @@ const previewContext = React.createContext<{
   closePreview: () => void;
 }>({ openPreview: () => undefined, closePreview: () => undefined });
 
+type PreviewMessage = {
+  role: "user" | "agent";
+  text: string;
+  citations?: RuntimeCitation[];
+  tools?: string[];
+};
+
 export function useAgentPreview() {
   return React.useContext(previewContext);
 }
@@ -56,10 +72,18 @@ export function AgentPreviewProvider({
   const [callState, setCallState] = React.useState<"idle" | "connecting" | "live" | "ended">(
     "idle"
   );
+  const [transport, setTransport] = React.useState<"backend" | "mock" | null>(null);
+  const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [seconds, setSeconds] = React.useState(0);
   const [muted, setMuted] = React.useState(false);
   const [message, setMessage] = React.useState("");
-  const [messages, setMessages] = React.useState<{ role: "user" | "agent"; text: string }[]>([]);
+  const [messages, setMessages] = React.useState<PreviewMessage[]>([]);
+  const [pendingReply, setPendingReply] = React.useState(false);
+  const [streamingText, setStreamingText] = React.useState("");
+  const socketRef = React.useRef<WebSocket | null>(null);
+  const streamingRef = React.useRef("");
+  const callTokenRef = React.useRef(0);
+  const transcriptEndRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -68,39 +92,198 @@ export function AgentPreviewProvider({
   }, [callState]);
 
   React.useEffect(() => {
-    if (callState !== "connecting") return;
+    if (callState !== "connecting" || transport !== "mock") return;
     const timeout = window.setTimeout(() => setCallState("live"), 900);
     return () => window.clearTimeout(timeout);
-  }, [callState]);
+  }, [callState, transport]);
 
-  function reset() {
-    setCallState("idle");
-    setSeconds(0);
-    setMuted(false);
-    setMessages([]);
+  React.useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [callState, messages, pendingReply]);
+
+  React.useEffect(() => {
+    return () => {
+      callTokenRef.current += 1;
+      socketRef.current?.close();
+      socketRef.current = null;
+    };
+  }, []);
+
+  function closeSocket() {
+    const socket = socketRef.current;
+    socketRef.current = null;
+    if (
+      socket &&
+      (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+    ) {
+      socket.close();
+    }
   }
 
-  function startCall() {
+  function reset() {
+    callTokenRef.current += 1;
+    closeSocket();
+    setCallState("idle");
+    setTransport(null);
+    setSessionId(null);
+    setSeconds(0);
+    setMuted(false);
+    setMessage("");
+    setMessages([]);
+    setPendingReply(false);
+    setStreamingText("");
+    streamingRef.current = "";
+  }
+
+  function connectSocket(id: string) {
+    closeSocket();
+    const socket = new WebSocket(runtimeSocketUrl(id));
+    socketRef.current = socket;
+
+    socket.onmessage = (event: MessageEvent<string>) => {
+      let payload: RuntimeEvent;
+      try {
+        payload = JSON.parse(event.data) as RuntimeEvent;
+      } catch {
+        return;
+      }
+
+      if (payload.type === "assistant.started") {
+        setPendingReply(true);
+        streamingRef.current = "";
+        setStreamingText("");
+      } else if (payload.type === "assistant.delta") {
+        streamingRef.current += payload.text;
+        setStreamingText(streamingRef.current);
+      } else if (payload.type === "assistant.completed") {
+        streamingRef.current = "";
+        setStreamingText("");
+        setPendingReply(false);
+        setMessages((current) => [
+          ...current,
+          {
+            role: "agent",
+            text: payload.message.text,
+            citations: payload.citations,
+            tools: payload.tool_calls.map((call) => call.name),
+          },
+        ]);
+        if (payload.session_status === "ended") {
+          setCallState("ended");
+          closeSocket();
+        }
+      } else if (payload.type === "session.ended") {
+        setCallState("ended");
+        closeSocket();
+      } else if (payload.type === "error") {
+        setPendingReply(false);
+        setStreamingText("");
+        streamingRef.current = "";
+        toast.error(payload.detail);
+      }
+    };
+
+    socket.onclose = () => {
+      if (socketRef.current === socket) socketRef.current = null;
+    };
+  }
+
+  async function startCall() {
+    const token = ++callTokenRef.current;
     setSeconds(0);
     setMessages([]);
+    setPendingReply(false);
+    setStreamingText("");
+    streamingRef.current = "";
+    setSessionId(null);
+    setTransport(null);
     setCallState("connecting");
+
+    try {
+      const session = await createRuntimeSession({ agentId: agent.id });
+      if (callTokenRef.current !== token) {
+        void endRuntimeSession(session.id).catch(() => undefined);
+        return;
+      }
+      setTransport("backend");
+      setSessionId(session.id);
+      setMessages(
+        session.transcript
+          .filter((item) => item.role === "agent" || item.role === "user")
+          .map((item) => ({ role: item.role as "agent" | "user", text: item.text }))
+      );
+      connectSocket(session.id);
+      setCallState("live");
+    } catch {
+      if (callTokenRef.current !== token) return;
+      setTransport("mock");
+      toast.info("Runtime API unavailable — using the built-in preview demo.");
+    }
   }
 
   function endCall() {
+    callTokenRef.current += 1;
     setCallState("ended");
+    setPendingReply(false);
+    setStreamingText("");
+    streamingRef.current = "";
+
+    if (transport !== "backend" || !sessionId) return;
+    const socket = socketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "end", outcome: "Preview ended" }));
+    } else {
+      void endRuntimeSession(sessionId).catch(() => undefined);
+    }
   }
 
-  function sendMessage() {
+  async function sendMessage() {
     if (!message.trim()) return;
     const text = message.trim();
     setMessage("");
     setMessages((current) => [...current, { role: "user", text }]);
+
+    if (transport === "backend" && sessionId) {
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "user_message", text }));
+        return;
+      }
+
+      setPendingReply(true);
+      try {
+        const reply = await sendRuntimeMessage(sessionId, text);
+        setMessages((current) => [
+          ...current,
+          {
+            role: "agent",
+            text: reply.message.text,
+            citations: reply.citations,
+            tools: reply.tool_calls.map((call) => call.name),
+          },
+        ]);
+        if (reply.session_status === "ended") setCallState("ended");
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "The runtime did not answer.");
+        setMessages((current) => [
+          ...current,
+          {
+            role: "agent",
+            text: "I couldn't reach the runtime just now. Please try that again.",
+          },
+        ]);
+      } finally {
+        setPendingReply(false);
+      }
+      return;
+    }
+
     window.setTimeout(() => {
       setMessages((current) => [
         ...current,
         {
           role: "agent",
-          text: "I can help with that. In the live runtime this message goes through the Pipecat pipeline and comes back with synthesized speech.",
+          text: "The backend runtime isn't reachable right now, so this is a demo reply. Start the API on port 8000 for grounded answers, citations, and tool calls.",
         },
       ]);
     }, 700);
@@ -117,7 +300,7 @@ export function AgentPreviewProvider({
     []
   );
 
-  const visibleLines = demoLines.filter((line) => seconds >= line.at);
+  const visibleLines = transport === "mock" ? demoLines.filter((line) => seconds >= line.at) : [];
 
   return (
     <previewContext.Provider value={value}>
@@ -163,14 +346,14 @@ export function AgentPreviewProvider({
                   </div>
                   <h3 className="text-base font-semibold tracking-[-0.02em]">Ready to chat</h3>
                   <p className="mt-1.5 max-w-[280px] text-xs leading-relaxed text-muted-foreground">
-                    Start a mock web call to try {agent.voiceName}&apos;s greeting, turn-taking,
-                    and tool flow.
+                    Start a preview call to try {agent.voiceName}&apos;s greeting, grounded
+                    answers, and tool flow.
                   </p>
                   <Button variant="primary" className="mt-5" onClick={startCall}>
                     <Phone className="size-3.5" /> Start conversation
                   </Button>
                   <p className="mt-4 text-[10px] text-subtle-foreground">
-                    Mock preview · Pipecat transport connects in the backend milestone
+                    Live text preview · connects to the local FastAPI runtime
                   </p>
                 </div>
               ) : (
@@ -254,7 +437,7 @@ export function AgentPreviewProvider({
                           <span className="size-1 animate-bounce rounded-full bg-muted-foreground [animation-delay:120ms]" />
                           <span className="size-1 animate-bounce rounded-full bg-muted-foreground [animation-delay:240ms]" />
                         </span>
-                        Warming up the voice pipeline...
+                        Warming up the runtime...
                       </div>
                     ) : null}
                     {visibleLines.map((line) => (
@@ -288,26 +471,86 @@ export function AgentPreviewProvider({
                         </div>
                       </div>
                     ))}
-                    {messages.map((item, index) => (
-                      <div
-                        key={`${item.role}-${index}`}
-                        className={
-                          item.role === "agent"
-                            ? "flex items-start gap-2.5"
-                            : "flex flex-row-reverse items-start gap-2.5"
-                        }
-                      >
+                    {messages.map((item, index) => {
+                      const sources = item.citations
+                        ?.map((citation) => citation.document_name)
+                        .filter((name, sourceIndex, all) => all.indexOf(name) === sourceIndex);
+                      return (
                         <div
+                          key={`${item.role}-${index}`}
                           className={
                             item.role === "agent"
-                              ? "max-w-[290px] rounded-xl rounded-tl-sm border border-border bg-surface px-3 py-2 text-xs leading-relaxed"
-                              : "max-w-[290px] rounded-xl rounded-tr-sm bg-foreground px-3 py-2 text-xs leading-relaxed text-white"
+                              ? "flex items-start gap-2.5"
+                              : "flex flex-row-reverse items-start gap-2.5"
                           }
                         >
-                          {item.text}
+                          {item.role === "agent" ? (
+                            <AgentAvatar
+                              initials={agent.initials}
+                              color={agent.color}
+                              size="sm"
+                            />
+                          ) : (
+                            <span className="grid size-7 shrink-0 place-items-center rounded-full bg-surface-strong text-[10px] font-medium">
+                              You
+                            </span>
+                          )}
+                          <div
+                            className={
+                              item.role === "agent"
+                                ? "max-w-[290px] rounded-xl rounded-tl-sm border border-border bg-surface px-3 py-2 text-xs leading-relaxed"
+                                : "max-w-[290px] rounded-xl rounded-tr-sm bg-foreground px-3 py-2 text-xs leading-relaxed text-white"
+                            }
+                          >
+                            <div>{item.text}</div>
+                            {sources?.length || item.tools?.length ? (
+                              <div className="mt-2 flex flex-wrap gap-1 border-t border-border/60 pt-1.5">
+                                {sources?.map((name) => (
+                                  <span
+                                    key={name}
+                                    className="max-w-full truncate rounded bg-surface-subtle px-1.5 py-0.5 text-[9px] text-muted-foreground"
+                                  >
+                                    {name}
+                                  </span>
+                                ))}
+                                {item.tools?.map((name) => (
+                                  <span
+                                    key={name}
+                                    className="rounded bg-[#f3eefc] px-1.5 py-0.5 text-[9px] text-[#7c3aed]"
+                                  >
+                                    tool · {name}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {pendingReply ? (
+                      <div className="flex items-start gap-2.5">
+                        <AgentAvatar
+                          initials={agent.initials}
+                          color={agent.color}
+                          size="sm"
+                        />
+                        <div className="max-w-[290px] rounded-xl rounded-tl-sm border border-border bg-surface px-3 py-2 text-xs leading-relaxed">
+                          {streamingText ? (
+                            <>
+                              {streamingText}
+                              <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-foreground/40 align-middle" />
+                            </>
+                          ) : (
+                            <span className="flex gap-1 py-0.5">
+                              <span className="size-1 animate-bounce rounded-full bg-muted-foreground [animation-delay:0ms]" />
+                              <span className="size-1 animate-bounce rounded-full bg-muted-foreground [animation-delay:120ms]" />
+                              <span className="size-1 animate-bounce rounded-full bg-muted-foreground [animation-delay:240ms]" />
+                            </span>
+                          )}
                         </div>
                       </div>
-                    ))}
+                    ) : null}
+                    <div ref={transcriptEndRef} />
                   </div>
 
                   {callState === "live" ? (
@@ -318,10 +561,16 @@ export function AgentPreviewProvider({
                         onKeyDown={(event) => {
                           if (event.key === "Enter") sendMessage();
                         }}
-                        placeholder="Or type a message..."
-                        className="min-w-0 flex-1 bg-transparent px-2 text-xs outline-none placeholder:text-subtle-foreground"
+                        placeholder={pendingReply ? "Waiting for the agent..." : "Or type a message..."}
+                        disabled={pendingReply}
+                        className="min-w-0 flex-1 bg-transparent px-2 text-xs outline-none placeholder:text-subtle-foreground disabled:opacity-60"
                       />
-                      <Button variant="ghost" size="icon-sm" onClick={sendMessage}>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        onClick={sendMessage}
+                        disabled={pendingReply}
+                      >
                         <Send className="size-3.5" />
                       </Button>
                     </div>
@@ -332,7 +581,11 @@ export function AgentPreviewProvider({
 
             <div className="flex items-center gap-2 border-t border-border bg-surface-subtle px-5 py-3 text-[10px] text-muted-foreground">
               <Sparkles className="size-3 text-[#8b5cf6]" />
-              The preview is a UI mock. Live audio will stream through Pipecat over WebRTC.
+              {transport === "backend"
+                ? "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Audio via Pipecat is next."
+                : transport === "mock"
+                  ? "Runtime API unavailable — showing the built-in demo. Start the backend on port 8000 to go live."
+                  : "Start a preview to connect to the OneOne runtime. Audio via Pipecat is next."}
               <AudioLines className="ml-auto size-3.5" />
             </div>
           </div>

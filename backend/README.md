@@ -148,8 +148,7 @@ tests/
 
 ## Next
 
-1. Wire the frontend live preview to the runtime WebSocket with a mock fallback.
-2. Pipecat audio pipeline (VAD → STT → LLM → TTS) and audio frames on the same protocol.
-3. Telephony, tests, analytics, and webhooks.
-4. PostgreSQL + pgvector for semantic retrieval and migrations.
-5. Move tool auth secrets into a vault and add per-conversation tool budgets.
+1. Pipecat audio pipeline (VAD → STT → LLM → TTS) and audio frames on the same protocol.
+2. Telephony, tests, analytics, and webhooks.
+3. PostgreSQL + pgvector for semantic retrieval and migrations.
+4. Move tool auth secrets into a vault and add per-conversation tool budgets.

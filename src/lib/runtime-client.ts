@@ -1,0 +1,141 @@
+export type RuntimeProvider = "local" | "openai-compatible";
+export type RuntimeSessionStatus = "active" | "ended";
+export type RuntimeRole = "agent" | "user" | "tool" | "system";
+
+export interface RuntimeTranscriptItem {
+  id: string;
+  role: RuntimeRole;
+  text: string;
+  time: string;
+  tool_name?: string | null;
+  tool_status?: string | null;
+  latency_ms?: number | null;
+}
+
+export interface RuntimeSession {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  conversation_id: string;
+  channel: string;
+  status: RuntimeSessionStatus;
+  preview: boolean;
+  user_name: string;
+  user_email: string;
+  turn_count: number;
+  created_at: string;
+  updated_at: string;
+  ended_at: string | null;
+  transcript: RuntimeTranscriptItem[];
+}
+
+export interface RuntimeCitation {
+  chunk_id: number;
+  document_id: string;
+  document_name: string;
+  ordinal: number;
+  text: string;
+  score: number;
+}
+
+export interface RuntimeToolCall {
+  call_id: number;
+  tool_id: string;
+  name: string;
+  status: "success" | "error";
+  latency_ms: number;
+  result?: unknown;
+  error: string;
+}
+
+export interface RuntimeReply {
+  session_id: string;
+  message: RuntimeTranscriptItem;
+  citations: RuntimeCitation[];
+  tool_calls: RuntimeToolCall[];
+  provider: RuntimeProvider;
+  provider_error: string | null;
+  took_ms: number;
+  session_status: RuntimeSessionStatus;
+}
+
+export type RuntimeEvent =
+  | { type: "session.ready"; protocol: string; session: RuntimeSession }
+  | { type: "assistant.started" }
+  | { type: "assistant.delta"; text: string }
+  | ({ type: "assistant.completed" } & RuntimeReply)
+  | { type: "session.ended"; session: RuntimeSession }
+  | { type: "pong" }
+  | { type: "error"; detail: string };
+
+const API_BASE = (
+  process.env.NEXT_PUBLIC_ONEONE_API_URL ?? "http://localhost:8000/api/v1"
+).replace(/\/$/, "");
+
+const REQUEST_TIMEOUT_MS = 4000;
+
+export function runtimeSocketUrl(sessionId: string): string {
+  return `${API_BASE.replace(/^http/, "ws")}/runtime/sessions/${sessionId}/stream`;
+}
+
+async function runtimeRequest<T>(path: string, init: RequestInit): Promise<T> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...init.headers,
+      },
+    });
+    if (!response.ok) {
+      let detail = `Runtime request failed (${response.status})`;
+      try {
+        const body = (await response.json()) as { detail?: string };
+        if (body.detail) detail = body.detail;
+      } catch {
+        // Keep the status-based message when the body is not JSON.
+      }
+      throw new Error(detail);
+    }
+    return (await response.json()) as T;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export function createRuntimeSession(input: {
+  agentId: string;
+  userName?: string;
+  userEmail?: string;
+}): Promise<RuntimeSession> {
+  return runtimeRequest<RuntimeSession>("/runtime/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      agent_id: input.agentId,
+      channel: "Web",
+      preview: true,
+      user_name: input.userName ?? "Preview caller",
+      user_email: input.userEmail ?? "preview@oneone.local",
+    }),
+  });
+}
+
+export function sendRuntimeMessage(sessionId: string, text: string): Promise<RuntimeReply> {
+  return runtimeRequest<RuntimeReply>(`/runtime/sessions/${sessionId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+}
+
+export function endRuntimeSession(
+  sessionId: string,
+  outcome = "Preview ended"
+): Promise<RuntimeSession> {
+  return runtimeRequest<RuntimeSession>(`/runtime/sessions/${sessionId}/end`, {
+    method: "POST",
+    body: JSON.stringify({ outcome }),
+  });
+}

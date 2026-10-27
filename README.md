@@ -32,7 +32,17 @@ npm run build      # production build
 npm run typecheck  # tsc --noEmit
 ```
 
-No environment variables are needed for the frontend prototype.
+The frontend runs on mock data with no environment variables. The agent preview additionally
+connects to the local API when it is running:
+
+```bash
+# Optional; defaults to http://localhost:8000/api/v1
+NEXT_PUBLIC_ONEONE_API_URL=http://localhost:8000/api/v1 npm run dev
+```
+
+With the API up, **Preview → Start conversation** creates a real runtime session, streams
+assistant deltas over WebSocket, and shows knowledge citations and tool calls. If the API
+is unreachable, the preview falls back to the scripted demo transcript.
 
 ### Backend
 
@@ -102,7 +112,7 @@ Every agent has its own sidebar and workspace:
 | Agent builder (prompt, first message, LLM, voice, language, temperature) | Yes |
 | Agent templates / creation flow | Yes |
 | Agent Spotlight with setup readiness | Yes |
-| Live preview drawer with transcript | Mock audio + transcript; Pipecat transport comes with the backend |
+| Live preview drawer with transcript | Live text runtime with citations and tool calls; mock fallback; Pipecat audio transport next |
 | Knowledge base (docs, chunks, retrieval config) | Yes, mock ingestion |
 | Tools (webhook + built-in, schema, auth, test) | Yes, mock execution |
 | Tests (suites, scenarios, runs, pass rate) | Yes |
@@ -183,7 +193,7 @@ OpenAI-compatible provider with local fallback.
 Next modules, each replacing a slice of mock data:
 
 1. **Pipecat audio transport** — VAD → STT → LLM → TTS pipeline feeding the existing
-   `oneone.runtime.v1` event contract, plus live preview wiring.
+   `oneone.runtime.v1` event contract used by the live preview.
 2. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
    consent, call windows, DNC, retries.
 3. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
@@ -209,4 +219,5 @@ uv run pytest
 
 All pass as of the current commit. Visual checks were run with headless Chrome/Puppeteer
 at 1440×1000 and 390×844 across the main routes; no horizontal overflow or console errors
-remain.
+remain. The wired preview was verified on desktop: greeting, streamed reply, citations,
+end-call, and automatic session cleanup on disconnect.

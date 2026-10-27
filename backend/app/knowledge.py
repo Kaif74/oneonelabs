@@ -1,0 +1,253 @@
+import math
+import re
+import time
+from collections import Counter
+
+from sqlmodel import Session, select
+
+from app.models import KnowledgeChunk, KnowledgeDocument, utcnow
+from app.schemas import KnowledgeSearchHit, KnowledgeSearchResponse
+
+_TARGET_CHARS = 900
+_OVERLAP_CHARS = 120
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9'-]*")
+
+_STOPWORDS = {
+    "a",
+    "about",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "do",
+    "for",
+    "from",
+    "has",
+    "have",
+    "how",
+    "i",
+    "if",
+    "in",
+    "is",
+    "it",
+    "its",
+    "of",
+    "on",
+    "or",
+    "our",
+    "that",
+    "the",
+    "their",
+    "this",
+    "to",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "will",
+    "with",
+    "you",
+    "your",
+}
+
+
+def estimate_tokens(text: str) -> int:
+    words = len(text.split())
+    return max(1, round(words * 1.33))
+
+
+def _split_long(paragraph: str, target: int, overlap: int) -> list[str]:
+    sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+    pieces: list[str] = []
+    current = ""
+
+    for sentence in sentences:
+        if len(sentence) > target:
+            if current:
+                pieces.append(current)
+                current = ""
+            start = 0
+            while start < len(sentence):
+                end = min(start + target, len(sentence))
+                pieces.append(sentence[start:end])
+                if end == len(sentence):
+                    break
+                start = max(end - overlap, start + 1)
+            continue
+
+        if current and len(current) + len(sentence) + 1 > target:
+            pieces.append(current)
+            tail = current[-overlap:] if overlap else ""
+            current = f"{tail} {sentence}".strip()
+        else:
+            current = f"{current} {sentence}".strip()
+
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def chunk_text(
+    content: str, target: int = _TARGET_CHARS, overlap: int = _OVERLAP_CHARS
+) -> list[str]:
+    text = content.replace("\r\n", "\n").strip()
+    if not text:
+        return []
+
+    paragraphs = re.split(r"\n\s*\n", text)
+    chunks: list[str] = []
+    current = ""
+
+    for paragraph in paragraphs:
+        paragraph = re.sub(r"[ \t]+", " ", paragraph.strip())
+        if not paragraph:
+            continue
+        if len(paragraph) > target:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.extend(_split_long(paragraph, target, overlap))
+            continue
+
+        if current and len(current) + len(paragraph) + 2 > target:
+            chunks.append(current)
+            current = paragraph
+        else:
+            current = f"{current}\n\n{paragraph}".strip()
+
+    if current:
+        chunks.append(current)
+    return [chunk.strip() for chunk in chunks if chunk.strip()]
+
+
+def tokenize(text: str) -> list[str]:
+    return [
+        token
+        for token in _TOKEN_RE.findall(text.lower())
+        if len(token) > 1 and token not in _STOPWORDS
+    ]
+
+
+def reindex_document(session: Session, document: KnowledgeDocument) -> KnowledgeDocument:
+    existing = session.exec(
+        select(KnowledgeChunk).where(KnowledgeChunk.document_id == document.id)
+    ).all()
+    for chunk in existing:
+        session.delete(chunk)
+    session.flush()
+
+    pieces = chunk_text(document.content)
+    total_tokens = 0
+    for ordinal, piece in enumerate(pieces):
+        tokens = estimate_tokens(piece)
+        total_tokens += tokens
+        session.add(
+            KnowledgeChunk(
+                document_id=document.id,
+                ordinal=ordinal,
+                text=piece,
+                tokens=tokens,
+            )
+        )
+
+    document.chunks_count = len(pieces)
+    document.tokens_count = total_tokens
+    document.size_bytes = len(document.content.encode("utf-8"))
+    document.status = "indexed" if pieces else "failed"
+    document.updated_at = utcnow()
+    session.add(document)
+    session.flush()
+    return document
+
+
+def search_knowledge(
+    session: Session,
+    query: str,
+    *,
+    agent_id: str | None = None,
+    top_k: int = 5,
+) -> KnowledgeSearchResponse:
+    started = time.perf_counter()
+    query_terms = set(tokenize(query))
+
+    documents = session.exec(
+        select(KnowledgeDocument).where(KnowledgeDocument.status == "indexed")
+    ).all()
+    if agent_id is not None:
+        documents = [
+            document
+            for document in documents
+            if not document.agent_ids or agent_id in document.agent_ids
+        ]
+
+    if not query_terms or not documents:
+        return KnowledgeSearchResponse(
+            query=query,
+            results=[],
+            took_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+
+    document_lookup = {document.id: document for document in documents}
+    chunks = session.exec(
+        select(KnowledgeChunk).where(KnowledgeChunk.document_id.in_(list(document_lookup.keys())))
+    ).all()
+
+    if not chunks:
+        return KnowledgeSearchResponse(
+            query=query,
+            results=[],
+            took_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+
+    token_counts = {chunk.id: Counter(tokenize(chunk.text)) for chunk in chunks}
+    document_frequency: Counter[str] = Counter()
+    for counts in token_counts.values():
+        for term in query_terms:
+            if counts.get(term):
+                document_frequency[term] += 1
+
+    total_chunks = len(chunks)
+    scored: list[tuple[float, KnowledgeChunk]] = []
+
+    for chunk in chunks:
+        counts = token_counts[chunk.id]
+        score = 0.0
+        matched = 0
+        for term in query_terms:
+            frequency = counts.get(term, 0)
+            if not frequency:
+                continue
+            matched += 1
+            inverse_frequency = math.log((total_chunks + 1) / (document_frequency[term] + 1)) + 1
+            score += (1 + math.log(frequency)) * inverse_frequency
+        if score <= 0:
+            continue
+        coverage = matched / len(query_terms)
+        score *= 0.5 + coverage
+        scored.append((score, chunk))
+
+    scored.sort(key=lambda item: (-item[0], item[1].document_id, item[1].ordinal))
+    results = [
+        KnowledgeSearchHit(
+            chunk_id=chunk.id or 0,
+            document_id=chunk.document_id,
+            document_name=document_lookup[chunk.document_id].name,
+            ordinal=chunk.ordinal,
+            text=chunk.text,
+            score=round(score, 4),
+        )
+        for score, chunk in scored[:top_k]
+    ]
+
+    return KnowledgeSearchResponse(
+        query=query,
+        results=results,
+        took_ms=round((time.perf_counter() - started) * 1000, 2),
+    )

@@ -1,8 +1,9 @@
 from datetime import timedelta
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from app.models import Agent, Conversation, utcnow
+from app.knowledge import reindex_document
+from app.models import Agent, Conversation, KnowledgeDocument, utcnow
 
 TRANSCRIPT_CANCELLATION = [
     {
@@ -531,4 +532,108 @@ def seed_demo_data(session: Session) -> None:
 
     session.add_all(agents)
     session.add_all(conversations)
+    session.commit()
+
+
+def seed_knowledge_data(session: Session) -> None:
+    if session.exec(select(KnowledgeDocument)).first() is None:
+        documents = [
+            KnowledgeDocument(
+                id="doc_hotel_policies",
+                name="Hotel Policies.pdf",
+                type="PDF",
+                agent_ids=["hotel-reservation-agent"],
+                content=(
+                    "Check-in and check-out\n\n"
+                    "Check-in starts at 3:00 PM. Check-out is 11:00 AM. Early check-in "
+                    "from 1:00 PM is available for $25, subject to availability. Late "
+                    "checkout until 2:00 PM is $40, subject to availability.\n\n"
+                    "Pets\n\n"
+                    "Well-behaved dogs under 25 pounds are welcome for $35 per night. Pets "
+                    "must be crated when left alone in the room. Service animals stay free "
+                    "of charge and are exempt from the pet fee.\n\n"
+                    "Parking\n\n"
+                    "Overnight self-parking is $28 per night with in-and-out access. Valet "
+                    "parking is $45 per night. EV charging is complimentary for hotel guests. "
+                    "Oversized vehicles should be arranged with the front desk in advance.\n\n"
+                    "Breakfast and amenities\n\n"
+                    "Breakfast is included in every rate and is served from 6:30 AM to "
+                    "10:30 AM on weekdays and 7:00 AM to 11:00 AM on weekends. Wi-Fi is free "
+                    "throughout the property. The pool is open from 6:00 AM to 10:00 PM, and "
+                    "the fitness center is open 24 hours."
+                ),
+            ),
+            KnowledgeDocument(
+                id="doc_room_rates",
+                name="Room Types & Rates.csv",
+                type="CSV",
+                agent_ids=["hotel-reservation-agent"],
+                content=(
+                    "room_type,max_occupancy,nightly_rate,notes\n"
+                    "Deluxe King,2,189,Includes breakfast and parking\n"
+                    "Double Queen,4,219,Includes breakfast and parking\n"
+                    "Junior Suite,4,349,Includes breakfast, parking, and lounge access\n"
+                    "Accessible King,2,189,Includes roll-in shower and breakfast\n\n"
+                    "All rates are subject to a 14.5% occupancy tax. Rates vary for holidays "
+                    "and special events. The front desk can quote the exact total for a stay. "
+                    "Children under 12 stay free in the same room using existing bedding."
+                ),
+            ),
+            KnowledgeDocument(
+                id="doc_cancellation",
+                name="Cancellation Policy.md",
+                type="Markdown",
+                agent_ids=["hotel-reservation-agent"],
+                content=(
+                    "Cancellation policy\n\n"
+                    "Reservations can be cancelled without a fee until 48 hours before the "
+                    "scheduled check-in time. Cancellations made inside the 48-hour window "
+                    "are charged one night plus tax. A no-show is charged for the full stay.\n\n"
+                    "Refunds\n\n"
+                    "Refunds are issued to the original payment method within 5 to 7 business "
+                    "days. Date changes are subject to rate differences and availability. "
+                    "Advance-purchase and non-refundable rates cannot be cancelled or refunded."
+                ),
+            ),
+            KnowledgeDocument(
+                id="doc_faq",
+                name="https://innl.example.com/faq",
+                type="URL",
+                agent_ids=["hotel-reservation-agent"],
+                content=(
+                    "Frequently asked questions\n\n"
+                    "Can I check in early? Early check-in from 1:00 PM is $25 and depends on "
+                    "availability. Can I leave my bags after checkout? Yes, luggage storage is "
+                    "complimentary for guests on the day of arrival or departure.\n\n"
+                    "Do you have an airport shuttle? The hotel does not operate a shuttle. A "
+                    "taxi to San Francisco International Airport takes about 25 minutes and "
+                    "costs roughly $45. The front desk can arrange a car.\n\n"
+                    "Is the hotel pet friendly? Dogs under 25 pounds are welcome for $35 per "
+                    "night. Service animals are always welcome at no charge."
+                ),
+            ),
+            KnowledgeDocument(
+                id="doc_spa",
+                name="Spa & Amenities.pdf",
+                type="PDF",
+                status="processing",
+                agent_ids=["hotel-reservation-agent"],
+                content=(
+                    "The spa is open daily from 9:00 AM to 8:00 PM. Treatments include a "
+                    "60-minute signature massage, a 90-minute couples massage, and seasonal "
+                    "facials. Guests receive 10% off weekday treatments. The sauna and steam "
+                    "room are complimentary. Book at the front desk or by calling extension 4."
+                ),
+            ),
+        ]
+
+        for document in documents:
+            if document.status != "indexed":
+                document.size_bytes = len(document.content.encode("utf-8"))
+            session.add(document)
+        session.flush()
+        for document in documents:
+            if document.status == "indexed":
+                reindex_document(session, document)
+
     session.commit()

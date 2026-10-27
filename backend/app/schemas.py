@@ -149,3 +149,99 @@ class ConversationList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+DocumentType = Literal["PDF", "URL", "CSV", "Markdown", "Text", "HTML"]
+DocumentStatus = Literal["indexed", "processing", "failed"]
+
+
+class KnowledgeDocumentCreate(BaseModel):
+    id: str | None = Field(
+        default=None,
+        pattern=r"^(doc_[a-z0-9]+|[a-z0-9][a-z0-9_-]{0,63})$",
+    )
+    name: str = Field(min_length=1, max_length=240)
+    type: DocumentType = "Text"
+    content: str = Field(min_length=1, max_length=2_000_000)
+    agent_ids: list[str] = Field(default_factory=list, max_length=32)
+
+
+class KnowledgeDocumentUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=240)
+    type: DocumentType | None = None
+    content: str | None = Field(default=None, min_length=1, max_length=2_000_000)
+    status: DocumentStatus | None = None
+    agent_ids: list[str] | None = Field(default=None, max_length=32)
+
+
+class KnowledgeDocumentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    type: DocumentType
+    size_bytes: int
+    chunks_count: int
+    tokens_count: int
+    status: DocumentStatus
+    agent_ids: list[str]
+    agent_names: list[str]
+    created_at: datetime
+    updated_at: datetime
+
+
+class KnowledgeDocumentDetail(KnowledgeDocumentRead):
+    content: str
+
+
+class KnowledgeDocumentList(BaseModel):
+    items: list[KnowledgeDocumentRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class KnowledgeChunkRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    document_id: str
+    ordinal: int
+    text: str
+    tokens: int
+
+
+class KnowledgeChunkList(BaseModel):
+    document_id: str
+    items: list[KnowledgeChunkRead]
+    total: int
+
+
+class KnowledgeSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    agent_id: str | None = Field(default=None, max_length=64)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class KnowledgeSearchHit(BaseModel):
+    chunk_id: int
+    document_id: str
+    document_name: str
+    ordinal: int
+    text: str
+    score: float
+
+
+class KnowledgeSearchResponse(BaseModel):
+    query: str
+    results: list[KnowledgeSearchHit]
+    took_ms: float
+
+
+class KnowledgeStats(BaseModel):
+    documents: int
+    chunks: int
+    tokens: int
+    indexed: int
+    processing: int
+    failed: int

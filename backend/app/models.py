@@ -68,3 +68,35 @@ class Conversation(SQLModel, table=True):
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
     )
+
+
+class KnowledgeDocument(SQLModel, table=True):
+    __tablename__ = "knowledge_documents"
+
+    id: str = Field(primary_key=True, max_length=64)
+    name: str = Field(max_length=240, index=True)
+    type: str = Field(default="Text", max_length=16)
+    content: str = Field(default="", sa_column=Column(Text, nullable=False))
+    size_bytes: int = Field(default=0, ge=0)
+    chunks_count: int = Field(default=0, ge=0)
+    tokens_count: int = Field(default=0, ge=0)
+    status: str = Field(default="indexed", max_length=16, index=True)
+    agent_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class KnowledgeChunk(SQLModel, table=True):
+    __tablename__ = "knowledge_chunks"
+
+    id: int | None = Field(default=None, primary_key=True)
+    document_id: str = Field(foreign_key="knowledge_documents.id", index=True, max_length=64)
+    ordinal: int = Field(default=0, ge=0)
+    text: str = Field(sa_column=Column(Text, nullable=False))
+    tokens: int = Field(default=0, ge=0)
+    embedding: list[float] | None = Field(default=None, sa_column=Column(JSON, nullable=True))

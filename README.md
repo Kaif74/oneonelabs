@@ -14,10 +14,11 @@ prototype**, backed by rich mock data. The FastAPI + Pipecat backend is the next
 | Area | State |
 | --- | --- |
 | Frontend routes & interactions | Complete (mock data, local state) |
+| Backend core + agents + conversations | Complete (SQLite, seeded, tested) |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
-| Backend (FastAPI + Pipecat) | Not started |
-| Persistence, auth, real telephony | Not started — UI labels call this out where relevant |
+| Pipecat voice runtime | Not started |
+| Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
 
 ## Quick start
 
@@ -31,6 +32,20 @@ npm run typecheck  # tsc --noEmit
 ```
 
 No environment variables are needed for the frontend prototype.
+
+### Backend
+
+Requires [uv](https://docs.astral.sh/uv/).
+
+```bash
+cd backend
+uv sync
+uv run uvicorn app.main:app --reload --port 8000
+uv run pytest
+```
+
+The API seeds four agents and seven conversations into SQLite on first start. See
+[`backend/README.md`](backend/README.md) for endpoints and configuration.
 
 ## Routes
 
@@ -129,6 +144,17 @@ src/
     mock-data.ts        All demo data (single source of truth)
     nav.ts              Workspace and agent navigation
     utils.ts            cn(), formatters
+
+backend/
+  app/
+    main.py             FastAPI app factory, CORS, lifespan
+    models.py           SQLModel tables (Agent, Conversation)
+    schemas.py          Request/response contracts
+    services.py         Slug/id generation, defaults
+    seed.py             Demo data mirroring the frontend
+    core/               Settings, engine, session, table creation
+    api/routes/         agents.py, conversations.py, meta.py
+  tests/                In-memory SQLite API tests
 ```
 
 Design and implementation notes:
@@ -140,35 +166,40 @@ Design and implementation notes:
   than forcing page-level overflow.
 - `⌘K` / `Ctrl+K` opens the command palette for navigation and quick actions.
 
-## Next milestone: FastAPI + Pipecat backend
+## Backend roadmap
 
-Planned module order, each one replacing a slice of mock data:
+**Done:** core API (FastAPI, SQLModel, settings, CORS, seeding), agents CRUD with
+duplicate, and conversation ingestion/list/detail/update.
 
-1. **Core API** — FastAPI app, SQLModel/SQLAlchemy models, Alembic migrations, workspace
-   and API-key auth, OpenAPI schema shared with the frontend.
-2. **Agents** — CRUD for agent config, versions, publish/rollback, validation.
-3. **Conversations** — session store, transcript events, WebSocket audio transport,
-   Pipecat pipeline (VAD → STT → LLM → TTS), live preview wiring.
-4. **Knowledge / RAG** — ingestion workers, chunking, embeddings, pgvector retrieval,
+Next modules, each replacing a slice of mock data:
+
+1. **Voice runtime** — Pipecat pipeline (VAD → STT → LLM → TTS), WebSocket audio
+   transport, and live preview wiring.
+2. **Knowledge / RAG** — ingestion workers, chunking, embeddings, pgvector retrieval,
    citations, agent-scoped retrieval settings.
-5. **Tools** — typed schemas, webhook execution, secrets, retries, per-conversation limits.
-6. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
+3. **Tools** — typed schemas, webhook execution, secrets, retries, per-conversation limits.
+4. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
    consent, call windows, DNC, retries.
-7. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
+5. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
    Pipecat transport.
-8. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
-9. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
+6. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
+7. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
-are optional adapters behind the same TTS interface.
+are optional adapters behind the same TTS interface. The current SQLite store is a
+development default; the models and API are written so PostgreSQL + pgvector can replace it.
 
 ## Verification
 
 ```bash
 npx tsc --noEmit
 npm run build
+
+cd backend
+uv run ruff check .
+uv run pytest
 ```
 
-Both pass as of the current commit. Visual checks were run with headless Chrome/Puppeteer
+All pass as of the current commit. Visual checks were run with headless Chrome/Puppeteer
 at 1440×1000 and 390×844 across the main routes; no horizontal overflow or console errors
 remain.

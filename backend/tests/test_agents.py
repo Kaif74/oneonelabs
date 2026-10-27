@@ -1,0 +1,117 @@
+from fastapi.testclient import TestClient
+
+
+def test_root_and_health(client: TestClient) -> None:
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json()["service"] == "OneOne Labs API"
+
+    health = client.get("/healthz")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+
+
+def test_list_agents(client: TestClient) -> None:
+    response = client.get("/api/v1/agents")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 4
+    assert body["limit"] == 50
+    assert [item["id"] for item in body["items"]][0] == "hotel-reservation-agent"
+    assert body["items"][0]["metrics"]["conversations"] == 128
+
+
+def test_filter_and_search_agents(client: TestClient) -> None:
+    drafts = client.get("/api/v1/agents", params={"status": "draft"}).json()
+    assert drafts["total"] == 1
+    assert drafts["items"][0]["id"] == "support-triage-agent"
+
+    search = client.get("/api/v1/agents", params={"q": "book"}).json()
+    assert search["total"] == 2
+    assert {item["id"] for item in search["items"]} == {
+        "hotel-reservation-agent",
+        "lead-qualification-agent",
+    }
+
+    paged = client.get("/api/v1/agents", params={"limit": 2, "offset": 2}).json()
+    assert paged["total"] == 4
+    assert len(paged["items"]) == 2
+
+
+def test_get_missing_agent(client: TestClient) -> None:
+    response = client.get("/api/v1/agents/does-not-exist")
+    assert response.status_code == 404
+    assert "not found" in response.json()["detail"]
+
+
+def test_create_update_and_delete_agent(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/agents",
+        json={
+            "name": "Billing Support Agent",
+            "description": "Handles invoices and refunds.",
+            "system_prompt": "You are a billing specialist.",
+            "tags": ["billing"],
+        },
+    )
+    assert created.status_code == 201
+    body = created.json()
+    assert body["id"] == "billing-support-agent"
+    assert body["initials"] == "BA"
+    assert body["status"] == "draft"
+    assert body["setup"]["prompt"] is True
+    assert body["metrics"]["conversations"] == 0
+
+    conflict = client.post(
+        "/api/v1/agents",
+        json={"name": "Billing Support Agent", "id": "billing-support-agent"},
+    )
+    assert conflict.status_code == 409
+
+    updated = client.patch(
+        "/api/v1/agents/billing-support-agent",
+        json={"status": "active", "voice_name": "Nova"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["status"] == "active"
+    assert updated.json()["voice_name"] == "Nova"
+
+    deleted = client.delete("/api/v1/agents/billing-support-agent")
+    assert deleted.status_code == 204
+    assert client.get("/api/v1/agents/billing-support-agent").status_code == 404
+
+
+def test_explicit_id_validation(client: TestClient) -> None:
+    invalid = client.post(
+        "/api/v1/agents",
+        json={"name": "Bad Id", "id": "Not A Slug"},
+    )
+    assert invalid.status_code == 422
+
+    created = client.post(
+        "/api/v1/agents",
+        json={"name": "Custom Agent", "id": "custom-agent"},
+    )
+    assert created.status_code == 201
+    assert created.json()["id"] == "custom-agent"
+
+
+def test_duplicate_agent_resets_metrics(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/agents/hotel-reservation-agent/duplicate",
+        json={},
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["id"] == "hotel-reservation-agent-copy"
+    assert body["status"] == "draft"
+    assert body["metrics"]["conversations"] == 0
+    assert body["setup"]["test"] is False
+    assert body["name"] == "Hotel Reservation Agent Copy"
+
+
+def test_delete_agent_cascades_conversations(client: TestClient) -> None:
+    deleted = client.delete("/api/v1/agents/appointment-reminder-agent")
+    assert deleted.status_code == 204
+    assert client.get("/api/v1/conversations/conv_4c5d6").status_code == 404
+    assert client.get("/api/v1/agents/appointment-reminder-agent").status_code == 404

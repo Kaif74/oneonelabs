@@ -1,0 +1,132 @@
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query, Response, status
+from sqlalchemy import func, or_
+from sqlmodel import Session, select
+
+from app.api.deps import PaginationDep, SessionDep
+from app.models import Agent, Conversation
+from app.schemas import (
+    Channel,
+    ConversationCreate,
+    ConversationList,
+    ConversationRead,
+    ConversationUpdate,
+    Sentiment,
+)
+from app.services import unique_conversation_id
+
+router = APIRouter(tags=["conversations"], prefix="/conversations")
+
+
+def get_conversation_or_404(session: Session, conversation_id: str) -> Conversation:
+    conversation = session.get(Conversation, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail=f"Conversation '{conversation_id}' not found")
+    return conversation
+
+
+@router.get("", response_model=ConversationList)
+def list_conversations(
+    session: SessionDep,
+    pagination: PaginationDep,
+    agent_id: Annotated[str | None, Query(max_length=64)] = None,
+    channel: Annotated[Channel | None, Query()] = None,
+    sentiment: Annotated[Sentiment | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+) -> ConversationList:
+    limit, offset = pagination
+
+    filters = []
+    if agent_id is not None:
+        filters.append(Conversation.agent_id == agent_id)
+    if channel is not None:
+        filters.append(Conversation.channel == channel)
+    if sentiment is not None:
+        filters.append(Conversation.sentiment == sentiment)
+    if q and q.strip():
+        term = f"%{q.strip().lower()}%"
+        filters.append(
+            or_(
+                func.lower(Conversation.user_name).like(term),
+                func.lower(Conversation.summary).like(term),
+                func.lower(Conversation.outcome).like(term),
+            )
+        )
+
+    count_statement = select(func.count()).select_from(Conversation).where(*filters)
+    total = session.exec(count_statement).one()
+
+    statement = (
+        select(Conversation)
+        .where(*filters)
+        .order_by(Conversation.started_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    conversations = session.exec(statement).all()
+    return ConversationList(items=list(conversations), total=total, limit=limit, offset=offset)
+
+
+@router.post("", response_model=ConversationRead, status_code=status.HTTP_201_CREATED)
+def create_conversation(payload: ConversationCreate, session: SessionDep) -> Conversation:
+    agent = session.get(Agent, payload.agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail=f"Agent '{payload.agent_id}' not found")
+
+    conversation_id = payload.id or unique_conversation_id()
+    if session.get(Conversation, conversation_id) is not None:
+        raise HTTPException(
+            status_code=409, detail=f"Conversation '{conversation_id}' already exists"
+        )
+
+    data = payload.model_dump(exclude={"id", "transcript", "evaluation", "started_at"})
+    conversation = Conversation(
+        id=conversation_id,
+        agent_name=agent.name,
+        started_at=payload.started_at or datetime.now(UTC),
+        transcript=[item.model_dump() for item in payload.transcript],
+        evaluation=payload.evaluation.model_dump(),
+        **data,
+    )
+    session.add(conversation)
+    session.commit()
+    session.refresh(conversation)
+    return conversation
+
+
+@router.get("/{conversation_id}", response_model=ConversationRead)
+def get_conversation(conversation_id: str, session: SessionDep) -> Conversation:
+    return get_conversation_or_404(session, conversation_id)
+
+
+@router.patch("/{conversation_id}", response_model=ConversationRead)
+def update_conversation(
+    conversation_id: str, payload: ConversationUpdate, session: SessionDep
+) -> Conversation:
+    conversation = get_conversation_or_404(session, conversation_id)
+    data = payload.model_dump(exclude_unset=True)
+
+    transcript = data.pop("transcript", None)
+    evaluation = data.pop("evaluation", None)
+    if transcript is not None:
+        conversation.transcript = transcript
+    if evaluation is not None:
+        conversation.evaluation = evaluation
+
+    for field, value in data.items():
+        setattr(conversation, field, value)
+
+    session.add(conversation)
+    session.commit()
+    session.refresh(conversation)
+    return conversation
+
+
+@router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_conversation(conversation_id: str, session: SessionDep) -> Response:
+    conversation = get_conversation_or_404(session, conversation_id)
+    session.delete(conversation)
+    session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

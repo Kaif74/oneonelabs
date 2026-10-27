@@ -1,0 +1,151 @@
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+AgentStatus = Literal["active", "draft", "paused"]
+AgentColor = Literal["amber", "violet", "emerald", "blue", "rose", "stone"]
+Channel = Literal["Web", "Phone", "WhatsApp", "SMS", "Slack"]
+Sentiment = Literal["positive", "neutral", "negative"]
+TranscriptRole = Literal["agent", "user", "tool", "system"]
+
+SLUG_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+
+class AgentMetrics(BaseModel):
+    conversations: int = 0
+    conversations_change: float = 0
+    success_rate: float = 0
+    avg_duration_sec: float = 0
+    total_cost: float = 0
+    avg_cost: float = 0
+    llm_cost: float = 0
+    csat: float = 0
+
+
+class AgentSetup(BaseModel):
+    voice: bool = False
+    prompt: bool = False
+    knowledge: bool = False
+    tools: bool = False
+    test: bool = False
+
+
+class AgentCore(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=1000)
+    color: AgentColor = "stone"
+    status: AgentStatus = "draft"
+    voice_id: str = Field(default="aria", max_length=64)
+    voice_name: str = Field(default="Aria", max_length=64)
+    llm_provider: str = Field(default="Local / vLLM", max_length=80)
+    llm_model: str = Field(default="Qwen 3 8B", max_length=80)
+    language: str = Field(default="English (US)", max_length=40)
+    temperature: float = Field(default=0.6, ge=0, le=2)
+    tags: list[str] = Field(default_factory=list, max_length=12)
+    first_message: str = Field(default="", max_length=2000)
+    system_prompt: str = Field(default="", max_length=20000)
+
+
+class AgentCreate(AgentCore):
+    id: str | None = Field(default=None, pattern=SLUG_PATTERN, max_length=64)
+
+
+class AgentUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=1000)
+    color: AgentColor | None = None
+    status: AgentStatus | None = None
+    voice_id: str | None = Field(default=None, max_length=64)
+    voice_name: str | None = Field(default=None, max_length=64)
+    llm_provider: str | None = Field(default=None, max_length=80)
+    llm_model: str | None = Field(default=None, max_length=80)
+    language: str | None = Field(default=None, max_length=40)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    tags: list[str] | None = Field(default=None, max_length=12)
+    first_message: str | None = Field(default=None, max_length=2000)
+    system_prompt: str | None = Field(default=None, max_length=20000)
+    setup: AgentSetup | None = None
+
+
+class AgentRead(AgentCore):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    initials: str
+    metrics: AgentMetrics
+    setup: AgentSetup
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentList(BaseModel):
+    items: list[AgentRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class DuplicateAgentRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class TranscriptItem(BaseModel):
+    id: str = Field(max_length=64)
+    role: TranscriptRole
+    text: str = Field(max_length=8000)
+    time: str = Field(default="0:00", max_length=16)
+    tool_name: str | None = Field(default=None, max_length=80)
+    tool_status: Literal["success", "error", "pending"] | None = None
+    latency_ms: int | None = Field(default=None, ge=0)
+
+
+class Evaluation(BaseModel):
+    task_completion: float = Field(default=0, ge=0, le=100)
+    tone: float = Field(default=0, ge=0, le=100)
+    accuracy: float = Field(default=0, ge=0, le=100)
+
+
+class ConversationCreate(BaseModel):
+    id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    agent_id: str = Field(max_length=64)
+    user_name: str = Field(default="Anonymous", max_length=120)
+    user_email: str = Field(default="", max_length=200)
+    channel: Channel = "Web"
+    outcome: str = Field(default="In progress", max_length=40)
+    sentiment: Sentiment = "neutral"
+    duration_sec: int = Field(default=0, ge=0)
+    cost: float = Field(default=0, ge=0)
+    llm_cost: float = Field(default=0, ge=0)
+    started_at: datetime | None = None
+    summary: str = Field(default="", max_length=4000)
+    tags: list[str] = Field(default_factory=list, max_length=12)
+    score: float = Field(default=0, ge=0, le=100)
+    transcript: list[TranscriptItem] = Field(default_factory=list)
+    evaluation: Evaluation = Field(default_factory=Evaluation)
+
+
+class ConversationUpdate(BaseModel):
+    outcome: str | None = Field(default=None, max_length=40)
+    sentiment: Sentiment | None = None
+    summary: str | None = Field(default=None, max_length=4000)
+    tags: list[str] | None = Field(default=None, max_length=12)
+    score: float | None = Field(default=None, ge=0, le=100)
+    transcript: list[TranscriptItem] | None = None
+    evaluation: Evaluation | None = None
+
+
+class ConversationRead(ConversationCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_name: str
+    started_at: datetime
+    created_at: datetime
+
+
+class ConversationList(BaseModel):
+    items: list[ConversationRead]
+    total: int
+    limit: int
+    offset: int

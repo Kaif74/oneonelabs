@@ -1,0 +1,367 @@
+import json
+import threading
+from collections.abc import Generator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+
+
+@pytest.fixture()
+def provider_server() -> Generator[dict[str, Any], None, None]:
+    class Handler(BaseHTTPRequestHandler):
+        requests: list[dict[str, Any]] = []
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length else b""
+            type(self).requests.append(
+                {
+                    "path": self.path,
+                    "authorization": self.headers.get("Authorization"),
+                    "body": body.decode("utf-8"),
+                }
+            )
+
+            if self.path.startswith("/fail"):
+                status_code = 500
+                payload: dict[str, Any] = {"error": "provider unavailable"}
+            else:
+                status_code = 200
+                payload = {
+                    "choices": [
+                        {"message": {"content": "Provider reply: the pool is open until 10 PM."}}
+                    ]
+                }
+
+            data = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield {
+            "url": f"http://127.0.0.1:{server.server_port}",
+            "requests": Handler.requests,
+        }
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def create_session(
+    client: TestClient,
+    *,
+    agent_id: str = "hotel-reservation-agent",
+    preview: bool = False,
+    user_name: str = "Test Caller",
+) -> dict:
+    response = client.post(
+        "/api/v1/runtime/sessions",
+        json={
+            "agent_id": agent_id,
+            "channel": "Web",
+            "user_name": user_name,
+            "user_email": "caller@example.com",
+            "preview": preview,
+        },
+    )
+    assert response.status_code == 201
+    return response.json()
+
+
+def test_start_session_and_status(client: TestClient) -> None:
+    body = create_session(client)
+    assert body["status"] == "active"
+    assert body["preview"] is False
+    assert body["turn_count"] == 0
+    assert body["agent_name"] == "Hotel Reservation Agent"
+    assert body["transcript"][0]["role"] == "agent"
+    assert "Innl's Boutique Hotel" in body["transcript"][0]["text"]
+
+    conversation = client.get(f"/api/v1/conversations/{body['conversation_id']}")
+    assert conversation.status_code == 200
+    assert conversation.json()["agent_name"] == "Hotel Reservation Agent"
+    assert conversation.json()["outcome"] == "In progress"
+    assert conversation.json()["transcript"][0]["role"] == "agent"
+    assert "runtime" in conversation.json()["tags"]
+
+    listed = client.get("/api/v1/runtime/sessions").json()
+    assert listed["total"] == 1
+    assert listed["items"][0]["id"] == body["id"]
+    assert "transcript" not in listed["items"][0]
+
+    runtime_status = client.get("/api/v1/runtime/status").json()
+    assert runtime_status["engine"] == "local-text"
+    assert runtime_status["llm_provider"] == "local"
+    assert runtime_status["llm_configured"] is False
+    assert runtime_status["media_transport"] == "text-websocket"
+    assert runtime_status["active_sessions"] == 1
+    assert runtime_status["total_sessions"] == 1
+
+
+def test_message_uses_knowledge_with_citations(client: TestClient) -> None:
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "Can I cancel my reservation inside 48 hours?"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["provider"] == "local"
+    assert body["provider_error"] is None
+    assert body["session_status"] == "active"
+    assert body["citations"]
+    assert body["citations"][0]["document_id"] == "doc_cancellation"
+    assert "48 hours" in body["message"]["text"]
+    assert body["message"]["role"] == "agent"
+    assert body["took_ms"] >= 0
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert detail["turn_count"] == 1
+    assert [item["role"] for item in detail["transcript"]] == ["agent", "user", "agent"]
+
+    conversation = client.get(f"/api/v1/conversations/{session['conversation_id']}").json()
+    assert conversation["duration_sec"] >= 0
+    assert conversation["summary"].startswith("Customer:")
+    assert "Agent:" in conversation["summary"]
+
+
+def test_transfer_tool_is_recorded(client: TestClient) -> None:
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "I need to speak with a human, please."},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert "connecting you with a human" in body["message"]["text"]
+    assert len(body["tool_calls"]) == 1
+    tool_call = body["tool_calls"][0]
+    assert tool_call["name"] == "transfer_to_human"
+    assert tool_call["status"] == "success"
+    assert tool_call["result"]["action"] == "transfer"
+    assert tool_call["result"]["target"] == "human teammate"
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert [item["role"] for item in detail["transcript"]] == [
+        "agent",
+        "user",
+        "tool",
+        "agent",
+    ]
+    assert detail["transcript"][2]["tool_name"] == "transfer_to_human"
+
+    calls = client.get("/api/v1/tools/tool_transfer/calls").json()
+    assert calls["total"] == 2
+    assert calls["items"][0]["conversation_id"] == session["conversation_id"]
+
+
+def test_end_call_finishes_session(client: TestClient) -> None:
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "That's all, goodbye."},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["session_status"] == "ended"
+    assert body["message"]["text"].startswith("Thanks for calling")
+    assert body["tool_calls"][0]["name"] == "end_call"
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert detail["status"] == "ended"
+    assert detail["ended_at"] is not None
+
+    conversation = client.get(f"/api/v1/conversations/{session['conversation_id']}").json()
+    assert conversation["outcome"] == "Resolved"
+
+    blocked = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "One more question."},
+    )
+    assert blocked.status_code == 409
+
+    ended = client.post(f"/api/v1/runtime/sessions/{session['id']}/end", json={})
+    assert ended.status_code == 200
+    assert ended.json()["status"] == "ended"
+
+
+def test_manual_end_and_validation(client: TestClient) -> None:
+    session = create_session(client, user_name="Maren")
+    ended = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/end",
+        json={"outcome": "Demo booked"},
+    )
+    assert ended.status_code == 200
+    assert ended.json()["status"] == "ended"
+    conversation = client.get(f"/api/v1/conversations/{session['conversation_id']}").json()
+    assert conversation["outcome"] == "Demo booked"
+    assert conversation["summary"] == "Session ended."
+
+    unknown = client.post(
+        "/api/v1/runtime/sessions",
+        json={"agent_id": "missing-agent"},
+    )
+    assert unknown.status_code == 404
+
+    paused = client.post(
+        "/api/v1/runtime/sessions",
+        json={"agent_id": "appointment-reminder-agent"},
+    )
+    assert paused.status_code == 409
+    assert "paused" in paused.json()["detail"]
+
+    preview = create_session(client, agent_id="appointment-reminder-agent", preview=True)
+    assert preview["preview"] is True
+    assert preview["status"] == "active"
+
+    blank = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "   "},
+    )
+    assert blank.status_code == 422
+
+    missing = client.post(
+        "/api/v1/runtime/sessions/rt_missing/messages",
+        json={"text": "Hello"},
+    )
+    assert missing.status_code == 404
+
+
+def test_websocket_streaming_and_disconnect(client: TestClient) -> None:
+    session = create_session(client)
+    url = f"/api/v1/runtime/sessions/{session['id']}/stream"
+    deltas: list[str] = []
+
+    with client.websocket_connect(url) as websocket:
+        ready = websocket.receive_json()
+        assert ready["type"] == "session.ready"
+        assert ready["protocol"] == "oneone.runtime.v1"
+        assert ready["session"]["id"] == session["id"]
+
+        websocket.send_json({"type": "user_message", "text": "Can I cancel inside 48 hours?"})
+        completed = None
+        while completed is None:
+            event = websocket.receive_json()
+            if event["type"] == "assistant.delta":
+                deltas.append(event["text"])
+            elif event["type"] == "assistant.completed":
+                completed = event
+
+        assert completed["citations"][0]["document_id"] == "doc_cancellation"
+        assert "".join(deltas) == completed["message"]["text"]
+        assert completed["session_status"] == "active"
+
+        websocket.send_json({"type": "ping"})
+        assert websocket.receive_json() == {"type": "pong"}
+
+        websocket.send_json({"type": "end"})
+        ended = websocket.receive_json()
+        assert ended["type"] == "session.ended"
+        assert ended["session"]["status"] == "ended"
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert detail["status"] == "ended"
+
+
+def test_websocket_disconnect_ends_session(client: TestClient) -> None:
+    session = create_session(client)
+    with client.websocket_connect(f"/api/v1/runtime/sessions/{session['id']}/stream") as websocket:
+        assert websocket.receive_json()["type"] == "session.ready"
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert detail["status"] == "ended"
+    assert detail["ended_at"] is not None
+
+
+def test_provider_reply_when_configured(
+    client: TestClient,
+    provider_server: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        llm_base_url=provider_server["url"],
+        llm_model="oneone-test-model",
+        llm_api_key="provider-key",
+    )
+    monkeypatch.setattr("app.runtime.get_settings", lambda: settings)
+    monkeypatch.setattr("app.api.routes.runtime.get_settings", lambda: settings)
+
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "When does the pool close?"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["provider"] == "openai-compatible"
+    assert body["provider_error"] is None
+    assert body["message"]["text"] == "Provider reply: the pool is open until 10 PM."
+    assert body["message"]["role"] == "agent"
+    assert body["session_status"] == "active"
+
+    assert len(provider_server["requests"]) == 1
+    request = provider_server["requests"][0]
+    assert request["path"] == "/chat/completions"
+    assert request["authorization"] == "Bearer provider-key"
+    payload = json.loads(request["body"])
+    assert payload["model"] == "oneone-test-model"
+    assert payload["max_tokens"] == settings.llm_max_tokens
+    assert payload["messages"][0]["role"] == "system"
+    assert "Innl's Boutique Hotel" in payload["messages"][0]["content"]
+    assert payload["messages"][-1] == {
+        "role": "user",
+        "content": "When does the pool close?",
+    }
+
+    status = client.get("/api/v1/runtime/status").json()
+    assert status["engine"] == "local-text"
+    assert status["llm_provider"] == "openai-compatible"
+    assert status["llm_model"] == "oneone-test-model"
+    assert status["llm_configured"] is True
+
+
+def test_provider_failure_falls_back_to_local(
+    client: TestClient,
+    provider_server: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        llm_base_url=f"{provider_server['url']}/fail",
+        llm_model="oneone-test-model",
+        llm_api_key="provider-key",
+    )
+    monkeypatch.setattr("app.runtime.get_settings", lambda: settings)
+
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "Can I cancel inside 48 hours?"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["provider"] == "local"
+    assert body["provider_error"].startswith("LLM provider request failed")
+    assert "500" in body["provider_error"]
+    assert body["message"]["text"].startswith("Here's what I found in")
+    assert body["citations"][0]["document_id"] == "doc_cancellation"
+    assert body["session_status"] == "active"
+    assert len(provider_server["requests"]) == 1
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert detail["status"] == "active"
+    assert detail["turn_count"] == 1
+    assert detail["transcript"][-1]["text"] == body["message"]["text"]

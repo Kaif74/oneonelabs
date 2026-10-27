@@ -377,3 +377,82 @@ class ToolStats(BaseModel):
     success_rate: float
     avg_latency_ms: float
     last_24h_calls: int
+
+
+RuntimeSessionStatus = Literal["active", "ended"]
+RuntimeProvider = Literal["local", "openai-compatible"]
+
+
+class RuntimeSessionCreate(BaseModel):
+    agent_id: str = Field(max_length=64)
+    channel: Channel = "Web"
+    user_name: str = Field(default="Anonymous", max_length=120)
+    user_email: str = Field(default="", max_length=200)
+    preview: bool = False
+
+
+class RuntimeMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class RuntimeEndRequest(BaseModel):
+    outcome: str | None = Field(default=None, max_length=40)
+
+
+class RuntimeSessionSummary(BaseModel):
+    id: str
+    agent_id: str
+    agent_name: str
+    conversation_id: str
+    channel: Channel
+    status: RuntimeSessionStatus
+    preview: bool
+    user_name: str
+    user_email: str
+    turn_count: int
+    created_at: datetime
+    updated_at: datetime
+    ended_at: datetime | None
+
+
+class RuntimeSessionRead(RuntimeSessionSummary):
+    transcript: list[TranscriptItem]
+
+
+class RuntimeSessionList(BaseModel):
+    items: list[RuntimeSessionSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class RuntimeToolEvent(BaseModel):
+    call_id: int
+    tool_id: str
+    name: str
+    status: Literal["success", "error"]
+    latency_ms: float
+    result: Any | None = None
+    error: str = ""
+
+
+class RuntimeReply(BaseModel):
+    session_id: str
+    message: TranscriptItem
+    citations: list[KnowledgeSearchHit]
+    tool_calls: list[RuntimeToolEvent]
+    provider: RuntimeProvider
+    provider_error: str | None
+    took_ms: float
+    session_status: RuntimeSessionStatus
+
+
+class RuntimeStatus(BaseModel):
+    engine: str
+    llm_provider: str
+    llm_model: str | None
+    llm_configured: bool
+    pipecat_available: bool
+    media_transport: str
+    active_sessions: int
+    total_sessions: int

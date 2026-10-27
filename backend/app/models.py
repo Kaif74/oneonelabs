@@ -157,3 +157,27 @@ class ToolCall(SQLModel, table=True):
         default_factory=utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
     )
+
+
+class RuntimeSession(SQLModel, table=True):
+    __tablename__ = "runtime_sessions"
+
+    id: str = Field(primary_key=True, max_length=64)
+    agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
+    conversation_id: str = Field(foreign_key="conversations.id", index=True, max_length=64)
+    channel: str = Field(default="Web", max_length=16, index=True)
+    status: str = Field(default="active", max_length=16, index=True)
+    preview: bool = Field(default=False)
+    user_name: str = Field(default="Anonymous", max_length=120)
+    user_email: str = Field(default="", max_length=200)
+    turn_count: int = Field(default=0, ge=0)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    ended_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )

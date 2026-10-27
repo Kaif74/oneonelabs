@@ -15,9 +15,10 @@ FastAPI + Pipecat backend is being built module by module.
 | --- | --- |
 | Frontend routes & interactions | Complete (mock data, local state) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
+| Text runtime control plane + BYOK provider | Complete (REST + WebSocket, 36 tests) |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
-| Pipecat voice runtime | Not started |
+| Pipecat audio transport | Not started — the runtime protocol is ready for it |
 | Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
 
 ## Quick start
@@ -149,14 +150,15 @@ src/
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
     knowledge.py        Chunking, tokenization, lexical retrieval
     tools.py            Schema validation, webhook execution, retries, built-ins
+    runtime.py          Session lifecycle, grounded replies, citations, streaming
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, tools.py, meta.py
+    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, tools.py, meta.py
   tests/                In-memory SQLite API tests
 ```
 
@@ -173,13 +175,15 @@ Design and implementation notes:
 
 **Done:** core API (FastAPI, SQLModel, settings, CORS, seeding), agents CRUD with
 duplicate, conversation ingestion/list/detail/update, knowledge ingestion with
-chunking plus cited lexical retrieval, and tools with schema validation, retries,
-webhook execution, auth, and call logs.
+chunking plus cited lexical retrieval, tools with schema validation, retries,
+webhook execution, auth, and call logs, and a text runtime with session lifecycle,
+conversation mirroring, WebSocket streaming, built-in tool intents, and an optional
+OpenAI-compatible provider with local fallback.
 
 Next modules, each replacing a slice of mock data:
 
-1. **Voice runtime** — Pipecat pipeline (VAD → STT → LLM → TTS), WebSocket audio
-   transport, and live preview wiring.
+1. **Pipecat audio transport** — VAD → STT → LLM → TTS pipeline feeding the existing
+   `oneone.runtime.v1` event contract, plus live preview wiring.
 2. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
    consent, call windows, DNC, retries.
 3. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same

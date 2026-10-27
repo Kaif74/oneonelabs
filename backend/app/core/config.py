@@ -14,6 +14,16 @@ class Settings(BaseSettings):
     seed_demo_data: bool = True
     allow_private_webhooks: bool = True
 
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_timeout_seconds: float = 30
+    llm_max_tokens: int = 500
+
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.llm_base_url and self.llm_model)
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -28,7 +28,7 @@ def engine() -> Engine:
 
 @pytest.fixture()
 def client(engine: Engine) -> Generator[TestClient, None, None]:
-    app = create_app(init_storage=False)
+    app = create_app(init_storage=False, engine=engine)
 
     def override_session() -> Generator[Session, None, None]:
         with Session(engine) as session:

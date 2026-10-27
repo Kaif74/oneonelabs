@@ -100,3 +100,60 @@ class KnowledgeChunk(SQLModel, table=True):
     text: str = Field(sa_column=Column(Text, nullable=False))
     tokens: int = Field(default=0, ge=0)
     embedding: list[float] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+
+
+class Tool(SQLModel, table=True):
+    __tablename__ = "tools"
+
+    id: str = Field(primary_key=True, max_length=64)
+    name: str = Field(max_length=64, unique=True, index=True)
+    kind: str = Field(default="webhook", max_length=16, index=True)
+    method: str = Field(default="POST", max_length=8)
+    endpoint: str = Field(default="", sa_column=Column(Text, nullable=False))
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    parameters: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    headers: dict[str, str] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    auth_type: str = Field(default="none", max_length=16)
+    auth_header_name: str = Field(default="", max_length=120)
+    auth_username: str = Field(default="", max_length=120)
+    auth_secret: str = Field(default="", sa_column=Column(Text, nullable=False))
+    timeout_seconds: float = Field(default=10, ge=1, le=60)
+    max_retries: int = Field(default=0, ge=0, le=5)
+    status: str = Field(default="ready", max_length=16, index=True)
+    agent_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    usage_count: int = Field(default=0, ge=0)
+    error_count: int = Field(default=0, ge=0)
+    last_called_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class ToolCall(SQLModel, table=True):
+    __tablename__ = "tool_calls"
+
+    id: int | None = Field(default=None, primary_key=True)
+    tool_id: str = Field(foreign_key="tools.id", index=True, max_length=64)
+    tool_name: str = Field(max_length=64)
+    agent_id: str | None = Field(default=None, max_length=64, index=True)
+    conversation_id: str | None = Field(default=None, max_length=64, index=True)
+    status: str = Field(default="success", max_length=16, index=True)
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    attempts: int = Field(default=1, ge=1)
+    latency_ms: float = Field(default=0, ge=0)
+    request_method: str = Field(default="POST", max_length=8)
+    request_url: str = Field(default="", sa_column=Column(Text, nullable=False))
+    arguments: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    response_body: str = Field(default="", sa_column=Column(Text, nullable=False))
+    response_json: Any | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )

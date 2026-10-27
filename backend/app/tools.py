@@ -1,0 +1,271 @@
+import ipaddress
+import json
+import re
+import socket
+import time
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import httpx
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+from sqlmodel import Session
+
+from app.core.config import get_settings
+from app.models import Tool, ToolCall, utcnow
+from app.schemas import BUILTIN_TOOL_NAMES
+
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+MAX_RESPONSE_CHARS = 20_000
+_PATH_PARAM = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+
+
+class ToolConfigError(ValueError):
+    """The tool definition is not valid or cannot be executed."""
+
+
+class ToolArgumentError(ValueError):
+    """The supplied arguments do not satisfy the tool schema."""
+
+
+def validate_tool_config(tool: Tool) -> None:
+    if tool.kind == "system":
+        if tool.name not in BUILTIN_TOOL_NAMES:
+            raise ToolConfigError(
+                f"System tool '{tool.name}' must be one of: {', '.join(BUILTIN_TOOL_NAMES)}"
+            )
+        if tool.method != "-":
+            raise ToolConfigError("System tools must use the '-' method")
+        return
+
+    if tool.kind != "webhook":
+        raise ToolConfigError("Tool kind must be 'webhook' or 'system'")
+    if tool.method not in HTTP_METHODS:
+        raise ToolConfigError("Webhook tools require an HTTP method")
+
+    parsed = urlparse(tool.endpoint)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ToolConfigError("Webhook endpoints must be absolute http(s) URLs")
+
+    if tool.auth_type in {"bearer", "api_key"} and not tool.auth_secret:
+        raise ToolConfigError(f"auth_type '{tool.auth_type}' requires auth_secret")
+    if tool.auth_type == "basic" and not tool.auth_username:
+        raise ToolConfigError("Basic authentication requires auth_username")
+
+    for name, value in tool.headers.items():
+        if not name or any(char in name for char in "\r\n:"):
+            raise ToolConfigError(f"Invalid header name: {name!r}")
+        if any(char in value for char in "\r\n"):
+            raise ToolConfigError(f"Header '{name}' contains a newline")
+
+    try:
+        Draft202012Validator.check_schema(tool.parameters or {"type": "object"})
+    except SchemaError as exc:
+        raise ToolConfigError(f"Invalid parameter schema: {exc.message}") from exc
+
+
+def validate_arguments(tool: Tool, arguments: dict[str, Any]) -> None:
+    schema = tool.parameters or {"type": "object"}
+    try:
+        Draft202012Validator(schema).validate(arguments)
+    except ValidationError as exc:
+        location = ".".join(str(part) for part in exc.absolute_path) or "arguments"
+        raise ToolArgumentError(
+            f"Invalid arguments for '{tool.name}' at {location}: {exc.message}"
+        ) from exc
+
+
+def _is_private_host(hostname: str) -> bool:
+    lowered = hostname.lower()
+    if lowered in {"localhost", "localhost.localdomain"} or lowered.endswith(".local"):
+        return True
+    try:
+        addresses = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        return False
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address[4][0])
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return True
+    return False
+
+
+def _ensure_allowed_url(url: str) -> None:
+    settings = get_settings()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ToolConfigError("Webhook URLs must be absolute http(s) URLs")
+    if not settings.allow_private_webhooks and _is_private_host(parsed.hostname):
+        raise ToolConfigError(
+            "Private and loopback webhook destinations are disabled in this environment"
+        )
+
+
+def _prepare_request(
+    tool: Tool, arguments: dict[str, Any]
+) -> tuple[str, str, dict[str, str], tuple[str, str] | None, dict | None, dict | None]:
+    remaining = dict(arguments)
+
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in remaining:
+            raise ToolArgumentError(f"Missing path parameter '{key}'")
+        return quote(str(remaining.pop(key)), safe="")
+
+    url = _PATH_PARAM.sub(replace, tool.endpoint)
+
+    headers = dict(tool.headers)
+    auth: tuple[str, str] | None = None
+    if tool.auth_type == "bearer":
+        headers["Authorization"] = f"Bearer {tool.auth_secret}"
+    elif tool.auth_type == "api_key":
+        headers[tool.auth_header_name or "X-API-Key"] = tool.auth_secret
+    elif tool.auth_type == "basic":
+        auth = (tool.auth_username, tool.auth_secret)
+
+    params = remaining if tool.method in {"GET", "DELETE"} else None
+    json_body = remaining if tool.method in {"POST", "PUT", "PATCH"} else None
+    return tool.method, url, headers, auth, params or None, json_body or None
+
+
+def _run_builtin(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
+    if tool.name == "transfer_to_human":
+        target = (
+            arguments.get("department")
+            or arguments.get("phone_number")
+            or arguments.get("target")
+            or "human"
+        )
+        return {"action": "transfer", "target": target, "status": "queued"}
+    if tool.name == "end_call":
+        return {
+            "action": "end_call",
+            "reason": arguments.get("reason", "completed"),
+        }
+    if tool.name == "detect_voicemail":
+        return {
+            "action": "detect_voicemail",
+            "result": arguments.get("result", "human"),
+        }
+    raise ToolConfigError(f"Unknown system tool '{tool.name}'")
+
+
+def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool) -> ToolCall:
+    tool.usage_count += 1
+    if not success:
+        tool.error_count += 1
+    tool.last_called_at = utcnow()
+    tool.status = "ready" if success else "error"
+    session.add(tool)
+    session.add(call)
+    session.commit()
+    session.refresh(tool)
+    session.refresh(call)
+    return call
+
+
+def execute_tool(
+    session: Session,
+    tool: Tool,
+    arguments: dict[str, Any],
+    *,
+    agent_id: str | None = None,
+    conversation_id: str | None = None,
+) -> ToolCall:
+    validate_tool_config(tool)
+    if tool.status == "disabled":
+        raise ToolConfigError(f"Tool '{tool.name}' is disabled")
+    validate_arguments(tool, arguments)
+
+    if tool.kind == "system":
+        started = time.perf_counter()
+        output = _run_builtin(tool, arguments)
+        call = ToolCall(
+            tool_id=tool.id,
+            tool_name=tool.name,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            status="success",
+            status_code=None,
+            attempts=1,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            request_method="-",
+            request_url=tool.endpoint,
+            arguments=arguments,
+            response_body=json.dumps(output),
+            response_json=output,
+        )
+        return _record_call(session, tool, call, success=True)
+
+    method, url, headers, auth, params, json_body = _prepare_request(tool, arguments)
+    _ensure_allowed_url(url)
+
+    started = time.perf_counter()
+    response: httpx.Response | None = None
+    status_code: int | None = None
+    response_text = ""
+    error = ""
+    attempts = 0
+
+    for attempt in range(tool.max_retries + 1):
+        attempts += 1
+        response = None
+        status_code = None
+        try:
+            with httpx.Client(
+                timeout=tool.timeout_seconds,
+                follow_redirects=False,
+            ) as client:
+                response = client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    auth=auth,
+                )
+            status_code = response.status_code
+            response_text = response.text[:MAX_RESPONSE_CHARS]
+            if status_code >= 500 and attempt < tool.max_retries:
+                time.sleep(0.2 * (2**attempt))
+                continue
+            break
+        except httpx.HTTPError as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            if attempt < tool.max_retries:
+                time.sleep(0.2 * (2**attempt))
+                continue
+            break
+
+    latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    response_json: Any | None = None
+    if response is not None:
+        try:
+            response_json = response.json()
+        except ValueError:
+            response_json = None
+
+    success = response is not None and status_code is not None and 200 <= status_code < 300
+    if not success and not error:
+        error = f"HTTP {status_code}" if status_code else "Request failed"
+
+    call = ToolCall(
+        tool_id=tool.id,
+        tool_name=tool.name,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        status="success" if success else "error",
+        status_code=status_code,
+        attempts=attempts,
+        latency_ms=latency_ms,
+        request_method=method,
+        request_url=url,
+        arguments=arguments,
+        response_body=response_text,
+        response_json=response_json,
+        error=error,
+    )
+    return _record_call(session, tool, call, success=success)

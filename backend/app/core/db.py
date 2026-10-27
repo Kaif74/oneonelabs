@@ -28,9 +28,10 @@ def init_db() -> None:
         return
 
     from app.models import Agent
-    from app.seed import seed_demo_data, seed_knowledge_data
+    from app.seed import seed_demo_data, seed_knowledge_data, seed_tools_data
 
     with Session(get_engine()) as session:
         if session.exec(select(Agent)).first() is None:
             seed_demo_data(session)
         seed_knowledge_data(session)
+        seed_tools_data(session)

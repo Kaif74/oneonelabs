@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -245,3 +245,135 @@ class KnowledgeStats(BaseModel):
     indexed: int
     processing: int
     failed: int
+
+
+ToolKind = Literal["webhook", "system"]
+ToolMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "-"]
+ToolStatus = Literal["ready", "error", "disabled"]
+ToolAuthType = Literal["none", "bearer", "api_key", "basic"]
+ToolCallStatus = Literal["success", "error"]
+
+BUILTIN_TOOL_NAMES = ("transfer_to_human", "end_call", "detect_voicemail")
+TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+
+
+def default_tool_schema() -> dict[str, Any]:
+    return {"type": "object", "properties": {}}
+
+
+class ToolCreate(BaseModel):
+    name: str = Field(pattern=TOOL_NAME_PATTERN, max_length=64)
+    kind: ToolKind = "webhook"
+    method: ToolMethod = "POST"
+    endpoint: str = Field(default="", max_length=2000)
+    description: str = Field(default="", max_length=2000)
+    parameters: dict[str, Any] = Field(default_factory=default_tool_schema)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=20)
+    auth_type: ToolAuthType = "none"
+    auth_header_name: str = Field(default="", max_length=120)
+    auth_username: str = Field(default="", max_length=120)
+    auth_secret: str = Field(default="", max_length=4096)
+    timeout_seconds: float = Field(default=10, ge=1, le=60)
+    max_retries: int = Field(default=0, ge=0, le=5)
+    status: ToolStatus = "ready"
+    agent_ids: list[str] = Field(default_factory=list, max_length=32)
+
+
+class ToolUpdate(BaseModel):
+    name: str | None = Field(default=None, pattern=TOOL_NAME_PATTERN, max_length=64)
+    kind: ToolKind | None = None
+    method: ToolMethod | None = None
+    endpoint: str | None = Field(default=None, max_length=2000)
+    description: str | None = Field(default=None, max_length=2000)
+    parameters: dict[str, Any] | None = None
+    headers: dict[str, str] | None = Field(default=None, max_length=20)
+    auth_type: ToolAuthType | None = None
+    auth_header_name: str | None = Field(default=None, max_length=120)
+    auth_username: str | None = Field(default=None, max_length=120)
+    auth_secret: str | None = Field(default=None, max_length=4096)
+    timeout_seconds: float | None = Field(default=None, ge=1, le=60)
+    max_retries: int | None = Field(default=None, ge=0, le=5)
+    status: ToolStatus | None = None
+    agent_ids: list[str] | None = Field(default=None, max_length=32)
+
+
+class ToolAssignRequest(BaseModel):
+    agent_ids: list[str] = Field(default_factory=list, max_length=32)
+
+
+class ToolRead(BaseModel):
+    id: str
+    name: str
+    kind: ToolKind
+    method: ToolMethod
+    endpoint: str
+    description: str
+    parameters: dict[str, Any]
+    headers: dict[str, str]
+    auth_type: ToolAuthType
+    auth_header_name: str
+    auth_username: str
+    has_auth: bool
+    timeout_seconds: float
+    max_retries: int
+    status: ToolStatus
+    agent_ids: list[str]
+    agent_names: list[str]
+    usage_count: int
+    error_count: int
+    last_called_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ToolList(BaseModel):
+    items: list[ToolRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class ToolTestRequest(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    agent_id: str | None = Field(default=None, max_length=64)
+    conversation_id: str | None = Field(default=None, max_length=64)
+
+
+class ToolCallRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tool_id: str
+    tool_name: str
+    agent_id: str | None
+    conversation_id: str | None
+    status: ToolCallStatus
+    status_code: int | None
+    attempts: int
+    latency_ms: float
+    request_method: str
+    request_url: str
+    arguments: dict[str, Any]
+    response_body: str
+    response_json: Any | None
+    error: str
+    created_at: datetime
+
+
+class ToolCallList(BaseModel):
+    items: list[ToolCallRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class ToolStats(BaseModel):
+    tools: int
+    webhooks: int
+    system: int
+    calls: int
+    successes: int
+    errors: int
+    success_rate: float
+    avg_latency_ms: float
+    last_24h_calls: int

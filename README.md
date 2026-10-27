@@ -14,7 +14,7 @@ FastAPI + Pipecat backend is being built module by module.
 | Area | State |
 | --- | --- |
 | Frontend routes & interactions | Complete (mock data, local state) |
-| Backend core + agents + conversations + knowledge | Complete (SQLite, seeded, tested) |
+| Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
 | Pipecat voice runtime | Not started |
@@ -44,9 +44,9 @@ uv run uvicorn app.main:app --reload --port 8000
 uv run pytest
 ```
 
-The API seeds four agents, seven conversations, and five knowledge documents into
-SQLite on first start. See [`backend/README.md`](backend/README.md) for endpoints and
-configuration.
+The API seeds four agents, seven conversations, five knowledge documents, and seven
+tools into SQLite on first start. See [`backend/README.md`](backend/README.md) for
+endpoints and configuration.
 
 ## Routes
 
@@ -149,13 +149,14 @@ src/
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
     knowledge.py        Chunking, tokenization, lexical retrieval
+    tools.py            Schema validation, webhook execution, retries, built-ins
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, meta.py
+    api/routes/         agents.py, conversations.py, knowledge.py, tools.py, meta.py
   tests/                In-memory SQLite API tests
 ```
 
@@ -171,21 +172,21 @@ Design and implementation notes:
 ## Backend roadmap
 
 **Done:** core API (FastAPI, SQLModel, settings, CORS, seeding), agents CRUD with
-duplicate, conversation ingestion/list/detail/update, and knowledge ingestion with
-chunking plus cited lexical retrieval.
+duplicate, conversation ingestion/list/detail/update, knowledge ingestion with
+chunking plus cited lexical retrieval, and tools with schema validation, retries,
+webhook execution, auth, and call logs.
 
 Next modules, each replacing a slice of mock data:
 
 1. **Voice runtime** — Pipecat pipeline (VAD → STT → LLM → TTS), WebSocket audio
    transport, and live preview wiring.
-2. **Tools** — typed schemas, webhook execution, secrets, retries, per-conversation limits.
-3. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
+2. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
    consent, call windows, DNC, retries.
-4. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
+3. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
    Pipecat transport.
-5. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
-6. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
-7. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
+4. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
+5. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
+6. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
 are optional adapters behind the same TTS interface. The current SQLite store is a

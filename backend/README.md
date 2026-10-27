@@ -1,7 +1,7 @@
 # OneOne Labs API
 
-FastAPI service backing the OneOne Labs frontend. Agents, conversations, and
-knowledge are implemented; tools, telephony, and the Pipecat runtime follow.
+FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
+and tools are implemented; telephony and the Pipecat runtime follow.
 
 ## Run
 
@@ -15,9 +15,14 @@ uv run uvicorn app.main:app --reload --port 8000
 - OpenAPI: http://localhost:8000/docs
 - Health: http://localhost:8000/healthz
 
-SQLite is the default (`backend/oneone.db`) and the demo agents, conversations, and
-knowledge documents are seeded on first start. Override with `ONEONE_DATABASE_URL`,
-and turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
+documents, tools, and tool-call history are seeded on first start. Override with
+`ONEONE_DATABASE_URL`, and turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+
+Webhook execution accepts private/loopback destinations by default so local endpoints
+work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
+Auth secrets are stored in SQLite for this prototype; move them to a KMS or vault
+before production use.
 
 ## Test
 
@@ -52,6 +57,24 @@ Tests use an in-memory SQLite database and do not touch the development data.
 | GET | `/api/v1/knowledge/documents/{id}/chunks` | List indexed chunks in order |
 | POST | `/api/v1/knowledge/search` | Cited retrieval (`query`, optional `agent_id`, `top_k`) |
 | GET | `/api/v1/knowledge/stats` | Document/chunk/token totals by status |
+| GET | `/api/v1/tools` | List/filter tools (`kind`, `status`, `agent_id`, `q`) |
+| POST | `/api/v1/tools` | Create a webhook or built-in tool |
+| GET | `/api/v1/tools/{id}` | Tool definition (secrets and sensitive headers redacted) |
+| PATCH | `/api/v1/tools/{id}` | Update endpoint, schema, auth, limits, or status |
+| DELETE | `/api/v1/tools/{id}` | Delete a tool and its call history |
+| PUT | `/api/v1/tools/{id}/agents` | Replace the tool's agent assignments |
+| POST | `/api/v1/tools/{id}/test` | Validate arguments and execute; records the call |
+| GET | `/api/v1/tools/{id}/calls` | Call history for one tool |
+| GET | `/api/v1/tools/calls` | Workspace call log (`tool_id`, `status`, `agent_id`, `conversation_id`) |
+| GET | `/api/v1/tools/stats` | Tool/call totals, success rate, latency, last 24 h |
+
+Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
+execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
+arguments become query parameters while `POST`/`PUT`/`PATCH` arguments become a JSON
+body. Failures are recorded with the HTTP status, attempt count, latency, and error, and
+`max_retries` retries 5xx responses and transport errors with exponential backoff.
+`transfer_to_human`, `end_call`, and `detect_voicemail` execute locally and return a
+structured action for the future Pipecat runtime.
 
 Knowledge retrieval is currently lexical (TF-IDF-style scoring over paragraph
 chunks). The chunk and citation contracts stay the same when pgvector semantic
@@ -62,23 +85,25 @@ retrieval replaces the scorer in the Postgres pass.
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
   knowledge.py         Chunking, tokenization, lexical retrieval
+  tools.py             Schema validation, webhook execution, retries, built-ins
   seed.py              Demo data mirroring the frontend
   core/config.py       ONEONE_* settings
   core/db.py           Engine, session, table creation
   api/routes/agents.py
   api/routes/conversations.py
   api/routes/knowledge.py
+  api/routes/tools.py
 tests/
 ```
 
 ## Next
 
 1. Wire the frontend to this API behind a mock fallback.
-2. Tools and typed webhook execution.
-3. Pipecat voice pipeline and WebSocket transport.
-4. Telephony, tests, analytics, and webhooks.
-5. PostgreSQL + pgvector for semantic retrieval and migrations.
+2. Pipecat voice pipeline and WebSocket transport.
+3. Telephony, tests, analytics, and webhooks.
+4. PostgreSQL + pgvector for semantic retrieval and migrations.
+5. Move tool auth secrets into a vault and add per-conversation tool budgets.

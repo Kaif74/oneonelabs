@@ -9,12 +9,13 @@ dependencies = [
     "uvicorn[standard]>=0.54,<0.55",
     "sqlmodel>=0.0.48,<0.1",
     "pydantic-settings>=2.16,<3",
+    "httpx>=0.28,<0.29",
+    "jsonschema>=4.26,<5",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.1,<10",
-    "httpx>=0.28,<0.29",
     "ruff>=0.17,<0.18",
 ]
 

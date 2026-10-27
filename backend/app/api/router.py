@@ -1,10 +1,11 @@
 from fastapi import APIRouter
 
-from app.api.routes import agents, conversations, knowledge, meta
+from app.api.routes import agents, conversations, knowledge, meta, tools
 
 api_router = APIRouter()
 api_router.include_router(agents.router)
 api_router.include_router(conversations.router)
 api_router.include_router(knowledge.router)
+api_router.include_router(tools.router)
 
 meta_router = meta.router

@@ -3,7 +3,7 @@ from datetime import timedelta
 from sqlmodel import Session, select
 
 from app.knowledge import reindex_document
-from app.models import Agent, Conversation, KnowledgeDocument, utcnow
+from app.models import Agent, Conversation, KnowledgeDocument, Tool, ToolCall, utcnow
 
 TRANSCRIPT_CANCELLATION = [
     {
@@ -635,5 +635,318 @@ def seed_knowledge_data(session: Session) -> None:
         for document in documents:
             if document.status == "indexed":
                 reindex_document(session, document)
+
+    session.commit()
+
+
+def seed_tools_data(session: Session) -> None:
+    now = utcnow()
+
+    if session.exec(select(Tool)).first() is None:
+        tools = [
+            Tool(
+                id="tool_check_availability",
+                name="check_availability",
+                kind="webhook",
+                method="GET",
+                endpoint="https://api.innl.example/availability",
+                description="Look up available rooms for a date range and guest count.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "check_in": {"type": "string", "description": "ISO date"},
+                        "check_out": {"type": "string", "description": "ISO date"},
+                        "guests": {"type": "integer", "minimum": 1, "maximum": 8},
+                    },
+                    "required": ["check_in", "check_out"],
+                },
+                timeout_seconds=8,
+                max_retries=1,
+                agent_ids=["hotel-reservation-agent"],
+                usage_count=86,
+                error_count=1,
+                last_called_at=now - timedelta(minutes=18),
+            ),
+            Tool(
+                id="tool_create_booking",
+                name="create_booking",
+                kind="webhook",
+                method="POST",
+                endpoint="https://api.innl.example/bookings",
+                description="Create a reservation and return a confirmation number.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "room": {"type": "string"},
+                        "check_in": {"type": "string"},
+                        "nights": {"type": "integer", "minimum": 1, "maximum": 30},
+                        "guest": {"type": "string"},
+                    },
+                    "required": ["room", "check_in", "nights", "guest"],
+                },
+                auth_type="api_key",
+                auth_header_name="X-API-Key",
+                auth_secret="demo_hotel_api_key",
+                timeout_seconds=10,
+                max_retries=2,
+                agent_ids=["hotel-reservation-agent"],
+                usage_count=42,
+                error_count=0,
+                last_called_at=now - timedelta(minutes=32),
+            ),
+            Tool(
+                id="tool_lookup_reservation",
+                name="lookup_reservation",
+                kind="webhook",
+                method="GET",
+                endpoint="https://api.innl.example/reservations/lookup",
+                description="Find a reservation by guest name, email, or confirmation number.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "confirmation": {"type": "string"},
+                    },
+                },
+                timeout_seconds=8,
+                max_retries=1,
+                agent_ids=["hotel-reservation-agent"],
+                usage_count=31,
+                error_count=0,
+                last_called_at=now - timedelta(hours=2),
+            ),
+            Tool(
+                id="tool_send_confirmation",
+                name="send_confirmation",
+                kind="webhook",
+                method="POST",
+                endpoint="https://api.innl.example/notifications",
+                description="Send booking confirmations and updates by email or SMS.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "recipient": {"type": "string"},
+                        "channel": {"type": "string", "enum": ["email", "sms"]},
+                        "message": {"type": "string"},
+                    },
+                    "required": ["recipient", "channel"],
+                },
+                auth_type="bearer",
+                auth_secret="demo_notification_token",
+                timeout_seconds=10,
+                max_retries=2,
+                usage_count=38,
+                error_count=0,
+                last_called_at=now - timedelta(hours=4),
+            ),
+            Tool(
+                id="tool_transfer",
+                name="transfer_to_human",
+                kind="system",
+                method="-",
+                endpoint="Built-in warm transfer",
+                description="Transfer the caller to a department or a specific phone number.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "department": {"type": "string"},
+                        "phone_number": {"type": "string"},
+                    },
+                },
+                usage_count=12,
+                error_count=0,
+                last_called_at=now - timedelta(hours=5),
+            ),
+            Tool(
+                id="tool_end_call",
+                name="end_call",
+                kind="system",
+                method="-",
+                endpoint="Built-in call control",
+                description="End the conversation gracefully after confirming the caller is done.",
+                parameters={
+                    "type": "object",
+                    "properties": {"reason": {"type": "string"}},
+                },
+                usage_count=121,
+                error_count=0,
+                last_called_at=now - timedelta(minutes=42),
+            ),
+            Tool(
+                id="tool_voicemail",
+                name="detect_voicemail",
+                kind="system",
+                method="-",
+                endpoint="Built-in answering machine detection",
+                description="Detect voicemail and leave a predefined message.",
+                parameters={
+                    "type": "object",
+                    "properties": {"result": {"type": "string", "enum": ["human", "voicemail"]}},
+                },
+                usage_count=8,
+                error_count=0,
+                last_called_at=now - timedelta(days=1),
+            ),
+        ]
+        session.add_all(tools)
+        session.flush()
+
+    if session.exec(select(ToolCall)).first() is None:
+        tools_by_name = {tool.name: tool for tool in session.exec(select(Tool)).all()}
+        calls = [
+            (
+                "check_availability",
+                "success",
+                200,
+                1,
+                412,
+                "GET",
+                "https://api.innl.example/availability",
+                {"check_in": "2026-10-30", "check_out": "2026-11-01", "guests": 2},
+                '{"available": true, "room": "Deluxe King", "rate": 189}',
+                {"available": True, "room": "Deluxe King", "rate": 189},
+                "",
+                timedelta(minutes=18),
+            ),
+            (
+                "create_booking",
+                "success",
+                201,
+                1,
+                530,
+                "POST",
+                "https://api.innl.example/bookings",
+                {
+                    "room": "Deluxe King",
+                    "check_in": "2026-10-30",
+                    "nights": 2,
+                    "guest": "Sarah Mitchell",
+                },
+                '{"confirmation": "INNL-88421"}',
+                {"confirmation": "INNL-88421"},
+                "",
+                timedelta(minutes=32),
+            ),
+            (
+                "lookup_reservation",
+                "success",
+                200,
+                1,
+                288,
+                "GET",
+                "https://api.innl.example/reservations/lookup",
+                {"name": "James Okafor"},
+                '{"reservation": "INNL-77120", "status": "confirmed"}',
+                {"reservation": "INNL-77120", "status": "confirmed"},
+                "",
+                timedelta(hours=2),
+            ),
+            (
+                "send_confirmation",
+                "success",
+                202,
+                1,
+                190,
+                "POST",
+                "https://api.innl.example/notifications",
+                {"recipient": "sarah@example.com", "channel": "email"},
+                '{"queued": true}',
+                {"queued": True},
+                "",
+                timedelta(hours=4),
+            ),
+            (
+                "check_availability",
+                "error",
+                500,
+                2,
+                862,
+                "GET",
+                "https://api.innl.example/availability",
+                {"check_in": "2026-12-24", "check_out": "2026-12-27"},
+                '{"error": "upstream timeout"}',
+                {"error": "upstream timeout"},
+                "HTTP 500",
+                timedelta(days=1),
+            ),
+            (
+                "transfer_to_human",
+                "success",
+                None,
+                1,
+                0.4,
+                "-",
+                "Built-in warm transfer",
+                {"department": "Front desk manager"},
+                '{"action": "transfer", "target": "Front desk manager", "status": "queued"}',
+                {"action": "transfer", "target": "Front desk manager", "status": "queued"},
+                "",
+                timedelta(hours=5),
+            ),
+            (
+                "end_call",
+                "success",
+                None,
+                1,
+                0.2,
+                "-",
+                "Built-in call control",
+                {"reason": "booking complete"},
+                '{"action": "end_call", "reason": "booking complete"}',
+                {"action": "end_call", "reason": "booking complete"},
+                "",
+                timedelta(minutes=42),
+            ),
+            (
+                "detect_voicemail",
+                "success",
+                None,
+                1,
+                0.3,
+                "-",
+                "Built-in answering machine detection",
+                {"result": "human"},
+                '{"action": "detect_voicemail", "result": "human"}',
+                {"action": "detect_voicemail", "result": "human"},
+                "",
+                timedelta(days=1),
+            ),
+        ]
+        for (
+            name,
+            call_status,
+            status_code,
+            attempts,
+            latency,
+            method,
+            url,
+            arguments,
+            body,
+            parsed,
+            error,
+            age,
+        ) in calls:
+            tool = tools_by_name.get(name)
+            if tool is None:
+                continue
+            session.add(
+                ToolCall(
+                    tool_id=tool.id,
+                    tool_name=tool.name,
+                    agent_id="hotel-reservation-agent" if tool.agent_ids else None,
+                    status=call_status,
+                    status_code=status_code,
+                    attempts=attempts,
+                    latency_ms=latency,
+                    request_method=method,
+                    request_url=url,
+                    arguments=arguments,
+                    response_body=body,
+                    response_json=parsed,
+                    error=error,
+                    created_at=now - age,
+                )
+            )
 
     session.commit()

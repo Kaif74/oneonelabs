@@ -1,0 +1,174 @@
+# OneOne Labs
+
+An open-source, ElevenLabs Agents–style workspace for building, testing, and deploying
+voice and chat agents. This repository currently contains the **complete frontend
+prototype**, backed by rich mock data. The FastAPI + Pipecat backend is the next milestone.
+
+- Warm, light, dense operator UI
+- Separate workspace and agent scopes
+- Command palette (`⌘K` / `Ctrl+K`), live call preview, toast feedback
+- Every route builds and renders; no external services required
+
+## Status
+
+| Area | State |
+| --- | --- |
+| Frontend routes & interactions | Complete (mock data, local state) |
+| Type check / production build | Passing |
+| Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
+| Backend (FastAPI + Pipecat) | Not started |
+| Persistence, auth, real telephony | Not started — UI labels call this out where relevant |
+
+## Quick start
+
+Requires Node.js 20+.
+
+```bash
+npm install
+npm run dev        # http://localhost:3000
+npm run build      # production build
+npm run typecheck  # tsc --noEmit
+```
+
+No environment variables are needed for the frontend prototype.
+
+## Routes
+
+### Workspace
+
+| Route | What it covers |
+| --- | --- |
+| `/` | Home dashboard: live activity, agent cards, conversation volume, performance, recent conversations, issues |
+| `/agents` | Agent directory with status, channels, metrics, and creation flow |
+| `/architect` | Describe-an-agent flow that drafts a full agent proposal and hands off to the builder |
+| `/conversations` | Master–detail transcript viewer with filters, sentiment, latency, cost, and an audio player mock |
+| `/users` | End-user directory aggregated across conversations |
+| `/issues` | Operational issues with severity, owner, and resolution state |
+| `/knowledge-base` | Document library, ingestion status, chunk/retrieval settings |
+| `/tools` | Tool catalog: webhooks, built-in tools, schemas, auth, test calls |
+| `/voices` | Voice library, provider badges, previews, and BYOK provider cards |
+| `/phone-numbers` | Number inventory, assignment, inbound routing, SIP/telephony health |
+| `/tests` | Test suites, scenarios, run history, pass rates |
+| `/integrations` | Integration directory with connected/available split, scopes, credential vault |
+| `/channels` | Web, phone, WhatsApp, SMS, Slack deployment plus widget/SDK/webhook snippets and health |
+| `/whatsapp` | Meta setup checklist, sandbox chat preview, templates, messaging policy |
+| `/outbound` | Campaign list, progress, pause/resume, calling windows, compliance, new-campaign wizard |
+| `/settings` | General, members, billing & usage, API keys, webhooks, data & compliance, limits & alerts |
+
+### Agent scope
+
+Every agent has its own sidebar and workspace:
+
+| Route | What it covers |
+| --- | --- |
+| `/agents/[agentId]` | Agent Spotlight: readiness, live preview, metrics, recent conversations, setup checklist |
+| `.../agent` | Core configuration: prompt, first message, LLM, voice, language, temperature, tools, knowledge |
+| `.../architect` | Per-agent Architect for iterating on the design |
+| `.../dashboards` | Agent analytics: volume, success, cost, CSAT, latency |
+| `.../procedures` | Step-by-step procedures the agent follows |
+| `.../workflow` | Node-based conversation/workflow canvas |
+| `.../knowledge-base` | Agent-scoped knowledge and retrieval settings |
+| `.../analysis` | Transcript analysis, evaluation criteria, insights |
+| `.../tools` | Agent-scoped tool assignments |
+| `.../guardrails` | Safety, moderation, PII, and escalation rules |
+| `.../tests` | Agent-scoped test suites and runs |
+| `.../conversations` | Agent-scoped conversation history |
+| `.../issues` | Agent-scoped issues |
+| `.../users` | Agent-scoped end users |
+| `.../versions` | Version history, diffs, publish/rollback |
+| `.../settings` | Agent metadata, channels, destructive actions |
+
+## Feature parity with ElevenLabs Agents
+
+| Capability | Prototype |
+| --- | --- |
+| Agent builder (prompt, first message, LLM, voice, language, temperature) | Yes |
+| Agent templates / creation flow | Yes |
+| Agent Spotlight with setup readiness | Yes |
+| Live preview drawer with transcript | Mock audio + transcript; Pipecat transport comes with the backend |
+| Knowledge base (docs, chunks, retrieval config) | Yes, mock ingestion |
+| Tools (webhook + built-in, schema, auth, test) | Yes, mock execution |
+| Tests (suites, scenarios, runs, pass rate) | Yes |
+| Procedures / workflow canvas | Yes |
+| Guardrails and analysis | Yes |
+| Version control with diffs and rollback | Yes |
+| Conversations (transcripts, sentiment, latency, cost, audio player) | Yes |
+| Workspace + agent analytics dashboards | Yes |
+| Users and issues | Yes |
+| Phone numbers and SIP/Twilio routing | Yes, mock |
+| WhatsApp Business (templates, opt-in, 24-hour window) | Yes, mock |
+| Outbound campaigns (calling windows, retries, DNC) | Yes, mock |
+| Channels (web widget, phone, SMS, Slack, email, Telegram, Teams) | Yes, mock |
+| Integrations directory + credential vault | Yes, mock |
+| Workspace settings (members, billing, API keys, webhooks, compliance, limits) | Yes |
+| Architect (describe → proposal → build) | Yes |
+
+Voice providers shown in the UI: **Kokoro 82M, Piper, XTTS v2, Chatterbox** as open-source
+defaults, with optional **ElevenLabs, OpenAI, Cartesia** BYOK entries. Actual synthesis is
+part of the backend milestone.
+
+## Architecture
+
+```
+src/
+  app/
+    (workspace)/        Workspace-scoped routes (global sidebar + topbar)
+    (agent)/agents/[agentId]/  Agent-scoped routes (agent sidebar + topbar)
+    layout.tsx          Fonts, toaster, command menu, tooltip provider
+    globals.css         Design tokens, base styles, animations
+  components/
+    ui/                 Radix-based primitives (button, dialog, select, tabs, …)
+    shell/              Sidebars, topbars, command palette
+    common/             Page shell/header, charts, badges, avatars
+    agents/             Config, preview, create dialog, quick actions
+    conversations/      Master–detail transcript UI
+    knowledge/ tools/ tests/ telephony/ voices/ …
+    integrations/ channels/ outbound/ settings/ architect/
+  lib/
+    types.ts            Domain types
+    mock-data.ts        All demo data (single source of truth)
+    nav.ts              Workspace and agent navigation
+    utils.ts            cn(), formatters
+```
+
+Design and implementation notes:
+
+- **Next.js 16 App Router**, React 19, TypeScript, Tailwind CSS 4.
+- Radix UI primitives are wrapped in `components/ui` so styling stays consistent.
+- All mutations are local React state plus Sonner toasts; refreshes reset to mock data.
+- Layouts are responsive from 390 px up; wide tables scroll inside their cards rather
+  than forcing page-level overflow.
+- `⌘K` / `Ctrl+K` opens the command palette for navigation and quick actions.
+
+## Next milestone: FastAPI + Pipecat backend
+
+Planned module order, each one replacing a slice of mock data:
+
+1. **Core API** — FastAPI app, SQLModel/SQLAlchemy models, Alembic migrations, workspace
+   and API-key auth, OpenAPI schema shared with the frontend.
+2. **Agents** — CRUD for agent config, versions, publish/rollback, validation.
+3. **Conversations** — session store, transcript events, WebSocket audio transport,
+   Pipecat pipeline (VAD → STT → LLM → TTS), live preview wiring.
+4. **Knowledge / RAG** — ingestion workers, chunking, embeddings, pgvector retrieval,
+   citations, agent-scoped retrieval settings.
+5. **Tools** — typed schemas, webhook execution, secrets, retries, per-conversation limits.
+6. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
+   consent, call windows, DNC, retries.
+7. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
+   Pipecat transport.
+8. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
+9. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
+
+Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
+are optional adapters behind the same TTS interface.
+
+## Verification
+
+```bash
+npx tsc --noEmit
+npm run build
+```
+
+Both pass as of the current commit. Visual checks were run with headless Chrome/Puppeteer
+at 1440×1000 and 390×844 across the main routes; no horizontal overflow or console errors
+remain.

@@ -4,12 +4,16 @@ import type {
   AgentStatus,
   Channel,
   Conversation,
+  KnowledgeDocument,
   Sentiment,
+  Tool,
   TranscriptItem,
 } from "./types";
 import {
   agents as mockAgents,
   conversations as mockConversations,
+  knowledgeDocuments as mockKnowledgeDocuments,
+  tools as mockTools,
 } from "./mock-data";
 
 const API_BASE = (
@@ -89,6 +93,30 @@ interface ApiList<T> {
   items: T[];
 }
 
+interface ApiKnowledgeDocument {
+  id: string;
+  name: string;
+  type: string;
+  size_bytes: number;
+  chunks_count: number;
+  tokens_count: number;
+  status: string;
+  agent_names: string[];
+  updated_at: string;
+}
+
+interface ApiTool {
+  id: string;
+  name: string;
+  kind: string;
+  method: string;
+  endpoint: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  status: string;
+  usage_count: number;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
@@ -150,6 +178,50 @@ function conversationStartedAt(iso: string): Pick<Conversation, "startedAt" | "d
     return { startedAt: `${day}, ${time}`, dateGroup };
   }
   return { startedAt: `${dateGroup}, ${time}`, dateGroup };
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  if (bytes >= 1_000) return `${Math.round(bytes / 1_000)} KB`;
+  return `${bytes} B`;
+}
+
+function mapKnowledgeDocument(document: ApiKnowledgeDocument): KnowledgeDocument {
+  return {
+    id: document.id,
+    name: document.name,
+    type: oneOf(
+      ["PDF", "URL", "CSV", "Markdown", "Text", "HTML"] as const,
+      document.type,
+      "Text"
+    ),
+    size: formatBytes(document.size_bytes),
+    chunks: document.chunks_count,
+    tokens: `${(document.tokens_count / 1000).toFixed(1)}k`,
+    status: oneOf(["indexed", "processing", "failed"] as const, document.status, "processing"),
+    updatedAt: relativeTime(document.updated_at),
+    usedBy: document.agent_names.length ? document.agent_names.join(", ") : "All agents",
+  };
+}
+
+function mapTool(tool: ApiTool): Tool {
+  return {
+    id: tool.id,
+    name: tool.name,
+    kind: tool.kind === "system" ? "system" : "webhook",
+    method: oneOf(
+      ["GET", "POST", "PUT", "PATCH", "DELETE", "-"] as const,
+      tool.method,
+      "-"
+    ),
+    endpoint: tool.endpoint,
+    description: tool.description,
+    usage: tool.usage_count,
+    status: tool.status === "error" ? "error" : "ready",
+    ...(tool.parameters && Object.keys(tool.parameters).length
+      ? { schema: JSON.stringify(tool.parameters, null, 2) }
+      : {}),
+  };
 }
 
 function mapAgent(agent: ApiAgent): Agent {
@@ -245,4 +317,22 @@ export async function getAgentFromApi(agentId: string): Promise<Agent | null> {
   const data = await apiGet<ApiAgent>(`/agents/${encodeURIComponent(agentId)}`);
   if (!data) return null;
   return mapAgent(data);
+}
+
+export async function listKnowledgeDocuments(agentId?: string): Promise<KnowledgeDocument[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (agentId) query.set("agent_id", agentId);
+  const data = await apiGet<ApiList<ApiKnowledgeDocument>>(
+    `/knowledge/documents?${query}`
+  );
+  if (!data) return mockKnowledgeDocuments;
+  return data.items.map(mapKnowledgeDocument);
+}
+
+export async function listTools(agentId?: string): Promise<Tool[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (agentId) query.set("agent_id", agentId);
+  const data = await apiGet<ApiList<ApiTool>>(`/tools?${query}`);
+  if (!data) return mockTools;
+  return data.items.map(mapTool);
 }

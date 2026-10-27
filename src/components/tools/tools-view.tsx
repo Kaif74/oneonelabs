@@ -58,8 +58,14 @@ const methodStyles: Record<string, string> = {
   "-": "bg-surface-strong text-muted-foreground",
 };
 
-export function ToolsView({ agentId }: { agentId?: string }) {
-  const [tools, setTools] = React.useState(allTools);
+export function ToolsView({
+  agentId,
+  items = allTools,
+}: {
+  agentId?: string;
+  items?: Tool[];
+}) {
+  const [tools, setTools] = React.useState(items);
   const [query, setQuery] = React.useState("");
   const [tab, setTab] = React.useState("all");
   const [addOpen, setAddOpen] = React.useState(false);

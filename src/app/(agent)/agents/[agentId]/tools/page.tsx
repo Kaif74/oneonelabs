@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { ToolsView } from "@/components/tools/tools-view";
 import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi, listTools } from "@/lib/oneone-api";
 
 export default async function AgentToolsPage({
   params,
@@ -8,7 +9,8 @@ export default async function AgentToolsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = (await getAgentFromApi(agentId)) ?? getAgent(agentId);
   if (!agent) notFound();
-  return <ToolsView agentId={agent.id} />;
+  const tools = await listTools(agent.id);
+  return <ToolsView agentId={agent.id} items={tools} />;
 }

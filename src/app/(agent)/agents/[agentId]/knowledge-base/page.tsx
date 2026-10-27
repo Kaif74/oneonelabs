@@ -1,6 +1,7 @@
+import { notFound } from "next/navigation";
 import { KnowledgeBaseView } from "@/components/knowledge/knowledge-base-view";
 import { getAgent } from "@/lib/mock-data";
-import { notFound } from "next/navigation";
+import { getAgentFromApi, listKnowledgeDocuments } from "@/lib/oneone-api";
 
 export default async function AgentKnowledgeBasePage({
   params,
@@ -8,7 +9,8 @@ export default async function AgentKnowledgeBasePage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = (await getAgentFromApi(agentId)) ?? getAgent(agentId);
   if (!agent) notFound();
-  return <KnowledgeBaseView agentId={agent.id} />;
+  const documents = await listKnowledgeDocuments(agent.id);
+  return <KnowledgeBaseView agentId={agent.id} items={documents} />;
 }

@@ -13,7 +13,7 @@ conversations, and live preview read from the FastAPI backend when it is running
 
 | Area | State |
 | --- | --- |
-| Frontend routes & interactions | Complete (agents, conversations, preview API-backed; other views mock/local) |
+| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, preview API-backed; other views mock/local) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
 | Text runtime control plane + BYOK provider | Complete (REST + WebSocket, 36 tests) |
 | Type check / production build | Passing |
@@ -32,18 +32,18 @@ npm run build      # production build
 npm run typecheck  # tsc --noEmit
 ```
 
-Most views run on mock data with no environment variables. The agents list, conversations
-list, and live preview use the local API when it is running:
+Most views run on mock data with no environment variables. The agents, conversations,
+knowledge, tools, and live preview views use the local API when it is running:
 
 ```bash
 # Optional; defaults to http://localhost:8000/api/v1
 NEXT_PUBLIC_ONEONE_API_URL=http://localhost:8000/api/v1 npm run dev
 ```
 
-With the API up, the agents and conversations pages render server-fetched data, **Preview →
-Start conversation** creates a real runtime session, streams assistant deltas over WebSocket,
-and shows knowledge citations and tool calls. If the API is unreachable, all three fall back
-to the scripted mock data.
+With the API up, the list pages render server-fetched data, **Preview → Start conversation**
+creates a real runtime session, streams assistant deltas over WebSocket, and shows knowledge
+citations and tool calls. If the API is unreachable, those views fall back to the scripted
+mock data.
 
 ### Backend
 
@@ -114,8 +114,8 @@ Every agent has its own sidebar and workspace:
 | Agent templates / creation flow | Yes |
 | Agent Spotlight with setup readiness | Yes |
 | Live preview drawer with transcript | Live text runtime with citations and tool calls; mock fallback; Pipecat audio transport next |
-| Knowledge base (docs, chunks, retrieval config) | Yes, mock ingestion |
-| Tools (webhook + built-in, schema, auth, test) | Yes, mock execution |
+| Knowledge base (docs, chunks, retrieval config) | Yes; reads API, ingestion dialog still local |
+| Tools (webhook + built-in, schema, auth, test) | Yes; reads API, test runs still local |
 | Tests (suites, scenarios, runs, pass rate) | Yes |
 | Procedures / workflow canvas | Yes |
 | Guardrails and analysis | Yes |

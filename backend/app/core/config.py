@@ -20,6 +20,16 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30
     llm_max_tokens: int = 500
 
+    audio_enabled: bool = True
+    audio_sample_rate: int = 16000
+    stt_model_path: str = "models/ggml-tiny.en.bin"
+    stt_language: str = "en"
+    tts_voice: str = "slt"
+    vad_threshold: float = 0.02
+    vad_silence_ms: int = 700
+    vad_min_speech_ms: int = 250
+    vad_max_utterance_ms: int = 20000
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_base_url and self.llm_model)

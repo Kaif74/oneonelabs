@@ -107,7 +107,12 @@ def test_start_session_and_status(client: TestClient) -> None:
     assert runtime_status["engine"] == "local-text"
     assert runtime_status["llm_provider"] == "local"
     assert runtime_status["llm_configured"] is False
-    assert runtime_status["media_transport"] == "text-websocket"
+    assert runtime_status["media_transport"] in {"text-websocket", "text+audio-websocket"}
+    assert isinstance(runtime_status["audio_available"], bool)
+    if runtime_status["audio_available"]:
+        assert runtime_status["audio_transport"] == "pipecat-websocket"
+        assert runtime_status["stt_provider"] == "ffmpeg-whisper"
+        assert runtime_status["tts_provider"] == "ffmpeg-flite"
     assert runtime_status["active_sessions"] == 1
     assert runtime_status["total_sessions"] == 1
 

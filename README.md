@@ -16,9 +16,9 @@ conversations, and live preview read from the FastAPI backend when it is running
 | Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, preview API-backed; other views mock/local) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
 | Text runtime control plane + BYOK provider | Complete (REST + WebSocket, 36 tests) |
+| Pipecat audio transport | Complete (local Whisper STT + Flite TTS, WebSocket PCM16) |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
-| Pipecat audio transport | Not started — the runtime protocol is ready for it |
 | Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
 
 ## Quick start
@@ -42,8 +42,23 @@ NEXT_PUBLIC_ONEONE_API_URL=http://localhost:8000/api/v1 npm run dev
 
 With the API up, the list pages render server-fetched data, **Preview → Start conversation**
 creates a real runtime session, streams assistant deltas over WebSocket, and shows knowledge
-citations and tool calls. If the API is unreachable, those views fall back to the scripted
-mock data.
+citations and tool calls. Choose **Voice** in the preview to speak instead: the browser
+streams 16 kHz PCM16 to the Pipecat pipeline, a local Whisper model transcribes it, and a
+local Flite voice speaks the grounded reply. If the API is unreachable, those views fall
+back to the scripted mock data.
+
+Voice needs ffmpeg with the `whisper` and `flite` filters, plus the Whisper model:
+
+```bash
+cd backend
+uv sync --extra audio
+mkdir -p models
+curl -L -o models/ggml-tiny.en.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+```
+
+`GET /api/v1/runtime/status` reports whether audio is ready. Without the audio extra the
+text preview keeps working and the voice route returns a clear setup error.
 
 ### Backend
 
@@ -113,7 +128,7 @@ Every agent has its own sidebar and workspace:
 | Agent builder (prompt, first message, LLM, voice, language, temperature) | Yes |
 | Agent templates / creation flow | Yes; new agents persist through the API |
 | Agent Spotlight with setup readiness | Yes |
-| Live preview drawer with transcript | Live text runtime with citations and tool calls; mock fallback; Pipecat audio transport next |
+| Live preview drawer with transcript | Live text or voice runtime with citations and tool calls; mock fallback |
 | Knowledge base (docs, chunks, retrieval config) | Yes; reads API, ingestion dialog still local |
 | Tools (webhook + built-in, schema, auth, test) | Yes; reads API, test runs still local |
 | Tests (suites, scenarios, runs, pass rate) | Yes |
@@ -132,8 +147,9 @@ Every agent has its own sidebar and workspace:
 | Architect (describe → proposal → build) | Yes |
 
 Voice providers shown in the UI: **Kokoro 82M, Piper, XTTS v2, Chatterbox** as open-source
-defaults, with optional **ElevenLabs, OpenAI, Cartesia** BYOK entries. Actual synthesis is
-part of the backend milestone.
+defaults, with optional **ElevenLabs, OpenAI, Cartesia** BYOK entries. The live preview
+currently uses the local Flite voice; the provider cards remain previews while the backend
+adapters are built.
 
 ## Architecture
 
@@ -167,6 +183,8 @@ backend/
     knowledge.py        Chunking, tokenization, lexical retrieval
     tools.py            Schema validation, webhook execution, retries, built-ins
     runtime.py          Session lifecycle, grounded replies, citations, streaming
+    audio.py            ffmpeg Whisper STT and Flite TTS helpers
+    audio_pipeline.py   Pipecat VAD/STT/reply/TTS processors and lifecycle
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
     api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, tools.py, meta.py
@@ -188,21 +206,20 @@ Design and implementation notes:
 **Done:** core API (FastAPI, SQLModel, settings, CORS, seeding), agents CRUD with
 duplicate, conversation ingestion/list/detail/update, knowledge ingestion with
 chunking plus cited lexical retrieval, tools with schema validation, retries,
-webhook execution, auth, and call logs, and a text runtime with session lifecycle,
+webhook execution, auth, and call logs, a text runtime with session lifecycle,
 conversation mirroring, WebSocket streaming, built-in tool intents, and an optional
-OpenAI-compatible provider with local fallback.
+OpenAI-compatible provider with local fallback, plus a Pipecat audio transport with
+energy VAD, local Whisper STT, Flite TTS, and PCM16 WebSocket framing.
 
 Next modules, each replacing a slice of mock data:
 
-1. **Pipecat audio transport** — VAD → STT → LLM → TTS pipeline feeding the existing
-   `oneone.runtime.v1` event contract used by the live preview.
-2. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
+1. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
    consent, call windows, DNC, retries.
-3. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
+2. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
    Pipecat transport.
-4. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
-5. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
-6. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
+3. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
+4. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
+5. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
 are optional adapters behind the same TTS interface. The current SQLite store is a
@@ -223,4 +240,7 @@ All pass as of the current commit. Visual checks were run with headless Chrome/P
 at 1440×1000 and 390×844 across the main routes; no horizontal overflow or console errors
 remain. The wired preview was verified on desktop: greeting, streamed reply, citations,
 end-call, and automatic session cleanup on disconnect. Agent creation was smoke-tested
-through the API and the new agent's config page rendered from the API.
+through the API and the new agent's config page rendered from the API. The voice preview
+was verified in Chrome with a scripted microphone: mic capture, audio readiness, Whisper
+transcript, grounded reply, and playback all completed without console errors. The audio
+WebSocket was also exercised end-to-end with synthesized PCM16 speech.

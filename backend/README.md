@@ -1,8 +1,7 @@
 # OneOne Labs API
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, and the text runtime are implemented; telephony and the Pipecat audio
-transport follow.
+tools, and the text/audio runtime are implemented; telephony follows.
 
 ## Run
 
@@ -33,6 +32,25 @@ uv run ruff check .
 ```
 
 Tests use an in-memory SQLite database and do not touch the development data.
+
+### Audio extra
+
+The text runtime works with the base install. Voice uses Pipecat plus ffmpeg's
+`whisper` and `flite` filters:
+
+```bash
+cd backend
+uv sync --extra audio
+mkdir -p models
+curl -L -o models/ggml-tiny.en.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+```
+
+ffmpeg must be on `PATH`. Whisper runs with `use_gpu=false` because the Vulkan path
+produced corrupted transcripts on Windows during development. The `slt` Flite voice is
+the default; both providers are local, so no API key is required. Check readiness with
+`GET /api/v1/runtime/status` (`audio_available`, `audio_transport`, `stt_provider`,
+`tts_provider`).
 
 ## Endpoints
 
@@ -75,6 +93,7 @@ Tests use an in-memory SQLite database and do not touch the development data.
 | POST | `/api/v1/runtime/sessions/{id}/messages` | Send caller text; returns reply, citations, tool calls |
 | POST | `/api/v1/runtime/sessions/{id}/end` | End the session and finalize the conversation |
 | WS | `/api/v1/runtime/sessions/{id}/stream` | Streaming text protocol (`oneone.runtime.v1`) |
+| WS | `/api/v1/runtime/sessions/{id}/audio` | PCM16 audio protocol (Pipecat pipeline) |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
@@ -116,9 +135,35 @@ The WebSocket sends JSON text frames:
 | server | `error` | `detail` |
 
 Disconnecting the socket ends the session. `end_call` or an explicit `end` also finalize
-the conversation, duration, summary, and outcome. This event contract is the seam where
-the Pipecat audio transport will plug in; `media_transport` currently reports
-`text-websocket` and `pipecat_available` is detected but no audio pipeline is loaded.
+the conversation, duration, summary, and outcome.
+
+### Audio transport
+
+`WS /runtime/sessions/{id}/audio` accepts raw little-endian PCM16, mono, 16 kHz binary
+frames and emits reply audio in the same format. The Pipecat pipeline is:
+
+```
+caller PCM -> energy VAD -> Whisper STT -> runtime reply -> Flite TTS -> socket sink
+```
+
+The runtime reply stage calls the same `process_message` used by the text transport, so
+audio sessions mirror conversations, retrieve cited knowledge, and execute tools. JSON
+events share the text contract and add audio-specific messages:
+
+| Direction | Event / frame | Payload |
+| --- | --- | --- |
+| client | binary | PCM16 mono 16 kHz microphone audio |
+| server | binary | PCM16 mono 16 kHz reply audio |
+| server | `audio.ready` | `format`, `sample_rate`, session, STT/TTS providers |
+| server | `transcript.user` | final Whisper transcript |
+| client | `user_message` | optional typed text, answered with speech |
+| server | `assistant.started` / `.delta` / `.completed` | same as the text protocol |
+| server | `audio.started` / `audio.completed` | playback boundaries |
+| client | `end`, `ping` | finalize session / keepalive |
+
+The first message is spoken automatically when a fresh session connects. If the optional
+audio extra, ffmpeg, or the model is missing, the route returns an `error` event and
+closes with code 4403; the text transport continues to work.
 
 Knowledge retrieval is currently lexical (TF-IDF-style scoring over paragraph
 chunks). The chunk and citation contracts stay the same when pgvector semantic
@@ -135,6 +180,8 @@ app/
   knowledge.py         Chunking, tokenization, lexical retrieval
   tools.py             Schema validation, webhook execution, retries, built-ins
   runtime.py           Session lifecycle, grounded replies, citations, streaming
+  audio.py             ffmpeg Whisper STT and Flite TTS helpers
+  audio_pipeline.py    Pipecat VAD/STT/reply/TTS processors and lifecycle
   seed.py              Demo data mirroring the frontend
   core/config.py       ONEONE_* settings
   core/db.py           Engine, session, table creation
@@ -148,7 +195,7 @@ tests/
 
 ## Next
 
-1. Pipecat audio pipeline (VAD → STT → LLM → TTS) and audio frames on the same protocol.
-2. Telephony, tests, analytics, and webhooks.
-3. PostgreSQL + pgvector for semantic retrieval and migrations.
-4. Move tool auth secrets into a vault and add per-conversation tool budgets.
+1. Telephony, tests, analytics, and webhooks.
+2. PostgreSQL + pgvector for semantic retrieval and migrations.
+3. Move tool auth secrets into a vault and add per-conversation tool budgets.
+4. Optional BYOK STT/TTS providers alongside the local audio pipeline.

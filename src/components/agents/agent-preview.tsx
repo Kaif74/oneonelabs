@@ -17,11 +17,18 @@ import type { Agent } from "@/lib/types";
 import {
   createRuntimeSession,
   endRuntimeSession,
+  runtimeAudioSocketUrl,
   runtimeSocketUrl,
   sendRuntimeMessage,
   type RuntimeCitation,
   type RuntimeEvent,
 } from "@/lib/runtime-client";
+import {
+  createPcmPlayer,
+  startMicrophone,
+  type MicrophoneCapture,
+  type PcmPlayer,
+} from "@/lib/audio-client";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -80,10 +87,16 @@ export function AgentPreviewProvider({
   const [messages, setMessages] = React.useState<PreviewMessage[]>([]);
   const [pendingReply, setPendingReply] = React.useState(false);
   const [streamingText, setStreamingText] = React.useState("");
+  const [audioMode, setAudioMode] = React.useState(false);
+  const [speaking, setSpeaking] = React.useState(false);
   const socketRef = React.useRef<WebSocket | null>(null);
   const streamingRef = React.useRef("");
   const callTokenRef = React.useRef(0);
   const transcriptEndRef = React.useRef<HTMLDivElement | null>(null);
+  const micRef = React.useRef<MicrophoneCapture | null>(null);
+  const playerRef = React.useRef<PcmPlayer | null>(null);
+  const mutedRef = React.useRef(false);
+  const hangupAfterAudioRef = React.useRef(false);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -106,6 +119,10 @@ export function AgentPreviewProvider({
       callTokenRef.current += 1;
       socketRef.current?.close();
       socketRef.current = null;
+      micRef.current?.stop();
+      micRef.current = null;
+      playerRef.current?.close();
+      playerRef.current = null;
     };
   }, []);
 
@@ -120,9 +137,32 @@ export function AgentPreviewProvider({
     }
   }
 
+  function stopMicrophone() {
+    micRef.current?.stop();
+    micRef.current = null;
+  }
+
+  function stopAudio() {
+    stopMicrophone();
+    playerRef.current?.close();
+    playerRef.current = null;
+    mutedRef.current = false;
+    hangupAfterAudioRef.current = false;
+    setSpeaking(false);
+  }
+
+  function toggleMute() {
+    setMuted((value) => {
+      const next = !value;
+      mutedRef.current = next;
+      return next;
+    });
+  }
+
   function reset() {
     callTokenRef.current += 1;
     closeSocket();
+    stopAudio();
     setCallState("idle");
     setTransport(null);
     setSessionId(null);
@@ -132,15 +172,24 @@ export function AgentPreviewProvider({
     setMessages([]);
     setPendingReply(false);
     setStreamingText("");
+    setSpeaking(false);
     streamingRef.current = "";
   }
 
-  function connectSocket(id: string) {
+  function connectSocket(id: string, voice: boolean) {
     closeSocket();
-    const socket = new WebSocket(runtimeSocketUrl(id));
+    const socket = new WebSocket(
+      voice ? runtimeAudioSocketUrl(id) : runtimeSocketUrl(id)
+    );
+    socket.binaryType = "arraybuffer";
     socketRef.current = socket;
 
-    socket.onmessage = (event: MessageEvent<string>) => {
+    socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
+      if (typeof event.data !== "string") {
+        if (voice) playerRef.current?.play(event.data);
+        return;
+      }
+
       let payload: RuntimeEvent;
       try {
         payload = JSON.parse(event.data) as RuntimeEvent;
@@ -148,10 +197,17 @@ export function AgentPreviewProvider({
         return;
       }
 
+      if (payload.type === "audio.ready") {
+        setCallState("live");
+        return;
+      }
       if (payload.type === "assistant.started") {
         setPendingReply(true);
+        setSpeaking(false);
         streamingRef.current = "";
         setStreamingText("");
+      } else if (payload.type === "transcript.user") {
+        setMessages((current) => [...current, { role: "user", text: payload.text }]);
       } else if (payload.type === "assistant.delta") {
         streamingRef.current += payload.text;
         setStreamingText(streamingRef.current);
@@ -170,11 +226,29 @@ export function AgentPreviewProvider({
         ]);
         if (payload.session_status === "ended") {
           setCallState("ended");
+          if (voice) {
+            stopMicrophone();
+            hangupAfterAudioRef.current = true;
+          } else {
+            closeSocket();
+          }
+        }
+      } else if (payload.type === "audio.started") {
+        setSpeaking(true);
+      } else if (payload.type === "audio.completed") {
+        setSpeaking(false);
+        if (hangupAfterAudioRef.current) {
+          hangupAfterAudioRef.current = false;
           closeSocket();
         }
       } else if (payload.type === "session.ended") {
         setCallState("ended");
-        closeSocket();
+        if (voice) {
+          stopMicrophone();
+          hangupAfterAudioRef.current = true;
+        } else {
+          closeSocket();
+        }
       } else if (payload.type === "error") {
         setPendingReply(false);
         setStreamingText("");
@@ -185,6 +259,8 @@ export function AgentPreviewProvider({
 
     socket.onclose = () => {
       if (socketRef.current === socket) socketRef.current = null;
+      if (voice) stopMicrophone();
+      setSpeaking(false);
     };
   }
 
@@ -197,12 +273,45 @@ export function AgentPreviewProvider({
     streamingRef.current = "";
     setSessionId(null);
     setTransport(null);
+    setSpeaking(false);
     setCallState("connecting");
+
+    if (audioMode) {
+      playerRef.current?.close();
+      const player = createPcmPlayer(16000);
+      player.resume();
+      playerRef.current = player;
+      try {
+        const microphone = await startMicrophone((chunk) => {
+          if (mutedRef.current) return;
+          const socket = socketRef.current;
+          if (socket?.readyState === WebSocket.OPEN) socket.send(chunk);
+        });
+        if (callTokenRef.current !== token) {
+          microphone.stop();
+          return;
+        }
+        micRef.current = microphone;
+        mutedRef.current = false;
+        setMuted(false);
+      } catch (error) {
+        player.close();
+        playerRef.current = null;
+        setCallState("idle");
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : "Microphone access is required for a voice preview."
+        );
+        return;
+      }
+    }
 
     try {
       const session = await createRuntimeSession({ agentId: agent.id });
       if (callTokenRef.current !== token) {
         void endRuntimeSession(session.id).catch(() => undefined);
+        stopAudio();
         return;
       }
       setTransport("backend");
@@ -212,10 +321,11 @@ export function AgentPreviewProvider({
           .filter((item) => item.role === "agent" || item.role === "user")
           .map((item) => ({ role: item.role as "agent" | "user", text: item.text }))
       );
-      connectSocket(session.id);
-      setCallState("live");
+      connectSocket(session.id, audioMode);
+      if (!audioMode) setCallState("live");
     } catch {
       if (callTokenRef.current !== token) return;
+      stopAudio();
       setTransport("mock");
       toast.info("Runtime API unavailable — using the built-in preview demo.");
     }
@@ -227,6 +337,9 @@ export function AgentPreviewProvider({
     setPendingReply(false);
     setStreamingText("");
     streamingRef.current = "";
+    stopMicrophone();
+    hangupAfterAudioRef.current = false;
+    if (audioMode) playerRef.current?.stop();
 
     if (transport !== "backend" || !sessionId) return;
     const socket = socketRef.current;
@@ -241,15 +354,16 @@ export function AgentPreviewProvider({
     if (!message.trim()) return;
     const text = message.trim();
     setMessage("");
-    setMessages((current) => [...current, { role: "user", text }]);
 
     if (transport === "backend" && sessionId) {
       const socket = socketRef.current;
       if (socket?.readyState === WebSocket.OPEN) {
+        if (!audioMode) setMessages((current) => [...current, { role: "user", text }]);
         socket.send(JSON.stringify({ type: "user_message", text }));
         return;
       }
 
+      setMessages((current) => [...current, { role: "user", text }]);
       setPendingReply(true);
       try {
         const reply = await sendRuntimeMessage(sessionId, text);
@@ -278,6 +392,7 @@ export function AgentPreviewProvider({
       return;
     }
 
+    setMessages((current) => [...current, { role: "user", text }]);
     window.setTimeout(() => {
       setMessages((current) => [
         ...current,
@@ -349,11 +464,38 @@ export function AgentPreviewProvider({
                     Start a preview call to try {agent.voiceName}&apos;s greeting, grounded
                     answers, and tool flow.
                   </p>
-                  <Button variant="primary" className="mt-5" onClick={startCall}>
-                    <Phone className="size-3.5" /> Start conversation
+                  <div className="mt-4 flex items-center gap-0.5 rounded-full border border-border bg-surface p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setAudioMode(false)}
+                      className={
+                        audioMode
+                          ? "rounded-full px-3 py-1 text-muted-foreground transition-colors hover:text-foreground"
+                          : "rounded-full bg-foreground px-3 py-1 font-medium text-white"
+                      }
+                    >
+                      Text
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAudioMode(true)}
+                      className={
+                        audioMode
+                          ? "rounded-full bg-foreground px-3 py-1 font-medium text-white"
+                          : "rounded-full px-3 py-1 text-muted-foreground transition-colors hover:text-foreground"
+                      }
+                    >
+                      Voice
+                    </button>
+                  </div>
+                  <Button variant="primary" className="mt-3" onClick={startCall}>
+                    {audioMode ? <Mic className="size-3.5" /> : <Phone className="size-3.5" />}
+                    {audioMode ? "Start voice call" : "Start conversation"}
                   </Button>
-                  <p className="mt-4 text-[10px] text-subtle-foreground">
-                    Live text preview · connects to the local FastAPI runtime
+                  <p className="mt-4 max-w-[300px] text-[10px] text-subtle-foreground">
+                    {audioMode
+                      ? "Live voice preview · microphone → Whisper STT → Pipecat → Flite TTS"
+                      : "Live text preview · connects to the local FastAPI runtime"}
                   </p>
                 </div>
               ) : (
@@ -388,12 +530,12 @@ export function AgentPreviewProvider({
                         <span
                           key={index}
                           className={
-                            callState === "live"
+                            callState === "live" || speaking
                               ? "w-[3px] animate-wave rounded-full bg-foreground/70"
                               : "w-[3px] rounded-full bg-foreground/15"
                           }
                           style={{
-                            height: callState === "live" ? `${height}%` : "12%",
+                            height: callState === "live" || speaking ? `${height}%` : "12%",
                             animationDelay: `${(index % 9) * 90}ms`,
                             animationDuration: `${900 + (index % 5) * 120}ms`,
                           }}
@@ -409,12 +551,27 @@ export function AgentPreviewProvider({
                         <Button
                           variant="secondary"
                           size="icon-sm"
-                          onClick={() => setMuted((value) => !value)}
-                          aria-label={muted ? "Unmute" : "Mute"}
+                          onClick={toggleMute}
+                          disabled={!audioMode}
+                          aria-label={muted ? "Unmute microphone" : "Mute microphone"}
+                          title={
+                            audioMode
+                              ? muted
+                                ? "Unmute microphone"
+                                : "Mute microphone"
+                              : "Microphone is used in voice mode"
+                          }
                         >
                           {muted ? <MicOff className="size-3.5" /> : <Mic className="size-3.5" />}
                         </Button>
-                        <Button variant="secondary" size="icon-sm" aria-label="Speaker">
+                        <Button
+                          variant="secondary"
+                          size="icon-sm"
+                          onClick={() => playerRef.current?.stop()}
+                          disabled={!audioMode}
+                          aria-label="Stop playback"
+                          title="Stop playback"
+                        >
                           <Volume2 className="size-3.5" />
                         </Button>
                         <Button
@@ -582,10 +739,12 @@ export function AgentPreviewProvider({
             <div className="flex items-center gap-2 border-t border-border bg-surface-subtle px-5 py-3 text-[10px] text-muted-foreground">
               <Sparkles className="size-3 text-[#8b5cf6]" />
               {transport === "backend"
-                ? "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Audio via Pipecat is next."
+                ? audioMode
+                  ? "Voice preview — local Whisper STT, Pipecat pipeline, and Flite TTS."
+                  : "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Switch to Voice for the audio pipeline."
                 : transport === "mock"
                   ? "Runtime API unavailable — showing the built-in demo. Start the backend on port 8000 to go live."
-                  : "Start a preview to connect to the OneOne runtime. Audio via Pipecat is next."}
+                  : "Start a preview to connect to the OneOne runtime. Voice uses the local Pipecat audio pipeline."}
               <AudioLines className="ml-auto size-3.5" />
             </div>
           </div>

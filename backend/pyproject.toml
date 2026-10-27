@@ -13,6 +13,11 @@ dependencies = [
     "jsonschema>=4.26,<5",
 ]
 
+[project.optional-dependencies]
+audio = [
+    "pipecat-ai>=1.14,<2",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=9.1,<10",

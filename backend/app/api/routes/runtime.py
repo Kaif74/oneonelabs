@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, status
@@ -9,6 +10,7 @@ from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import PaginationDep, SessionDep
+from app.audio import audio_available, audio_status
 from app.core.config import get_settings
 from app.models import Agent, RuntimeSession
 from app.runtime import (
@@ -75,13 +77,20 @@ def runtime_status(session: SessionDep) -> RuntimeStatus:
     active = session.exec(
         select(func.count()).select_from(RuntimeSession).where(RuntimeSession.status == "active")
     ).one()
+    audio = audio_status(settings)
     return RuntimeStatus(
         engine="local-text",
         llm_provider="openai-compatible" if settings.llm_configured else "local",
         llm_model=settings.llm_model or None,
         llm_configured=settings.llm_configured,
         pipecat_available=importlib.util.find_spec("pipecat") is not None,
-        media_transport="text-websocket",
+        media_transport=(
+            "text+audio-websocket" if audio["audio_available"] else "text-websocket"
+        ),
+        audio_available=bool(audio["audio_available"]),
+        audio_transport=audio["audio_transport"],
+        stt_provider=str(audio["stt_provider"]),
+        tts_provider=str(audio["tts_provider"]),
         active_sessions=active,
         total_sessions=total,
     )
@@ -271,3 +280,152 @@ async def stream_session(websocket: WebSocket, session_id: str) -> None:
             pass
         await websocket.close(code=1011)
         raise
+
+
+@router.websocket("/sessions/{session_id}/audio")
+async def stream_audio(websocket: WebSocket, session_id: str) -> None:
+    """Bidirectional PCM16 audio for the live preview (Pipecat pipeline).
+
+    Client -> server: raw little-endian PCM16, mono, 16 kHz binary frames, plus
+    JSON control messages (``ping``, ``user_message``, ``end``).
+    Server -> client: JSON runtime events and binary PCM16 reply audio.
+    """
+    engine = websocket.app.state.engine
+    settings = get_settings()
+    await websocket.accept()
+
+    if not audio_available(settings):
+        await websocket.send_json(
+            {
+                "type": "error",
+                "detail": (
+                    "Local audio is unavailable. Install the audio extra "
+                    "(uv sync --extra audio), ensure ffmpeg is on PATH, and download "
+                    "the Whisper model."
+                ),
+            }
+        )
+        await websocket.close(code=4403)
+        return
+
+    try:
+        payload = await run_in_threadpool(_load_for_websocket, engine, session_id)
+    except LookupError as exc:
+        await websocket.send_json({"type": "error", "detail": str(exc)})
+        await websocket.close(code=4404)
+        return
+
+    send_lock = asyncio.Lock()
+
+    async def emit(message: dict) -> None:
+        try:
+            async with send_lock:
+                await websocket.send_json(message)
+        except Exception:  # noqa: BLE001 - the socket may close mid-reply
+            pass
+
+    async def send_audio(audio: bytes) -> None:
+        try:
+            async with send_lock:
+                await websocket.send_bytes(audio)
+        except Exception:  # noqa: BLE001 - the socket may close mid-reply
+            pass
+
+    # Imported lazily so the API runs without the optional Pipecat extra.
+    from app.audio_pipeline import LocalAudioPipeline
+
+    pipeline = LocalAudioPipeline(
+        engine=engine,
+        session_id=session_id,
+        emit=emit,
+        send_audio=send_audio,
+    )
+    try:
+        await pipeline.start()
+    except Exception as exc:  # noqa: BLE001 - startup failures are reported to the client
+        await emit({"type": "error", "detail": f"Audio pipeline failed to start: {exc}"})
+        await websocket.close(code=1011)
+        return
+
+    await emit(
+        {
+            "type": "audio.ready",
+            "protocol": "oneone.runtime.v1",
+            "session": payload,
+            "format": "pcm16",
+            "sample_rate": pipeline.sample_rate,
+            "channels": 1,
+            "stt_provider": "ffmpeg-whisper",
+            "tts_provider": "ffmpeg-flite",
+        }
+    )
+
+    greeting = next(
+        (item["text"] for item in payload["transcript"] if item.get("role") == "agent"),
+        "",
+    )
+    if payload["turn_count"] == 0 and greeting:
+        await pipeline.say(greeting)
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+
+            audio = message.get("bytes")
+            if audio is not None:
+                if len(audio) % 2:
+                    audio = audio[:-1]
+                if audio:
+                    await pipeline.push_audio(audio)
+                continue
+
+            raw = message.get("text") or ""
+            try:
+                command = json.loads(raw)
+            except json.JSONDecodeError:
+                await emit({"type": "error", "detail": "Audio control messages must be JSON"})
+                continue
+            if not isinstance(command, dict):
+                await emit({"type": "error", "detail": "Audio control messages must be objects"})
+                continue
+
+            command_type = command.get("type")
+            if command_type == "user_message":
+                text = str(command.get("text", "")).strip()
+                if not text:
+                    await emit({"type": "error", "detail": "Message text cannot be blank"})
+                elif len(text) > 4000:
+                    await emit({"type": "error", "detail": "Message exceeds 4000 characters"})
+                else:
+                    await pipeline.push_text(text)
+            elif command_type == "ping":
+                await emit({"type": "pong"})
+            elif command_type == "end":
+                ended = await run_in_threadpool(
+                    _end_for_websocket, engine, session_id, command.get("outcome")
+                )
+                await emit({"type": "session.ended", "session": ended})
+                break
+            else:
+                await emit(
+                    {
+                        "type": "error",
+                        "detail": (
+                            "Unknown audio message type. Send PCM16 bytes, 'user_message', "
+                            "'end', or 'ping'."
+                        ),
+                    }
+                )
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 - close cleanly and finalize the session
+        pass
+    finally:
+        await pipeline.stop()
+        try:
+            await run_in_threadpool(_end_for_websocket, engine, session_id)
+        except LookupError:
+            pass
+

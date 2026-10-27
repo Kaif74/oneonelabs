@@ -61,10 +61,26 @@ export interface RuntimeReply {
 
 export type RuntimeEvent =
   | { type: "session.ready"; protocol: string; session: RuntimeSession }
+  | {
+      type: "audio.ready";
+      protocol: string;
+      session: RuntimeSession;
+      format: "pcm16";
+      sample_rate: number;
+      channels: number;
+      stt_provider: string;
+      tts_provider: string;
+    }
+  | { type: "transcript.user"; text: string; final: boolean }
   | { type: "assistant.started" }
   | { type: "assistant.delta"; text: string }
   | ({ type: "assistant.completed" } & RuntimeReply)
-  | { type: "session.ended"; session: RuntimeSession }
+  | { type: "audio.started"; sample_rate?: number }
+  | { type: "audio.completed" }
+  | {
+      type: "session.ended";
+      session: RuntimeSession | { id: string; status: RuntimeSessionStatus };
+    }
   | { type: "pong" }
   | { type: "error"; detail: string };
 
@@ -76,6 +92,10 @@ const REQUEST_TIMEOUT_MS = 4000;
 
 export function runtimeSocketUrl(sessionId: string): string {
   return `${API_BASE.replace(/^http/, "ws")}/runtime/sessions/${sessionId}/stream`;
+}
+
+export function runtimeAudioSocketUrl(sessionId: string): string {
+  return `${API_BASE.replace(/^http/, "ws")}/runtime/sessions/${sessionId}/audio`;
 }
 
 async function runtimeRequest<T>(path: string, init: RequestInit): Promise<T> {

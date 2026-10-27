@@ -454,5 +454,9 @@ class RuntimeStatus(BaseModel):
     llm_configured: bool
     pipecat_available: bool
     media_transport: str
+    audio_available: bool = False
+    audio_transport: str | None = None
+    stt_provider: str = "unavailable"
+    tts_provider: str = "unavailable"
     active_sessions: int
     total_sessions: int

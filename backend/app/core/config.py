@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30
     llm_max_tokens: int = 500
 
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    telnyx_api_key: str = ""
+    telephony_webhook_base_url: str = ""
+
     audio_enabled: bool = True
     audio_sample_rate: int = 16000
     stt_model_path: str = "models/ggml-tiny.en.bin"

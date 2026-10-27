@@ -1,7 +1,7 @@
 # OneOne Labs API
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, and the text/audio runtime are implemented; telephony follows.
+tools, the text/audio runtime, and telephony are implemented.
 
 ## Run
 
@@ -16,8 +16,9 @@ uv run uvicorn app.main:app --reload --port 8000
 - Health: http://localhost:8000/healthz
 
 SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
-documents, tools, and tool-call history are seeded on first start. Override with
-`ONEONE_DATABASE_URL`, and turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+documents, tools, tool-call history, phone numbers, and calls are seeded on first start.
+Override with `ONEONE_DATABASE_URL`, and turn seeding off with
+`ONEONE_SEED_DEMO_DATA=false`.
 
 Webhook execution accepts private/loopback destinations by default so local endpoints
 work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
@@ -94,6 +95,18 @@ the default; both providers are local, so no API key is required. Check readines
 | POST | `/api/v1/runtime/sessions/{id}/end` | End the session and finalize the conversation |
 | WS | `/api/v1/runtime/sessions/{id}/stream` | Streaming text protocol (`oneone.runtime.v1`) |
 | WS | `/api/v1/runtime/sessions/{id}/audio` | PCM16 audio protocol (Pipecat pipeline) |
+| GET | `/api/v1/telephony/numbers` | List/filter numbers (`provider`, `status`, `agent_id`, `q`) |
+| POST | `/api/v1/telephony/numbers` | Provision a number record (demo or BYOK carrier) |
+| GET | `/api/v1/telephony/numbers/{id}` | Number detail (SIP secrets redacted) |
+| PATCH | `/api/v1/telephony/numbers/{id}` | Update label, status, carrier config, routing |
+| DELETE | `/api/v1/telephony/numbers/{id}` | Release a number and its call history |
+| PUT | `/api/v1/telephony/numbers/{id}/agent` | Attach or detach an agent |
+| POST | `/api/v1/telephony/numbers/{id}/test-call` | Log a simulated outbound test call |
+| GET | `/api/v1/telephony/calls` | Call log (`phone_number_id`, `agent_id`, `direction`, `status`, `q`) |
+| POST | `/api/v1/telephony/calls` | Record an inbound/outbound call |
+| GET | `/api/v1/telephony/calls/{id}` | Call detail |
+| GET | `/api/v1/telephony/stats` | Number, call, connect-rate, duration, and cost totals |
+| GET | `/api/v1/telephony/carriers` | Twilio/Telnyx/SIP carrier mode and connection state |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
@@ -169,12 +182,34 @@ Knowledge retrieval is currently lexical (TF-IDF-style scoring over paragraph
 chunks). The chunk and citation contracts stay the same when pgvector semantic
 retrieval replaces the scorer in the Postgres pass.
 
+## Telephony
+
+Numbers, agent assignment, carrier metadata, and the call log live in SQLite and are
+served by `/api/v1/telephony`. The module defaults to **demo mode**: buying a number
+creates a provisioning record and `POST /numbers/{id}/test-call` logs a completed
+outbound call without dialing a carrier.
+
+Carrier credentials are optional and read from the environment:
+
+```bash
+ONEONE_TWILIO_ACCOUNT_SID=AC...
+ONEONE_TWILIO_AUTH_TOKEN=...
+ONEONE_TELNYX_API_KEY=...
+```
+
+`GET /telephony/carriers` reports `Twilio`/`Telnyx` as `byok` when credentials are
+present and `demo` otherwise; a SIP trunk with `sip_uri` set reports `live`. No live
+dialing or carrier provisioning is performed yet. `sip_secret` and secret-like keys in
+`carrier_config` are never returned — responses expose `has_sip_secret` and `••••`
+placeholders instead. Releasing a number deletes its calls, and inbound call records
+increment the number's rolling `inbound` counter used by the 7-day stats.
+
 ## Layout
 
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
   knowledge.py         Chunking, tokenization, lexical retrieval
@@ -189,13 +224,15 @@ app/
   api/routes/conversations.py
   api/routes/knowledge.py
   api/routes/runtime.py
+  api/routes/telephony.py
   api/routes/tools.py
 tests/
 ```
 
 ## Next
 
-1. Telephony, tests, analytics, and webhooks.
-2. PostgreSQL + pgvector for semantic retrieval and migrations.
-3. Move tool auth secrets into a vault and add per-conversation tool budgets.
-4. Optional BYOK STT/TTS providers alongside the local audio pipeline.
+1. Tests/evals, channels, analytics, and signed webhooks.
+2. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
+3. PostgreSQL + pgvector for semantic retrieval and migrations.
+4. Move tool auth secrets into a vault and add per-conversation tool budgets.
+5. Optional BYOK STT/TTS providers alongside the local audio pipeline.

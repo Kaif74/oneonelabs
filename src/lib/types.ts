@@ -125,9 +125,54 @@ export interface PhoneNumber {
   provider: "Twilio" | "Telnyx" | "SIP trunk";
   region: string;
   agentId: string | null;
+  agentName?: string | null;
   status: "active" | "paused" | "provisioning";
   inbound: number;
   monthly: string;
+}
+
+export type CallDirection = "inbound" | "outbound";
+export type CallStatus = "in_progress" | "completed" | "missed" | "voicemail" | "failed";
+
+export interface PhoneCall {
+  id: string;
+  phoneNumberId: string;
+  phoneNumber: string;
+  agentId: string | null;
+  agentName: string | null;
+  direction: CallDirection;
+  fromNumber: string;
+  toNumber: string;
+  status: CallStatus;
+  outcome: string;
+  sentiment: Sentiment;
+  durationSec: number;
+  cost: number;
+  summary: string;
+  recordingUrl: string;
+  conversationId: string | null;
+  startedAt: string;
+}
+
+export interface TelephonyStats {
+  numbers: number;
+  active: number;
+  paused: number;
+  provisioning: number;
+  inbound7d: number;
+  outbound7d: number;
+  callsLogged: number;
+  connectRate: number;
+  avgDurationSec: number;
+  totalCost: number;
+}
+
+export interface TelephonyCarrier {
+  provider: "Twilio" | "Telnyx" | "SIP trunk";
+  mode: "live" | "byok" | "demo";
+  connected: boolean;
+  numbers: number;
+  detail: string;
 }
 
 export type TestStatus = "passed" | "failed" | "not_run";

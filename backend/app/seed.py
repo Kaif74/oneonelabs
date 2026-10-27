@@ -3,7 +3,16 @@ from datetime import timedelta
 from sqlmodel import Session, select
 
 from app.knowledge import reindex_document
-from app.models import Agent, Conversation, KnowledgeDocument, Tool, ToolCall, utcnow
+from app.models import (
+    Agent,
+    Call,
+    Conversation,
+    KnowledgeDocument,
+    PhoneNumber,
+    Tool,
+    ToolCall,
+    utcnow,
+)
 
 TRANSCRIPT_CANCELLATION = [
     {
@@ -946,6 +955,271 @@ def seed_tools_data(session: Session) -> None:
                     response_json=parsed,
                     error=error,
                     created_at=now - age,
+                )
+            )
+
+    session.commit()
+
+
+def seed_telephony_data(session: Session) -> None:
+    now = utcnow()
+
+    if session.exec(select(PhoneNumber)).first() is None:
+        numbers = [
+            PhoneNumber(
+                id="pn_01",
+                number="+1 (415) 555-0138",
+                label="Front desk",
+                provider="Twilio",
+                region="San Francisco, US",
+                agent_id="hotel-reservation-agent",
+                status="active",
+                inbound=312,
+                monthly_cost=1.15,
+                carrier_config={
+                    "account_sid": "AC_demo_oneone",
+                    "capabilities": ["voice", "sms"],
+                    "voice_url": "https://voice.oneone.local/twilio/inbound",
+                },
+                created_at=now - timedelta(days=30),
+                updated_at=now - timedelta(minutes=12),
+            ),
+            PhoneNumber(
+                id="pn_02",
+                number="+1 (646) 555-0192",
+                label="Sales line",
+                provider="Telnyx",
+                region="New York, US",
+                agent_id="lead-qualification-agent",
+                status="active",
+                inbound=188,
+                monthly_cost=1.00,
+                carrier_config={
+                    "connection_id": "2951177",
+                    "capabilities": ["voice", "sms"],
+                },
+                created_at=now - timedelta(days=24),
+                updated_at=now - timedelta(hours=2),
+            ),
+            PhoneNumber(
+                id="pn_03",
+                number="+44 20 7946 0958",
+                label="London office",
+                provider="Twilio",
+                region="London, UK",
+                agent_id=None,
+                status="paused",
+                inbound=24,
+                monthly_cost=1.40,
+                consent_message=(
+                    "Calls to this number may be recorded for quality assurance."
+                ),
+                carrier_config={"account_sid": "AC_demo_oneone", "capabilities": ["voice"]},
+                created_at=now - timedelta(days=18),
+                updated_at=now - timedelta(days=2),
+            ),
+            PhoneNumber(
+                id="pn_04",
+                number="innl-hotel-main",
+                label="Hotel SIP trunk",
+                provider="SIP trunk",
+                region="Custom",
+                agent_id="hotel-reservation-agent",
+                status="active",
+                inbound=96,
+                monthly_cost=0,
+                sip_uri="sip:innl-hotel-main@voice.oneone.local",
+                sip_username="innl-hotel",
+                sip_secret="demo_sip_secret",
+                carrier_config={
+                    "trunk": "innl-hotel-main",
+                    "codec": "opus",
+                    "allowed_ips": ["203.0.113.10", "203.0.113.11"],
+                },
+                created_at=now - timedelta(days=12),
+                updated_at=now - timedelta(hours=6),
+            ),
+        ]
+        session.add_all(numbers)
+
+    session.commit()
+
+    if session.exec(select(Call)).first() is None:
+        conversation_ids = {
+            conversation.id for conversation in session.exec(select(Conversation)).all()
+        }
+        calls = [
+            (
+                "call_1001",
+                "pn_01",
+                "inbound",
+                "+1 (415) 555-0142",
+                252,
+                0.21,
+                "Booked",
+                "positive",
+                "Booked a king room for Oct 30 - Nov 1 and confirmed breakfast and parking.",
+                "conv_8f2a1",
+                timedelta(minutes=30),
+            ),
+            (
+                "call_1002",
+                "pn_01",
+                "inbound",
+                "+1 (415) 555-0118",
+                188,
+                0.16,
+                "Resolved",
+                "positive",
+                "Cancelled a reservation outside the 48-hour window with no fee.",
+                "conv_4b7c9",
+                timedelta(hours=3),
+            ),
+            (
+                "call_1003",
+                "pn_02",
+                "inbound",
+                "+1 (646) 555-0111",
+                176,
+                0.15,
+                "Demo booked",
+                "positive",
+                "Qualified a 60-seat support team and booked a Thursday demo.",
+                "conv_1a2b3",
+                timedelta(hours=1),
+            ),
+            (
+                "call_1004",
+                "pn_02",
+                "outbound",
+                "+1 (646) 555-0177",
+                22,
+                0.02,
+                "Voicemail",
+                "neutral",
+                "Left a short follow-up message after reaching voicemail.",
+                None,
+                timedelta(hours=26),
+            ),
+            (
+                "call_1005",
+                "pn_03",
+                "inbound",
+                "+44 20 7946 0011",
+                0,
+                0,
+                "Abandoned",
+                "neutral",
+                "Caller hung up before the agent answered.",
+                None,
+                timedelta(days=2),
+            ),
+            (
+                "call_1006",
+                "pn_03",
+                "inbound",
+                "+44 20 7946 0033",
+                0,
+                0,
+                "Failed",
+                "negative",
+                "SIP trunk authentication failed; the call was rejected.",
+                None,
+                timedelta(days=3),
+            ),
+            (
+                "call_1007",
+                "pn_04",
+                "inbound",
+                "sip:front-desk@innl.example",
+                96,
+                0.08,
+                "Info",
+                "positive",
+                "Answered questions about pet policy and overnight parking.",
+                None,
+                timedelta(hours=5),
+            ),
+            (
+                "call_1008",
+                "pn_04",
+                "outbound",
+                "+1 (415) 555-0100",
+                18,
+                0.01,
+                "Test call",
+                "neutral",
+                "Simulated test call from the phone numbers console.",
+                None,
+                timedelta(minutes=20),
+            ),
+        ]
+        number_values = {
+            "pn_01": "+1 (415) 555-0138",
+            "pn_02": "+1 (646) 555-0192",
+            "pn_03": "+44 20 7946 0958",
+            "pn_04": "innl-hotel-main",
+        }
+        for (
+            call_id,
+            number_id,
+            direction,
+            from_number,
+            duration,
+            cost,
+            outcome,
+            sentiment,
+            summary,
+            conversation_id,
+            age,
+        ) in calls:
+            started_at = now - age
+            call_status = (
+                "missed"
+                if outcome == "Abandoned"
+                else "failed"
+                if outcome == "Failed"
+                else "voicemail"
+                if outcome == "Voicemail"
+                else "completed"
+            )
+            session.add(
+                Call(
+                    id=call_id,
+                    phone_number_id=number_id,
+                    agent_id=(
+                        "lead-qualification-agent"
+                        if number_id == "pn_02"
+                        else "hotel-reservation-agent"
+                        if number_id in {"pn_01", "pn_04"}
+                        else None
+                    ),
+                    direction=direction,
+                    from_number=from_number,
+                    to_number=(
+                        number_values[number_id]
+                        if direction == "inbound"
+                        else from_number
+                    ),
+                    status=call_status,
+                    outcome=outcome,
+                    sentiment=sentiment,
+                    duration_sec=duration,
+                    cost=cost,
+                    summary=summary,
+                    recording_url=(
+                        f"https://recordings.oneone.local/{call_id}.wav"
+                        if duration > 0
+                        else ""
+                    ),
+                    conversation_id=(
+                        conversation_id
+                        if conversation_id in conversation_ids
+                        else None
+                    ),
+                    started_at=started_at,
+                    ended_at=started_at + timedelta(seconds=duration),
+                    created_at=started_at,
                 )
             )
 

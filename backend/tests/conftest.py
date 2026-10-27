@@ -8,7 +8,12 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from app.core.db import get_session
 from app.main import create_app
-from app.seed import seed_demo_data, seed_knowledge_data, seed_tools_data
+from app.seed import (
+    seed_demo_data,
+    seed_knowledge_data,
+    seed_telephony_data,
+    seed_tools_data,
+)
 
 
 @pytest.fixture()
@@ -23,6 +28,7 @@ def engine() -> Engine:
         seed_demo_data(session)
         seed_knowledge_data(session)
         seed_tools_data(session)
+        seed_telephony_data(session)
     return test_engine
 
 

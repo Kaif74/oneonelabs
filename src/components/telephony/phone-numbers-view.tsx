@@ -2,12 +2,13 @@
 
 import * as React from "react";
 import {
+  ArrowDownLeft,
   ArrowUpRight,
   Check,
   Copy,
   MoreHorizontal,
   Phone,
-  PhoneCall,
+  PhoneCall as PhoneCallIcon,
   Plus,
   Radio,
   Search,
@@ -15,12 +16,19 @@ import {
   Wifi,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { PhoneNumber } from "@/lib/types";
+import type {
+  Agent,
+  CallStatus,
+  PhoneCall,
+  PhoneNumber,
+  TelephonyCarrier,
+  TelephonyStats,
+} from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogBody,
@@ -45,8 +53,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { agents, phoneNumbers as initialNumbers } from "@/lib/mock-data";
-import { cn } from "@/lib/utils";
+import {
+  agents as mockAgents,
+  phoneCalls as mockCalls,
+  phoneNumbers as initialNumbers,
+  telephonyCarriers as mockCarriers,
+  telephonyStats as mockStats,
+} from "@/lib/mock-data";
+import {
+  assignPhoneNumberAgent,
+  createPhoneNumber,
+  deletePhoneNumber,
+  placeTestCall,
+  type NewPhoneNumber,
+} from "@/lib/oneone-api";
+import { cn, formatCurrency } from "@/lib/utils";
 
 const providerStyles: Record<string, string> = {
   Twilio: "bg-[#fdf0ef] text-[#b23b34]",
@@ -54,18 +75,245 @@ const providerStyles: Record<string, string> = {
   "SIP trunk": "bg-[#eef3ff] text-[#2d5bb8]",
 };
 
-export function PhoneNumbersView() {
-  const [numbers, setNumbers] = React.useState(initialNumbers);
+const carrierMeta: Record<
+  TelephonyCarrier["provider"],
+  { description: string; icon: typeof Phone; tone: string }
+> = {
+  Twilio: {
+    description: "Buy local and toll-free numbers in 100+ countries. SMS included.",
+    icon: Phone,
+    tone: "bg-[#fdf0ef] text-[#b23b34]",
+  },
+  Telnyx: {
+    description: "Low-latency SIP and programmable voice with competitive rates.",
+    icon: Wifi,
+    tone: "bg-[#eef7ef] text-[#237a43]",
+  },
+  "SIP trunk": {
+    description: "Point your existing PBX at the Pipecat media edge.",
+    icon: Radio,
+    tone: "bg-[#eef3ff] text-[#2d5bb8]",
+  },
+};
+
+const callStatusVariant: Record<
+  CallStatus,
+  "neutral" | "success" | "warning" | "danger" | "info"
+> = {
+  in_progress: "info",
+  completed: "success",
+  missed: "warning",
+  voicemail: "neutral",
+  failed: "danger",
+};
+
+const callStatusLabel: Record<CallStatus, string> = {
+  in_progress: "In progress",
+  completed: "Completed",
+  missed: "Missed",
+  voicemail: "Voicemail",
+  failed: "Failed",
+};
+
+const countryOptions = [
+  { value: "us", label: "United States" },
+  { value: "uk", label: "United Kingdom" },
+  { value: "ca", label: "Canada" },
+  { value: "au", label: "Australia" },
+] as const;
+
+const carrierOptions = [
+  { value: "twilio", label: "Twilio · $1.15/mo", provider: "Twilio" as const },
+  { value: "telnyx", label: "Telnyx · $1.00/mo", provider: "Telnyx" as const },
+  {
+    value: "sip",
+    label: "SIP trunk · bring your own",
+    provider: "SIP trunk" as const,
+  },
+];
+
+function carrierValue(provider: PhoneNumber["provider"]) {
+  if (provider === "Telnyx") return "telnyx";
+  if (provider === "SIP trunk") return "sip";
+  return "twilio";
+}
+
+function monthlyFor(provider: PhoneNumber["provider"]) {
+  if (provider === "Twilio") return 1.15;
+  if (provider === "Telnyx") return 1;
+  return 0;
+}
+
+function formatMonthly(cost: number) {
+  return cost > 0 ? `$${cost.toFixed(2)} / mo` : "-";
+}
+
+function callDuration(seconds: number) {
+  if (seconds <= 0) return "—";
+  const minutes = Math.floor(seconds / 60);
+  const remaining = seconds % 60;
+  return `${minutes}:${remaining.toString().padStart(2, "0")}`;
+}
+
+function relativeCallTime(iso: string) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "recently";
+  const minutes = Math.max(0, Math.round((Date.now() - date.getTime()) / 60_000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.round(hours / 24);
+  return `${days}d ago`;
+}
+
+function localNumber(input: NewPhoneNumber): PhoneNumber {
+  const monthlyCost = input.monthlyCost ?? monthlyFor(input.provider);
+  return {
+    id: `pn_${Date.now()}`,
+    number: input.number,
+    label: input.label,
+    provider: input.provider,
+    region: input.region,
+    agentId: input.agentId ?? null,
+    agentName:
+      mockAgents.find((agent) => agent.id === input.agentId)?.name ?? null,
+    status: input.status ?? "provisioning",
+    inbound: 0,
+    monthly: formatMonthly(monthlyCost),
+  };
+}
+
+export function PhoneNumbersView({
+  items = initialNumbers,
+  agentItems = mockAgents,
+  calls = mockCalls,
+  stats = mockStats,
+  carriers = mockCarriers,
+}: {
+  items?: PhoneNumber[];
+  agentItems?: Agent[];
+  calls?: PhoneCall[];
+  stats?: TelephonyStats;
+  carriers?: TelephonyCarrier[];
+}) {
+  const [numbers, setNumbers] = React.useState(items);
+  const [recentCalls, setRecentCalls] = React.useState(calls);
   const [buyOpen, setBuyOpen] = React.useState(false);
+  const [buyProvider, setBuyProvider] = React.useState<PhoneNumber["provider"]>("Twilio");
   const [query, setQuery] = React.useState("");
+  const [callFilter, setCallFilter] = React.useState<"all" | "inbound" | "outbound">(
+    "all"
+  );
 
   const filtered = numbers.filter((number) =>
     `${number.number} ${number.label} ${number.provider} ${number.region}`
       .toLowerCase()
       .includes(query.toLowerCase())
   );
+  const visibleCalls = recentCalls
+    .filter((call) => callFilter === "all" || call.direction === callFilter)
+    .slice(0, 10);
   const active = numbers.filter((number) => number.status === "active").length;
   const inbound = numbers.reduce((sum, number) => sum + number.inbound, 0);
+  const providerCount = new Set(numbers.map((number) => number.provider)).size;
+
+  async function handleAssign(number: PhoneNumber, value: string) {
+    const agentId = value === "unassigned" ? null : value;
+    const agent = agentItems.find((item) => item.id === agentId);
+    setNumbers((current) =>
+      current.map((item) =>
+        item.id === number.id
+          ? { ...item, agentId, agentName: agent?.name ?? null }
+          : item
+      )
+    );
+
+    const updated = await assignPhoneNumberAgent(number.id, agentId);
+    if (updated) {
+      setNumbers((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item))
+      );
+      toast.success(
+        agentId ? `Number attached to ${updated.agentName ?? agent?.name}` : "Number unassigned"
+      );
+    } else {
+      toast.success(
+        agentId ? `Number attached to ${agent?.name} locally` : "Number unassigned locally"
+      );
+    }
+  }
+
+  async function handleBuy(input: NewPhoneNumber) {
+    const created = await createPhoneNumber(input);
+    if (created) {
+      setNumbers((current) => [created, ...current]);
+      toast.success(`${created.number} provisioned`, {
+        description: "Carrier provisioning is simulated until credentials are configured.",
+      });
+      return;
+    }
+
+    const fallback = localNumber(input);
+    setNumbers((current) => [fallback, ...current]);
+    toast.success(`${fallback.number} provisioned`, {
+      description: "Demo purchase — the telephony API is unavailable.",
+    });
+  }
+
+  async function handleRelease(number: PhoneNumber) {
+    const released = await deletePhoneNumber(number.id);
+    setNumbers((current) => current.filter((item) => item.id !== number.id));
+    setRecentCalls((current) =>
+      current.filter((call) => call.phoneNumberId !== number.id)
+    );
+    toast.success(`${number.number} released`, {
+      description: released
+        ? "The number and its call history were removed."
+        : "Removed locally — the telephony API is unavailable.",
+    });
+  }
+
+  async function handleTestCall(number: PhoneNumber) {
+    const call = await placeTestCall(number.id);
+    if (call) {
+      setRecentCalls((current) => [call, ...current]);
+      toast.success("Test call logged", {
+        description: `Outbound call to ${call.toNumber} created in demo mode.`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const fallback: PhoneCall = {
+      id: `call_${Date.now()}`,
+      phoneNumberId: number.id,
+      phoneNumber: number.number,
+      agentId: number.agentId,
+      agentName: number.agentName ?? null,
+      direction: "outbound",
+      fromNumber: number.number,
+      toNumber: "+1 (415) 555-0100",
+      status: "completed",
+      outcome: "Test call",
+      sentiment: "neutral",
+      durationSec: 0,
+      cost: 0,
+      summary: "Simulated test call from the phone numbers console.",
+      recordingUrl: "",
+      conversationId: null,
+      startedAt: now,
+    };
+    setRecentCalls((current) => [fallback, ...current]);
+    toast.success("Test call simulated", {
+      description: "The telephony API is unavailable; the call was logged locally.",
+    });
+  }
+
+  function connectSip() {
+    setBuyProvider("SIP trunk");
+    setBuyOpen(true);
+  }
 
   return (
     <PageShell>
@@ -74,14 +322,17 @@ export function PhoneNumbersView() {
         description="Bring your own numbers or buy new ones, then attach them to agents."
         actions={
           <>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => toast("SIP trunk setup lands in the telephony module")}
-            >
+            <Button variant="secondary" size="sm" onClick={connectSip}>
               <Radio className="size-3.5" /> Connect SIP
             </Button>
-            <Button variant="primary" size="sm" onClick={() => setBuyOpen(true)}>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setBuyProvider("Twilio");
+                setBuyOpen(true);
+              }}
+            >
               <Plus className="size-3.5" /> Buy number
             </Button>
           </>
@@ -90,10 +341,14 @@ export function PhoneNumbersView() {
 
       <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
         {[
-          { label: "Numbers", value: numbers.length, detail: "4 providers" },
+          { label: "Numbers", value: numbers.length, detail: `${providerCount} providers` },
           { label: "Active", value: active, detail: "routing calls now" },
           { label: "Inbound calls", value: inbound, detail: "last 7 days" },
-          { label: "Avg. connect", value: "1.4s", detail: "carrier to agent" },
+          {
+            label: "Connect rate",
+            value: `${stats.connectRate.toFixed(1)}%`,
+            detail: `${stats.callsLogged} calls logged`,
+          },
         ].map((stat) => (
           <div key={stat.label} className="bg-surface px-4 py-3.5">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
@@ -165,32 +420,20 @@ export function PhoneNumbersView() {
                   <td className="px-3 py-3">
                     <Select
                       value={number.agentId ?? "unassigned"}
-                      onValueChange={(value) => {
-                        setNumbers((current) =>
-                          current.map((item) =>
-                            item.id === number.id
-                              ? {
-                                  ...item,
-                                  agentId: value === "unassigned" ? null : value,
-                                }
-                              : item
-                          )
-                        );
-                        toast.success(
-                          value === "unassigned"
-                            ? "Number unassigned"
-                            : `Number attached to ${
-                                agents.find((agent) => agent.id === value)?.name
-                              }`
-                        );
-                      }}
+                      onValueChange={(value) => void handleAssign(number, value)}
                     >
                       <SelectTrigger className="h-8 w-[190px] text-[11px]">
-                        <SelectValue placeholder="Unassigned" />
+                        <SelectValue placeholder="Unassigned">
+                          {number.agentId
+                            ? number.agentName ??
+                              agentItems.find((agent) => agent.id === number.agentId)?.name ??
+                              number.agentId
+                            : "Unassigned"}
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="unassigned">Unassigned</SelectItem>
-                        {agents.map((agent) => (
+                        {agentItems.map((agent) => (
                           <SelectItem key={agent.id} value={agent.id}>
                             {agent.name}
                           </SelectItem>
@@ -234,15 +477,13 @@ export function PhoneNumbersView() {
                         </button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem
-                          onSelect={() => toast.success("Test call placed (mock)")}
-                        >
-                          <PhoneCall className="size-3.5" /> Test call
+                        <DropdownMenuItem onSelect={() => void handleTestCall(number)}>
+                          <PhoneCallIcon className="size-3.5" /> Test call
                         </DropdownMenuItem>
                         <DropdownMenuItem
                           onSelect={() => {
                             if (navigator.clipboard)
-                              navigator.clipboard.writeText(number.number);
+                              void navigator.clipboard.writeText(number.number);
                             toast.success("Number copied");
                           }}
                         >
@@ -251,7 +492,7 @@ export function PhoneNumbersView() {
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
                           destructive
-                          onSelect={() => toast("Release is disabled in the prototype")}
+                          onSelect={() => void handleRelease(number)}
                         >
                           <Trash2 className="size-3.5" /> Release
                         </DropdownMenuItem>
@@ -271,49 +512,57 @@ export function PhoneNumbersView() {
       </Card>
 
       <div className="mt-5 grid gap-3 lg:grid-cols-3">
-        {[
-          {
-            title: "Twilio",
-            description: "Buy local and toll-free numbers in 100+ countries. SMS included.",
-            status: "Connected",
-            icon: Phone,
-            tone: "bg-[#fdf0ef] text-[#b23b34]",
-          },
-          {
-            title: "Telnyx",
-            description: "Low-latency SIP and programmable voice with competitive rates.",
-            status: "Connected",
-            icon: Wifi,
-            tone: "bg-[#eef7ef] text-[#237a43]",
-          },
-          {
-            title: "SIP trunk",
-            description: "Point your existing PBX at the Pipecat media edge.",
-            status: "Connected",
-            icon: Radio,
-            tone: "bg-[#eef3ff] text-[#2d5bb8]",
-          },
-        ].map((provider) => {
-          const Icon = provider.icon;
+        {carriers.map((carrier) => {
+          const meta = carrierMeta[carrier.provider];
+          const Icon = meta.icon;
           return (
-            <Card key={provider.title}>
+            <Card key={carrier.provider}>
               <CardContent className="flex items-start gap-3 p-4">
-                <span className={cn("grid size-9 shrink-0 place-items-center rounded-lg", provider.tone)}>
+                <span className={cn("grid size-9 shrink-0 place-items-center rounded-lg", meta.tone)}>
                   <Icon className="size-4" />
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-xs font-semibold">{provider.title}</h3>
-                    <Badge variant="success" dot>
-                      {provider.status}
+                    <h3 className="text-xs font-semibold">{carrier.provider}</h3>
+                    <Badge
+                      variant={
+                        carrier.mode === "demo"
+                          ? "neutral"
+                          : carrier.mode === "byok"
+                            ? "purple"
+                            : "success"
+                      }
+                      dot
+                    >
+                      {carrier.mode === "demo"
+                        ? "Demo"
+                        : carrier.mode === "byok"
+                          ? "BYOK"
+                          : "Connected"}
                     </Badge>
                   </div>
                   <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-                    {provider.description}
+                    {meta.description}
                   </p>
-                  <Button variant="ghost" size="xs" className="mt-2 px-0">
-                    Manage <ArrowUpRight className="size-3" />
-                  </Button>
+                  <p className="mt-1 text-[9px] leading-relaxed text-subtle-foreground">
+                    {carrier.detail}
+                  </p>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      className="px-0"
+                      onClick={() => {
+                        setBuyProvider(carrier.provider);
+                        setBuyOpen(true);
+                      }}
+                    >
+                      Manage <ArrowUpRight className="size-3" />
+                    </Button>
+                    <span className="font-mono text-[10px] text-subtle-foreground">
+                      {carrier.numbers} {carrier.numbers === 1 ? "number" : "numbers"}
+                    </span>
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -321,15 +570,127 @@ export function PhoneNumbersView() {
         })}
       </div>
 
+      <Card className="mt-5 overflow-hidden">
+        <div className="flex flex-wrap items-center gap-3 border-b border-border px-4 py-3">
+          <div>
+            <h2 className="text-xs font-semibold">Recent calls</h2>
+            <p className="mt-0.5 text-[10px] text-muted-foreground">
+              Inbound and outbound activity across every carrier.
+            </p>
+          </div>
+          <div className="ml-auto flex items-center gap-0.5 rounded-full border border-border bg-surface-subtle p-0.5 text-[10px]">
+            {(["all", "inbound", "outbound"] as const).map((filter) => (
+              <button
+                key={filter}
+                type="button"
+                onClick={() => setCallFilter(filter)}
+                className={cn(
+                  "rounded-full px-2.5 py-1 capitalize transition-colors",
+                  callFilter === filter
+                    ? "bg-foreground font-medium text-white"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {filter}
+              </button>
+            ))}
+          </div>
+          <span className="text-[10px] text-subtle-foreground">
+            {visibleCalls.length} of {recentCalls.length}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[900px] text-left">
+            <thead>
+              <tr className="border-b border-border bg-surface-subtle/60 text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
+                <th className="px-4 py-2.5 font-medium">Direction</th>
+                <th className="px-3 py-2.5 font-medium">Line</th>
+                <th className="px-3 py-2.5 font-medium">Agent</th>
+                <th className="px-3 py-2.5 font-medium">Outcome</th>
+                <th className="px-3 py-2.5 font-medium">Status</th>
+                <th className="px-3 py-2.5 font-medium">Duration</th>
+                <th className="px-3 py-2.5 font-medium">Cost</th>
+                <th className="px-3 py-2.5 font-medium">When</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleCalls.map((call) => (
+                <tr
+                  key={call.id}
+                  className="border-b border-border last:border-0 hover:bg-surface-subtle/50"
+                >
+                  <td className="px-4 py-3">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={cn(
+                          "grid size-7 shrink-0 place-items-center rounded-md",
+                          call.direction === "inbound"
+                            ? "bg-success-soft text-success"
+                            : "bg-info-soft text-info"
+                        )}
+                      >
+                        {call.direction === "inbound" ? (
+                          <ArrowDownLeft className="size-3.5" />
+                        ) : (
+                          <ArrowUpRight className="size-3.5" />
+                        )}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-medium capitalize">{call.direction}</div>
+                        <div className="truncate font-mono text-[10px] text-subtle-foreground">
+                          {call.direction === "inbound" ? call.fromNumber : call.toNumber}
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-3 py-3 font-mono text-[10px] text-muted-foreground">
+                    {call.phoneNumber}
+                  </td>
+                  <td className="px-3 py-3 text-[10px] text-muted-foreground">
+                    {call.agentName ?? "Unassigned"}
+                  </td>
+                  <td className="px-3 py-3">
+                    <div className="max-w-[220px]">
+                      <div className="text-[11px]">{call.outcome}</div>
+                      <div
+                        className="truncate text-[9px] text-subtle-foreground"
+                        title={call.summary}
+                      >
+                        {call.summary}
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-3 py-3">
+                    <Badge variant={callStatusVariant[call.status]} dot>
+                      {callStatusLabel[call.status]}
+                    </Badge>
+                  </td>
+                  <td className="px-3 py-3 font-mono text-[10px] text-muted-foreground">
+                    {callDuration(call.durationSec)}
+                  </td>
+                  <td className="px-3 py-3 font-mono text-[10px] text-muted-foreground">
+                    {formatCurrency(call.cost)}
+                  </td>
+                  <td className="px-3 py-3 text-[10px] text-subtle-foreground">
+                    {relativeCallTime(call.startedAt)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {visibleCalls.length === 0 ? (
+          <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+            No {callFilter === "all" ? "" : callFilter} calls logged yet.
+          </div>
+        ) : null}
+      </Card>
+
       <BuyNumberDialog
         open={buyOpen}
+        initialProvider={buyProvider}
         onOpenChange={setBuyOpen}
-        onBuy={(number) => {
-          setNumbers((current) => [number, ...current]);
-          toast.success(`${number.number} provisioned`, {
-            description: "Mock purchase · carrier provisioning lands in the telephony module.",
-          });
-        }}
+        onBuy={handleBuy}
       />
     </PageShell>
   );
@@ -337,13 +698,81 @@ export function PhoneNumbersView() {
 
 function BuyNumberDialog({
   open,
+  initialProvider,
   onOpenChange,
   onBuy,
 }: {
   open: boolean;
+  initialProvider: PhoneNumber["provider"];
   onOpenChange: (open: boolean) => void;
-  onBuy: (number: PhoneNumber) => void;
+  onBuy: (input: NewPhoneNumber) => Promise<void>;
 }) {
+  const [country, setCountry] = React.useState<(typeof countryOptions)[number]["value"]>(
+    "us"
+  );
+  const [areaCode, setAreaCode] = React.useState("415");
+  const [carrier, setCarrier] = React.useState(carrierValue(initialProvider));
+  const [label, setLabel] = React.useState("New number");
+  const [submitting, setSubmitting] = React.useState(false);
+
+  React.useEffect(() => {
+    if (open) setCarrier(carrierValue(initialProvider));
+  }, [open, initialProvider]);
+
+  const provider =
+    carrierOptions.find((option) => option.value === carrier)?.provider ?? "Twilio";
+
+  async function submit() {
+    const area = areaCode.replace(/\D/g, "").slice(-3) || "415";
+    const suffix = String(Math.floor(1000 + Math.random() * 9000));
+    const displayLabel = label.trim() || "New number";
+    let number: string;
+    let region: string;
+
+    if (provider === "SIP trunk") {
+      const handle =
+        displayLabel
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "") || "oneone";
+      number = `${handle}-trunk`;
+      region = "Custom";
+    } else if (country === "uk") {
+      number = `+44 20 7946 ${suffix}`;
+      region = "London, UK";
+    } else if (country === "ca") {
+      number = `+1 (${area}) 555-${suffix}`;
+      region = "Toronto, CA";
+    } else if (country === "au") {
+      number = `+61 2 5550 ${suffix}`;
+      region = "Sydney, AU";
+    } else {
+      number = `+1 (${area}) 555-${suffix}`;
+      region = "San Francisco, US";
+    }
+
+    setSubmitting(true);
+    try {
+      await onBuy({
+        number,
+        label: displayLabel,
+        provider,
+        region,
+        status: "provisioning",
+        monthlyCost: monthlyFor(provider),
+        ...(provider === "SIP trunk"
+          ? {
+              sipUri: `sip:${number}@voice.oneone.local`,
+              sipUsername: number.replace(/-trunk$/, ""),
+            }
+          : {}),
+      });
+      onOpenChange(false);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -356,32 +785,46 @@ function BuyNumberDialog({
         </DialogHeader>
         <DialogBody className="space-y-3">
           <Field label="Country">
-            <Select defaultValue="us">
+            <Select value={country} onValueChange={(value) => setCountry(value as typeof country)}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="us">United States</SelectItem>
-                <SelectItem value="uk">United Kingdom</SelectItem>
-                <SelectItem value="ca">Canada</SelectItem>
-                <SelectItem value="au">Australia</SelectItem>
+                {countryOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </Field>
           <Field label="Area code or city">
-            <Input placeholder="San Francisco (415)" />
+            <Input
+              value={areaCode}
+              onChange={(event) => setAreaCode(event.target.value)}
+              placeholder="San Francisco (415)"
+            />
           </Field>
           <Field label="Carrier">
-            <Select defaultValue="twilio">
+            <Select value={carrier} onValueChange={setCarrier}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="twilio">Twilio · $1.15/mo</SelectItem>
-                <SelectItem value="telnyx">Telnyx · $1.00/mo</SelectItem>
-                <SelectItem value="sip">SIP trunk · bring your own</SelectItem>
+                {carrierOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
+          </Field>
+          <Field label="Label">
+            <Input
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Front desk"
+            />
           </Field>
           <div className="flex items-center gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-[10px] text-muted-foreground">
             <Check className="size-3.5 shrink-0 text-success" />
@@ -395,22 +838,10 @@ function BuyNumberDialog({
           <Button
             variant="primary"
             size="sm"
-            onClick={() => {
-              onBuy({
-                id: `pn_${Date.now()}`,
-                number: "+1 (415) 555-0174",
-                label: "New number",
-                provider: "Twilio",
-                region: "San Francisco, US",
-                agentId: null,
-                status: "provisioning",
-                inbound: 0,
-                monthly: "$1.15 / mo",
-              });
-              onOpenChange(false);
-            }}
+            disabled={submitting}
+            onClick={() => void submit()}
           >
-            Buy number
+            {submitting ? "Provisioning..." : "Buy number"}
           </Button>
         </DialogFooter>
       </DialogContent>

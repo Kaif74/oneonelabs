@@ -32,9 +32,9 @@ import {
   getAgent,
   getAgentConversations,
   knowledgeDocuments,
-  phoneNumbers,
   tools,
 } from "@/lib/mock-data";
+import { listPhoneNumbers } from "@/lib/oneone-api";
 import { formatCurrency, formatDuration } from "@/lib/utils";
 
 const waveform = [34, 62, 46, 88, 58, 100, 72, 47, 82, 54, 68, 38, 74, 52, 90, 44, 66, 36];
@@ -61,6 +61,8 @@ export default async function SpotlightPage({
   const items = setupItems.filter((item) => agent.setup[item.key as keyof typeof agent.setup]);
   const progress = Math.round((items.length / setupItems.length) * 100);
   const testsPassing = agentTests.filter((test) => test.status === "passed").length;
+  const attachedNumbers = await listPhoneNumbers(agent.id);
+  const attachedProviders = [...new Set(attachedNumbers.map((number) => number.provider))];
 
   return (
     <PageShell>
@@ -396,8 +398,10 @@ export default async function SpotlightPage({
           },
           {
             label: "Phone Numbers",
-            value: `${phoneNumbers.filter((number) => number.agentId === agent.id).length} attached`,
-            detail: "Twilio + SIP trunk",
+            value: `${attachedNumbers.length} attached`,
+            detail: attachedProviders.length
+              ? attachedProviders.join(" + ")
+              : "Attach a number in Telephony",
             href: `/agents/${agent.id}/settings`,
             icon: Phone,
             tone: "bg-[#f4eeff] text-[#6d3fc0]",

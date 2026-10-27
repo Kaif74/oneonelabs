@@ -5,7 +5,11 @@ import type {
   Channel,
   Conversation,
   KnowledgeDocument,
+  PhoneCall,
+  PhoneNumber,
   Sentiment,
+  TelephonyCarrier,
+  TelephonyStats,
   Tool,
   TranscriptItem,
 } from "./types";
@@ -13,6 +17,10 @@ import {
   agents as mockAgents,
   conversations as mockConversations,
   knowledgeDocuments as mockKnowledgeDocuments,
+  phoneCalls as mockPhoneCalls,
+  phoneNumbers as mockPhoneNumbers,
+  telephonyCarriers as mockTelephonyCarriers,
+  telephonyStats as mockTelephonyStats,
   tools as mockTools,
 } from "./mock-data";
 
@@ -117,6 +125,68 @@ interface ApiTool {
   usage_count: number;
 }
 
+interface ApiPhoneNumber {
+  id: string;
+  number: string;
+  label: string;
+  provider: string;
+  region: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  status: string;
+  inbound: number;
+  monthly_cost: number;
+  sip_uri: string;
+  sip_username: string;
+  has_sip_secret: boolean;
+  recording_enabled: boolean;
+  consent_message: string;
+  carrier_config: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiCall {
+  id: string;
+  phone_number_id: string;
+  phone_number: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  direction: string;
+  from_number: string;
+  to_number: string;
+  status: string;
+  outcome: string;
+  sentiment: string;
+  duration_sec: number;
+  cost: number;
+  summary: string;
+  recording_url: string;
+  conversation_id: string | null;
+  started_at: string;
+}
+
+interface ApiTelephonyStats {
+  numbers: number;
+  active: number;
+  paused: number;
+  provisioning: number;
+  inbound_7d: number;
+  outbound_7d: number;
+  calls_logged: number;
+  connect_rate: number;
+  avg_duration_sec: number;
+  total_cost: number;
+}
+
+interface ApiTelephonyCarrier {
+  provider: string;
+  mode: string;
+  connected: boolean;
+  numbers: number;
+  detail: string;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
@@ -143,6 +213,31 @@ async function apiGet<T>(path: string): Promise<T | null> {
   }
 }
 
+async function apiSend<T>(
+  path: string,
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+  body?: unknown
+): Promise<T | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      method,
+      cache: "no-store",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    if (response.status === 204) return {} as T;
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function relativeTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "recently";
@@ -155,6 +250,11 @@ function relativeTime(iso: string): string {
   if (days === 1) return "yesterday";
   if (days < 7) return `${days} days ago`;
   return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function ensureUtc(iso: string): string {
+  if (!iso) return iso;
+  return /(?:Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
 }
 
 function conversationStartedAt(iso: string): Pick<Conversation, "startedAt" | "dateGroup"> {
@@ -221,6 +321,51 @@ function mapTool(tool: ApiTool): Tool {
     ...(tool.parameters && Object.keys(tool.parameters).length
       ? { schema: JSON.stringify(tool.parameters, null, 2) }
       : {}),
+  };
+}
+
+function mapPhoneNumber(number: ApiPhoneNumber): PhoneNumber {
+  return {
+    id: number.id,
+    number: number.number,
+    label: number.label,
+    provider: oneOf(["Twilio", "Telnyx", "SIP trunk"] as const, number.provider, "Twilio"),
+    region: number.region,
+    agentId: number.agent_id,
+    agentName: number.agent_name,
+    status: oneOf(
+      ["active", "paused", "provisioning"] as const,
+      number.status,
+      "provisioning"
+    ),
+    inbound: number.inbound,
+    monthly: number.monthly_cost > 0 ? `$${number.monthly_cost.toFixed(2)} / mo` : "-",
+  };
+}
+
+function mapCall(call: ApiCall): PhoneCall {
+  return {
+    id: call.id,
+    phoneNumberId: call.phone_number_id,
+    phoneNumber: call.phone_number,
+    agentId: call.agent_id,
+    agentName: call.agent_name,
+    direction: call.direction === "outbound" ? "outbound" : "inbound",
+    fromNumber: call.from_number,
+    toNumber: call.to_number,
+    status: oneOf(
+      ["in_progress", "completed", "missed", "voicemail", "failed"] as const,
+      call.status,
+      "completed"
+    ),
+    outcome: call.outcome,
+    sentiment: oneOf(SENTIMENTS, call.sentiment, "neutral"),
+    durationSec: call.duration_sec,
+    cost: call.cost,
+    summary: call.summary,
+    recordingUrl: call.recording_url,
+    conversationId: call.conversation_id,
+    startedAt: ensureUtc(call.started_at),
   };
 }
 
@@ -335,4 +480,127 @@ export async function listTools(agentId?: string): Promise<Tool[]> {
   const data = await apiGet<ApiList<ApiTool>>(`/tools?${query}`);
   if (!data) return mockTools;
   return data.items.map(mapTool);
+}
+
+export async function listPhoneNumbers(agentId?: string): Promise<PhoneNumber[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (agentId) query.set("agent_id", agentId);
+  const data = await apiGet<ApiList<ApiPhoneNumber>>(`/telephony/numbers?${query}`);
+  if (!data) {
+    return agentId
+      ? mockPhoneNumbers.filter((number) => number.agentId === agentId)
+      : mockPhoneNumbers;
+  }
+  return data.items.map(mapPhoneNumber);
+}
+
+export async function listPhoneCalls(
+  limit = 8,
+  agentId?: string
+): Promise<PhoneCall[]> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (agentId) query.set("agent_id", agentId);
+  const data = await apiGet<ApiList<ApiCall>>(`/telephony/calls?${query}`);
+  if (!data) {
+    const calls = agentId
+      ? mockPhoneCalls.filter((call) => call.agentId === agentId)
+      : mockPhoneCalls;
+    return calls.slice(0, limit);
+  }
+  return data.items.map(mapCall);
+}
+
+export async function getTelephonyStats(): Promise<TelephonyStats> {
+  const data = await apiGet<ApiTelephonyStats>("/telephony/stats");
+  if (!data) return mockTelephonyStats;
+  return {
+    numbers: data.numbers,
+    active: data.active,
+    paused: data.paused,
+    provisioning: data.provisioning,
+    inbound7d: data.inbound_7d,
+    outbound7d: data.outbound_7d,
+    callsLogged: data.calls_logged,
+    connectRate: data.connect_rate,
+    avgDurationSec: data.avg_duration_sec,
+    totalCost: data.total_cost,
+  };
+}
+
+export async function listTelephonyCarriers(): Promise<TelephonyCarrier[]> {
+  const data = await apiGet<ApiList<ApiTelephonyCarrier>>("/telephony/carriers");
+  if (!data) return mockTelephonyCarriers;
+  return data.items.map((carrier) => ({
+    provider: oneOf(
+      ["Twilio", "Telnyx", "SIP trunk"] as const,
+      carrier.provider,
+      "Twilio"
+    ),
+    mode: oneOf(["live", "byok", "demo"] as const, carrier.mode, "demo"),
+    connected: carrier.connected,
+    numbers: carrier.numbers,
+    detail: carrier.detail,
+  }));
+}
+
+export interface NewPhoneNumber {
+  number: string;
+  label: string;
+  provider: PhoneNumber["provider"];
+  region: string;
+  agentId?: string | null;
+  status?: PhoneNumber["status"];
+  monthlyCost?: number;
+  sipUri?: string;
+  sipUsername?: string;
+  sipSecret?: string;
+  carrierConfig?: Record<string, unknown>;
+}
+
+export async function createPhoneNumber(
+  input: NewPhoneNumber
+): Promise<PhoneNumber | null> {
+  const data = await apiSend<ApiPhoneNumber>("/telephony/numbers", "POST", {
+    number: input.number,
+    label: input.label,
+    provider: input.provider,
+    region: input.region,
+    agent_id: input.agentId ?? null,
+    status: input.status ?? "provisioning",
+    monthly_cost: input.monthlyCost,
+    sip_uri: input.sipUri,
+    sip_username: input.sipUsername,
+    sip_secret: input.sipSecret,
+    carrier_config: input.carrierConfig,
+  });
+  return data ? mapPhoneNumber(data) : null;
+}
+
+export async function assignPhoneNumberAgent(
+  numberId: string,
+  agentId: string | null
+): Promise<PhoneNumber | null> {
+  const data = await apiSend<ApiPhoneNumber>(
+    `/telephony/numbers/${encodeURIComponent(numberId)}/agent`,
+    "PUT",
+    { agent_id: agentId }
+  );
+  return data ? mapPhoneNumber(data) : null;
+}
+
+export async function deletePhoneNumber(numberId: string): Promise<boolean> {
+  const data = await apiSend<Record<string, never>>(
+    `/telephony/numbers/${encodeURIComponent(numberId)}`,
+    "DELETE"
+  );
+  return data !== null;
+}
+
+export async function placeTestCall(numberId: string): Promise<PhoneCall | null> {
+  const data = await apiSend<ApiCall>(
+    `/telephony/numbers/${encodeURIComponent(numberId)}/test-call`,
+    "POST",
+    {}
+  );
+  return data ? mapCall(data) : null;
 }

@@ -460,3 +460,156 @@ class RuntimeStatus(BaseModel):
     tts_provider: str = "unavailable"
     active_sessions: int
     total_sessions: int
+
+
+PhoneProvider = Literal["Twilio", "Telnyx", "SIP trunk"]
+PhoneNumberStatus = Literal["active", "paused", "provisioning"]
+CallDirection = Literal["inbound", "outbound"]
+CallStatus = Literal["in_progress", "completed", "missed", "voicemail", "failed"]
+CarrierMode = Literal["live", "byok", "demo"]
+
+PHONE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+DEFAULT_CONSENT_MESSAGE = (
+    "This call may be recorded for quality and training purposes."
+)
+
+
+class PhoneNumberCreate(BaseModel):
+    id: str | None = Field(default=None, pattern=PHONE_ID_PATTERN, max_length=64)
+    number: str = Field(min_length=3, max_length=40)
+    label: str = Field(min_length=1, max_length=120)
+    provider: PhoneProvider = "Twilio"
+    region: str = Field(default="United States", max_length=80)
+    agent_id: str | None = Field(default=None, max_length=64)
+    status: PhoneNumberStatus = "provisioning"
+    monthly_cost: float | None = Field(default=None, ge=0, le=10000)
+    sip_uri: str = Field(default="", max_length=255)
+    sip_username: str = Field(default="", max_length=120)
+    sip_secret: str = Field(default="", max_length=4096)
+    recording_enabled: bool = True
+    consent_message: str = Field(
+        default=DEFAULT_CONSENT_MESSAGE, max_length=500
+    )
+    carrier_config: dict[str, Any] = Field(default_factory=dict)
+
+
+class PhoneNumberUpdate(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    provider: PhoneProvider | None = None
+    region: str | None = Field(default=None, max_length=80)
+    agent_id: str | None = Field(default=None, max_length=64)
+    status: PhoneNumberStatus | None = None
+    monthly_cost: float | None = Field(default=None, ge=0, le=10000)
+    sip_uri: str | None = Field(default=None, max_length=255)
+    sip_username: str | None = Field(default=None, max_length=120)
+    sip_secret: str | None = Field(default=None, max_length=4096)
+    recording_enabled: bool | None = None
+    consent_message: str | None = Field(default=None, max_length=500)
+    carrier_config: dict[str, Any] | None = None
+
+
+class PhoneNumberAssignRequest(BaseModel):
+    agent_id: str | None = Field(default=None, max_length=64)
+
+
+class PhoneNumberRead(BaseModel):
+    id: str
+    number: str
+    label: str
+    provider: PhoneProvider
+    region: str
+    agent_id: str | None
+    agent_name: str | None
+    status: PhoneNumberStatus
+    inbound: int
+    monthly_cost: float
+    sip_uri: str
+    sip_username: str
+    has_sip_secret: bool
+    recording_enabled: bool
+    consent_message: str
+    carrier_config: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+
+
+class PhoneNumberList(BaseModel):
+    items: list[PhoneNumberRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class CallCreate(BaseModel):
+    phone_number_id: str = Field(max_length=64)
+    direction: CallDirection = "inbound"
+    from_number: str = Field(default="", max_length=40)
+    to_number: str = Field(default="", max_length=40)
+    status: CallStatus = "completed"
+    outcome: str = Field(default="Completed", max_length=40)
+    sentiment: Sentiment = "neutral"
+    duration_sec: int = Field(default=0, ge=0, le=86400)
+    cost: float = Field(default=0, ge=0)
+    summary: str = Field(default="", max_length=4000)
+    recording_url: str = Field(default="", max_length=2000)
+    conversation_id: str | None = Field(default=None, max_length=64)
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+
+
+class CallRead(BaseModel):
+    id: str
+    phone_number_id: str
+    phone_number: str
+    agent_id: str | None
+    agent_name: str | None
+    direction: CallDirection
+    from_number: str
+    to_number: str
+    status: CallStatus
+    outcome: str
+    sentiment: Sentiment
+    duration_sec: int
+    cost: float
+    summary: str
+    recording_url: str
+    conversation_id: str | None
+    started_at: datetime
+    ended_at: datetime | None
+    created_at: datetime
+
+
+class CallList(BaseModel):
+    items: list[CallRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class TestCallRequest(BaseModel):
+    to_number: str = Field(default="+1 (415) 555-0100", max_length=40)
+
+
+class TelephonyStats(BaseModel):
+    numbers: int
+    active: int
+    paused: int
+    provisioning: int
+    inbound_7d: int
+    outbound_7d: int
+    calls_logged: int
+    connect_rate: float
+    avg_duration_sec: float
+    total_cost: float
+
+
+class TelephonyCarrier(BaseModel):
+    provider: PhoneProvider
+    mode: CarrierMode
+    connected: bool
+    numbers: int
+    detail: str
+
+
+class TelephonyCarrierList(BaseModel):
+    items: list[TelephonyCarrier]

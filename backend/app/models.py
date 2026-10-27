@@ -159,6 +159,72 @@ class ToolCall(SQLModel, table=True):
     )
 
 
+class PhoneNumber(SQLModel, table=True):
+    __tablename__ = "phone_numbers"
+
+    id: str = Field(primary_key=True, max_length=64)
+    number: str = Field(max_length=40, unique=True, index=True)
+    label: str = Field(max_length=120)
+    provider: str = Field(default="Twilio", max_length=16, index=True)
+    region: str = Field(default="United States", max_length=80)
+    agent_id: str | None = Field(
+        default=None, foreign_key="agents.id", max_length=64, index=True
+    )
+    status: str = Field(default="provisioning", max_length=16, index=True)
+    inbound: int = Field(default=0, ge=0)
+    monthly_cost: float = Field(default=0, ge=0)
+    sip_uri: str = Field(default="", max_length=255)
+    sip_username: str = Field(default="", max_length=120)
+    sip_secret: str = Field(default="", sa_column=Column(Text, nullable=False))
+    recording_enabled: bool = Field(default=True)
+    consent_message: str = Field(
+        default="This call may be recorded for quality and training purposes.",
+        sa_column=Column(Text, nullable=False),
+    )
+    carrier_config: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class Call(SQLModel, table=True):
+    __tablename__ = "calls"
+
+    id: str = Field(primary_key=True, max_length=64)
+    phone_number_id: str = Field(
+        foreign_key="phone_numbers.id", max_length=64, index=True
+    )
+    agent_id: str | None = Field(default=None, max_length=64, index=True)
+    direction: str = Field(default="inbound", max_length=8, index=True)
+    from_number: str = Field(default="", max_length=40)
+    to_number: str = Field(default="", max_length=40)
+    status: str = Field(default="completed", max_length=16, index=True)
+    outcome: str = Field(default="Completed", max_length=40)
+    sentiment: str = Field(default="neutral", max_length=16, index=True)
+    duration_sec: int = Field(default=0, ge=0)
+    cost: float = Field(default=0, ge=0)
+    summary: str = Field(default="", sa_column=Column(Text, nullable=False))
+    recording_url: str = Field(default="", sa_column=Column(Text, nullable=False))
+    conversation_id: str | None = Field(default=None, max_length=64, index=True)
+    started_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    ended_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 

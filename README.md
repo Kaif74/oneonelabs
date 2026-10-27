@@ -71,9 +71,9 @@ uv run uvicorn app.main:app --reload --port 8000
 uv run pytest
 ```
 
-The API seeds four agents, seven conversations, five knowledge documents, and seven
-tools into SQLite on first start. See [`backend/README.md`](backend/README.md) for
-endpoints and configuration.
+The API seeds four agents, seven conversations, five knowledge documents, seven
+tools, four phone numbers, and eight calls into SQLite on first start. See
+[`backend/README.md`](backend/README.md) for endpoints and configuration.
 
 ## Routes
 
@@ -138,7 +138,7 @@ Every agent has its own sidebar and workspace:
 | Conversations (transcripts, sentiment, latency, cost, audio player) | Yes |
 | Workspace + agent analytics dashboards | Yes |
 | Users and issues | Yes |
-| Phone numbers and SIP/Twilio routing | Yes, mock |
+| Phone numbers and SIP/Twilio routing | Yes; API-backed numbers, assignment, calls, carriers, demo test calls |
 | WhatsApp Business (templates, opt-in, 24-hour window) | Yes, mock |
 | Outbound campaigns (calling windows, retries, DNC) | Yes, mock |
 | Channels (web widget, phone, SMS, Slack, email, Telegram, Teams) | Yes, mock |
@@ -177,7 +177,7 @@ src/
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
     knowledge.py        Chunking, tokenization, lexical retrieval
@@ -187,7 +187,7 @@ backend/
     audio_pipeline.py   Pipecat VAD/STT/reply/TTS processors and lifecycle
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, tools.py, meta.py
+    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tools.py, meta.py
   tests/                In-memory SQLite API tests
 ```
 
@@ -209,15 +209,17 @@ chunking plus cited lexical retrieval, tools with schema validation, retries,
 webhook execution, auth, and call logs, a text runtime with session lifecycle,
 conversation mirroring, WebSocket streaming, built-in tool intents, and an optional
 OpenAI-compatible provider with local fallback, plus a Pipecat audio transport with
-energy VAD, local Whisper STT, Flite TTS, and PCM16 WebSocket framing.
+energy VAD, local Whisper STT, Flite TTS, and PCM16 WebSocket framing. Telephony covers
+number inventory, agent assignment, carrier modes, call logging, stats, and simulated
+test calls; real Twilio/Telnyx dialing is the remaining carrier step.
 
 Next modules, each replacing a slice of mock data:
 
-1. **Telephony** — Twilio/Telnyx numbers, SIP routing, inbound/outbound calls, recording
-   consent, call windows, DNC, retries.
+1. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
 2. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
    Pipecat transport.
-3. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
+3. **Outbound campaigns** — calling windows, retries, DNC, and live dialing on top of the
+   telephony call log.
 4. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
 5. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
 
@@ -243,4 +245,7 @@ end-call, and automatic session cleanup on disconnect. Agent creation was smoke-
 through the API and the new agent's config page rendered from the API. The voice preview
 was verified in Chrome with a scripted microphone: mic capture, audio readiness, Whisper
 transcript, grounded reply, and playback all completed without console errors. The audio
-WebSocket was also exercised end-to-end with synthesized PCM16 speech.
+WebSocket was also exercised end-to-end with synthesized PCM16 speech. The telephony
+module was verified against the running API (4 numbers, 8 calls, 620 inbound, 62.5%
+connect rate) and the phone numbers page was checked at 1440 px and 390 px with the
+assigned-agent selects, carrier cards, and recent-call table rendering from live data.

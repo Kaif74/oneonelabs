@@ -1,8 +1,8 @@
 # OneOne Labs
 
 An open-source, ElevenLabs Agents–style workspace for building, testing, and deploying
-voice and chat agents. The frontend is complete and backed by rich mock data; the
-FastAPI + Pipecat backend is being built module by module.
+voice and chat agents. The frontend is complete with rich mock data, and the agents,
+conversations, and live preview read from the FastAPI backend when it is running.
 
 - Warm, light, dense operator UI
 - Separate workspace and agent scopes
@@ -13,7 +13,7 @@ FastAPI + Pipecat backend is being built module by module.
 
 | Area | State |
 | --- | --- |
-| Frontend routes & interactions | Complete (mock data, local state) |
+| Frontend routes & interactions | Complete (agents, conversations, preview API-backed; other views mock/local) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
 | Text runtime control plane + BYOK provider | Complete (REST + WebSocket, 36 tests) |
 | Type check / production build | Passing |
@@ -32,17 +32,18 @@ npm run build      # production build
 npm run typecheck  # tsc --noEmit
 ```
 
-The frontend runs on mock data with no environment variables. The agent preview additionally
-connects to the local API when it is running:
+Most views run on mock data with no environment variables. The agents list, conversations
+list, and live preview use the local API when it is running:
 
 ```bash
 # Optional; defaults to http://localhost:8000/api/v1
 NEXT_PUBLIC_ONEONE_API_URL=http://localhost:8000/api/v1 npm run dev
 ```
 
-With the API up, **Preview → Start conversation** creates a real runtime session, streams
-assistant deltas over WebSocket, and shows knowledge citations and tool calls. If the API
-is unreachable, the preview falls back to the scripted demo transcript.
+With the API up, the agents and conversations pages render server-fetched data, **Preview →
+Start conversation** creates a real runtime session, streams assistant deltas over WebSocket,
+and shows knowledge citations and tool calls. If the API is unreachable, all three fall back
+to the scripted mock data.
 
 ### Backend
 
@@ -176,7 +177,8 @@ Design and implementation notes:
 
 - **Next.js 16 App Router**, React 19, TypeScript, Tailwind CSS 4.
 - Radix UI primitives are wrapped in `components/ui` so styling stays consistent.
-- All mutations are local React state plus Sonner toasts; refreshes reset to mock data.
+- All mutations are local React state plus Sonner toasts; list views fall back to mock data
+  when the API is offline.
 - Layouts are responsive from 390 px up; wide tables scroll inside their cards rather
   than forcing page-level overflow.
 - `⌘K` / `Ctrl+K` opens the command palette for navigation and quick actions.

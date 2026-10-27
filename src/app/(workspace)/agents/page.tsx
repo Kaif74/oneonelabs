@@ -8,11 +8,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
-import { agents } from "@/lib/mock-data";
+import { listAgents } from "@/lib/oneone-api";
 
 const templateCount = 6;
 
-export default function AgentsPage() {
+export default async function AgentsPage() {
+  const agents = await listAgents();
   const live = agents.filter((agent) => agent.status === "active").length;
   const drafts = agents.filter((agent) => agent.status === "draft").length;
   const totalConversations = agents.reduce(

@@ -32,6 +32,7 @@ def init_db() -> None:
         seed_demo_data,
         seed_knowledge_data,
         seed_telephony_data,
+        seed_tests_data,
         seed_tools_data,
     )
 
@@ -41,3 +42,4 @@ def init_db() -> None:
         seed_knowledge_data(session)
         seed_tools_data(session)
         seed_telephony_data(session)
+        seed_tests_data(session)

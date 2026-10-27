@@ -613,3 +613,121 @@ class TelephonyCarrier(BaseModel):
 
 class TelephonyCarrierList(BaseModel):
     items: list[TelephonyCarrier]
+
+
+TestType = Literal["scenario", "tool", "guardrail"]
+TestStatus = Literal["passed", "failed", "not_run"]
+TestRunStatus = Literal["passed", "failed", "error"]
+
+TEST_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+
+
+class TestCreate(BaseModel):
+    id: str | None = Field(default=None, pattern=TEST_ID_PATTERN, max_length=64)
+    agent_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    type: TestType = "scenario"
+    scenario: list[str] = Field(min_length=1, max_length=12)
+    success_criteria: list[str] = Field(default_factory=list, max_length=20)
+    forbidden_phrases: list[str] = Field(default_factory=list, max_length=20)
+    expected_tools: list[str] = Field(default_factory=list, max_length=10)
+    enabled: bool = True
+
+
+class TestUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
+    type: TestType | None = None
+    scenario: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    success_criteria: list[str] | None = Field(default=None, max_length=20)
+    forbidden_phrases: list[str] | None = Field(default=None, max_length=20)
+    expected_tools: list[str] | None = Field(default=None, max_length=10)
+    enabled: bool | None = None
+
+
+class TestCheck(BaseModel):
+    label: str
+    passed: bool
+    detail: str
+
+
+class TestTranscriptTurn(BaseModel):
+    role: Literal["agent", "user", "tool"]
+    text: str
+
+
+class TestRead(BaseModel):
+    id: str
+    agent_id: str
+    agent_name: str | None
+    name: str
+    description: str
+    type: TestType
+    status: TestStatus
+    pass_rate: float
+    runs: int
+    last_run_at: datetime | None
+    scenario: list[str]
+    success_criteria: list[str]
+    forbidden_phrases: list[str]
+    expected_tools: list[str]
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class TestList(BaseModel):
+    items: list[TestRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class TestRunRead(BaseModel):
+    id: str
+    test_id: str
+    test_name: str
+    agent_id: str
+    agent_name: str | None
+    status: TestRunStatus
+    score: float
+    turns: int
+    latency_ms: float
+    checks: list[TestCheck]
+    transcript: list[TestTranscriptTurn]
+    error: str
+    started_at: datetime
+    completed_at: datetime
+    created_at: datetime
+
+
+class TestRunList(BaseModel):
+    items: list[TestRunRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class BatchRunRequest(BaseModel):
+    agent_id: str | None = Field(default=None, max_length=64)
+    type: TestType | None = None
+    only_failing: bool = True
+
+
+class BatchRunResult(BaseModel):
+    runs: list[TestRunRead]
+    total: int
+    passed: int
+    failed: int
+    took_ms: float
+
+
+class TestStats(BaseModel):
+    suite: int
+    passing: int
+    failing: int
+    not_run: int
+    runs_7d: int
+    avg_pass_rate: float
+    avg_latency_ms: float

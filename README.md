@@ -1,8 +1,9 @@
 # OneOne Labs
 
 An open-source, ElevenLabs Agents–style workspace for building, testing, and deploying
-voice and chat agents. The frontend is complete with rich mock data, and the agents,
-conversations, and live preview read from the FastAPI backend when it is running.
+voice and chat agents. The frontend is complete with rich mock data, and agents,
+conversations, knowledge, tools, telephony, tests, and live preview read from the
+FastAPI backend when it is running.
 
 - Warm, light, dense operator UI
 - Separate workspace and agent scopes
@@ -13,10 +14,13 @@ conversations, and live preview read from the FastAPI backend when it is running
 
 | Area | State |
 | --- | --- |
-| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, preview API-backed; other views mock/local) |
+| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, telephony, tests, preview API-backed; other views mock/local) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
-| Text runtime control plane + BYOK provider | Complete (REST + WebSocket, 36 tests) |
+| Telephony | Complete (numbers, assignment, calls, carriers, stats, demo test calls) |
+| Tests & evals | Complete (suites, runs, checks, transcripts, batch runner) |
+| Text runtime control plane + BYOK provider | Complete (REST + WebSocket) |
 | Pipecat audio transport | Complete (local Whisper STT + Flite TTS, WebSocket PCM16) |
+| Backend test suite | 45 passing; ruff clean |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
 | Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
@@ -33,7 +37,8 @@ npm run typecheck  # tsc --noEmit
 ```
 
 Most views run on mock data with no environment variables. The agents, conversations,
-knowledge, tools, and live preview views use the local API when it is running:
+knowledge, tools, telephony, tests, and live preview views use the local API when it is
+running:
 
 ```bash
 # Optional; defaults to http://localhost:8000/api/v1
@@ -72,8 +77,9 @@ uv run pytest
 ```
 
 The API seeds four agents, seven conversations, five knowledge documents, seven
-tools, four phone numbers, and eight calls into SQLite on first start. See
-[`backend/README.md`](backend/README.md) for endpoints and configuration.
+tools, four phone numbers, eight calls, eight tests, and six test-run records into
+SQLite on first start. See [`backend/README.md`](backend/README.md) for endpoints and
+configuration.
 
 ## Routes
 
@@ -131,7 +137,7 @@ Every agent has its own sidebar and workspace:
 | Live preview drawer with transcript | Live text or voice runtime with citations and tool calls; mock fallback |
 | Knowledge base (docs, chunks, retrieval config) | Yes; reads API, ingestion dialog still local |
 | Tools (webhook + built-in, schema, auth, test) | Yes; reads API, test runs still local |
-| Tests (suites, scenarios, runs, pass rate) | Yes |
+| Tests (suites, scenarios, runs, pass rate) | Yes; API-backed suites, checks, transcripts, and batch runs |
 | Procedures / workflow canvas | Yes |
 | Guardrails and analysis | Yes |
 | Version control with diffs and rollback | Yes |
@@ -177,17 +183,18 @@ src/
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
     knowledge.py        Chunking, tokenization, lexical retrieval
     tools.py            Schema validation, webhook execution, retries, built-ins
     runtime.py          Session lifecycle, grounded replies, citations, streaming
+    evals.py            Scenario replay, checks, run persistence, pass rates
     audio.py            ffmpeg Whisper STT and Flite TTS helpers
     audio_pipeline.py   Pipecat VAD/STT/reply/TTS processors and lifecycle
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tools.py, meta.py
+    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, tools.py, meta.py
   tests/                In-memory SQLite API tests
 ```
 
@@ -211,17 +218,20 @@ conversation mirroring, WebSocket streaming, built-in tool intents, and an optio
 OpenAI-compatible provider with local fallback, plus a Pipecat audio transport with
 energy VAD, local Whisper STT, Flite TTS, and PCM16 WebSocket framing. Telephony covers
 number inventory, agent assignment, carrier modes, call logging, stats, and simulated
-test calls; real Twilio/Telnyx dialing is the remaining carrier step.
+test calls; real Twilio/Telnyx dialing is the remaining carrier step. Tests & evals
+cover suites, scenario/tool/guardrail checks, stored checks and transcripts, a batch
+runner, and cumulative pass rates.
 
 Next modules, each replacing a slice of mock data:
 
-1. **Tests & analysis** — batch test runs, LLM-as-judge criteria, regression gates.
-2. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
+1. **Channels** — web widget, WhatsApp Cloud API, SMS, Slack, email adapters over the same
    Pipecat transport.
-3. **Outbound campaigns** — calling windows, retries, DNC, and live dialing on top of the
+2. **Outbound campaigns** — calling windows, retries, DNC, and live dialing on top of the
    telephony call log.
-4. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
-5. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
+3. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
+4. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
+5. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
+   criteria and keyword checks.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
 are optional adapters behind the same TTS interface. The current SQLite store is a
@@ -249,3 +259,7 @@ WebSocket was also exercised end-to-end with synthesized PCM16 speech. The telep
 module was verified against the running API (4 numbers, 8 calls, 620 inbound, 62.5%
 connect rate) and the phone numbers page was checked at 1440 px and 390 px with the
 assigned-agent selects, carrier cards, and recent-call table rendering from live data.
+The tests module was verified against the API with 8 suites, 6 stored runs, a 95.8%
+cumulative pass rate, and 1106.7 ms average latency; a live run reproduced the 66.7%
+out-of-hours failure, the batch runner selected the failing and unrun hotel tests, and
+the test detail dialog rendered stored checks and transcripts on desktop and mobile.

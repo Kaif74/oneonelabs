@@ -176,9 +176,12 @@ export interface TelephonyCarrier {
 }
 
 export type TestStatus = "passed" | "failed" | "not_run";
+export type TestType = "scenario" | "tool" | "guardrail";
 
 export interface AgentTest {
   id: string;
+  agentId: string;
+  agentName?: string | null;
   name: string;
   description: string;
   type: "Scenario" | "Tool" | "Guardrail";
@@ -186,6 +189,57 @@ export interface AgentTest {
   passRate: number;
   runs: number;
   lastRun: string;
+  lastRunAt?: string | null;
+  scenario: string[];
+  successCriteria: string[];
+  forbiddenPhrases: string[];
+  expectedTools: string[];
+}
+
+export interface TestCheck {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface TestTranscriptTurn {
+  role: "agent" | "user" | "tool";
+  text: string;
+}
+
+export interface TestRun {
+  id: string;
+  testId: string;
+  testName: string;
+  agentId: string;
+  agentName: string | null;
+  status: "passed" | "failed" | "error";
+  score: number;
+  turns: number;
+  latencyMs: number;
+  checks: TestCheck[];
+  transcript: TestTranscriptTurn[];
+  error: string;
+  startedAt: string;
+  completedAt: string;
+}
+
+export interface TestStats {
+  suite: number;
+  passing: number;
+  failing: number;
+  notRun: number;
+  runs7d: number;
+  avgPassRate: number;
+  avgLatencyMs: number;
+}
+
+export interface TestBatchResult {
+  runs: TestRun[];
+  total: number;
+  passed: number;
+  failed: number;
+  tookMs: number;
 }
 
 export interface Issue {

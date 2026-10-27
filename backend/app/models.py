@@ -225,6 +225,69 @@ class Call(SQLModel, table=True):
     )
 
 
+class AgentTest(SQLModel, table=True):
+    __tablename__ = "agent_tests"
+
+    id: str = Field(primary_key=True, max_length=64)
+    agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
+    name: str = Field(max_length=120)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    type: str = Field(default="scenario", max_length=16, index=True)
+    status: str = Field(default="not_run", max_length=16, index=True)
+    pass_rate: float = Field(default=0, ge=0, le=100)
+    runs: int = Field(default=0, ge=0)
+    last_run_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
+    scenario: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    success_criteria: list[str] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    forbidden_phrases: list[str] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    expected_tools: list[str] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    enabled: bool = Field(default=True)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class TestRun(SQLModel, table=True):
+    __tablename__ = "test_runs"
+
+    id: str = Field(primary_key=True, max_length=64)
+    test_id: str = Field(foreign_key="agent_tests.id", index=True, max_length=64)
+    agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
+    status: str = Field(default="passed", max_length=16, index=True)
+    score: float = Field(default=0, ge=0, le=100)
+    turns: int = Field(default=0, ge=0)
+    latency_ms: float = Field(default=0, ge=0)
+    checks: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    transcript: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    started_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    completed_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 

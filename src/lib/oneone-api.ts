@@ -2,6 +2,7 @@ import type {
   Agent,
   AgentColor,
   AgentStatus,
+  AgentTest,
   Channel,
   Conversation,
   KnowledgeDocument,
@@ -10,17 +11,23 @@ import type {
   Sentiment,
   TelephonyCarrier,
   TelephonyStats,
+  TestBatchResult,
+  TestCheck,
+  TestRun,
+  TestStats,
   Tool,
   TranscriptItem,
 } from "./types";
 import {
   agents as mockAgents,
+  agentTests as mockTests,
   conversations as mockConversations,
   knowledgeDocuments as mockKnowledgeDocuments,
   phoneCalls as mockPhoneCalls,
   phoneNumbers as mockPhoneNumbers,
   telephonyCarriers as mockTelephonyCarriers,
   telephonyStats as mockTelephonyStats,
+  testStats as mockTestStats,
   tools as mockTools,
 } from "./mock-data";
 
@@ -187,6 +194,60 @@ interface ApiTelephonyCarrier {
   detail: string;
 }
 
+interface ApiTest {
+  id: string;
+  agent_id: string;
+  agent_name: string | null;
+  name: string;
+  description: string;
+  type: string;
+  status: string;
+  pass_rate: number;
+  runs: number;
+  last_run_at: string | null;
+  scenario: string[];
+  success_criteria: string[];
+  forbidden_phrases: string[];
+  expected_tools: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiTestCheck {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+interface ApiTestRun {
+  id: string;
+  test_id: string;
+  test_name: string;
+  agent_id: string;
+  agent_name: string | null;
+  status: string;
+  score: number;
+  turns: number;
+  latency_ms: number;
+  checks: ApiTestCheck[];
+  transcript: Array<{ role: string; text: string }>;
+  error: string;
+  started_at: string;
+  completed_at: string;
+  created_at: string;
+}
+
+interface ApiTestStats {
+  suite: number;
+  passing: number;
+  failing: number;
+  not_run: number;
+  runs_7d: number;
+  avg_pass_rate: number;
+  avg_latency_ms: number;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
@@ -216,10 +277,11 @@ async function apiGet<T>(path: string): Promise<T | null> {
 async function apiSend<T>(
   path: string,
   method: "POST" | "PATCH" | "PUT" | "DELETE",
-  body?: unknown
+  body?: unknown,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<T | null> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       method,
@@ -369,6 +431,76 @@ function mapCall(call: ApiCall): PhoneCall {
   };
 }
 
+function mapTestCheck(check: ApiTestCheck): TestCheck {
+  return {
+    label: check.label,
+    passed: check.passed,
+    detail: check.detail,
+  };
+}
+
+function mapTestRun(run: ApiTestRun): TestRun {
+  return {
+    id: run.id,
+    testId: run.test_id,
+    testName: run.test_name,
+    agentId: run.agent_id,
+    agentName: run.agent_name,
+    status: oneOf(["passed", "failed", "error"] as const, run.status, "error"),
+    score: run.score,
+    turns: run.turns,
+    latencyMs: run.latency_ms,
+    checks: run.checks.map(mapTestCheck),
+    transcript: run.transcript.map((turn) => ({
+      role: oneOf(["agent", "user", "tool"] as const, turn.role, "agent"),
+      text: turn.text,
+    })),
+    error: run.error,
+    startedAt: ensureUtc(run.started_at),
+    completedAt: ensureUtc(run.completed_at),
+  };
+}
+
+function mapTest(test: ApiTest): AgentTest {
+  const type = test.type.toLowerCase();
+  return {
+    id: test.id,
+    agentId: test.agent_id,
+    agentName: test.agent_name,
+    name: test.name,
+    description: test.description,
+    type: type === "tool" ? "Tool" : type === "guardrail" ? "Guardrail" : "Scenario",
+    status: oneOf(["passed", "failed", "not_run"] as const, test.status, "not_run"),
+    passRate: test.pass_rate,
+    runs: test.runs,
+    lastRun: test.last_run_at ? relativeTime(ensureUtc(test.last_run_at)) : "Never",
+    lastRunAt: test.last_run_at ? ensureUtc(test.last_run_at) : null,
+    scenario: test.scenario,
+    successCriteria: test.success_criteria,
+    forbiddenPhrases: test.forbidden_phrases,
+    expectedTools: test.expected_tools,
+  };
+}
+
+function mockTestStatsFor(agentId?: string): TestStats {
+  if (!agentId) return mockTestStats;
+  const scope = mockTests.filter((test) => test.agentId === agentId);
+  const evaluated = scope.filter((test) => test.runs > 0);
+  return {
+    suite: scope.length,
+    passing: scope.filter((test) => test.status === "passed").length,
+    failing: scope.filter((test) => test.status === "failed").length,
+    notRun: scope.filter((test) => test.status === "not_run").length,
+    runs7d: 0,
+    avgPassRate: evaluated.length
+      ? Math.round(
+          (evaluated.reduce((sum, test) => sum + test.passRate, 0) / evaluated.length) * 10
+        ) / 10
+      : 0,
+    avgLatencyMs: 0,
+  };
+}
+
 function mapAgent(agent: ApiAgent): Agent {
   return {
     id: agent.id,
@@ -480,6 +612,108 @@ export async function listTools(agentId?: string): Promise<Tool[]> {
   const data = await apiGet<ApiList<ApiTool>>(`/tools?${query}`);
   if (!data) return mockTools;
   return data.items.map(mapTool);
+}
+
+export async function listTests(agentId?: string): Promise<AgentTest[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (agentId) query.set("agent_id", agentId);
+  const data = await apiGet<ApiList<ApiTest>>(`/tests?${query}`);
+  if (!data) {
+    return agentId ? mockTests.filter((test) => test.agentId === agentId) : mockTests;
+  }
+  return data.items.map(mapTest);
+}
+
+export async function getTestStats(agentId?: string): Promise<TestStats> {
+  const query = new URLSearchParams();
+  if (agentId) query.set("agent_id", agentId);
+  const suffix = query.toString() ? `?${query}` : "";
+  const data = await apiGet<ApiTestStats>(`/tests/stats${suffix}`);
+  if (!data) return mockTestStatsFor(agentId);
+  return {
+    suite: data.suite,
+    passing: data.passing,
+    failing: data.failing,
+    notRun: data.not_run,
+    runs7d: data.runs_7d,
+    avgPassRate: data.avg_pass_rate,
+    avgLatencyMs: data.avg_latency_ms,
+  };
+}
+
+export interface NewAgentTest {
+  id?: string;
+  agentId: string;
+  name: string;
+  description?: string;
+  type: AgentTest["type"];
+  scenario: string[];
+  successCriteria?: string[];
+  forbiddenPhrases?: string[];
+  expectedTools?: string[];
+  enabled?: boolean;
+}
+
+export async function createAgentTest(input: NewAgentTest): Promise<AgentTest | null> {
+  const data = await apiSend<ApiTest>("/tests", "POST", {
+    ...(input.id ? { id: input.id } : {}),
+    agent_id: input.agentId,
+    name: input.name,
+    description: input.description ?? "",
+    type: input.type.toLowerCase(),
+    scenario: input.scenario,
+    success_criteria: input.successCriteria ?? [],
+    forbidden_phrases: input.forbiddenPhrases ?? [],
+    expected_tools: input.expectedTools ?? [],
+    enabled: input.enabled ?? true,
+  });
+  return data ? mapTest(data) : null;
+}
+
+export async function runAgentTest(testId: string): Promise<TestRun | null> {
+  const data = await apiSend<ApiTestRun>(
+    `/tests/${encodeURIComponent(testId)}/run`,
+    "POST",
+    {},
+    30_000
+  );
+  return data ? mapTestRun(data) : null;
+}
+
+export interface RunTestBatchInput {
+  agentId?: string;
+  type?: AgentTest["type"];
+  onlyFailing?: boolean;
+}
+
+export async function runAgentTestBatch(
+  input: RunTestBatchInput = {}
+): Promise<TestBatchResult | null> {
+  const data = await apiSend<{
+    runs: ApiTestRun[];
+    total: number;
+    passed: number;
+    failed: number;
+    took_ms: number;
+  }>("/tests/run", "POST", {
+    agent_id: input.agentId ?? null,
+    type: input.type ? input.type.toLowerCase() : null,
+    only_failing: input.onlyFailing ?? true,
+  }, 60_000);
+  if (!data) return null;
+  return {
+    runs: data.runs.map(mapTestRun),
+    total: data.total,
+    passed: data.passed,
+    failed: data.failed,
+    tookMs: data.took_ms,
+  };
+}
+
+export async function listTestRuns(testId: string, limit = 1): Promise<TestRun[]> {
+  const query = new URLSearchParams({ test_id: testId, limit: String(limit) });
+  const data = await apiGet<ApiList<ApiTestRun>>(`/tests/runs?${query}`);
+  return data ? data.items.map(mapTestRun) : [];
 }
 
 export async function listPhoneNumbers(agentId?: string): Promise<PhoneNumber[]> {

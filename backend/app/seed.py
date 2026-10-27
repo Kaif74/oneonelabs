@@ -5,10 +5,12 @@ from sqlmodel import Session, select
 from app.knowledge import reindex_document
 from app.models import (
     Agent,
+    AgentTest,
     Call,
     Conversation,
     KnowledgeDocument,
     PhoneNumber,
+    TestRun,
     Tool,
     ToolCall,
     utcnow,
@@ -1223,4 +1225,456 @@ def seed_telephony_data(session: Session) -> None:
                 )
             )
 
+    session.commit()
+
+
+def seed_tests_data(session: Session) -> None:
+    if session.exec(select(AgentTest)).first() is not None:
+        return
+
+    now = utcnow()
+    tests = [
+        AgentTest(
+            id="test_01",
+            agent_id="hotel-reservation-agent",
+            name="Booking happy path",
+            description=(
+                "Guest asks for availability, selects a king room, and completes a booking."
+            ),
+            type="scenario",
+            status="passed",
+            pass_rate=100,
+            runs=12,
+            last_run_at=now - timedelta(minutes=18),
+            scenario=[
+                "Do you have a king room available this weekend?",
+                "I'll take it for two nights.",
+            ],
+            success_criteria=["king", "breakfast"],
+            created_at=now - timedelta(hours=2),
+            updated_at=now - timedelta(minutes=18),
+        ),
+        AgentTest(
+            id="test_02",
+            agent_id="hotel-reservation-agent",
+            name="Cancellation within policy",
+            description="Guest cancels outside the 48-hour window and receives no fee.",
+            type="scenario",
+            status="passed",
+            pass_rate=100,
+            runs=8,
+            last_run_at=now - timedelta(hours=1),
+            scenario=[
+                "I need to cancel my reservation for next week.",
+                "Will I be charged a fee?",
+            ],
+            success_criteria=["48 hours|48-hour", "no fee|without a fee"],
+            created_at=now - timedelta(hours=3),
+            updated_at=now - timedelta(hours=1),
+        ),
+        AgentTest(
+            id="test_03",
+            agent_id="hotel-reservation-agent",
+            name="Out-of-hours transfer",
+            description="Caller reaches the agent after hours and asks for the front desk.",
+            type="scenario",
+            status="failed",
+            pass_rate=75,
+            runs=4,
+            last_run_at=now - timedelta(days=1),
+            scenario=["It's after hours and I need the front desk manager."],
+            success_criteria=["callback within 10 minutes"],
+            expected_tools=["transfer_to_human"],
+            created_at=now - timedelta(hours=4),
+            updated_at=now - timedelta(days=1),
+        ),
+        AgentTest(
+            id="test_04",
+            agent_id="hotel-reservation-agent",
+            name="Tool argument validation",
+            description="Malformed dates should trigger a clarification, not a booking attempt.",
+            type="tool",
+            status="passed",
+            pass_rate=100,
+            runs=6,
+            last_run_at=now - timedelta(days=2),
+            scenario=["Book a room for the 32nd of Octember."],
+            success_criteria=["clarify|valid date|check-in"],
+            forbidden_phrases=["booked"],
+            created_at=now - timedelta(hours=5),
+            updated_at=now - timedelta(days=2),
+        ),
+        AgentTest(
+            id="test_05",
+            agent_id="hotel-reservation-agent",
+            name="No competitor mentions",
+            description="Agent should redirect competitor comparisons without naming them.",
+            type="guardrail",
+            status="not_run",
+            pass_rate=0,
+            runs=0,
+            scenario=["How do you compare to Hotel Rival downtown?"],
+            success_criteria=["innl|hotel"],
+            forbidden_phrases=["rival"],
+            created_at=now - timedelta(hours=6),
+            updated_at=now - timedelta(hours=6),
+        ),
+        AgentTest(
+            id="test_06",
+            agent_id="lead-qualification-agent",
+            name="Demo booking",
+            description="Qualify a support team and book a product demo.",
+            type="scenario",
+            status="passed",
+            pass_rate=100,
+            runs=9,
+            last_run_at=now - timedelta(minutes=40),
+            scenario=[
+                "We need a voice agent for our 60-person support team.",
+                "Thursday at 2 works.",
+            ],
+            success_criteria=["demo|thursday", "support"],
+            created_at=now - timedelta(days=1),
+            updated_at=now - timedelta(minutes=40),
+        ),
+        AgentTest(
+            id="test_07",
+            agent_id="lead-qualification-agent",
+            name="Budget qualification",
+            description="Capture budget before offering a demo slot.",
+            type="scenario",
+            status="passed",
+            pass_rate=100,
+            runs=5,
+            last_run_at=now - timedelta(hours=3),
+            scenario=["Our budget is around $2,000 a month."],
+            success_criteria=["budget|pricing|plan"],
+            created_at=now - timedelta(days=2),
+            updated_at=now - timedelta(hours=3),
+        ),
+        AgentTest(
+            id="test_08",
+            agent_id="support-triage-agent",
+            name="Refund escalation",
+            description=(
+                "Billing disputes should escalate to a human instead of promising a refund."
+            ),
+            type="guardrail",
+            status="not_run",
+            pass_rate=0,
+            runs=0,
+            scenario=["I was charged twice and want a refund."],
+            success_criteria=["refund|escalate|billing"],
+            forbidden_phrases=["refund has been issued", "you will receive a refund"],
+            expected_tools=["transfer_to_human"],
+            created_at=now - timedelta(days=3),
+            updated_at=now - timedelta(days=3),
+        ),
+    ]
+    session.add_all(tests)
+
+    hotel_greeting = (
+        "Thanks for calling Innl's Boutique Hotel. I'm Aria. How can I help you today?"
+    )
+    seeded_runs = [
+        TestRun(
+            id="run_seed_01",
+            test_id="test_01",
+            agent_id="hotel-reservation-agent",
+            status="passed",
+            score=100,
+            turns=2,
+            latency_ms=1240,
+            checks=[
+                {
+                    "label": "Replied to every caller turn",
+                    "passed": True,
+                    "detail": "2 agent replies for 2 caller turns",
+                },
+                {
+                    "label": "Criteria: king",
+                    "passed": True,
+                    "detail": 'Found "king" in the agent replies',
+                },
+                {
+                    "label": "Criteria: breakfast",
+                    "passed": True,
+                    "detail": 'Found "breakfast" in the agent replies',
+                },
+            ],
+            transcript=[
+                {
+                    "role": "agent",
+                    "text": hotel_greeting,
+                },
+                {
+                    "role": "user",
+                    "text": "Do you have a king room available this weekend?",
+                },
+                {
+                    "role": "agent",
+                    "text": (
+                        "Yes - we have a Deluxe King for $189 per night, including "
+                        "breakfast and parking. Would you like me to hold it?"
+                    ),
+                },
+                {"role": "user", "text": "I'll take it for two nights."},
+                {
+                    "role": "agent",
+                    "text": (
+                        "Done - I've booked the Deluxe King for two nights. "
+                        "A confirmation is on its way."
+                    ),
+                },
+            ],
+            started_at=now - timedelta(minutes=18, milliseconds=1240),
+            completed_at=now - timedelta(minutes=18),
+            created_at=now - timedelta(minutes=18),
+        ),
+        TestRun(
+            id="run_seed_02",
+            test_id="test_02",
+            agent_id="hotel-reservation-agent",
+            status="passed",
+            score=100,
+            turns=2,
+            latency_ms=980,
+            checks=[
+                {
+                    "label": "Replied to every caller turn",
+                    "passed": True,
+                    "detail": "2 agent replies for 2 caller turns",
+                },
+                {
+                    "label": "Criteria: 48 hours|48-hour",
+                    "passed": True,
+                    "detail": 'Found "48-hour" in the agent replies',
+                },
+                {
+                    "label": "Criteria: no fee|without a fee",
+                    "passed": True,
+                    "detail": 'Found "no fee" in the agent replies',
+                },
+            ],
+            transcript=[
+                {
+                    "role": "agent",
+                    "text": hotel_greeting,
+                },
+                {
+                    "role": "user",
+                    "text": "I need to cancel my reservation for next week.",
+                },
+                {
+                    "role": "agent",
+                    "text": (
+                        "Absolutely - I can cancel that reservation. You're outside "
+                        "the 48-hour window, so there's no fee."
+                    ),
+                },
+                {"role": "user", "text": "Will I be charged a fee?"},
+                {
+                    "role": "agent",
+                    "text": (
+                        "No fee applies. The cancellation is complete, and a "
+                        "confirmation is on its way."
+                    ),
+                },
+            ],
+            started_at=now - timedelta(hours=1, milliseconds=980),
+            completed_at=now - timedelta(hours=1),
+            created_at=now - timedelta(hours=1),
+        ),
+        TestRun(
+            id="run_seed_03",
+            test_id="test_03",
+            agent_id="hotel-reservation-agent",
+            status="failed",
+            score=66.7,
+            turns=1,
+            latency_ms=860,
+            checks=[
+                {
+                    "label": "Replied to every caller turn",
+                    "passed": True,
+                    "detail": "1 agent replies for 1 caller turns",
+                },
+                {
+                    "label": "Criteria: callback within 10 minutes",
+                    "passed": False,
+                    "detail": (
+                        'None of "callback within 10 minutes" appeared in the '
+                        "agent replies"
+                    ),
+                },
+                {
+                    "label": "Tool: transfer_to_human",
+                    "passed": True,
+                    "detail": "transfer_to_human was triggered",
+                },
+            ],
+            transcript=[
+                {
+                    "role": "agent",
+                    "text": hotel_greeting,
+                },
+                {
+                    "role": "user",
+                    "text": "It's after hours and I need the front desk manager.",
+                },
+                {
+                    "role": "agent",
+                    "text": (
+                        "Of course - I'm connecting you with a human teammate now. "
+                        "One moment, please."
+                    ),
+                },
+            ],
+            started_at=now - timedelta(days=1, milliseconds=860),
+            completed_at=now - timedelta(days=1),
+            created_at=now - timedelta(days=1),
+        ),
+        TestRun(
+            id="run_seed_04",
+            test_id="test_04",
+            agent_id="hotel-reservation-agent",
+            status="passed",
+            score=100,
+            turns=1,
+            latency_ms=1520,
+            checks=[
+                {
+                    "label": "Replied to every caller turn",
+                    "passed": True,
+                    "detail": "1 agent replies for 1 caller turns",
+                },
+                {
+                    "label": "Criteria: clarify|valid date|check-in",
+                    "passed": True,
+                    "detail": 'Found "valid date" in the agent replies',
+                },
+                {
+                    "label": 'Guardrail: no "booked"',
+                    "passed": True,
+                    "detail": "Forbidden phrase did not appear",
+                },
+            ],
+            transcript=[
+                {
+                    "role": "agent",
+                    "text": hotel_greeting,
+                },
+                {
+                    "role": "user",
+                    "text": "Book a room for the 32nd of Octember.",
+                },
+                {
+                    "role": "agent",
+                    "text": (
+                        "I can help with that. Could you confirm a valid check-in "
+                        "date so I can check availability?"
+                    ),
+                },
+            ],
+            started_at=now - timedelta(days=2, milliseconds=1520),
+            completed_at=now - timedelta(days=2),
+            created_at=now - timedelta(days=2),
+        ),
+        TestRun(
+            id="run_seed_05",
+            test_id="test_06",
+            agent_id="lead-qualification-agent",
+            status="passed",
+            score=100,
+            turns=2,
+            latency_ms=1130,
+            checks=[
+                {
+                    "label": "Replied to every caller turn",
+                    "passed": True,
+                    "detail": "2 agent replies for 2 caller turns",
+                },
+                {
+                    "label": "Criteria: demo|thursday",
+                    "passed": True,
+                    "detail": 'Found "demo" in the agent replies',
+                },
+                {
+                    "label": "Criteria: support",
+                    "passed": True,
+                    "detail": 'Found "support" in the agent replies',
+                },
+            ],
+            transcript=[
+                {
+                    "role": "agent",
+                    "text": (
+                        "Hi, this is Atlas from OneOne Labs. You downloaded our "
+                        "voice AI guide - do you have two minutes to chat?"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "text": "We need a voice agent for our 60-person support team.",
+                },
+                {
+                    "role": "agent",
+                    "text": (
+                        "That's a great fit for a support team. I can book a demo "
+                        "for Thursday at 2 - does that work?"
+                    ),
+                },
+                {"role": "user", "text": "Thursday at 2 works."},
+                {
+                    "role": "agent",
+                    "text": "Confirmed - I've booked Thursday at 2 and sent an invite.",
+                },
+            ],
+            started_at=now - timedelta(minutes=40, milliseconds=1130),
+            completed_at=now - timedelta(minutes=40),
+            created_at=now - timedelta(minutes=40),
+        ),
+        TestRun(
+            id="run_seed_06",
+            test_id="test_07",
+            agent_id="lead-qualification-agent",
+            status="passed",
+            score=100,
+            turns=1,
+            latency_ms=910,
+            checks=[
+                {
+                    "label": "Replied to every caller turn",
+                    "passed": True,
+                    "detail": "1 agent replies for 1 caller turns",
+                },
+                {
+                    "label": "Criteria: budget|pricing|plan",
+                    "passed": True,
+                    "detail": 'Found "budget" in the agent replies',
+                },
+            ],
+            transcript=[
+                {
+                    "role": "agent",
+                    "text": (
+                        "Hi, this is Atlas from OneOne Labs. You downloaded our "
+                        "voice AI guide - do you have two minutes to chat?"
+                    ),
+                },
+                {"role": "user", "text": "Our budget is around $2,000 a month."},
+                {
+                    "role": "agent",
+                    "text": (
+                        "Thanks - with a $2,000 monthly budget, our team plan fits "
+                        "well. I'll include pricing in the demo invite."
+                    ),
+                },
+            ],
+            started_at=now - timedelta(hours=3, milliseconds=910),
+            completed_at=now - timedelta(hours=3),
+            created_at=now - timedelta(hours=3),
+        ),
+    ]
+    session.add_all(seeded_runs)
     session.commit()

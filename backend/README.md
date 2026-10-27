@@ -1,7 +1,7 @@
 # OneOne Labs API
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, the text/audio runtime, and telephony are implemented.
+tools, the text/audio runtime, telephony, and tests/evals are implemented.
 
 ## Run
 
@@ -16,8 +16,8 @@ uv run uvicorn app.main:app --reload --port 8000
 - Health: http://localhost:8000/healthz
 
 SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
-documents, tools, tool-call history, phone numbers, and calls are seeded on first start.
-Override with `ONEONE_DATABASE_URL`, and turn seeding off with
+documents, tools, tool-call history, phone numbers, calls, tests, and test-run evidence
+are seeded on first start. Override with `ONEONE_DATABASE_URL`, and turn seeding off with
 `ONEONE_SEED_DEMO_DATA=false`.
 
 Webhook execution accepts private/loopback destinations by default so local endpoints
@@ -107,6 +107,16 @@ the default; both providers are local, so no API key is required. Check readines
 | GET | `/api/v1/telephony/calls/{id}` | Call detail |
 | GET | `/api/v1/telephony/stats` | Number, call, connect-rate, duration, and cost totals |
 | GET | `/api/v1/telephony/carriers` | Twilio/Telnyx/SIP carrier mode and connection state |
+| GET | `/api/v1/tests` | List/filter tests (`agent_id`, `type`, `status`, `q`) |
+| POST | `/api/v1/tests` | Create a test with caller turns, criteria, guardrails, tools |
+| GET | `/api/v1/tests/stats` | Suite, status, 7-day run, pass-rate, and latency totals |
+| GET | `/api/v1/tests/runs` | Run history (`test_id`, `agent_id`, `status`) |
+| POST | `/api/v1/tests/run` | Batch run; failing and unrun tests by default (max 50) |
+| GET | `/api/v1/tests/{id}` | Test detail |
+| PATCH | `/api/v1/tests/{id}` | Update scenario, criteria, guardrails, tools, or enabled |
+| DELETE | `/api/v1/tests/{id}` | Delete a test and its runs |
+| POST | `/api/v1/tests/{id}/run` | Run one test and return checks plus transcript |
+| GET | `/api/v1/tests/{id}/runs` | Runs for one test |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
@@ -182,6 +192,23 @@ Knowledge retrieval is currently lexical (TF-IDF-style scoring over paragraph
 chunks). The chunk and citation contracts stay the same when pgvector semantic
 retrieval replaces the scorer in the Postgres pass.
 
+## Tests & evals
+
+Suites live in `/api/v1/tests`. A test stores ordered caller turns, success criteria
+(use `|` for alternatives), forbidden phrases, expected tools, and a scenario/tool/
+guardrail type. Running a test replays the turns through the same knowledge retrieval,
+deterministic reply path, built-in tool triggers, and optional LLM provider fallback as
+the runtime, then stores per-check results, latency, and the full transcript. A test
+passes only when every check passes (score 100); status is `passed`, `failed`, or
+`not_run`, and `pass_rate` is cumulative across runs.
+
+`POST /tests/run` runs up to 50 enabled tests. By default `only_failing=true`, which
+includes tests that have never run; pass `only_failing=false` to rerun the whole suite,
+and filter with `agent_id` or `type`. Eight seeded tests cover hotel, lead qualification,
+and support scenarios, with six stored run records for the latest evaluated tests. Checks
+are deterministic keyword, forbidden-phrase, and expected-tool assertions; LLM-as-judge
+scoring is a future module.
+
 ## Telephony
 
 Numbers, agent assignment, carrier metadata, and the call log live in SQLite and are
@@ -209,12 +236,13 @@ increment the number's rolling `inbound` counter used by the 7-day stats.
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
   knowledge.py         Chunking, tokenization, lexical retrieval
   tools.py             Schema validation, webhook execution, retries, built-ins
   runtime.py           Session lifecycle, grounded replies, citations, streaming
+  evals.py             Scenario replay, checks, run persistence, pass rates
   audio.py             ffmpeg Whisper STT and Flite TTS helpers
   audio_pipeline.py    Pipecat VAD/STT/reply/TTS processors and lifecycle
   seed.py              Demo data mirroring the frontend
@@ -225,14 +253,16 @@ app/
   api/routes/knowledge.py
   api/routes/runtime.py
   api/routes/telephony.py
+  api/routes/tests.py
   api/routes/tools.py
 tests/
 ```
 
 ## Next
 
-1. Tests/evals, channels, analytics, and signed webhooks.
+1. Channels, analytics, signed webhooks, and outbound campaigns.
 2. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
-3. PostgreSQL + pgvector for semantic retrieval and migrations.
-4. Move tool auth secrets into a vault and add per-conversation tool budgets.
-5. Optional BYOK STT/TTS providers alongside the local audio pipeline.
+3. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
+4. PostgreSQL + pgvector for semantic retrieval and migrations.
+5. Move tool auth secrets into a vault and add per-conversation tool budgets.
+6. Optional BYOK STT/TTS providers alongside the local audio pipeline.

@@ -7,6 +7,7 @@ from app.models import (
     Agent,
     AgentTest,
     Call,
+    ChannelDeployment,
     Conversation,
     KnowledgeDocument,
     PhoneNumber,
@@ -1677,4 +1678,118 @@ def seed_tests_data(session: Session) -> None:
         ),
     ]
     session.add_all(seeded_runs)
+    session.commit()
+
+
+def seed_channels_data(session: Session) -> None:
+    if session.exec(select(ChannelDeployment)).first() is not None:
+        return
+
+    now = utcnow()
+    seeded = [
+        ChannelDeployment(
+            id="web",
+            kind="web",
+            name="Web widget",
+            description="Embed an instant voice + chat agent on any page.",
+            status="live",
+            agent_id="support-triage-agent",
+            conversations_24h=842,
+            first_response_ms=900,
+            live_since=now - timedelta(days=76),
+            uptime=99.9,
+            error_rate=0.1,
+            greeting=(
+                "Hi! I can help with bookings, changes, and questions. "
+                "What do you need today?"
+            ),
+            allowed_domains=["oneone.dev", "app.oneone.dev"],
+            config={"position": "bottom-right", "theme": "light"},
+            last_event_at=now - timedelta(minutes=2),
+            created_at=now - timedelta(days=120),
+            updated_at=now - timedelta(minutes=2),
+        ),
+        ChannelDeployment(
+            id="phone",
+            kind="phone",
+            name="Inbound phone",
+            description="Answer calls on your Twilio, Telnyx, or SIP numbers.",
+            status="live",
+            agent_id="hotel-reservation-agent",
+            conversations_24h=316,
+            first_response_ms=1400,
+            live_since=now - timedelta(days=146),
+            uptime=99.95,
+            error_rate=0.05,
+            greeting=(
+                "Thanks for calling Innl's Boutique Hotel. I'm Aria. "
+                "How can I help you today?"
+            ),
+            config={"provider": "Twilio", "numbers": 1, "recording": True},
+            last_event_at=now - timedelta(minutes=6),
+            created_at=now - timedelta(days=110),
+            updated_at=now - timedelta(minutes=6),
+        ),
+        ChannelDeployment(
+            id="whatsapp",
+            kind="whatsapp",
+            name="WhatsApp",
+            description="Handle text and voice notes in the WhatsApp Business app.",
+            status="setup",
+            agent_id="support-triage-agent",
+            conversations_24h=0,
+            first_response_ms=0,
+            uptime=0,
+            error_rate=0,
+            greeting="Hi! How can we help?",
+            config={
+                "phone_number": "+1 (415) 555-0199",
+                "waba_id": "waba_demo_oneone",
+                "checklist": [
+                    "Meta Business account connected",
+                    "Phone number verified",
+                    "Message template approved",
+                ],
+            },
+            created_at=now - timedelta(days=100),
+            updated_at=now - timedelta(days=2),
+        ),
+        ChannelDeployment(
+            id="sms",
+            kind="sms",
+            name="SMS",
+            description="Send reminders and confirmations, and accept replies.",
+            status="paused",
+            agent_id="appointment-reminder-agent",
+            conversations_24h=54,
+            first_response_ms=2100,
+            live_since=now - timedelta(days=29),
+            uptime=99.2,
+            error_rate=0.8,
+            greeting="Hi, this is Sable from Northside Dental. Reply here to confirm.",
+            config={"short_code": "62270", "provider": "Twilio"},
+            last_event_at=now - timedelta(hours=4),
+            created_at=now - timedelta(days=90),
+            updated_at=now - timedelta(hours=4),
+        ),
+        ChannelDeployment(
+            id="slack",
+            kind="slack",
+            name="Slack",
+            description="Let teammates ask agents questions inside any channel.",
+            status="live",
+            agent_id="support-triage-agent",
+            conversations_24h=72,
+            first_response_ms=600,
+            live_since=now - timedelta(days=25),
+            uptime=99.99,
+            error_rate=0.01,
+            greeting="Ask me anything about the workspace.",
+            config={"workspace": "oneone-labs", "channel": "#agent-help"},
+            last_event_at=now - timedelta(minutes=18),
+            created_at=now - timedelta(days=80),
+            updated_at=now - timedelta(minutes=18),
+        ),
+    ]
+    session.add_all(seeded)
     session.commit()

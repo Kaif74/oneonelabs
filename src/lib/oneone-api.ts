@@ -4,6 +4,10 @@ import type {
   AgentStatus,
   AgentTest,
   Channel,
+  ChannelDeployment,
+  ChannelDeploymentKind,
+  ChannelDeploymentStatus,
+  ChannelStats,
   Conversation,
   KnowledgeDocument,
   PhoneCall,
@@ -21,6 +25,8 @@ import type {
 import {
   agents as mockAgents,
   agentTests as mockTests,
+  channelDeployments as mockChannelDeployments,
+  channelStats as mockChannelStats,
   conversations as mockConversations,
   knowledgeDocuments as mockKnowledgeDocuments,
   phoneCalls as mockPhoneCalls,
@@ -248,9 +254,49 @@ interface ApiTestStats {
   avg_latency_ms: number;
 }
 
+interface ApiChannel {
+  id: string;
+  kind: string;
+  name: string;
+  description: string;
+  status: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  conversations_24h: number;
+  first_response_ms: number;
+  live_since: string | null;
+  uptime: number;
+  error_rate: number;
+  greeting: string;
+  allowed_domains: string[];
+  config: Record<string, unknown>;
+  last_event_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiChannelStats {
+  total: number;
+  live: number;
+  setup: number;
+  paused: number;
+  conversations_24h: number;
+  avg_first_response_ms: number;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
+const CHANNEL_DEPLOYMENT_KINDS: ChannelDeploymentKind[] = [
+  "web",
+  "phone",
+  "whatsapp",
+  "sms",
+  "slack",
+  "email",
+  "telegram",
+  "teams",
+];
 const SENTIMENTS: Sentiment[] = ["positive", "neutral", "negative"];
 
 function oneOf<T extends string>(values: readonly T[], value: string, fallback: T): T {
@@ -498,6 +544,33 @@ function mockTestStatsFor(agentId?: string): TestStats {
         ) / 10
       : 0,
     avgLatencyMs: 0,
+  };
+}
+
+function mapChannel(channel: ApiChannel): ChannelDeployment {
+  return {
+    id: channel.id,
+    kind: oneOf(CHANNEL_DEPLOYMENT_KINDS, channel.kind, "web"),
+    name: channel.name,
+    description: channel.description,
+    status: oneOf<ChannelDeploymentStatus>(
+      ["live", "setup", "paused"],
+      channel.status,
+      "setup"
+    ),
+    agentId: channel.agent_id,
+    agentName: channel.agent_name,
+    conversations24h: channel.conversations_24h,
+    firstResponseMs: channel.first_response_ms,
+    liveSince: channel.live_since ? ensureUtc(channel.live_since) : null,
+    uptime: channel.uptime,
+    errorRate: channel.error_rate,
+    greeting: channel.greeting,
+    allowedDomains: channel.allowed_domains,
+    config: channel.config,
+    lastEventAt: channel.last_event_at ? ensureUtc(channel.last_event_at) : null,
+    createdAt: ensureUtc(channel.created_at),
+    updatedAt: ensureUtc(channel.updated_at),
   };
 }
 
@@ -837,4 +910,101 @@ export async function placeTestCall(numberId: string): Promise<PhoneCall | null>
     {}
   );
   return data ? mapCall(data) : null;
+}
+
+function mockChannelsFor(agentId?: string): ChannelDeployment[] {
+  if (!agentId) return mockChannelDeployments;
+  return mockChannelDeployments.filter((channel) => channel.agentId === agentId);
+}
+
+export async function listChannels(agentId?: string): Promise<ChannelDeployment[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (agentId) query.set("agent_id", agentId);
+  const data = await apiGet<ApiList<ApiChannel>>(`/channels?${query}`);
+  if (!data) return mockChannelsFor(agentId);
+  return data.items.map(mapChannel);
+}
+
+export async function getChannelStats(): Promise<ChannelStats> {
+  const data = await apiGet<ApiChannelStats>("/channels/stats");
+  if (!data) return mockChannelStats;
+  return {
+    total: data.total,
+    live: data.live,
+    setup: data.setup,
+    paused: data.paused,
+    conversations24h: data.conversations_24h,
+    avgFirstResponseMs: data.avg_first_response_ms,
+  };
+}
+
+export interface NewChannelDeployment {
+  id?: string;
+  kind: ChannelDeploymentKind;
+  name: string;
+  description?: string;
+  status?: ChannelDeploymentStatus;
+  agentId?: string | null;
+  greeting?: string;
+  allowedDomains?: string[];
+  config?: Record<string, unknown>;
+}
+
+export async function createChannel(
+  input: NewChannelDeployment
+): Promise<ChannelDeployment | null> {
+  const data = await apiSend<ApiChannel>("/channels", "POST", {
+    ...(input.id ? { id: input.id } : {}),
+    kind: input.kind,
+    name: input.name,
+    description: input.description ?? "",
+    status: input.status ?? "setup",
+    agent_id: input.agentId ?? null,
+    greeting: input.greeting ?? "",
+    allowed_domains: input.allowedDomains ?? [],
+    config: input.config ?? {},
+  });
+  return data ? mapChannel(data) : null;
+}
+
+export interface ChannelPatch {
+  name?: string;
+  description?: string;
+  status?: ChannelDeploymentStatus;
+  agentId?: string | null;
+  greeting?: string;
+  allowedDomains?: string[];
+  config?: Record<string, unknown>;
+  uptime?: number;
+  errorRate?: number;
+}
+
+export async function updateChannel(
+  channelId: string,
+  patch: ChannelPatch
+): Promise<ChannelDeployment | null> {
+  const body: Record<string, unknown> = {};
+  if (patch.name !== undefined) body.name = patch.name;
+  if (patch.description !== undefined) body.description = patch.description;
+  if (patch.status !== undefined) body.status = patch.status;
+  if ("agentId" in patch) body.agent_id = patch.agentId ?? null;
+  if (patch.greeting !== undefined) body.greeting = patch.greeting;
+  if (patch.allowedDomains !== undefined) body.allowed_domains = patch.allowedDomains;
+  if (patch.config !== undefined) body.config = patch.config;
+  if (patch.uptime !== undefined) body.uptime = patch.uptime;
+  if (patch.errorRate !== undefined) body.error_rate = patch.errorRate;
+  const data = await apiSend<ApiChannel>(
+    `/channels/${encodeURIComponent(channelId)}`,
+    "PATCH",
+    body
+  );
+  return data ? mapChannel(data) : null;
+}
+
+export async function deleteChannel(channelId: string): Promise<boolean> {
+  const data = await apiSend<Record<string, never>>(
+    `/channels/${encodeURIComponent(channelId)}`,
+    "DELETE"
+  );
+  return data !== null;
 }

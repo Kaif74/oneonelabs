@@ -731,3 +731,83 @@ class TestStats(BaseModel):
     runs_7d: int
     avg_pass_rate: float
     avg_latency_ms: float
+
+
+ChannelKind = Literal[
+    "web", "phone", "whatsapp", "sms", "slack", "email", "telegram", "teams"
+]
+ChannelDeploymentStatus = Literal["live", "setup", "paused"]
+
+CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+
+
+class ChannelCreate(BaseModel):
+    id: str | None = Field(default=None, pattern=CHANNEL_ID_PATTERN, max_length=64)
+    kind: ChannelKind
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=500)
+    status: ChannelDeploymentStatus = "setup"
+    agent_id: str | None = Field(default=None, max_length=64)
+    conversations_24h: int = Field(default=0, ge=0)
+    first_response_ms: int = Field(default=0, ge=0)
+    live_since: datetime | None = None
+    uptime: float = Field(default=0, ge=0, le=100)
+    error_rate: float = Field(default=0, ge=0, le=100)
+    greeting: str = Field(default="", max_length=2000)
+    allowed_domains: list[str] = Field(default_factory=list, max_length=32)
+    config: dict[str, Any] = Field(default_factory=dict)
+    last_event_at: datetime | None = None
+
+
+class ChannelUpdate(BaseModel):
+    kind: ChannelKind | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+    status: ChannelDeploymentStatus | None = None
+    agent_id: str | None = Field(default=None, max_length=64)
+    conversations_24h: int | None = Field(default=None, ge=0)
+    first_response_ms: int | None = Field(default=None, ge=0)
+    live_since: datetime | None = None
+    uptime: float | None = Field(default=None, ge=0, le=100)
+    error_rate: float | None = Field(default=None, ge=0, le=100)
+    greeting: str | None = Field(default=None, max_length=2000)
+    allowed_domains: list[str] | None = Field(default=None, max_length=32)
+    config: dict[str, Any] | None = None
+    last_event_at: datetime | None = None
+
+
+class ChannelRead(BaseModel):
+    id: str
+    kind: ChannelKind
+    name: str
+    description: str
+    status: ChannelDeploymentStatus
+    agent_id: str | None
+    agent_name: str | None
+    conversations_24h: int
+    first_response_ms: int
+    live_since: datetime | None
+    uptime: float
+    error_rate: float
+    greeting: str
+    allowed_domains: list[str]
+    config: dict[str, Any]
+    last_event_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChannelList(BaseModel):
+    items: list[ChannelRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class ChannelStats(BaseModel):
+    total: int
+    live: int
+    setup: int
+    paused: int
+    conversations_24h: int
+    avg_first_response_ms: float

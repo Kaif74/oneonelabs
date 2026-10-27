@@ -242,6 +242,47 @@ export interface TestBatchResult {
   tookMs: number;
 }
 
+export type ChannelDeploymentKind =
+  | "web"
+  | "phone"
+  | "whatsapp"
+  | "sms"
+  | "slack"
+  | "email"
+  | "telegram"
+  | "teams";
+export type ChannelDeploymentStatus = "live" | "setup" | "paused";
+
+export interface ChannelDeployment {
+  id: string;
+  kind: ChannelDeploymentKind;
+  name: string;
+  description: string;
+  status: ChannelDeploymentStatus;
+  agentId: string | null;
+  agentName: string | null;
+  conversations24h: number;
+  firstResponseMs: number;
+  liveSince: string | null;
+  uptime: number;
+  errorRate: number;
+  greeting: string;
+  allowedDomains: string[];
+  config: Record<string, unknown>;
+  lastEventAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChannelStats {
+  total: number;
+  live: number;
+  setup: number;
+  paused: number;
+  conversations24h: number;
+  avgFirstResponseMs: number;
+}
+
 export interface Issue {
   id: string;
   title: string;

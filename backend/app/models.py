@@ -288,6 +288,43 @@ class TestRun(SQLModel, table=True):
     )
 
 
+class ChannelDeployment(SQLModel, table=True):
+    __tablename__ = "channel_deployments"
+
+    id: str = Field(primary_key=True, max_length=64)
+    kind: str = Field(max_length=16, index=True)
+    name: str = Field(max_length=80)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    status: str = Field(default="setup", max_length=16, index=True)
+    agent_id: str | None = Field(
+        default=None, foreign_key="agents.id", max_length=64, index=True
+    )
+    conversations_24h: int = Field(default=0, ge=0)
+    first_response_ms: int = Field(default=0, ge=0)
+    live_since: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    uptime: float = Field(default=0, ge=0, le=100)
+    error_rate: float = Field(default=0, ge=0, le=100)
+    greeting: str = Field(default="", sa_column=Column(Text, nullable=False))
+    allowed_domains: list[str] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    config: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    last_event_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 

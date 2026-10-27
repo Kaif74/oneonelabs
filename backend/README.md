@@ -1,7 +1,7 @@
 # OneOne Labs API
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, the text/audio runtime, telephony, and tests/evals are implemented.
+tools, the text/audio runtime, telephony, tests/evals, and channels are implemented.
 
 ## Run
 
@@ -16,9 +16,9 @@ uv run uvicorn app.main:app --reload --port 8000
 - Health: http://localhost:8000/healthz
 
 SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
-documents, tools, tool-call history, phone numbers, calls, tests, and test-run evidence
-are seeded on first start. Override with `ONEONE_DATABASE_URL`, and turn seeding off with
-`ONEONE_SEED_DEMO_DATA=false`.
+documents, tools, tool-call history, phone numbers, calls, tests, test-run evidence, and
+channel deployments are seeded on first start. Override with `ONEONE_DATABASE_URL`, and
+turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
 
 Webhook execution accepts private/loopback destinations by default so local endpoints
 work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
@@ -117,6 +117,12 @@ the default; both providers are local, so no API key is required. Check readines
 | DELETE | `/api/v1/tests/{id}` | Delete a test and its runs |
 | POST | `/api/v1/tests/{id}/run` | Run one test and return checks plus transcript |
 | GET | `/api/v1/tests/{id}/runs` | Runs for one test |
+| GET | `/api/v1/channels` | List/filter deployments (`kind`, `status`, `agent_id`, `q`) |
+| POST | `/api/v1/channels` | Add a channel deployment and assign an agent |
+| GET | `/api/v1/channels/stats` | Channel status, 24-hour traffic, and weighted first response |
+| GET | `/api/v1/channels/{id}` | Channel deployment detail |
+| PATCH | `/api/v1/channels/{id}` | Update name, agent, status, greeting, domains, or config |
+| DELETE | `/api/v1/channels/{id}` | Remove a channel deployment |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
@@ -231,12 +237,22 @@ dialing or carrier provisioning is performed yet. `sip_secret` and secret-like k
 placeholders instead. Releasing a number deletes its calls, and inbound call records
 increment the number's rolling `inbound` counter used by the 7-day stats.
 
+## Channels
+
+Channel deployments live in `/api/v1/channels`. Each record carries a kind (`web`,
+`phone`, `whatsapp`, `sms`, `slack`, `email`, `telegram`, `teams`), status (`live`,
+`setup`, `paused`), assigned agent, greeting, allowed domains, free-form config, uptime,
+error rate, and 24-hour traffic. `GET /channels/stats` sums conversations and computes
+the traffic-weighted average first-response time across channels with traffic. Five
+seeded deployments mirror the frontend: web, inbound phone, WhatsApp (setup), SMS
+(paused), and Slack.
+
 ## Layout
 
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
   knowledge.py         Chunking, tokenization, lexical retrieval
@@ -249,6 +265,7 @@ app/
   core/config.py       ONEONE_* settings
   core/db.py           Engine, session, table creation
   api/routes/agents.py
+  api/routes/channels.py
   api/routes/conversations.py
   api/routes/knowledge.py
   api/routes/runtime.py
@@ -260,7 +277,7 @@ tests/
 
 ## Next
 
-1. Channels, analytics, signed webhooks, and outbound campaigns.
+1. Analytics, signed webhooks, and outbound campaigns.
 2. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
 3. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
 4. PostgreSQL + pgvector for semantic retrieval and migrations.

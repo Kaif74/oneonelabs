@@ -1,0 +1,145 @@
+from fastapi.testclient import TestClient
+
+
+def test_list_channels_stats_and_filters(client: TestClient) -> None:
+    listing = client.get("/api/v1/channels")
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["total"] == 5
+    assert [item["id"] for item in body["items"]] == [
+        "web",
+        "phone",
+        "whatsapp",
+        "sms",
+        "slack",
+    ]
+
+    web = body["items"][0]
+    assert web["kind"] == "web"
+    assert web["name"] == "Web widget"
+    assert web["status"] == "live"
+    assert web["agent_id"] == "support-triage-agent"
+    assert web["agent_name"] == "Support Triage Agent"
+    assert web["conversations_24h"] == 842
+    assert web["first_response_ms"] == 900
+    assert web["allowed_domains"] == ["oneone.dev", "app.oneone.dev"]
+
+    whatsapp = body["items"][2]
+    assert whatsapp["status"] == "setup"
+    assert whatsapp["live_since"] is None
+
+    live = client.get("/api/v1/channels", params={"status": "live"}).json()
+    assert live["total"] == 3
+
+    sms = client.get("/api/v1/channels", params={"kind": "sms"}).json()
+    assert sms["total"] == 1
+    assert sms["items"][0]["id"] == "sms"
+
+    support = client.get(
+        "/api/v1/channels", params={"agent_id": "support-triage-agent"}
+    ).json()
+    assert support["total"] == 3
+
+    unassigned = client.get(
+        "/api/v1/channels", params={"agent_id": "unassigned"}
+    ).json()
+    assert unassigned["total"] == 0
+
+    search = client.get("/api/v1/channels", params={"q": "whatsapp"}).json()
+    assert search["total"] == 1
+
+    stats = client.get("/api/v1/channels/stats")
+    assert stats.status_code == 200
+    stats_body = stats.json()
+    assert stats_body["total"] == 5
+    assert stats_body["live"] == 3
+    assert stats_body["setup"] == 1
+    assert stats_body["paused"] == 1
+    assert stats_body["conversations_24h"] == 1284
+    assert stats_body["avg_first_response_ms"] == 1056.7
+
+
+def test_create_update_and_delete_channel(client: TestClient) -> None:
+    payload = {
+        "id": "email_inbox",
+        "kind": "email",
+        "name": "Email",
+        "description": "Reply to inbound email with a grounded agent.",
+        "status": "setup",
+        "agent_id": "support-triage-agent",
+        "greeting": "Thanks for writing in.",
+        "allowed_domains": [],
+        "config": {"inbox": "support@oneone.dev"},
+    }
+    created = client.post("/api/v1/channels", json=payload)
+    assert created.status_code == 201
+    body = created.json()
+    assert body["id"] == "email_inbox"
+    assert body["agent_name"] == "Support Triage Agent"
+    assert body["conversations_24h"] == 0
+    assert body["uptime"] == 0
+
+    duplicate = client.post("/api/v1/channels", json=payload)
+    assert duplicate.status_code == 409
+
+    detail = client.get("/api/v1/channels/email_inbox")
+    assert detail.status_code == 200
+    assert detail.json()["config"]["inbox"] == "support@oneone.dev"
+
+    updated = client.patch(
+        "/api/v1/channels/email_inbox",
+        json={
+            "status": "live",
+            "name": "Email support",
+            "greeting": "Hi, thanks for reaching out.",
+            "uptime": 99.5,
+        },
+    )
+    assert updated.status_code == 200
+    updated_body = updated.json()
+    assert updated_body["status"] == "live"
+    assert updated_body["name"] == "Email support"
+    assert updated_body["greeting"] == "Hi, thanks for reaching out."
+    assert updated_body["uptime"] == 99.5
+
+    unassigned = client.patch(
+        "/api/v1/channels/email_inbox", json={"agent_id": None}
+    )
+    assert unassigned.status_code == 200
+    assert unassigned.json()["agent_id"] is None
+    assert unassigned.json()["agent_name"] is None
+
+    stats = client.get("/api/v1/channels/stats").json()
+    assert stats["total"] == 6
+    assert stats["live"] == 4
+
+    deleted = client.delete("/api/v1/channels/email_inbox")
+    assert deleted.status_code == 204
+    assert client.get("/api/v1/channels/email_inbox").status_code == 404
+
+
+def test_channel_validation(client: TestClient) -> None:
+    unknown_agent = client.post(
+        "/api/v1/channels",
+        json={
+            "kind": "web",
+            "name": "Bad channel",
+            "agent_id": "missing-agent",
+        },
+    )
+    assert unknown_agent.status_code == 422
+    assert "Unknown agent id" in unknown_agent.json()["detail"]
+
+    bad_agent_update = client.patch(
+        "/api/v1/channels/web", json={"agent_id": "missing-agent"}
+    )
+    assert bad_agent_update.status_code == 422
+
+    missing = client.get("/api/v1/channels/missing")
+    assert missing.status_code == 404
+
+    bad_kind = client.post(
+        "/api/v1/channels",
+        json={"kind": "carrier-pigeon", "name": "Nope"},
+    )
+    assert bad_kind.status_code == 422

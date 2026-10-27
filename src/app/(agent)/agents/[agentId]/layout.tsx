@@ -3,6 +3,7 @@ import { AgentSidebar } from "@/components/shell/sidebars";
 import { AgentTopbar } from "@/components/shell/agent-topbar";
 import { AgentPreviewProvider } from "@/components/agents/agent-preview";
 import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi } from "@/lib/oneone-api";
 
 export default async function AgentLayout({
   children,
@@ -12,7 +13,7 @@ export default async function AgentLayout({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = (await getAgentFromApi(agentId)) ?? getAgent(agentId);
   if (!agent) notFound();
 
   return (

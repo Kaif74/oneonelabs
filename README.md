@@ -111,7 +111,7 @@ Every agent has its own sidebar and workspace:
 | Capability | Prototype |
 | --- | --- |
 | Agent builder (prompt, first message, LLM, voice, language, temperature) | Yes |
-| Agent templates / creation flow | Yes |
+| Agent templates / creation flow | Yes; new agents persist through the API |
 | Agent Spotlight with setup readiness | Yes |
 | Live preview drawer with transcript | Live text runtime with citations and tool calls; mock fallback; Pipecat audio transport next |
 | Knowledge base (docs, chunks, retrieval config) | Yes; reads API, ingestion dialog still local |
@@ -177,8 +177,8 @@ Design and implementation notes:
 
 - **Next.js 16 App Router**, React 19, TypeScript, Tailwind CSS 4.
 - Radix UI primitives are wrapped in `components/ui` so styling stays consistent.
-- All mutations are local React state plus Sonner toasts; list views fall back to mock data
-  when the API is offline.
+- Agent creation persists through the API; other mutations are local React state plus Sonner
+  toasts, and list views fall back to mock data when the API is offline.
 - Layouts are responsive from 390 px up; wide tables scroll inside their cards rather
   than forcing page-level overflow.
 - `⌘K` / `Ctrl+K` opens the command palette for navigation and quick actions.
@@ -222,4 +222,5 @@ uv run pytest
 All pass as of the current commit. Visual checks were run with headless Chrome/Puppeteer
 at 1440×1000 and 390×844 across the main routes; no horizontal overflow or console errors
 remain. The wired preview was verified on desktop: greeting, streamed reply, citations,
-end-call, and automatic session cleanup on disconnect.
+end-call, and automatic session cleanup on disconnect. Agent creation was smoke-tested
+through the API and the new agent's config page rendered from the API.

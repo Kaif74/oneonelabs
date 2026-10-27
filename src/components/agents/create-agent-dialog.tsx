@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useRouter } from "next/navigation";
 import { Plus, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -24,6 +25,7 @@ import {
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { voices } from "@/lib/mock-data";
+import { createAgent } from "@/lib/oneone-client";
 
 export function CreateAgentButton({
   variant = "default",
@@ -34,15 +36,35 @@ export function CreateAgentButton({
 }) {
   const [open, setOpen] = React.useState(false);
   const [name, setName] = React.useState("");
+  const [description, setDescription] = React.useState("");
   const [template, setTemplate] = React.useState("blank");
   const [voice, setVoice] = React.useState("aria");
+  const [creating, setCreating] = React.useState(false);
+  const router = useRouter();
 
-  function create() {
-    setOpen(false);
-    setName("");
-    toast.success("Agent created in mock mode", {
-      description: "The FastAPI agent service will persist it in the next milestone.",
-    });
+  async function create() {
+    if (!name.trim() || creating) return;
+    setCreating(true);
+    try {
+      const agent = await createAgent({
+        name: name.trim(),
+        description: description.trim(),
+        voiceId: voice,
+        voiceName: voices.find((item) => item.id === voice)?.name ?? "Aria",
+        template,
+      });
+      setOpen(false);
+      setName("");
+      setDescription("");
+      toast.success("Agent created", {
+        description: `${agent.name} is ready to configure.`,
+      });
+      router.push(`/agents/${agent.id}/agent`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not create the agent.");
+    } finally {
+      setCreating(false);
+    }
   }
 
   const dialog = (
@@ -67,6 +89,8 @@ export function CreateAgentButton({
           <Field label="Description" hint="Optional">
             <Textarea
               className="min-h-16"
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
               placeholder="What should this agent take care of?"
             />
           </Field>
@@ -112,8 +136,13 @@ export function CreateAgentButton({
           <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" onClick={create} disabled={!name.trim()}>
-            Create agent
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={create}
+            disabled={!name.trim() || creating}
+          >
+            {creating ? "Creating..." : "Create agent"}
           </Button>
         </DialogFooter>
       </DialogContent>

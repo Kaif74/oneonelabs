@@ -335,15 +335,64 @@ export interface Integration {
   initials: string;
 }
 
+export type CampaignStatus = "draft" | "scheduled" | "running" | "paused" | "completed";
+
 export interface Campaign {
   id: string;
   name: string;
-  agentName: string;
-  status: "running" | "paused" | "scheduled" | "completed" | "draft";
+  agentId: string;
+  agentName: string | null;
+  status: CampaignStatus;
   contacts: number;
   completed: number;
+  connected: number;
   connectRate: number;
-  startDate: string;
+  meetingsBooked: number;
+  startDate: string | null;
+  callingWindowStart: number;
+  callingWindowEnd: number;
+  maxAttempts: number;
+  retryDelaysMinutes: number[];
+  consentConfirmed: boolean;
+  dncSyncedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CampaignStats {
+  total: number;
+  active: number;
+  scheduled: number;
+  paused: number;
+  draft: number;
+  completed: number;
+  contacts: number;
+  reached: number;
+  avgConnectRate: number;
+  meetingsBooked: number;
+  dncEntries: number;
+}
+
+export interface CampaignCall {
+  id: string;
+  phoneNumber: string;
+  agentId: string | null;
+  agentName: string | null;
+  toNumber: string;
+  status: CallStatus;
+  outcome: string;
+  sentiment: Sentiment;
+  durationSec: number;
+  cost: number;
+  startedAt: string;
+}
+
+export interface DncEntry {
+  id: number;
+  phone: string;
+  reason: string;
+  source: string;
+  createdAt: string;
 }
 
 export type WorkflowNodeKind = "trigger" | "agent" | "tool" | "logic" | "transfer" | "end";

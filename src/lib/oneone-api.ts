@@ -3,12 +3,17 @@ import type {
   AgentColor,
   AgentStatus,
   AgentTest,
+  Campaign,
+  CampaignCall,
+  CampaignStats,
+  CampaignStatus,
   Channel,
   ChannelDeployment,
   ChannelDeploymentKind,
   ChannelDeploymentStatus,
   ChannelStats,
   Conversation,
+  DncEntry,
   KnowledgeDocument,
   PhoneCall,
   PhoneNumber,
@@ -25,9 +30,13 @@ import type {
 import {
   agents as mockAgents,
   agentTests as mockTests,
+  campaignCalls as mockCampaignCalls,
+  campaigns as mockCampaigns,
+  campaignStats as mockCampaignStats,
   channelDeployments as mockChannelDeployments,
   channelStats as mockChannelStats,
   conversations as mockConversations,
+  dncEntries as mockDncEntries,
   knowledgeDocuments as mockKnowledgeDocuments,
   phoneCalls as mockPhoneCalls,
   phoneNumbers as mockPhoneNumbers,
@@ -284,9 +293,74 @@ interface ApiChannelStats {
   avg_first_response_ms: number;
 }
 
+interface ApiCampaign {
+  id: string;
+  name: string;
+  agent_id: string;
+  agent_name: string | null;
+  status: string;
+  contacts: number;
+  completed: number;
+  connected: number;
+  connect_rate: number;
+  meetings_booked: number;
+  start_date: string | null;
+  calling_window_start: number;
+  calling_window_end: number;
+  max_attempts: number;
+  retry_delays_minutes: number[];
+  consent_confirmed: boolean;
+  dnc_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiCampaignStats {
+  total: number;
+  active: number;
+  scheduled: number;
+  paused: number;
+  draft: number;
+  completed: number;
+  contacts: number;
+  reached: number;
+  avg_connect_rate: number;
+  meetings_booked: number;
+  dnc_entries: number;
+}
+
+interface ApiCampaignCall {
+  id: string;
+  phone_number: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  to_number: string;
+  status: string;
+  outcome: string;
+  sentiment: string;
+  duration_sec: number;
+  cost: number;
+  started_at: string;
+}
+
+interface ApiDncEntry {
+  id: number;
+  phone: string;
+  reason: string;
+  source: string;
+  created_at: string;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
+const CAMPAIGN_STATUSES: CampaignStatus[] = [
+  "draft",
+  "scheduled",
+  "running",
+  "paused",
+  "completed",
+];
 const CHANNEL_DEPLOYMENT_KINDS: ChannelDeploymentKind[] = [
   "web",
   "phone",
@@ -571,6 +645,60 @@ function mapChannel(channel: ApiChannel): ChannelDeployment {
     lastEventAt: channel.last_event_at ? ensureUtc(channel.last_event_at) : null,
     createdAt: ensureUtc(channel.created_at),
     updatedAt: ensureUtc(channel.updated_at),
+  };
+}
+
+function mapCampaign(campaign: ApiCampaign): Campaign {
+  return {
+    id: campaign.id,
+    name: campaign.name,
+    agentId: campaign.agent_id,
+    agentName: campaign.agent_name,
+    status: oneOf(CAMPAIGN_STATUSES, campaign.status, "draft"),
+    contacts: campaign.contacts,
+    completed: campaign.completed,
+    connected: campaign.connected,
+    connectRate: campaign.connect_rate,
+    meetingsBooked: campaign.meetings_booked,
+    startDate: campaign.start_date ? ensureUtc(campaign.start_date) : null,
+    callingWindowStart: campaign.calling_window_start,
+    callingWindowEnd: campaign.calling_window_end,
+    maxAttempts: campaign.max_attempts,
+    retryDelaysMinutes: campaign.retry_delays_minutes,
+    consentConfirmed: campaign.consent_confirmed,
+    dncSyncedAt: campaign.dnc_synced_at ? ensureUtc(campaign.dnc_synced_at) : null,
+    createdAt: ensureUtc(campaign.created_at),
+    updatedAt: ensureUtc(campaign.updated_at),
+  };
+}
+
+function mapCampaignCall(call: ApiCampaignCall): CampaignCall {
+  return {
+    id: call.id,
+    phoneNumber: call.phone_number,
+    agentId: call.agent_id,
+    agentName: call.agent_name,
+    toNumber: call.to_number,
+    status: oneOf(
+      ["in_progress", "completed", "missed", "voicemail", "failed"] as const,
+      call.status,
+      "completed"
+    ),
+    outcome: call.outcome,
+    sentiment: oneOf(SENTIMENTS, call.sentiment, "neutral"),
+    durationSec: call.duration_sec,
+    cost: call.cost,
+    startedAt: ensureUtc(call.started_at),
+  };
+}
+
+function mapDncEntry(entry: ApiDncEntry): DncEntry {
+  return {
+    id: entry.id,
+    phone: entry.phone,
+    reason: entry.reason,
+    source: entry.source,
+    createdAt: ensureUtc(entry.created_at),
   };
 }
 
@@ -1004,6 +1132,203 @@ export async function updateChannel(
 export async function deleteChannel(channelId: string): Promise<boolean> {
   const data = await apiSend<Record<string, never>>(
     `/channels/${encodeURIComponent(channelId)}`,
+    "DELETE"
+  );
+  return data !== null;
+}
+
+export async function listCampaigns(): Promise<Campaign[]> {
+  const data = await apiGet<ApiList<ApiCampaign>>("/campaigns?limit=100");
+  if (!data) return mockCampaigns;
+  return data.items.map(mapCampaign);
+}
+
+export async function getCampaignStats(): Promise<CampaignStats> {
+  const data = await apiGet<ApiCampaignStats>("/campaigns/stats");
+  if (!data) return mockCampaignStats;
+  return {
+    total: data.total,
+    active: data.active,
+    scheduled: data.scheduled,
+    paused: data.paused,
+    draft: data.draft,
+    completed: data.completed,
+    contacts: data.contacts,
+    reached: data.reached,
+    avgConnectRate: data.avg_connect_rate,
+    meetingsBooked: data.meetings_booked,
+    dncEntries: data.dnc_entries,
+  };
+}
+
+export interface NewCampaign {
+  id?: string;
+  name: string;
+  agentId: string;
+  status?: CampaignStatus;
+  contacts?: number;
+  startDate?: string | null;
+  callingWindowStart?: number;
+  callingWindowEnd?: number;
+  maxAttempts?: number;
+  retryDelaysMinutes?: number[];
+  consentConfirmed?: boolean;
+}
+
+export async function createCampaign(
+  input: NewCampaign
+): Promise<Campaign | null> {
+  const data = await apiSend<ApiCampaign>("/campaigns", "POST", {
+    ...(input.id ? { id: input.id } : {}),
+    name: input.name,
+    agent_id: input.agentId,
+    status: input.status ?? "draft",
+    contacts: input.contacts ?? 0,
+    start_date: input.startDate ?? null,
+    calling_window_start: input.callingWindowStart ?? 9,
+    calling_window_end: input.callingWindowEnd ?? 17,
+    max_attempts: input.maxAttempts ?? 3,
+    ...(input.retryDelaysMinutes
+      ? { retry_delays_minutes: input.retryDelaysMinutes }
+      : {}),
+    consent_confirmed: input.consentConfirmed ?? true,
+  });
+  return data ? mapCampaign(data) : null;
+}
+
+export interface CampaignPatch {
+  name?: string;
+  agentId?: string;
+  status?: CampaignStatus;
+  contacts?: number;
+  startDate?: string | null;
+  callingWindowStart?: number;
+  callingWindowEnd?: number;
+  maxAttempts?: number;
+  retryDelaysMinutes?: number[];
+  consentConfirmed?: boolean;
+}
+
+export async function updateCampaign(
+  campaignId: string,
+  patch: CampaignPatch
+): Promise<Campaign | null> {
+  const body: Record<string, unknown> = {};
+  if (patch.name !== undefined) body.name = patch.name;
+  if (patch.agentId !== undefined) body.agent_id = patch.agentId;
+  if (patch.status !== undefined) body.status = patch.status;
+  if (patch.contacts !== undefined) body.contacts = patch.contacts;
+  if ("startDate" in patch) body.start_date = patch.startDate ?? null;
+  if (patch.callingWindowStart !== undefined)
+    body.calling_window_start = patch.callingWindowStart;
+  if (patch.callingWindowEnd !== undefined)
+    body.calling_window_end = patch.callingWindowEnd;
+  if (patch.maxAttempts !== undefined) body.max_attempts = patch.maxAttempts;
+  if (patch.retryDelaysMinutes !== undefined)
+    body.retry_delays_minutes = patch.retryDelaysMinutes;
+  if (patch.consentConfirmed !== undefined)
+    body.consent_confirmed = patch.consentConfirmed;
+  const data = await apiSend<ApiCampaign>(
+    `/campaigns/${encodeURIComponent(campaignId)}`,
+    "PATCH",
+    body
+  );
+  return data ? mapCampaign(data) : null;
+}
+
+export async function deleteCampaign(campaignId: string): Promise<boolean> {
+  const data = await apiSend<Record<string, never>>(
+    `/campaigns/${encodeURIComponent(campaignId)}`,
+    "DELETE"
+  );
+  return data !== null;
+}
+
+export async function pauseCampaign(campaignId: string): Promise<Campaign | null> {
+  const data = await apiSend<ApiCampaign>(
+    `/campaigns/${encodeURIComponent(campaignId)}/pause`,
+    "POST",
+    {}
+  );
+  return data ? mapCampaign(data) : null;
+}
+
+export async function resumeCampaign(campaignId: string): Promise<Campaign | null> {
+  const data = await apiSend<ApiCampaign>(
+    `/campaigns/${encodeURIComponent(campaignId)}/resume`,
+    "POST",
+    {}
+  );
+  return data ? mapCampaign(data) : null;
+}
+
+export async function duplicateCampaign(
+  campaignId: string
+): Promise<Campaign | null> {
+  const data = await apiSend<ApiCampaign>(
+    `/campaigns/${encodeURIComponent(campaignId)}/duplicate`,
+    "POST",
+    {}
+  );
+  return data ? mapCampaign(data) : null;
+}
+
+export interface CampaignDialResult {
+  campaign: Campaign;
+  call: CampaignCall;
+}
+
+export async function dialCampaign(
+  campaignId: string
+): Promise<CampaignDialResult | null> {
+  const data = await apiSend<{
+    campaign: ApiCampaign;
+    call: ApiCampaignCall;
+  }>(`/campaigns/${encodeURIComponent(campaignId)}/dial`, "POST", {});
+  if (!data) return null;
+  return {
+    campaign: mapCampaign(data.campaign),
+    call: mapCampaignCall(data.call),
+  };
+}
+
+export async function listCampaignCalls(
+  campaignId: string,
+  limit = 10
+): Promise<CampaignCall[]> {
+  const data = await apiGet<ApiList<ApiCampaignCall>>(
+    `/campaigns/${encodeURIComponent(campaignId)}/calls?limit=${limit}`
+  );
+  if (!data) return mockCampaignCalls;
+  return data.items.map(mapCampaignCall);
+}
+
+export async function listDncEntries(): Promise<DncEntry[]> {
+  const data = await apiGet<ApiList<ApiDncEntry>>("/campaigns/dnc?limit=100");
+  if (!data) return mockDncEntries;
+  return data.items.map(mapDncEntry);
+}
+
+export interface NewDncEntry {
+  phone: string;
+  reason?: string;
+  source?: string;
+}
+
+export async function createDncEntry(
+  input: NewDncEntry
+): Promise<DncEntry | null> {
+  const data = await apiSend<ApiDncEntry>("/campaigns/dnc", "POST", {
+    phone: input.phone,
+    reason: input.reason ?? "Requested removal",
+    source: input.source ?? "Manual",
+  });
+  return data ? mapDncEntry(data) : null;
+}
+
+export async function deleteDncEntry(entryId: number): Promise<boolean> {
+  const data = await apiSend<Record<string, never>>(
+    `/campaigns/dnc/${entryId}`,
     "DELETE"
   );
   return data !== null;

@@ -325,6 +325,53 @@ class ChannelDeployment(SQLModel, table=True):
     )
 
 
+class OutboundCampaign(SQLModel, table=True):
+    __tablename__ = "outbound_campaigns"
+
+    id: str = Field(primary_key=True, max_length=64)
+    name: str = Field(max_length=120, index=True)
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
+    status: str = Field(default="draft", max_length=16, index=True)
+    contacts: int = Field(default=0, ge=0)
+    completed: int = Field(default=0, ge=0)
+    connected: int = Field(default=0, ge=0)
+    connect_rate: float = Field(default=0, ge=0, le=100)
+    meetings_booked: int = Field(default=0, ge=0)
+    start_date: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    calling_window_start: int = Field(default=9, ge=0, le=23)
+    calling_window_end: int = Field(default=20, ge=0, le=23)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    retry_delays_minutes: list[int] = Field(
+        default_factory=lambda: [240, 1440, 4320],
+        sa_column=Column(JSON, nullable=False),
+    )
+    consent_confirmed: bool = Field(default=True)
+    dnc_synced_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class DoNotCallEntry(SQLModel, table=True):
+    __tablename__ = "do_not_call_entries"
+
+    id: int | None = Field(default=None, primary_key=True)
+    phone: str = Field(max_length=40, unique=True, index=True)
+    reason: str = Field(default="Requested removal", max_length=120)
+    source: str = Field(default="Manual", max_length=80)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 

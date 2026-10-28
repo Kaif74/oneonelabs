@@ -1,7 +1,8 @@
 # OneOne Labs API
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, the text/audio runtime, telephony, tests/evals, and channels are implemented.
+tools, the text/audio runtime, telephony, tests/evals, channels, and outbound campaigns
+are implemented.
 
 ## Run
 
@@ -16,9 +17,10 @@ uv run uvicorn app.main:app --reload --port 8000
 - Health: http://localhost:8000/healthz
 
 SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
-documents, tools, tool-call history, phone numbers, calls, tests, test-run evidence, and
-channel deployments are seeded on first start. Override with `ONEONE_DATABASE_URL`, and
-turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+documents, tools, tool-call history, phone numbers, calls, tests, test-run evidence,
+channel deployments, outbound campaigns, and do-not-call entries are seeded on first
+start. Override with `ONEONE_DATABASE_URL`, and turn seeding off with
+`ONEONE_SEED_DEMO_DATA=false`.
 
 Webhook execution accepts private/loopback destinations by default so local endpoints
 work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
@@ -123,6 +125,20 @@ the default; both providers are local, so no API key is required. Check readines
 | GET | `/api/v1/channels/{id}` | Channel deployment detail |
 | PATCH | `/api/v1/channels/{id}` | Update name, agent, status, greeting, domains, or config |
 | DELETE | `/api/v1/channels/{id}` | Remove a channel deployment |
+| GET | `/api/v1/campaigns` | List/filter campaigns (`status`, `agent_id`, `q`) |
+| POST | `/api/v1/campaigns` | Create a campaign with contacts, window, and retries |
+| GET | `/api/v1/campaigns/stats` | Campaign status, audience, connect-rate, and DNC totals |
+| GET | `/api/v1/campaigns/dnc` | List do-not-call entries |
+| POST | `/api/v1/campaigns/dnc` | Add a do-not-call entry |
+| DELETE | `/api/v1/campaigns/dnc/{id}` | Remove a do-not-call entry |
+| GET | `/api/v1/campaigns/{id}` | Campaign detail |
+| PATCH | `/api/v1/campaigns/{id}` | Update audience, window, retries, or consent |
+| DELETE | `/api/v1/campaigns/{id}` | Delete a campaign |
+| POST | `/api/v1/campaigns/{id}/pause` | Pause a running campaign |
+| POST | `/api/v1/campaigns/{id}/resume` | Start or resume a campaign |
+| POST | `/api/v1/campaigns/{id}/duplicate` | Copy a campaign as a fresh draft |
+| POST | `/api/v1/campaigns/{id}/dial` | Simulate the next dial and log a telephony call |
+| GET | `/api/v1/campaigns/{id}/calls` | Recent calls logged by the campaign |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
@@ -237,6 +253,27 @@ dialing or carrier provisioning is performed yet. `sip_secret` and secret-like k
 placeholders instead. Releasing a number deletes its calls, and inbound call records
 increment the number's rolling `inbound` counter used by the 7-day stats.
 
+## Outbound campaigns
+
+Campaigns live in `/api/v1/campaigns`. Each record carries an agent, status (`draft`,
+`scheduled`, `running`, `paused`, `completed`), audience size, progress, connected count,
+connect rate, meetings booked, start date, calling window, retry delays, consent state,
+and last DNC sync. Status transitions are explicit endpoints: `pause` only accepts a
+running campaign, while `resume` starts a paused, scheduled, or draft campaign and
+rejects campaigns with no remaining contacts. `duplicate` creates a fresh draft with the
+same agent, audience, and calling rules.
+
+`POST /campaigns/{id}/dial` simulates one dial on a running campaign. It picks an active
+number, deterministically produces a connected, voicemail, or missed outcome from the
+campaign's connect rate, writes a telephony `Call` row, updates progress/connected/
+meetings, and marks the campaign complete when the audience is exhausted. Campaign calls
+are linked through the call summary prefix `Outbound campaign [id]`, so the existing call
+log and telephony stats stay in sync without a schema migration.
+
+The do-not-call list is stored in `do_not_call_entries` and served under
+`/campaigns/dnc`; entries are unique by phone and campaign stats expose the current count.
+Four campaigns and four DNC entries are seeded to mirror the frontend.
+
 ## Channels
 
 Channel deployments live in `/api/v1/channels`. Each record carries a kind (`web`,
@@ -252,7 +289,7 @@ seeded deployments mirror the frontend: web, inbound phone, WhatsApp (setup), SM
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
   knowledge.py         Chunking, tokenization, lexical retrieval
@@ -265,6 +302,7 @@ app/
   core/config.py       ONEONE_* settings
   core/db.py           Engine, session, table creation
   api/routes/agents.py
+  api/routes/campaigns.py
   api/routes/channels.py
   api/routes/conversations.py
   api/routes/knowledge.py
@@ -277,7 +315,7 @@ tests/
 
 ## Next
 
-1. Analytics, signed webhooks, and outbound campaigns.
+1. Analytics and signed webhooks.
 2. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
 3. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
 4. PostgreSQL + pgvector for semantic retrieval and migrations.

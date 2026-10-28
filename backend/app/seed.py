@@ -9,7 +9,9 @@ from app.models import (
     Call,
     ChannelDeployment,
     Conversation,
+    DoNotCallEntry,
     KnowledgeDocument,
+    OutboundCampaign,
     PhoneNumber,
     TestRun,
     Tool,
@@ -1792,4 +1794,113 @@ def seed_channels_data(session: Session) -> None:
         ),
     ]
     session.add_all(seeded)
+    session.commit()
+
+
+def seed_campaigns_data(session: Session) -> None:
+    if session.exec(select(OutboundCampaign)).first() is not None:
+        return
+
+    now = utcnow()
+    campaigns = [
+        OutboundCampaign(
+            id="camp_01",
+            name="October inbound follow-up",
+            agent_id="lead-qualification-agent",
+            status="running",
+            contacts=420,
+            completed=268,
+            connected=172,
+            connect_rate=64,
+            meetings_booked=24,
+            start_date=now - timedelta(days=3),
+            calling_window_start=9,
+            calling_window_end=20,
+            max_attempts=3,
+            retry_delays_minutes=[240, 1440, 4320],
+            consent_confirmed=True,
+            dnc_synced_at=now - timedelta(days=1),
+            created_at=now - timedelta(days=50),
+            updated_at=now - timedelta(hours=2),
+        ),
+        OutboundCampaign(
+            id="camp_02",
+            name="Enterprise webinar leads",
+            agent_id="lead-qualification-agent",
+            status="scheduled",
+            contacts=180,
+            start_date=now + timedelta(days=1),
+            calling_window_start=9,
+            calling_window_end=18,
+            max_attempts=4,
+            retry_delays_minutes=[120, 1440, 2880, 4320],
+            consent_confirmed=True,
+            dnc_synced_at=now - timedelta(hours=6),
+            created_at=now - timedelta(days=40),
+            updated_at=now - timedelta(hours=6),
+        ),
+        OutboundCampaign(
+            id="camp_03",
+            name="September product trial",
+            agent_id="lead-qualification-agent",
+            status="completed",
+            contacts=310,
+            completed=310,
+            connected=180,
+            connect_rate=58,
+            meetings_booked=18,
+            start_date=now - timedelta(days=38),
+            calling_window_start=10,
+            calling_window_end=19,
+            max_attempts=3,
+            retry_delays_minutes=[240, 1440, 4320],
+            consent_confirmed=True,
+            dnc_synced_at=now - timedelta(days=2),
+            created_at=now - timedelta(days=30),
+            updated_at=now - timedelta(days=30),
+        ),
+        OutboundCampaign(
+            id="camp_04",
+            name="Renewal reminders - Q4",
+            agent_id="appointment-reminder-agent",
+            status="draft",
+            contacts=96,
+            calling_window_start=9,
+            calling_window_end=17,
+            max_attempts=2,
+            retry_delays_minutes=[1440, 4320],
+            consent_confirmed=False,
+            created_at=now - timedelta(days=20),
+            updated_at=now - timedelta(days=2),
+        ),
+    ]
+    session.add_all(campaigns)
+
+    entries = [
+        DoNotCallEntry(
+            phone="+1 (212) 555-0148",
+            reason="Requested removal",
+            source="Inbound call",
+            created_at=now - timedelta(days=8),
+        ),
+        DoNotCallEntry(
+            phone="+1 (415) 555-0177",
+            reason="Regulatory list",
+            source="Federal DNC sync",
+            created_at=now - timedelta(days=6),
+        ),
+        DoNotCallEntry(
+            phone="+1 (646) 555-0121",
+            reason="Requested removal",
+            source="SMS reply STOP",
+            created_at=now - timedelta(days=4),
+        ),
+        DoNotCallEntry(
+            phone="+1 (312) 555-0164",
+            reason="Requested removal",
+            source="Manual",
+            created_at=now - timedelta(days=1),
+        ),
+    ]
+    session.add_all(entries)
     session.commit()

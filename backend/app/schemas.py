@@ -811,3 +811,126 @@ class ChannelStats(BaseModel):
     paused: int
     conversations_24h: int
     avg_first_response_ms: float
+
+
+CampaignStatus = Literal["draft", "scheduled", "running", "paused", "completed"]
+
+CAMPAIGN_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+DEFAULT_RETRY_DELAYS = [240, 1440, 4320]
+
+
+class CampaignCreate(BaseModel):
+    id: str | None = Field(default=None, pattern=CAMPAIGN_ID_PATTERN, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    agent_id: str = Field(min_length=1, max_length=64)
+    status: CampaignStatus = "draft"
+    contacts: int = Field(default=0, ge=0)
+    start_date: datetime | None = None
+    calling_window_start: int = Field(default=9, ge=0, le=23)
+    calling_window_end: int = Field(default=20, ge=0, le=23)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    retry_delays_minutes: list[int] = Field(
+        default_factory=lambda: list(DEFAULT_RETRY_DELAYS), max_length=6
+    )
+    consent_confirmed: bool = True
+
+
+class CampaignUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    agent_id: str | None = Field(default=None, max_length=64)
+    status: CampaignStatus | None = None
+    contacts: int | None = Field(default=None, ge=0)
+    start_date: datetime | None = None
+    calling_window_start: int | None = Field(default=None, ge=0, le=23)
+    calling_window_end: int | None = Field(default=None, ge=0, le=23)
+    max_attempts: int | None = Field(default=None, ge=1, le=10)
+    retry_delays_minutes: list[int] | None = Field(default=None, max_length=6)
+    consent_confirmed: bool | None = None
+
+
+class CampaignRead(BaseModel):
+    id: str
+    name: str
+    agent_id: str
+    agent_name: str | None
+    status: CampaignStatus
+    contacts: int
+    completed: int
+    connected: int
+    connect_rate: float
+    meetings_booked: int
+    start_date: datetime | None
+    calling_window_start: int
+    calling_window_end: int
+    max_attempts: int
+    retry_delays_minutes: list[int]
+    consent_confirmed: bool
+    dnc_synced_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CampaignList(BaseModel):
+    items: list[CampaignRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class CampaignStats(BaseModel):
+    total: int
+    active: int
+    scheduled: int
+    paused: int
+    draft: int
+    completed: int
+    contacts: int
+    reached: int
+    avg_connect_rate: float
+    meetings_booked: int
+    dnc_entries: int
+
+
+class CampaignCallRead(BaseModel):
+    id: str
+    phone_number: str
+    agent_id: str | None
+    agent_name: str | None
+    to_number: str
+    status: CallStatus
+    outcome: str
+    sentiment: Sentiment
+    duration_sec: int
+    cost: float
+    started_at: datetime
+
+
+class CampaignCallList(BaseModel):
+    items: list[CampaignCallRead]
+    total: int
+
+
+class CampaignDialResult(BaseModel):
+    campaign: CampaignRead
+    call: CampaignCallRead
+
+
+class DncEntryCreate(BaseModel):
+    phone: str = Field(min_length=3, max_length=40)
+    reason: str = Field(default="Requested removal", max_length=120)
+    source: str = Field(default="Manual", max_length=80)
+
+
+class DncEntryRead(BaseModel):
+    id: int
+    phone: str
+    reason: str
+    source: str
+    created_at: datetime
+
+
+class DncEntryList(BaseModel):
+    items: list[DncEntryRead]
+    total: int
+    limit: int
+    offset: int

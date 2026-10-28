@@ -14,14 +14,15 @@ FastAPI backend when it is running.
 
 | Area | State |
 | --- | --- |
-| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, telephony, tests, channels, preview API-backed; other views mock/local) |
+| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, telephony, tests, channels, outbound, preview API-backed; other views mock/local) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
 | Telephony | Complete (numbers, assignment, calls, carriers, stats, demo test calls) |
 | Tests & evals | Complete (suites, runs, checks, transcripts, batch runner) |
 | Channels | Complete (deployments, agent assignment, health, stats, snippets) |
+| Outbound campaigns | Complete (lifecycle, calling windows, simulated dialing, reports, DNC) |
 | Text runtime control plane + BYOK provider | Complete (REST + WebSocket) |
 | Pipecat audio transport | Complete (local Whisper STT + Flite TTS, WebSocket PCM16) |
-| Backend test suite | 48 passing; ruff clean |
+| Backend test suite | 53 passing; ruff clean |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
 | Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
@@ -78,9 +79,10 @@ uv run pytest
 ```
 
 The API seeds four agents, seven conversations, five knowledge documents, seven
-tools, four phone numbers, eight calls, eight tests, six test-run records, and five
-channel deployments into SQLite on first start. See [`backend/README.md`](backend/README.md)
-for endpoints and configuration.
+tools, four phone numbers, eight calls, eight tests, six test-run records, five
+channel deployments, four outbound campaigns, and four do-not-call entries into SQLite
+on first start. See [`backend/README.md`](backend/README.md) for endpoints and
+configuration.
 
 ## Routes
 
@@ -102,7 +104,7 @@ for endpoints and configuration.
 | `/integrations` | Integration directory with connected/available split, scopes, credential vault |
 | `/channels` | API-backed channel deployments with agent assignment, greetings, domains, health, traffic, and deploy snippets |
 | `/whatsapp` | Meta setup checklist, sandbox chat preview, templates, messaging policy |
-| `/outbound` | Campaign list, progress, pause/resume, calling windows, compliance, new-campaign wizard |
+| `/outbound` | API-backed campaigns with progress, pause/resume/launch, dialing, reports, calling windows, DNC management, and new-campaign wizard |
 | `/settings` | General, members, billing & usage, API keys, webhooks, data & compliance, limits & alerts |
 
 ### Agent scope
@@ -147,7 +149,7 @@ Every agent has its own sidebar and workspace:
 | Users and issues | Yes |
 | Phone numbers and SIP/Twilio routing | Yes; API-backed numbers, assignment, calls, carriers, demo test calls |
 | WhatsApp Business (templates, opt-in, 24-hour window) | Yes, mock |
-| Outbound campaigns (calling windows, retries, DNC) | Yes, mock |
+| Outbound campaigns (calling windows, retries, DNC) | Yes; API-backed campaigns, status lifecycle, simulated dialing, reports, and DNC management |
 | Channels (web widget, phone, SMS, Slack, email, Telegram, Teams) | Yes; API-backed deployments, assignment, health, and stats |
 | Integrations directory + credential vault | Yes, mock |
 | Workspace settings (members, billing, API keys, webhooks, compliance, limits) | Yes |
@@ -184,7 +186,7 @@ src/
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
     knowledge.py        Chunking, tokenization, lexical retrieval
@@ -195,7 +197,7 @@ backend/
     audio_pipeline.py   Pipecat VAD/STT/reply/TTS processors and lifecycle
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, channels.py, tools.py, meta.py
+    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, channels.py, campaigns.py, tools.py, meta.py
   tests/                In-memory SQLite API tests
 ```
 
@@ -223,15 +225,15 @@ test calls; real Twilio/Telnyx dialing is the remaining carrier step. Tests & ev
 cover suites, scenario/tool/guardrail checks, stored checks and transcripts, a batch
 runner, and cumulative pass rates. Channels covers deployments across web, phone,
 WhatsApp, SMS, Slack, email, Telegram, and Teams with agent assignment, greetings,
-allowed domains, health, and 24-hour traffic stats.
+allowed domains, health, and 24-hour traffic stats. Outbound campaigns cover lifecycle
+status, calling windows, retries, audience progress, simulated dialing into the telephony
+call log, campaign reports, and do-not-call management.
 
 Next modules, each replacing a slice of mock data:
 
-1. **Outbound campaigns** — calling windows, retries, DNC, and live dialing on top of the
-   telephony call log.
-2. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
-3. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
-4. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
+1. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
+2. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
+3. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
    criteria and keyword checks.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
@@ -268,3 +270,8 @@ The channels module was verified against the API with 5 deployments (3 live, 1 s
 1 paused), 1,284 conversations in 24 hours, and a 1056.7 ms traffic-weighted first
 response; creating an Email channel, saving a greeting, and the health refresh all
 completed through the UI, and the page rendered without overflow at 1440 px and 390 px.
+The outbound module was verified against the API with 4 campaigns (1 running, 1 scheduled,
+1 draft, 1 completed), 1,006 contacts, 578 reached, a 61.0% connect rate, and 42 meetings;
+campaign creation, launch/pause/resume transitions, duplication, reports, and DNC add/remove
+all completed through the UI. The page rendered without horizontal overflow at 1440 px and
+390 px, with mobile tabs wrapping into a compact grid.

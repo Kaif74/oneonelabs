@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.routes import (
     agents,
+    campaigns,
     channels,
     conversations,
     knowledge,
@@ -14,6 +15,7 @@ from app.api.routes import (
 
 api_router = APIRouter()
 api_router.include_router(agents.router)
+api_router.include_router(campaigns.router)
 api_router.include_router(channels.router)
 api_router.include_router(conversations.router)
 api_router.include_router(knowledge.router)

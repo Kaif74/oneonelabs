@@ -29,6 +29,7 @@ def init_db() -> None:
 
     from app.models import Agent
     from app.seed import (
+        seed_campaigns_data,
         seed_channels_data,
         seed_demo_data,
         seed_knowledge_data,
@@ -45,3 +46,4 @@ def init_db() -> None:
         seed_telephony_data(session)
         seed_tests_data(session)
         seed_channels_data(session)
+        seed_campaigns_data(session)

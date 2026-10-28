@@ -93,6 +93,19 @@ def create_conversation(payload: ConversationCreate, session: SessionDep) -> Con
     session.add(conversation)
     session.commit()
     session.refresh(conversation)
+    from app.webhooks import emit_event
+
+    emit_event(
+        session,
+        "conversation.started",
+        {
+            "conversation_id": conversation.id,
+            "agent_id": conversation.agent_id,
+            "agent_name": conversation.agent_name,
+            "channel": conversation.channel,
+            "user_name": conversation.user_name,
+        },
+    )
     return conversation
 
 

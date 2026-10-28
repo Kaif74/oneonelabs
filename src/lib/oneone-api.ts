@@ -1,8 +1,14 @@
 import type {
   Agent,
+  AgentAnalytics,
   AgentColor,
   AgentStatus,
   AgentTest,
+  AnalyticsAgent,
+  AnalyticsEvaluation,
+  AnalyticsPoint,
+  AnalyticsStat,
+  AnalyticsSummary,
   Campaign,
   CampaignCall,
   CampaignStats,
@@ -26,6 +32,12 @@ import type {
   TestStats,
   Tool,
   TranscriptItem,
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEventInfo,
+  WebhookStats,
+  WebhookTestResult,
+  WorkspaceAnalytics,
 } from "./types";
 import {
   agents as mockAgents,
@@ -37,6 +49,7 @@ import {
   channelStats as mockChannelStats,
   conversations as mockConversations,
   dncEntries as mockDncEntries,
+  getAgentAnalyticsFallback,
   knowledgeDocuments as mockKnowledgeDocuments,
   phoneCalls as mockPhoneCalls,
   phoneNumbers as mockPhoneNumbers,
@@ -44,6 +57,12 @@ import {
   telephonyStats as mockTelephonyStats,
   testStats as mockTestStats,
   tools as mockTools,
+  webhookDeliveries as mockWebhookDeliveries,
+  webhookEndpoints as mockWebhookEndpoints,
+  webhookEvents as mockWebhookEvents,
+  webhookSigningSecret as mockWebhookSigningSecret,
+  webhookStats as mockWebhookStats,
+  workspaceAnalytics as mockWorkspaceAnalytics,
 } from "./mock-data";
 
 const API_BASE = (
@@ -351,6 +370,202 @@ interface ApiDncEntry {
   created_at: string;
 }
 
+interface ApiAnalyticsStat {
+  key: string;
+  label: string;
+  value: number;
+  kind: string;
+  delta: number;
+  positive: boolean;
+  history: number[];
+}
+
+interface ApiAnalyticsPoint {
+  date: string;
+  label: string;
+  conversations: number;
+  calls: number;
+  cost: number;
+  llm_cost: number;
+  avg_duration_sec: number;
+  success_rate: number;
+  csat: number;
+}
+
+interface ApiAnalyticsOutcome {
+  label: string;
+  value: number;
+}
+
+interface ApiAnalyticsSentiment {
+  positive: number;
+  neutral: number;
+  negative: number;
+}
+
+interface ApiAnalyticsTopic {
+  label: string;
+  count: number;
+  change: number;
+}
+
+interface ApiAnalyticsEvaluation {
+  id: string;
+  user_name: string;
+  agent_id: string;
+  agent_name: string;
+  outcome: string;
+  sentiment: string;
+  summary: string;
+  score: number;
+  started_at: string;
+}
+
+interface ApiAnalyticsCostSlice {
+  label: string;
+  value: number;
+  amount: number;
+}
+
+interface ApiAnalyticsLatency {
+  stt_ms: number;
+  llm_ms: number;
+  tts_ms: number;
+  total_ms: number;
+}
+
+interface ApiAnalyticsSummary {
+  conversations: number;
+  conversations_change: number;
+  success_rate: number;
+  success_change: number;
+  avg_duration_sec: number;
+  duration_change: number;
+  total_cost: number;
+  cost_change: number;
+  avg_cost: number;
+  avg_cost_change: number;
+  llm_cost: number;
+  llm_cost_change: number;
+  avg_llm_cost: number;
+  avg_llm_cost_change: number;
+  csat: number;
+  csat_change: number;
+  calls: number;
+  connected_calls: number;
+  connect_rate: number;
+  calls_cost: number;
+  active_conversations: number;
+  live_agents: number;
+  tests: number;
+  test_pass_rate: number;
+  tools: number;
+  tool_error_rate: number;
+  channels: number;
+  channel_conversations_24h: number;
+  campaigns_active: number;
+  campaign_reached: number;
+  campaign_meetings: number;
+}
+
+interface ApiAnalyticsAgent {
+  id: string;
+  name: string;
+  initials: string;
+  color: string;
+  status: string;
+  conversations: number;
+  success_rate: number;
+  avg_duration_sec: number;
+  total_cost: number;
+  avg_cost: number;
+  llm_cost: number;
+  csat: number;
+  sentiment: ApiAnalyticsSentiment;
+  trend: number[];
+}
+
+interface ApiWorkspaceAnalytics {
+  days: number;
+  generated_at: string;
+  summary: ApiAnalyticsSummary;
+  series: ApiAnalyticsPoint[];
+  stats: ApiAnalyticsStat[];
+  by_agent: ApiAnalyticsAgent[];
+  outcomes: ApiAnalyticsOutcome[];
+  sentiment: ApiAnalyticsSentiment;
+  topics: ApiAnalyticsTopic[];
+  evaluations: ApiAnalyticsEvaluation[];
+}
+
+interface ApiAgentAnalytics {
+  days: number;
+  generated_at: string;
+  agent_id: string;
+  agent_name: string;
+  status: string;
+  summary: ApiAnalyticsSummary;
+  series: ApiAnalyticsPoint[];
+  stats: ApiAnalyticsStat[];
+  outcomes: ApiAnalyticsOutcome[];
+  sentiment: ApiAnalyticsSentiment;
+  topics: ApiAnalyticsTopic[];
+  evaluations: ApiAnalyticsEvaluation[];
+  cost_breakdown: ApiAnalyticsCostSlice[];
+  latency: ApiAnalyticsLatency;
+}
+
+interface ApiWebhookEndpoint {
+  id: string;
+  url: string;
+  description: string;
+  events: string[];
+  status: string;
+  health: string;
+  max_retries: number;
+  failure_count: number;
+  deliveries_7d: number;
+  success_rate: number;
+  last_delivery_at: string | null;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiWebhookDelivery {
+  id: number;
+  endpoint_id: string;
+  event: string;
+  status: string;
+  status_code: number | null;
+  attempts: number;
+  latency_ms: number;
+  response_body: string;
+  error: string;
+  created_at: string;
+}
+
+interface ApiWebhookStats {
+  endpoints: number;
+  active: number;
+  paused: number;
+  failing: number;
+  deliveries_7d: number;
+  success_rate: number;
+  last_delivery_at: string | null;
+}
+
+interface ApiWebhookEvent {
+  id: string;
+  label: string;
+  description: string;
+}
+
+interface ApiWebhookTestResult {
+  endpoint_id: string;
+  delivery: ApiWebhookDelivery;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
@@ -481,7 +696,7 @@ function mapKnowledgeDocument(document: ApiKnowledgeDocument): KnowledgeDocument
     chunks: document.chunks_count,
     tokens: `${(document.tokens_count / 1000).toFixed(1)}k`,
     status: oneOf(["indexed", "processing", "failed"] as const, document.status, "processing"),
-    updatedAt: relativeTime(document.updated_at),
+    updatedAt: relativeTime(ensureUtc(document.updated_at)),
     usedBy: document.agent_names.length ? document.agent_names.join(", ") : "All agents",
   };
 }
@@ -702,6 +917,192 @@ function mapDncEntry(entry: ApiDncEntry): DncEntry {
   };
 }
 
+const ANALYTICS_KINDS = [
+  "count",
+  "currency",
+  "seconds",
+  "percent",
+  "rating",
+] as const;
+
+function mapAnalyticsPoint(point: ApiAnalyticsPoint): AnalyticsPoint {
+  return {
+    date: point.date,
+    label: point.label,
+    conversations: point.conversations,
+    calls: point.calls,
+    cost: point.cost,
+    llmCost: point.llm_cost,
+    avgDurationSec: point.avg_duration_sec,
+    successRate: point.success_rate,
+    csat: point.csat,
+  };
+}
+
+function mapAnalyticsStat(stat: ApiAnalyticsStat): AnalyticsStat {
+  return {
+    key: stat.key,
+    label: stat.label,
+    value: stat.value,
+    kind: oneOf(ANALYTICS_KINDS, stat.kind, "count"),
+    delta: stat.delta,
+    positive: stat.positive,
+    history: stat.history,
+  };
+}
+
+function mapAnalyticsEvaluation(
+  evaluation: ApiAnalyticsEvaluation
+): AnalyticsEvaluation {
+  return {
+    id: evaluation.id,
+    userName: evaluation.user_name,
+    agentId: evaluation.agent_id,
+    agentName: evaluation.agent_name,
+    outcome: evaluation.outcome,
+    sentiment: oneOf(SENTIMENTS, evaluation.sentiment, "neutral"),
+    summary: evaluation.summary,
+    score: evaluation.score,
+    startedAt: relativeTime(ensureUtc(evaluation.started_at)),
+  };
+}
+
+function mapAnalyticsSummary(summary: ApiAnalyticsSummary): AnalyticsSummary {
+  return {
+    conversations: summary.conversations,
+    conversationsChange: summary.conversations_change,
+    successRate: summary.success_rate,
+    successChange: summary.success_change,
+    avgDurationSec: summary.avg_duration_sec,
+    durationChange: summary.duration_change,
+    totalCost: summary.total_cost,
+    costChange: summary.cost_change,
+    avgCost: summary.avg_cost,
+    avgCostChange: summary.avg_cost_change,
+    llmCost: summary.llm_cost,
+    llmCostChange: summary.llm_cost_change,
+    avgLlmCost: summary.avg_llm_cost,
+    avgLlmCostChange: summary.avg_llm_cost_change,
+    csat: summary.csat,
+    csatChange: summary.csat_change,
+    calls: summary.calls,
+    connectedCalls: summary.connected_calls,
+    connectRate: summary.connect_rate,
+    callsCost: summary.calls_cost,
+    activeConversations: summary.active_conversations,
+    liveAgents: summary.live_agents,
+    tests: summary.tests,
+    testPassRate: summary.test_pass_rate,
+    tools: summary.tools,
+    toolErrorRate: summary.tool_error_rate,
+    channels: summary.channels,
+    channelConversations24h: summary.channel_conversations_24h,
+    campaignsActive: summary.campaigns_active,
+    campaignReached: summary.campaign_reached,
+    campaignMeetings: summary.campaign_meetings,
+  };
+}
+
+function mapAnalyticsAgent(agent: ApiAnalyticsAgent): AnalyticsAgent {
+  return {
+    id: agent.id,
+    name: agent.name,
+    initials: agent.initials,
+    color: oneOf(AGENT_COLORS, agent.color, "stone"),
+    status: oneOf(AGENT_STATUSES, agent.status, "draft"),
+    conversations: agent.conversations,
+    successRate: agent.success_rate,
+    avgDurationSec: agent.avg_duration_sec,
+    totalCost: agent.total_cost,
+    avgCost: agent.avg_cost,
+    llmCost: agent.llm_cost,
+    csat: agent.csat,
+    sentiment: agent.sentiment,
+    trend: agent.trend,
+  };
+}
+
+function mapWorkspaceAnalytics(
+  analytics: ApiWorkspaceAnalytics
+): WorkspaceAnalytics {
+  return {
+    days: analytics.days,
+    generatedAt: relativeTime(ensureUtc(analytics.generated_at)),
+    summary: mapAnalyticsSummary(analytics.summary),
+    series: analytics.series.map(mapAnalyticsPoint),
+    stats: analytics.stats.map(mapAnalyticsStat),
+    byAgent: analytics.by_agent.map(mapAnalyticsAgent),
+    outcomes: analytics.outcomes,
+    sentiment: analytics.sentiment,
+    topics: analytics.topics,
+    evaluations: analytics.evaluations.map(mapAnalyticsEvaluation),
+  };
+}
+
+function mapAgentAnalytics(analytics: ApiAgentAnalytics): AgentAnalytics {
+  return {
+    days: analytics.days,
+    generatedAt: relativeTime(ensureUtc(analytics.generated_at)),
+    summary: mapAnalyticsSummary(analytics.summary),
+    series: analytics.series.map(mapAnalyticsPoint),
+    stats: analytics.stats.map(mapAnalyticsStat),
+    outcomes: analytics.outcomes,
+    sentiment: analytics.sentiment,
+    topics: analytics.topics,
+    evaluations: analytics.evaluations.map(mapAnalyticsEvaluation),
+    agentId: analytics.agent_id,
+    agentName: analytics.agent_name,
+    status: oneOf(AGENT_STATUSES, analytics.status, "draft"),
+    costBreakdown: analytics.cost_breakdown.map((slice) => ({
+      label: slice.label,
+      value: slice.value,
+      amount: slice.amount,
+    })),
+    latency: {
+      sttMs: analytics.latency.stt_ms,
+      llmMs: analytics.latency.llm_ms,
+      ttsMs: analytics.latency.tts_ms,
+      totalMs: analytics.latency.total_ms,
+    },
+  };
+}
+
+function mapWebhookEndpoint(endpoint: ApiWebhookEndpoint): WebhookEndpoint {
+  return {
+    id: endpoint.id,
+    url: endpoint.url,
+    description: endpoint.description,
+    events: endpoint.events,
+    status: endpoint.status === "paused" ? "paused" : "active",
+    health: endpoint.health === "failing" ? "failing" : "healthy",
+    maxRetries: endpoint.max_retries,
+    failureCount: endpoint.failure_count,
+    deliveries7d: endpoint.deliveries_7d,
+    successRate: endpoint.success_rate,
+    lastDeliveryAt: endpoint.last_delivery_at
+      ? relativeTime(ensureUtc(endpoint.last_delivery_at))
+      : null,
+    lastError: endpoint.last_error,
+    createdAt: relativeTime(ensureUtc(endpoint.created_at)),
+    updatedAt: relativeTime(ensureUtc(endpoint.updated_at)),
+  };
+}
+
+function mapWebhookDelivery(delivery: ApiWebhookDelivery): WebhookDelivery {
+  return {
+    id: delivery.id,
+    endpointId: delivery.endpoint_id,
+    event: delivery.event,
+    status: delivery.status === "success" ? "success" : "failed",
+    statusCode: delivery.status_code,
+    attempts: delivery.attempts,
+    latencyMs: delivery.latency_ms,
+    responseBody: delivery.response_body,
+    error: delivery.error,
+    createdAt: relativeTime(ensureUtc(delivery.created_at)),
+  };
+}
+
 function mapAgent(agent: ApiAgent): Agent {
   return {
     id: agent.id,
@@ -710,7 +1111,7 @@ function mapAgent(agent: ApiAgent): Agent {
     initials: agent.initials,
     color: oneOf(AGENT_COLORS, agent.color, "stone"),
     status: oneOf(AGENT_STATUSES, agent.status, "draft"),
-    updatedAt: relativeTime(agent.updated_at),
+    updatedAt: relativeTime(ensureUtc(agent.updated_at)),
     voiceId: agent.voice_id,
     voiceName: agent.voice_name,
     llmProvider: agent.llm_provider,
@@ -1332,4 +1733,158 @@ export async function deleteDncEntry(entryId: number): Promise<boolean> {
     "DELETE"
   );
   return data !== null;
+}
+
+export async function getWorkspaceAnalytics(
+  days = 7
+): Promise<WorkspaceAnalytics> {
+  const data = await apiGet<ApiWorkspaceAnalytics>(
+    `/analytics/overview?days=${days}`
+  );
+  return data ? mapWorkspaceAnalytics(data) : mockWorkspaceAnalytics;
+}
+
+export async function getAgentAnalytics(
+  agentId: string,
+  days = 7
+): Promise<AgentAnalytics | null> {
+  const data = await apiGet<ApiAgentAnalytics>(
+    `/analytics/agents/${encodeURIComponent(agentId)}?days=${days}`
+  );
+  if (!data) return getAgentAnalyticsFallback(agentId);
+  return mapAgentAnalytics(data);
+}
+
+export async function listAnalyticsAgents(days = 7): Promise<AnalyticsAgent[]> {
+  const data = await apiGet<ApiAnalyticsAgent[]>(
+    `/analytics/agents?days=${days}`
+  );
+  if (!data) return mockWorkspaceAnalytics.byAgent;
+  return data.map(mapAnalyticsAgent);
+}
+
+export async function listWebhookEndpoints(): Promise<WebhookEndpoint[]> {
+  const data = await apiGet<{ items: ApiWebhookEndpoint[]; total: number }>(
+    "/webhooks"
+  );
+  if (!data) return mockWebhookEndpoints;
+  return data.items.map(mapWebhookEndpoint);
+}
+
+export async function getWebhookStats(): Promise<WebhookStats> {
+  const data = await apiGet<ApiWebhookStats>("/webhooks/stats");
+  if (!data) return mockWebhookStats;
+  return {
+    endpoints: data.endpoints,
+    active: data.active,
+    paused: data.paused,
+    failing: data.failing,
+    deliveries7d: data.deliveries_7d,
+    successRate: data.success_rate,
+    lastDeliveryAt: data.last_delivery_at
+      ? relativeTime(ensureUtc(data.last_delivery_at))
+      : null,
+  };
+}
+
+export async function listWebhookEvents(): Promise<WebhookEventInfo[]> {
+  const data = await apiGet<ApiWebhookEvent[]>("/webhooks/events");
+  if (!data) return mockWebhookEvents;
+  return data.map((event) => ({
+    id: event.id,
+    label: event.label,
+    description: event.description,
+  }));
+}
+
+export async function getWebhookSigningSecret(): Promise<string | null> {
+  const data = await apiGet<{ secret: string }>("/webhooks/signing-secret");
+  return data?.secret ?? mockWebhookSigningSecret;
+}
+
+export async function rotateWebhookSigningSecret(): Promise<string | null> {
+  const data = await apiSend<{ secret: string }>(
+    "/webhooks/signing-secret/rotate",
+    "POST",
+    {}
+  );
+  return data?.secret ?? null;
+}
+
+export interface NewWebhookEndpoint {
+  url: string;
+  description?: string;
+  events: string[];
+  maxRetries?: number;
+}
+
+export async function createWebhookEndpoint(
+  input: NewWebhookEndpoint
+): Promise<WebhookEndpoint | null> {
+  const data = await apiSend<ApiWebhookEndpoint>("/webhooks", "POST", {
+    url: input.url,
+    description: input.description ?? "",
+    events: input.events,
+    max_retries: input.maxRetries ?? 2,
+  });
+  return data ? mapWebhookEndpoint(data) : null;
+}
+
+export async function updateWebhookEndpoint(
+  endpointId: string,
+  patch: Partial<Pick<WebhookEndpoint, "url" | "description" | "events" | "status" | "maxRetries">>
+): Promise<WebhookEndpoint | null> {
+  const body: Record<string, unknown> = {};
+  if (patch.url !== undefined) body.url = patch.url;
+  if (patch.description !== undefined) body.description = patch.description;
+  if (patch.events !== undefined) body.events = patch.events;
+  if (patch.status !== undefined) body.status = patch.status;
+  if (patch.maxRetries !== undefined) body.max_retries = patch.maxRetries;
+  const data = await apiSend<ApiWebhookEndpoint>(
+    `/webhooks/${encodeURIComponent(endpointId)}`,
+    "PATCH",
+    body
+  );
+  return data ? mapWebhookEndpoint(data) : null;
+}
+
+export async function deleteWebhookEndpoint(
+  endpointId: string
+): Promise<boolean> {
+  const data = await apiSend<Record<string, never>>(
+    `/webhooks/${encodeURIComponent(endpointId)}`,
+    "DELETE"
+  );
+  return data !== null;
+}
+
+export async function testWebhookEndpoint(
+  endpointId: string
+): Promise<WebhookTestResult | null> {
+  const data = await apiSend<ApiWebhookTestResult>(
+    `/webhooks/${encodeURIComponent(endpointId)}/test`,
+    "POST",
+    {},
+    10000
+  );
+  if (!data) return null;
+  return {
+    endpointId: data.endpoint_id,
+    delivery: mapWebhookDelivery(data.delivery),
+  };
+}
+
+export async function listWebhookDeliveries(
+  endpointId: string,
+  limit = 20
+): Promise<WebhookDelivery[]> {
+  const data = await apiGet<{ items: ApiWebhookDelivery[]; total: number }>(
+    `/webhooks/${encodeURIComponent(endpointId)}/deliveries?limit=${limit}`
+  );
+  if (!data) {
+    return mockWebhookDeliveries.filter(
+      (delivery) => delivery.endpointId === endpointId
+    );
+  }
+  return data.items.map(mapWebhookDelivery);
 }

@@ -1,0 +1,60 @@
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query
+
+from app.analytics import agent_analytics, workspace_analytics
+from app.api.deps import SessionDep
+from app.schemas import AgentAnalytics, AnalyticsAgentRead, WorkspaceAnalytics
+
+router = APIRouter(tags=["analytics"], prefix="/analytics")
+
+
+@router.get("/overview", response_model=WorkspaceAnalytics)
+def analytics_overview(
+    session: SessionDep,
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+) -> WorkspaceAnalytics:
+    return workspace_analytics(session, days)
+
+
+@router.get("/timeseries")
+def analytics_timeseries(
+    session: SessionDep,
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+    agent_id: str | None = None,
+) -> dict:
+    analytics = (
+        agent_analytics(session, agent_id, days)
+        if agent_id
+        else workspace_analytics(session, days)
+    )
+    return {
+        "days": analytics.days,
+        "series": analytics.series,
+        "stats": analytics.stats,
+    }
+
+
+@router.get("/agents", response_model=list[AnalyticsAgentRead])
+def analytics_agents(
+    session: SessionDep,
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+) -> list[AnalyticsAgentRead]:
+    return workspace_analytics(session, days).by_agent
+
+
+@router.get("/agents/{agent_id}", response_model=AgentAnalytics)
+def analytics_agent(
+    agent_id: str,
+    session: SessionDep,
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+) -> AgentAnalytics:
+    try:
+        return agent_analytics(session, agent_id, days)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/health")
+def analytics_health() -> dict:
+    return {"status": "ok", "module": "analytics"}

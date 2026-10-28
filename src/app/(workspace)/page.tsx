@@ -19,14 +19,18 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
+import { issues, workspace } from "@/lib/mock-data";
 import {
-  agents,
-  conversations,
-  issues,
-  weeklyConversations,
-  workspace,
-} from "@/lib/mock-data";
-import { formatCurrency, formatDuration } from "@/lib/utils";
+  getWorkspaceAnalytics,
+  listAgents,
+  listConversations,
+} from "@/lib/oneone-api";
+import {
+  formatAnalyticsDelta,
+  formatAnalyticsValue,
+  formatCurrency,
+  formatDuration,
+} from "@/lib/utils";
 
 const tabs: NavTab[] = [
   { label: "General", href: "/" },
@@ -45,51 +49,6 @@ const tabs: NavTab[] = [
   { label: "Testing", href: "/agents/hotel-reservation-agent/tests" },
 ];
 
-const stats = [
-  {
-    label: "Conversations",
-    value: "184",
-    delta: "+12.4%",
-    positive: true,
-    data: [12, 18, 15, 22, 19, 28, 25, 31, 27, 35, 30, 38],
-  },
-  {
-    label: "Average duration",
-    value: "3m 48s",
-    delta: "+8s",
-    positive: true,
-    data: [180, 196, 188, 210, 202, 224, 212, 228, 220, 236, 230, 242],
-  },
-  {
-    label: "Total cost",
-    value: "$32.40",
-    delta: "-4.2%",
-    positive: true,
-    data: [40, 38, 41, 36, 39, 34, 36, 33, 35, 31, 33, 32],
-  },
-  {
-    label: "Average cost",
-    value: "$0.18",
-    delta: "-1.1%",
-    positive: true,
-    data: [21, 20, 22, 19, 20, 18, 19, 18, 17, 18, 17, 18],
-  },
-  {
-    label: "Total LLM cost",
-    value: "$14.80",
-    delta: "+2.3%",
-    positive: false,
-    data: [11, 12, 12, 13, 13, 14, 13, 15, 14, 15, 14, 15],
-  },
-  {
-    label: "Average LLM cost",
-    value: "$0.08",
-    delta: "-0.8%",
-    positive: true,
-    data: [9, 9, 8, 9, 8, 8, 8, 7, 8, 8, 7, 8],
-  },
-];
-
 const outcomeVariant: Record<
   string,
   "success" | "neutral" | "info" | "warning" | "danger" | "purple"
@@ -103,12 +62,24 @@ const outcomeVariant: Record<
   "Not qualified": "neutral",
 };
 
-export default function HomePage() {
+export default async function HomePage() {
+  const [analytics, agents, conversations] = await Promise.all([
+    getWorkspaceAnalytics(),
+    listAgents(),
+    listConversations(),
+  ]);
+  const summary = analytics.summary;
   const recent = conversations.slice(0, 5);
   const openIssues = issues.filter((issue) => issue.status !== "resolved").length;
-  const totalConversations = weeklyConversations.reduce(
-    (sum, item) => sum + item.conversations,
-    0
+  const totalConversations = summary.conversations;
+  const analyticsByAgent = new Map(
+    analytics.byAgent.map((agent) => [agent.id, agent])
+  );
+  const activeAgent =
+    analytics.byAgent.find((agent) => agent.status === "active") ?? agents[0];
+  const peak = analytics.series.reduce(
+    (best, point) => (point.conversations > best.conversations ? point : best),
+    analytics.series[0]
   );
 
   return (
@@ -123,8 +94,11 @@ export default function HomePage() {
               <span className="absolute inline-flex size-full animate-ping rounded-full bg-success opacity-60" />
               <span className="relative inline-flex size-1.5 rounded-full bg-success" />
             </span>
-            1 active conversation
-            <span className="text-subtle-foreground">· Hotel Reservation Agent</span>
+            {summary.activeConversations} active conversation
+            {summary.activeConversations === 1 ? "" : "s"}
+            {summary.activeConversations > 0 && activeAgent ? (
+              <span className="text-subtle-foreground">· {activeAgent.name}</span>
+            ) : null}
             <ChevronRight className="size-3" />
           </button>
           <p className="mt-6 text-[11px] font-medium text-muted-foreground">
@@ -152,12 +126,12 @@ export default function HomePage() {
       </div>
 
       <div className="grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-        {stats.map((stat) => (
-          <div key={stat.label} className="bg-surface p-4">
+        {analytics.stats.map((stat) => (
+          <div key={stat.key} className="bg-surface p-4">
             <div className="text-[11px] font-medium text-muted-foreground">{stat.label}</div>
             <div className="mt-1.5 flex items-end justify-between gap-2">
               <span className="text-[22px] font-semibold leading-7 tracking-[-0.03em]">
-                {stat.value}
+                {formatAnalyticsValue(stat)}
               </span>
               <span
                 className={
@@ -166,11 +140,11 @@ export default function HomePage() {
                     : "rounded bg-danger-soft px-1.5 py-0.5 text-[10px] font-medium text-danger"
                 }
               >
-                {stat.delta}
+                {formatAnalyticsDelta(stat)}
               </span>
             </div>
             <Sparkline
-              data={stat.data}
+              data={stat.history.length > 1 ? stat.history : [stat.value, stat.value]}
               className="mt-2 w-full opacity-80"
               color={stat.positive ? "#16803c" : "#b42318"}
             />
@@ -184,42 +158,52 @@ export default function HomePage() {
             <div>
               <CardTitle>Number of conversations</CardTitle>
               <CardDescription>
-                {totalConversations} conversations in the last 7 days across all agents
+                {totalConversations} conversations in the last {analytics.days} days across all agents
               </CardDescription>
             </div>
             <div className="flex items-center gap-2">
-              <Badge variant="success" dot>
-                +12.4%
+              <Badge variant={summary.conversationsChange >= 0 ? "success" : "danger"} dot>
+                {summary.conversationsChange >= 0 ? "+" : ""}
+                {summary.conversationsChange}%
               </Badge>
-              <span className="font-mono text-[10px] text-subtle-foreground">7d</span>
+              <span className="font-mono text-[10px] text-subtle-foreground">{analytics.days}d</span>
             </div>
           </CardHeader>
           <CardContent>
             <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-semibold tracking-[-0.04em]">184</span>
+              <span className="text-3xl font-semibold tracking-[-0.04em]">
+                {summary.conversations.toLocaleString("en-US")}
+              </span>
               <span className="text-xs text-muted-foreground">conversations</span>
             </div>
             <div className="mt-4">
               <AreaChart
-                data={weeklyConversations.map((item) => item.conversations)}
+                data={analytics.series.map((item) => item.conversations)}
                 height={208}
                 labels={false}
               />
               <div className="mt-2 flex justify-between px-1 text-[10px] text-subtle-foreground">
-                {weeklyConversations.map((item) => (
-                  <span key={item.day}>{item.day}</span>
+                {analytics.series.map((item) => (
+                  <span key={item.date}>{item.label}</span>
                 ))}
               </div>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-border pt-3 text-[11px] text-muted-foreground">
               <span>
-                Avg. per day <span className="font-medium text-foreground">26.3</span>
+                Avg. per day{" "}
+                <span className="font-medium text-foreground">
+                  {(summary.conversations / Math.max(1, analytics.days)).toFixed(1)}
+                </span>
               </span>
               <span>
-                Peak <span className="font-medium text-foreground">Sun · 35</span>
+                Peak{" "}
+                <span className="font-medium text-foreground">
+                  {peak?.label} · {peak?.conversations}
+                </span>
               </span>
               <span>
-                Conversion <span className="font-medium text-foreground">46%</span>
+                Conversion{" "}
+                <span className="font-medium text-foreground">{summary.successRate}%</span>
               </span>
               <span className="ml-auto flex items-center gap-1.5">
                 <span className="size-1.5 rounded-full bg-foreground" /> Conversations
@@ -240,11 +224,11 @@ export default function HomePage() {
               </Button>
             </CardHeader>
             <CardContent className="space-y-3">
-              {agents.map((agent) => {
+              {analytics.byAgent.map((agent) => {
                 const health =
-                  agent.metrics.conversations === 0
+                  agent.conversations === 0
                     ? 0
-                    : Math.min(100, agent.metrics.successRate);
+                    : Math.min(100, agent.successRate);
                 return (
                   <Link
                     key={agent.id}
@@ -263,7 +247,7 @@ export default function HomePage() {
                           {agent.name}
                         </span>
                         <span className="font-mono text-[10px] text-muted-foreground">
-                          {agent.metrics.conversations}
+                          {agent.conversations}
                         </span>
                       </div>
                       <div className="mt-1 flex items-center gap-2">
@@ -400,26 +384,34 @@ export default function HomePage() {
             <div>
               <div className="flex items-end justify-between">
                 <span className="text-xs text-muted-foreground">Success rate</span>
-                <span className="text-xl font-semibold tracking-[-0.03em]">86%</span>
+                <span className="text-xl font-semibold tracking-[-0.03em]">
+                  {summary.successRate}%
+                </span>
               </div>
               <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-strong">
-                <div className="h-full w-[86%] rounded-full bg-foreground" />
+                <div
+                  className="h-full rounded-full bg-foreground"
+                  style={{ width: `${summary.successRate}%` }}
+                />
               </div>
               <p className="mt-1.5 text-[10px] text-subtle-foreground">
-                158 successful of 184 conversations
+                {Math.round((summary.conversations * summary.successRate) / 100)} successful
+                of {summary.conversations} conversations
               </p>
             </div>
             <div className="border-t border-border pt-4">
               <div className="flex items-end justify-between">
                 <span className="text-xs text-muted-foreground">Average CSAT</span>
-                <span className="text-xl font-semibold tracking-[-0.03em]">4.7</span>
+                <span className="text-xl font-semibold tracking-[-0.03em]">
+                  {summary.csat.toFixed(2)}
+                </span>
               </div>
               <div className="mt-2 flex items-center gap-1">
                 {Array.from({ length: 5 }).map((_, index) => (
                   <span
                     key={index}
                     className={
-                      index < 4
+                      index < Math.round(summary.csat)
                         ? "text-sm text-[#f2b84b]"
                         : "text-sm text-[#e5c98f]"
                     }
@@ -428,22 +420,26 @@ export default function HomePage() {
                   </span>
                 ))}
                 <span className="ml-1 text-[10px] text-subtle-foreground">
-                  from 62 ratings
+                  from {summary.conversations} conversations
                 </span>
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3 border-t border-border pt-4">
               <div>
                 <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-subtle-foreground">
-                  <Clock3 className="size-3" /> Avg. wait
+                  <Clock3 className="size-3" /> Avg. duration
                 </div>
-                <div className="mt-1 text-base font-semibold">1.2s</div>
+                <div className="mt-1 text-base font-semibold">
+                  {formatDuration(Math.round(summary.avgDurationSec))}
+                </div>
               </div>
               <div>
                 <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-subtle-foreground">
-                  <Headphones className="size-3" /> Transfers
+                  <Headphones className="size-3" /> Calls
                 </div>
-                <div className="mt-1 text-base font-semibold">6.8%</div>
+                <div className="mt-1 text-base font-semibold">
+                  {summary.calls ? `${summary.connectRate}%` : "—"}
+                </div>
               </div>
             </div>
           </CardContent>
@@ -499,12 +495,15 @@ export default function HomePage() {
             <div className="mt-3 flex items-center justify-between border-t border-border pt-2.5">
               <span className="text-[10px] text-subtle-foreground">
                 <span className="font-medium text-foreground">
-                  {agent.metrics.conversations}
+                  {analyticsByAgent.get(agent.id)?.conversations ??
+                    agent.metrics.conversations}
                 </span>{" "}
                 conversations
               </span>
               <span className="text-[10px] text-subtle-foreground">
-                {agent.metrics.successRate}% success
+                {analyticsByAgent.get(agent.id)?.successRate ??
+                  agent.metrics.successRate}
+                % success
               </span>
             </div>
           </Link>
@@ -529,10 +528,10 @@ export default function HomePage() {
             <Sparkles className="size-4" />
           </span>
           <div>
-            <div className="text-xs font-medium">Prototype mode</div>
+            <div className="text-xs font-medium">Live analytics</div>
             <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              All screens are running on rich mock data. The FastAPI + Pipecat services come
-              next.
+              Metrics are computed by FastAPI from conversation rollups, with a rich mock
+              fallback if the API is offline.
             </p>
           </div>
         </div>
@@ -554,8 +553,8 @@ export default function HomePage() {
           <div>
             <div className="text-xs font-medium">Next milestone</div>
             <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              Wire the agent config and conversation APIs to Postgres, then add the Pipecat
-              worker.
+              Move the workspace to PostgreSQL + pgvector, then add multi-tenant auth and
+              role-based access.
             </p>
           </div>
         </div>

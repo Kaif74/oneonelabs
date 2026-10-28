@@ -1,6 +1,12 @@
 import type {
   Agent,
+  AgentAnalytics,
   AgentTest,
+  AnalyticsAgent,
+  AnalyticsEvaluation,
+  AnalyticsPoint,
+  AnalyticsStat,
+  AnalyticsSummary,
   Campaign,
   CampaignCall,
   CampaignStats,
@@ -21,6 +27,11 @@ import type {
   Tool,
   Version,
   Voice,
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEventInfo,
+  WebhookStats,
+  WorkspaceAnalytics,
   WorkflowEdge,
   WorkflowNode,
 } from "./types";
@@ -1912,6 +1923,485 @@ export const weeklyScores = [
   { label: "Sat", value: 95 },
   { label: "Sun", value: 94 },
 ];
+
+const analyticsDayLabels = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+const analyticsDayDates = [
+  "2026-10-22",
+  "2026-10-23",
+  "2026-10-24",
+  "2026-10-25",
+  "2026-10-26",
+  "2026-10-27",
+  "2026-10-28",
+];
+const analyticsConversationsByDay = [56, 74, 58, 96, 83, 108, 91];
+const analyticsCostByDay = [7.6, 10.3, 8.2, 14.1, 11.9, 15.4, 12.8];
+const analyticsLlmCostByDay = [2.8, 3.8, 3.0, 5.2, 4.4, 5.7, 4.7];
+const analyticsDurationByDay = [156, 168, 161, 174, 159, 166, 160];
+const analyticsSuccessByDay = [77, 79, 78, 81, 79, 78, 76];
+const analyticsCsatByDay = [4.5, 4.6, 4.5, 4.6, 4.5, 4.4, 4.5];
+
+export const analyticsSeries: AnalyticsPoint[] = analyticsConversationsByDay.map(
+  (conversations, index) => ({
+    date: analyticsDayDates[index],
+    label: analyticsDayLabels[index],
+    conversations,
+    calls: index > 4 ? 2 : 1,
+    cost: analyticsCostByDay[index],
+    llmCost: analyticsLlmCostByDay[index],
+    avgDurationSec: analyticsDurationByDay[index],
+    successRate: analyticsSuccessByDay[index],
+    csat: analyticsCsatByDay[index],
+  })
+);
+
+const analyticsSummary: AnalyticsSummary = {
+  conversations: 566,
+  conversationsChange: 12.4,
+  successRate: 78.4,
+  successChange: 4.2,
+  avgDurationSec: 161.9,
+  durationChange: -2.4,
+  totalCost: 80.25,
+  costChange: 6.8,
+  avgCost: 0.142,
+  avgCostChange: -1.1,
+  llmCost: 29.57,
+  llmCostChange: 2.3,
+  avgLlmCost: 0.052,
+  avgLlmCostChange: -0.8,
+  csat: 4.54,
+  csatChange: 0.2,
+  calls: 8,
+  connectedCalls: 5,
+  connectRate: 62.5,
+  callsCost: 1.2,
+  activeConversations: 1,
+  liveAgents: 3,
+  tests: 8,
+  testPassRate: 95.8,
+  tools: 7,
+  toolErrorRate: 4.8,
+  channels: 5,
+  channelConversations24h: 1284,
+  campaignsActive: 1,
+  campaignReached: 578,
+  campaignMeetings: 42,
+};
+
+export const analyticsStats: AnalyticsStat[] = [
+  {
+    key: "conversations",
+    label: "Conversations",
+    value: 566,
+    kind: "count",
+    delta: 12.4,
+    positive: true,
+    history: analyticsConversationsByDay,
+  },
+  {
+    key: "avg_duration",
+    label: "Average duration",
+    value: 161.9,
+    kind: "seconds",
+    delta: -2.4,
+    positive: true,
+    history: analyticsDurationByDay,
+  },
+  {
+    key: "total_cost",
+    label: "Total cost",
+    value: 80.25,
+    kind: "currency",
+    delta: 6.8,
+    positive: false,
+    history: analyticsCostByDay,
+  },
+  {
+    key: "avg_cost",
+    label: "Average cost",
+    value: 0.142,
+    kind: "currency",
+    delta: -1.1,
+    positive: true,
+    history: [0.14, 0.14, 0.14, 0.15, 0.14, 0.14, 0.14],
+  },
+  {
+    key: "llm_cost",
+    label: "Total LLM cost",
+    value: 29.57,
+    kind: "currency",
+    delta: 2.3,
+    positive: false,
+    history: analyticsLlmCostByDay,
+  },
+  {
+    key: "avg_llm_cost",
+    label: "Average LLM cost",
+    value: 0.052,
+    kind: "currency",
+    delta: -0.8,
+    positive: true,
+    history: [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+  },
+];
+
+function splitTotal(total: number, weights: number[]): number[] {
+  const sum = weights.reduce((acc, weight) => acc + weight, 0);
+  const raw = weights.map((weight) => (total * weight) / sum);
+  const rounded = raw.map((value) => Math.round(value));
+  const drift = total - rounded.reduce((acc, value) => acc + value, 0);
+  if (rounded.length > 0) rounded[rounded.length - 1] += drift;
+  return rounded;
+}
+
+const agentTrendWeights = [0.11, 0.13, 0.12, 0.16, 0.14, 0.19, 0.15];
+
+export const analyticsAgents: AnalyticsAgent[] = agents
+  .filter((agent) => agent.metrics.conversations > 0)
+  .map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    initials: agent.initials,
+    color: agent.color,
+    status: agent.status,
+    conversations: agent.metrics.conversations,
+    successRate: agent.metrics.successRate,
+    avgDurationSec: agent.metrics.avgDurationSec,
+    totalCost: agent.metrics.totalCost,
+    avgCost: agent.metrics.avgCost,
+    llmCost: agent.metrics.llmCost,
+    csat: agent.metrics.csat,
+    sentiment: { positive: 68, neutral: 24, negative: 8 },
+    trend: splitTotal(agent.metrics.conversations, agentTrendWeights),
+  }))
+  .sort((a, b) => b.conversations - a.conversations);
+
+function evaluationFor(
+  conversation: Conversation
+): AnalyticsEvaluation {
+  return {
+    id: conversation.id,
+    userName: conversation.userName,
+    agentId: conversation.agentId,
+    agentName: conversation.agentName,
+    outcome: conversation.outcome,
+    sentiment: conversation.sentiment,
+    summary: conversation.summary,
+    score: conversation.score,
+    startedAt: conversation.startedAt,
+  };
+}
+
+export const workspaceAnalytics: WorkspaceAnalytics = {
+  days: 7,
+  generatedAt: "just now",
+  summary: analyticsSummary,
+  series: analyticsSeries,
+  stats: analyticsStats,
+  byAgent: analyticsAgents,
+  outcomes: outcomeBreakdown.map((item) => ({
+    label: item.label,
+    value: item.value,
+  })),
+  sentiment: { positive: 68, neutral: 24, negative: 8 },
+  topics: topicBreakdown.map((item) => ({
+    label: item.label,
+    count: item.count,
+    change: item.change,
+  })),
+  evaluations: conversations.slice(0, 5).map(evaluationFor),
+};
+
+export function getAgentAnalyticsFallback(
+  agentId: string
+): AgentAnalytics | null {
+  const agent = getAgent(agentId);
+  if (!agent) return null;
+  const metrics = agent.metrics;
+  const total = metrics.conversations;
+  const trend = splitTotal(total, agentTrendWeights);
+  const series = analyticsSeries.map((point, index) => ({
+    ...point,
+    conversations: trend[index],
+    cost: total
+      ? Number(((metrics.totalCost * trend[index]) / total).toFixed(2))
+      : 0,
+    llmCost: total
+      ? Number(((metrics.llmCost * trend[index]) / total).toFixed(2))
+      : 0,
+    avgDurationSec: metrics.avgDurationSec,
+    successRate: metrics.successRate,
+    csat: metrics.csat,
+  }));
+  const agentConversations = conversations.filter(
+    (conversation) => conversation.agentId === agent.id
+  );
+  const evaluations = agentConversations.slice(0, 5).map(evaluationFor);
+  const outcomeTotal = outcomeBreakdown.reduce(
+    (sum, item) => sum + item.value,
+    0
+  );
+  const outcomes = outcomeBreakdown.map((item) => ({
+    label: item.label,
+    value: Math.round((item.value / outcomeTotal) * total),
+  }));
+  const remaining = Math.max(
+    0,
+    metrics.totalCost - metrics.llmCost - (metrics.avgCost > 0.15 ? 1.2 : 0)
+  );
+  const costParts = [
+    { label: "LLM inference", amount: metrics.llmCost },
+    { label: "Speech to text", amount: remaining * 0.42 },
+    { label: "Text to speech", amount: remaining * 0.37 },
+    { label: "Telephony", amount: metrics.avgCost > 0.15 ? 1.2 : 0 },
+    { label: "Platform", amount: remaining * 0.21 },
+  ];
+  const costTotal =
+    costParts.reduce((sum, item) => sum + item.amount, 0) || 1;
+
+  return {
+    days: 7,
+    generatedAt: "just now",
+    agentId: agent.id,
+    agentName: agent.name,
+    status: agent.status,
+    summary: {
+      ...analyticsSummary,
+      conversations: total,
+      successRate: metrics.successRate,
+      avgDurationSec: metrics.avgDurationSec,
+      totalCost: metrics.totalCost,
+      avgCost: metrics.avgCost,
+      llmCost: metrics.llmCost,
+      avgLlmCost: total ? Number((metrics.llmCost / total).toFixed(3)) : 0,
+      csat: metrics.csat,
+      calls: 0,
+      connectedCalls: 0,
+      connectRate: 0,
+      callsCost: 0,
+      activeConversations: agent.status === "active" ? 1 : 0,
+      campaignReached: 0,
+      campaignMeetings: 0,
+    },
+    series,
+    stats: [
+      {
+        key: "conversations",
+        label: "Conversations",
+        value: total,
+        kind: "count",
+        delta: metrics.conversationsChange,
+        positive: metrics.conversationsChange >= 0,
+        history: trend,
+      },
+      {
+        key: "success_rate",
+        label: "Success rate",
+        value: metrics.successRate,
+        kind: "percent",
+        delta: 4.2,
+        positive: true,
+        history: analyticsSuccessByDay,
+      },
+      {
+        key: "avg_duration",
+        label: "Avg. duration",
+        value: metrics.avgDurationSec,
+        kind: "seconds",
+        delta: 3.6,
+        positive: false,
+        history: analyticsDurationByDay,
+      },
+      {
+        key: "total_cost",
+        label: "Total cost",
+        value: metrics.totalCost,
+        kind: "currency",
+        delta: -4.2,
+        positive: true,
+        history: analyticsCostByDay,
+      },
+      {
+        key: "avg_cost",
+        label: "Avg. cost",
+        value: metrics.avgCost,
+        kind: "currency",
+        delta: -1.1,
+        positive: true,
+        history: analyticsCostByDay.map((cost, index) =>
+          trend[index] ? Number((cost / trend[index]).toFixed(3)) : 0
+        ),
+      },
+      {
+        key: "csat",
+        label: "CSAT",
+        value: metrics.csat,
+        kind: "rating",
+        delta: 0.2,
+        positive: true,
+        history: analyticsCsatByDay,
+      },
+    ],
+    outcomes,
+    sentiment: { positive: 68, neutral: 24, negative: 8 },
+    topics: topicBreakdown.map((item) => ({
+      label: item.label,
+      count: item.count,
+      change: item.change,
+    })),
+    evaluations,
+    costBreakdown: costParts.map((item) => ({
+      label: item.label,
+      value: Number(((item.amount / costTotal) * 100).toFixed(1)),
+      amount: Number(item.amount.toFixed(2)),
+    })),
+    latency: { sttMs: 180, llmMs: 410, ttsMs: 90, totalMs: 680 },
+  };
+}
+
+export const webhookEndpoints: WebhookEndpoint[] = [
+  {
+    id: "wh_events",
+    url: "https://acme.com/hooks/oneone",
+    description: "Production event mirror for the data warehouse.",
+    events: ["conversation.ended", "tool.failed", "channel.created"],
+    status: "active",
+    health: "healthy",
+    maxRetries: 0,
+    failureCount: 0,
+    deliveries7d: 22,
+    successRate: 100,
+    lastDeliveryAt: "4 minutes ago",
+    lastError: "",
+    createdAt: "42 days ago",
+    updatedAt: "4 minutes ago",
+  },
+  {
+    id: "wh_crm",
+    url: "https://acme.com/hooks/crm",
+    description: "Sync new contacts into the CRM.",
+    events: ["contact.created"],
+    status: "active",
+    health: "failing",
+    maxRetries: 0,
+    failureCount: 3,
+    deliveries7d: 10,
+    successRate: 70,
+    lastDeliveryAt: "26 minutes ago",
+    lastError: "HTTP 503",
+    createdAt: "21 days ago",
+    updatedAt: "26 minutes ago",
+  },
+];
+
+export const webhookStats: WebhookStats = {
+  endpoints: 2,
+  active: 2,
+  paused: 0,
+  failing: 1,
+  deliveries7d: 32,
+  successRate: 90.6,
+  lastDeliveryAt: "4 minutes ago",
+};
+
+export const webhookSigningSecret =
+  "whsec_demo_51Hb7c2e9a4f8d6c1b3e5a7f9d2c4e6a";
+
+export const webhookEvents: WebhookEventInfo[] = [
+  {
+    id: "conversation.started",
+    label: "Conversation started",
+    description: "A new voice or text conversation begins.",
+  },
+  {
+    id: "conversation.ended",
+    label: "Conversation ended",
+    description: "A conversation is completed with an outcome and transcript.",
+  },
+  {
+    id: "tool.succeeded",
+    label: "Tool succeeded",
+    description: "A tool or webhook action returned successfully.",
+  },
+  {
+    id: "tool.failed",
+    label: "Tool failed",
+    description: "A tool call failed after its retry budget.",
+  },
+  {
+    id: "channel.created",
+    label: "Channel created",
+    description: "A new channel deployment was added.",
+  },
+  {
+    id: "campaign.completed",
+    label: "Campaign completed",
+    description: "An outbound campaign finished its audience.",
+  },
+  {
+    id: "test.failed",
+    label: "Test failed",
+    description: "A scenario test finished below its success criteria.",
+  },
+  {
+    id: "contact.created",
+    label: "Contact created",
+    description: "A new end user was captured from a conversation.",
+  },
+];
+
+export const webhookDeliveries: WebhookDelivery[] = [
+  {
+    id: 1,
+    endpointId: "wh_events",
+    event: "conversation.ended",
+    status: "success",
+    statusCode: 200,
+    attempts: 1,
+    latencyMs: 128,
+    responseBody: '{"ok":true}',
+    error: "",
+    createdAt: "4 minutes ago",
+  },
+  {
+    id: 2,
+    endpointId: "wh_events",
+    event: "tool.failed",
+    status: "success",
+    statusCode: 200,
+    attempts: 1,
+    latencyMs: 164,
+    responseBody: '{"ok":true}',
+    error: "",
+    createdAt: "11 minutes ago",
+  },
+  {
+    id: 3,
+    endpointId: "wh_crm",
+    event: "contact.created",
+    status: "failed",
+    statusCode: 503,
+    attempts: 3,
+    latencyMs: 612,
+    responseBody: "",
+    error: "HTTP 503",
+    createdAt: "26 minutes ago",
+  },
+  {
+    id: 4,
+    endpointId: "wh_crm",
+    event: "contact.created",
+    status: "success",
+    statusCode: 201,
+    attempts: 1,
+    latencyMs: 402,
+    responseBody: '{"synced":true}',
+    error: "",
+    createdAt: "37 minutes ago",
+  },
+];
+
 
 export function getAgent(id: string) {
   return agents.find((agent) => agent.id === id);

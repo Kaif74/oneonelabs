@@ -58,6 +58,24 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { workspace } from "@/lib/mock-data";
+import {
+  createWebhookEndpoint,
+  deleteWebhookEndpoint,
+  getWebhookSigningSecret,
+  getWebhookStats,
+  listWebhookDeliveries,
+  listWebhookEndpoints,
+  listWebhookEvents,
+  rotateWebhookSigningSecret,
+  testWebhookEndpoint,
+  updateWebhookEndpoint,
+} from "@/lib/oneone-api";
+import type {
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEventInfo,
+  WebhookStats,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type SectionId =
@@ -902,37 +920,136 @@ function CreateKeyDialog({
   );
 }
 
-interface WebhookEndpoint {
-  id: string;
-  url: string;
-  events: string[];
-  status: "healthy" | "failing";
-  deliveries: string;
-  success: string;
-}
-
-const initialEndpoints: WebhookEndpoint[] = [
-  {
-    id: "wh_1",
-    url: "https://acme.com/hooks/oneone",
-    events: ["conversation.ended", "tool.failed"],
-    status: "healthy",
-    deliveries: "12.4k",
-    success: "99.8%",
-  },
-  {
-    id: "wh_2",
-    url: "https://acme.com/hooks/crm",
-    events: ["contact.created"],
-    status: "failing",
-    deliveries: "840",
-    success: "86.2%",
-  },
-];
-
 function WebhooksSettings() {
-  const [endpoints, setEndpoints] = React.useState(initialEndpoints);
+  const [endpoints, setEndpoints] = React.useState<WebhookEndpoint[]>([]);
+  const [events, setEvents] = React.useState<WebhookEventInfo[]>([]);
+  const [stats, setStats] = React.useState<WebhookStats | null>(null);
+  const [secret, setSecret] = React.useState("");
+  const [loading, setLoading] = React.useState(true);
   const [addOpen, setAddOpen] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [historyFor, setHistoryFor] = React.useState<WebhookEndpoint | null>(null);
+  const [deliveries, setDeliveries] = React.useState<WebhookDelivery[]>([]);
+  const [historyLoading, setHistoryLoading] = React.useState(false);
+
+  const refresh = React.useCallback(async () => {
+    const [nextEndpoints, nextStats] = await Promise.all([
+      listWebhookEndpoints(),
+      getWebhookStats(),
+    ]);
+    setEndpoints(nextEndpoints);
+    setStats(nextStats);
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    Promise.all([
+      listWebhookEndpoints(),
+      getWebhookStats(),
+      listWebhookEvents(),
+      getWebhookSigningSecret(),
+    ]).then(([nextEndpoints, nextStats, nextEvents, nextSecret]) => {
+      if (!active) return;
+      setEndpoints(nextEndpoints);
+      setStats(nextStats);
+      setEvents(nextEvents);
+      setSecret(nextSecret ?? "");
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleTest(endpoint: WebhookEndpoint) {
+    setBusyId(endpoint.id);
+    const result = await testWebhookEndpoint(endpoint.id);
+    setBusyId(null);
+    if (!result) {
+      toast.error("Could not test the endpoint", {
+        description: "The API did not return a delivery result.",
+      });
+      return;
+    }
+    if (result.delivery.status === "success") {
+      toast.success("Test event delivered", {
+        description: `HTTP ${result.delivery.statusCode} · ${result.delivery.latencyMs} ms`,
+      });
+    } else {
+      toast.error("Test event failed", {
+        description: result.delivery.error || "No response from the endpoint.",
+      });
+    }
+    await refresh();
+  }
+
+  async function handleToggle(endpoint: WebhookEndpoint) {
+    setBusyId(endpoint.id);
+    const next = await updateWebhookEndpoint(endpoint.id, {
+      status: endpoint.status === "active" ? "paused" : "active",
+    });
+    setBusyId(null);
+    if (!next) {
+      toast.error("Could not update the endpoint");
+      return;
+    }
+    await refresh();
+    toast.success(next.status === "paused" ? "Endpoint paused" : "Endpoint resumed");
+  }
+
+  async function handleRemove(endpoint: WebhookEndpoint) {
+    if (!window.confirm(`Remove ${endpoint.url}? Delivery history will be deleted.`)) {
+      return;
+    }
+    setBusyId(endpoint.id);
+    const deleted = await deleteWebhookEndpoint(endpoint.id);
+    setBusyId(null);
+    if (!deleted) {
+      toast.error("Could not remove the endpoint");
+      return;
+    }
+    await refresh();
+    toast.success("Endpoint removed");
+  }
+
+  async function handleRotate() {
+    setBusyId("secret");
+    const rotated = await rotateWebhookSigningSecret();
+    setBusyId(null);
+    if (!rotated) {
+      toast.error("Could not rotate the signing secret");
+      return;
+    }
+    setSecret(rotated);
+    toast.success("Signing secret rotated", {
+      description: "Update every endpoint before the next delivery.",
+    });
+  }
+
+  async function handleHistory(endpoint: WebhookEndpoint) {
+    setHistoryFor(endpoint);
+    setHistoryLoading(true);
+    setDeliveries([]);
+    const items = await listWebhookDeliveries(endpoint.id, 20);
+    setDeliveries(items);
+    setHistoryLoading(false);
+  }
+
+  async function handleCreate(input: { url: string; events: string[] }) {
+    const created = await createWebhookEndpoint({ ...input, maxRetries: 2 });
+    if (!created) {
+      toast.error("Could not add the endpoint", {
+        description: "Check the URL and selected event.",
+      });
+      return false;
+    }
+    setEndpoints((current) => [...current, created]);
+    await refresh();
+    toast.success("Endpoint added", {
+      description: "Send a test event to verify delivery.",
+    });
+    return true;
+  }
 
   return (
     <div className="space-y-4">
@@ -945,6 +1062,40 @@ function WebhooksSettings() {
           </Button>
         }
       >
+        {stats ? (
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {[
+              { label: "Endpoints", value: stats.endpoints },
+              { label: "Deliveries · 7d", value: stats.deliveries7d },
+              { label: "Success rate", value: `${stats.successRate}%` },
+              { label: "Failing", value: stats.failing },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-lg border border-border bg-surface-subtle px-3 py-2"
+              >
+                <div className="text-[9px] uppercase tracking-[0.06em] text-subtle-foreground">
+                  {item.label}
+                </div>
+                <div
+                  className={cn(
+                    "mt-0.5 text-sm font-semibold",
+                    item.label === "Failing" && Number(item.value) > 0 && "text-danger"
+                  )}
+                >
+                  {item.value}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {loading ? (
+          <div className="py-6 text-center text-[11px] text-muted-foreground">
+            Loading endpoints…
+          </div>
+        ) : null}
+
         <div className="space-y-2">
           {endpoints.map((endpoint) => (
             <div key={endpoint.id} className="rounded-lg border border-border px-3 py-3">
@@ -952,15 +1103,18 @@ function WebhooksSettings() {
                 <span
                   className={cn(
                     "mt-1 size-1.5 shrink-0 rounded-full",
-                    endpoint.status === "healthy" ? "bg-success" : "bg-danger"
+                    endpoint.health === "healthy" ? "bg-success" : "bg-danger"
                   )}
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="break-all font-mono text-[10px] font-medium">{endpoint.url}</span>
-                    <Badge variant={endpoint.status === "healthy" ? "success" : "danger"} dot>
-                      {endpoint.status}
+                    <Badge variant={endpoint.health === "healthy" ? "success" : "danger"} dot>
+                      {endpoint.health}
                     </Badge>
+                    {endpoint.status === "paused" ? (
+                      <Badge variant="neutral">paused</Badge>
+                    ) : null}
                   </div>
                   <div className="mt-1 flex flex-wrap gap-1">
                     {endpoint.events.map((event) => (
@@ -973,25 +1127,41 @@ function WebhooksSettings() {
                     ))}
                   </div>
                   <div className="mt-1.5 text-[9px] text-subtle-foreground">
-                    {endpoint.deliveries} deliveries · {endpoint.success} success · last 7 days
+                    {endpoint.deliveries7d} deliveries · {endpoint.successRate}% success · last 7
+                    days
+                    {endpoint.lastDeliveryAt ? ` · last ${endpoint.lastDeliveryAt}` : ""}
                   </div>
+                  {endpoint.lastError ? (
+                    <div className="mt-1 text-[9px] text-danger">{endpoint.lastError}</div>
+                  ) : null}
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   <Button
                     variant="ghost"
                     size="xs"
-                    onClick={() => toast.success("Test event sent")}
+                    disabled={busyId === endpoint.id}
+                    onClick={() => handleTest(endpoint)}
                   >
-                    <ExternalLink className="size-3" /> Test
+                    <ExternalLink className="size-3" />
+                    {busyId === endpoint.id ? "Testing…" : "Test"}
+                  </Button>
+                  <Button variant="ghost" size="xs" onClick={() => handleHistory(endpoint)}>
+                    <ArrowUpRight className="size-3" /> History
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={busyId === endpoint.id}
+                    onClick={() => handleToggle(endpoint)}
+                  >
+                    {endpoint.status === "active" ? "Pause" : "Resume"}
                   </Button>
                   <Button
                     variant="ghost"
                     size="xs"
                     className="text-danger"
-                    onClick={() => {
-                      setEndpoints((current) => current.filter((item) => item.id !== endpoint.id));
-                      toast.success("Endpoint removed");
-                    }}
+                    disabled={busyId === endpoint.id}
+                    onClick={() => handleRemove(endpoint)}
                   >
                     Remove
                   </Button>
@@ -1006,15 +1176,19 @@ function WebhooksSettings() {
         title="Signing secret"
         description="Verify every webhook with HMAC-SHA256 before trusting the payload."
       >
-        <div className="flex items-center gap-2">
-          <code className="flex-1 rounded-md border border-border bg-surface-subtle px-2.5 py-2 font-mono text-[10px] text-muted-foreground">
-            whsec_••••••••••••••••••••••••
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="min-w-0 flex-1 rounded-md border border-border bg-surface-subtle px-2.5 py-2 font-mono text-[10px] text-muted-foreground">
+            {secret ? `${secret.slice(0, 10)}${"•".repeat(18)}` : "whsec_••••••••••••••••••••••••"}
           </code>
           <Button
             variant="secondary"
             size="sm"
             onClick={() => {
-              if (navigator.clipboard) navigator.clipboard.writeText("whsec_demo_secret");
+              if (!secret) {
+                toast.error("Signing secret is not loaded yet");
+                return;
+              }
+              if (navigator.clipboard) navigator.clipboard.writeText(secret);
               toast.success("Signing secret copied");
             }}
           >
@@ -1023,9 +1197,10 @@ function WebhooksSettings() {
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => toast("Secret rotated — update your endpoint")}
+            disabled={busyId === "secret"}
+            onClick={handleRotate}
           >
-            Rotate
+            {busyId === "secret" ? "Rotating…" : "Rotate"}
           </Button>
         </div>
       </Panel>
@@ -1033,12 +1208,68 @@ function WebhooksSettings() {
       <AddWebhookDialog
         open={addOpen}
         onOpenChange={setAddOpen}
-        onCreate={(endpoint) => {
-          setEndpoints((current) => [...current, endpoint]);
-          setAddOpen(false);
-          toast.success("Endpoint added", { description: "A test event was sent." });
-        }}
+        events={events}
+        onCreate={handleCreate}
       />
+
+      <Dialog
+        open={historyFor !== null}
+        onOpenChange={(open) => {
+          if (!open) setHistoryFor(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Delivery history</DialogTitle>
+            <DialogDescription className="break-all">
+              {historyFor?.url ?? ""}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            {historyLoading ? (
+              <div className="py-6 text-center text-[11px] text-muted-foreground">
+                Loading deliveries…
+              </div>
+            ) : deliveries.length === 0 ? (
+              <div className="py-6 text-center text-[11px] text-muted-foreground">
+                No deliveries yet. Send a test event to get started.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {deliveries.map((delivery) => (
+                  <div
+                    key={delivery.id}
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-border px-3 py-2 text-[10px]"
+                  >
+                    <Badge
+                      variant={delivery.status === "success" ? "success" : "danger"}
+                      dot
+                    >
+                      {delivery.status}
+                    </Badge>
+                    <span className="font-mono">{delivery.event}</span>
+                    <span className="text-subtle-foreground">
+                      HTTP {delivery.statusCode ?? "—"} · {delivery.latencyMs} ms ·{" "}
+                      {delivery.attempts} attempt{delivery.attempts === 1 ? "" : "s"}
+                    </span>
+                    <span className="ml-auto text-subtle-foreground">
+                      {delivery.createdAt}
+                    </span>
+                    {delivery.error ? (
+                      <span className="w-full text-danger">{delivery.error}</span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="secondary" size="sm" onClick={() => setHistoryFor(null)}>
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -1046,14 +1277,25 @@ function WebhooksSettings() {
 function AddWebhookDialog({
   open,
   onOpenChange,
+  events,
   onCreate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (endpoint: WebhookEndpoint) => void;
+  events: WebhookEventInfo[];
+  onCreate: (input: { url: string; events: string[] }) => Promise<boolean>;
 }) {
   const [url, setUrl] = React.useState("");
   const [event, setEvent] = React.useState("conversation.ended");
+  const [submitting, setSubmitting] = React.useState(false);
+
+  React.useEffect(() => {
+    if (events.length > 0 && !events.some((item) => item.id === event)) {
+      setEvent(events[0].id);
+    }
+  }, [events, event]);
+
+  const validUrl = url.startsWith("https://") || url.startsWith("http://");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1068,7 +1310,7 @@ function AddWebhookDialog({
           <Field label="Endpoint URL">
             <Input
               value={url}
-              onChange={(event) => setUrl(event.target.value)}
+              onChange={(input) => setUrl(input.target.value)}
               placeholder="https://your-app.com/webhooks/oneone"
             />
           </Field>
@@ -1078,10 +1320,11 @@ function AddWebhookDialog({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="conversation.ended">conversation.ended</SelectItem>
-                <SelectItem value="conversation.started">conversation.started</SelectItem>
-                <SelectItem value="tool.failed">tool.failed</SelectItem>
-                <SelectItem value="contact.created">contact.created</SelectItem>
+                {events.map((item) => (
+                  <SelectItem key={item.id} value={item.id}>
+                    {item.id}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </Field>
@@ -1093,20 +1336,18 @@ function AddWebhookDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={!url.startsWith("https://")}
-            onClick={() => {
-              onCreate({
-                id: `wh_${Date.now()}`,
-                url,
-                events: [event],
-                status: "healthy",
-                deliveries: "0",
-                success: "—",
-              });
-              setUrl("");
+            disabled={!validUrl || submitting}
+            onClick={async () => {
+              setSubmitting(true);
+              const created = await onCreate({ url, events: [event] });
+              setSubmitting(false);
+              if (created) {
+                setUrl("");
+                onOpenChange(false);
+              }
             }}
           >
-            Add endpoint
+            {submitting ? "Adding…" : "Add endpoint"}
           </Button>
         </DialogFooter>
       </DialogContent>

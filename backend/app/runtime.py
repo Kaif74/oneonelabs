@@ -493,6 +493,22 @@ def end_session(
     session.refresh(runtime)
     if conversation is not None:
         session.refresh(conversation)
+        from app.webhooks import emit_event
+
+        emit_event(
+            session,
+            "conversation.ended",
+            {
+                "conversation_id": conversation.id,
+                "agent_id": conversation.agent_id,
+                "agent_name": conversation.agent_name,
+                "channel": conversation.channel,
+                "outcome": conversation.outcome,
+                "sentiment": conversation.sentiment,
+                "duration_sec": conversation.duration_sec,
+                "summary": conversation.summary,
+            },
+        )
 
 
 def resolve_agent(session: Session, agent_id: str) -> Agent:

@@ -934,3 +934,240 @@ class DncEntryList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+AnalyticsMetricKind = Literal["count", "currency", "seconds", "percent", "rating"]
+
+
+class AnalyticsStat(BaseModel):
+    key: str
+    label: str
+    value: float
+    kind: AnalyticsMetricKind
+    delta: float
+    positive: bool
+    history: list[float] = Field(default_factory=list)
+
+
+class AnalyticsPoint(BaseModel):
+    date: str
+    label: str
+    conversations: int
+    calls: int
+    cost: float
+    llm_cost: float
+    avg_duration_sec: float
+    success_rate: float
+    csat: float
+
+
+class AnalyticsOutcome(BaseModel):
+    label: str
+    value: int
+
+
+class AnalyticsSentiment(BaseModel):
+    positive: float
+    neutral: float
+    negative: float
+
+
+class AnalyticsTopic(BaseModel):
+    label: str
+    count: int
+    change: int
+
+
+class AnalyticsEvaluation(BaseModel):
+    id: str
+    user_name: str
+    agent_id: str
+    agent_name: str
+    outcome: str
+    sentiment: Sentiment
+    summary: str
+    score: float
+    started_at: datetime
+
+
+class AnalyticsCostSlice(BaseModel):
+    label: str
+    value: float
+    amount: float
+
+
+class AnalyticsLatency(BaseModel):
+    stt_ms: float
+    llm_ms: float
+    tts_ms: float
+    total_ms: float
+
+
+class AnalyticsSummary(BaseModel):
+    conversations: int
+    conversations_change: float
+    success_rate: float
+    success_change: float
+    avg_duration_sec: float
+    duration_change: float
+    total_cost: float
+    cost_change: float
+    avg_cost: float
+    avg_cost_change: float
+    llm_cost: float
+    llm_cost_change: float
+    avg_llm_cost: float
+    avg_llm_cost_change: float
+    csat: float
+    csat_change: float
+    calls: int
+    connected_calls: int
+    connect_rate: float
+    calls_cost: float
+    active_conversations: int
+    live_agents: int
+    tests: int
+    test_pass_rate: float
+    tools: int
+    tool_error_rate: float
+    channels: int
+    channel_conversations_24h: int
+    campaigns_active: int
+    campaign_reached: int
+    campaign_meetings: int
+
+
+class AnalyticsAgentRead(BaseModel):
+    id: str
+    name: str
+    initials: str
+    color: str
+    status: str
+    conversations: int
+    success_rate: float
+    avg_duration_sec: float
+    total_cost: float
+    avg_cost: float
+    llm_cost: float
+    csat: float
+    sentiment: AnalyticsSentiment
+    trend: list[int] = Field(default_factory=list)
+
+
+class WorkspaceAnalytics(BaseModel):
+    days: int
+    generated_at: datetime
+    summary: AnalyticsSummary
+    series: list[AnalyticsPoint]
+    stats: list[AnalyticsStat]
+    by_agent: list[AnalyticsAgentRead]
+    outcomes: list[AnalyticsOutcome]
+    sentiment: AnalyticsSentiment
+    topics: list[AnalyticsTopic]
+    evaluations: list[AnalyticsEvaluation]
+
+
+class AgentAnalytics(BaseModel):
+    days: int
+    generated_at: datetime
+    agent_id: str
+    agent_name: str
+    status: str
+    summary: AnalyticsSummary
+    series: list[AnalyticsPoint]
+    stats: list[AnalyticsStat]
+    outcomes: list[AnalyticsOutcome]
+    sentiment: AnalyticsSentiment
+    topics: list[AnalyticsTopic]
+    evaluations: list[AnalyticsEvaluation]
+    cost_breakdown: list[AnalyticsCostSlice]
+    latency: AnalyticsLatency
+
+
+WebhookStatus = Literal["active", "paused"]
+WebhookHealth = Literal["healthy", "failing"]
+WebhookDeliveryStatus = Literal["success", "failed"]
+
+
+class WebhookEndpointCreate(BaseModel):
+    id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$", max_length=64)
+    url: str = Field(min_length=8, max_length=2048)
+    description: str = Field(default="", max_length=500)
+    events: list[str] = Field(min_length=1, max_length=32)
+    status: WebhookStatus = "active"
+    max_retries: int = Field(default=2, ge=0, le=5)
+
+
+class WebhookEndpointUpdate(BaseModel):
+    url: str | None = Field(default=None, min_length=8, max_length=2048)
+    description: str | None = Field(default=None, max_length=500)
+    events: list[str] | None = Field(default=None, min_length=1, max_length=32)
+    status: WebhookStatus | None = None
+    max_retries: int | None = Field(default=None, ge=0, le=5)
+
+
+class WebhookEndpointRead(BaseModel):
+    id: str
+    url: str
+    description: str
+    events: list[str]
+    status: WebhookStatus
+    health: WebhookHealth
+    max_retries: int
+    failure_count: int
+    deliveries_7d: int
+    success_rate: float
+    last_delivery_at: datetime | None
+    last_error: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class WebhookEndpointList(BaseModel):
+    items: list[WebhookEndpointRead]
+    total: int
+
+
+class WebhookDeliveryRead(BaseModel):
+    id: int
+    endpoint_id: str
+    event: str
+    status: WebhookDeliveryStatus
+    status_code: int | None
+    attempts: int
+    latency_ms: float
+    response_body: str
+    error: str
+    created_at: datetime
+
+
+class WebhookDeliveryList(BaseModel):
+    items: list[WebhookDeliveryRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class WebhookStats(BaseModel):
+    endpoints: int
+    active: int
+    paused: int
+    failing: int
+    deliveries_7d: int
+    success_rate: float
+    last_delivery_at: datetime | None
+
+
+class WebhookEventInfo(BaseModel):
+    id: str
+    label: str
+    description: str
+
+
+class WebhookSigningSecret(BaseModel):
+    secret: str
+
+
+class WebhookTestResult(BaseModel):
+    endpoint_id: str
+    delivery: WebhookDeliveryRead

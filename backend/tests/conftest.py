@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.core.db import get_session
 from app.main import create_app
 from app.seed import (
+    seed_analytics_data,
     seed_campaigns_data,
     seed_channels_data,
     seed_demo_data,
@@ -16,6 +17,7 @@ from app.seed import (
     seed_telephony_data,
     seed_tests_data,
     seed_tools_data,
+    seed_webhooks_data,
 )
 
 
@@ -35,6 +37,8 @@ def engine() -> Engine:
         seed_tests_data(session)
         seed_channels_data(session)
         seed_campaigns_data(session)
+        seed_analytics_data(session)
+        seed_webhooks_data(session)
     return test_engine
 
 

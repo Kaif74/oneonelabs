@@ -164,6 +164,22 @@ def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool)
     session.commit()
     session.refresh(tool)
     session.refresh(call)
+    if not success:
+        from app.webhooks import emit_event
+
+        emit_event(
+            session,
+            "tool.failed",
+            {
+                "tool_id": tool.id,
+                "tool_name": tool.name,
+                "agent_id": call.agent_id,
+                "conversation_id": call.conversation_id,
+                "status_code": call.status_code,
+                "attempts": call.attempts,
+                "error": call.error,
+            },
+        )
     return call
 
 

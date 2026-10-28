@@ -9,14 +9,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
-  conversations,
   getAgent,
-  getAgentConversations,
-  outcomeBreakdown,
-  topicBreakdown,
-  weeklyScores,
 } from "@/lib/mock-data";
-import { formatCurrency } from "@/lib/utils";
+import { getAgentAnalytics, getAgentFromApi } from "@/lib/oneone-api";
+import { formatCurrency, formatDuration } from "@/lib/utils";
 
 export default async function AnalysisPage({
   params,
@@ -24,11 +20,28 @@ export default async function AnalysisPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const apiAgent = await getAgentFromApi(agentId);
+  const agent = apiAgent ?? getAgent(agentId);
   if (!agent) notFound();
-  const agentConversations = getAgentConversations(agent.id);
-  const totalCost = agentConversations.reduce((sum, item) => sum + item.cost, 0);
-  const evaluations = conversations.slice(0, 5);
+  const analytics = await getAgentAnalytics(agent.id);
+  if (!analytics) notFound();
+  const summary = analytics.summary;
+  const maxTopic = Math.max(1, ...analytics.topics.map((topic) => topic.count));
+  const costColors = [
+    "bg-foreground",
+    "bg-[#5b8cff]",
+    "bg-[#7cc4a4]",
+    "bg-[#f0b35b]",
+    "bg-[#d9d8d3]",
+  ];
+  const outcomeColors = [
+    "#18181b",
+    "#5b8cff",
+    "#7cc4a4",
+    "#f0b35b",
+    "#d9d8d3",
+    "#e08a8a",
+  ];
 
   return (
     <PageShell>
@@ -42,13 +55,28 @@ export default async function AnalysisPage({
         {[
           {
             label: "Resolution rate",
-            value: `${agent.metrics.successRate}%`,
-            delta: "+4.2%",
-            positive: true,
+            value: `${summary.successRate}%`,
+            delta: `${summary.successChange >= 0 ? "+" : ""}${summary.successChange}%`,
+            positive: summary.successChange >= 0,
           },
-          { label: "Average turns", value: "7.4", delta: "-0.6", positive: true },
-          { label: "Average CSAT", value: agent.metrics.csat || "4.7", delta: "+0.2", positive: true },
-          { label: "Total cost", value: formatCurrency(totalCost || 32.4), delta: "-4.2%", positive: true },
+          {
+            label: "Avg. duration",
+            value: formatDuration(Math.round(summary.avgDurationSec)),
+            delta: `${summary.durationChange >= 0 ? "+" : ""}${summary.durationChange}%`,
+            positive: summary.durationChange <= 0,
+          },
+          {
+            label: "Average CSAT",
+            value: summary.csat.toFixed(2),
+            delta: `${summary.csatChange >= 0 ? "+" : ""}${summary.csatChange}`,
+            positive: summary.csatChange >= 0,
+          },
+          {
+            label: "Total cost",
+            value: formatCurrency(summary.totalCost),
+            delta: `${summary.costChange >= 0 ? "+" : ""}${summary.costChange}%`,
+            positive: summary.costChange <= 0,
+          },
         ].map((stat) => (
           <div key={stat.label} className="bg-surface px-4 py-3.5">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
@@ -83,10 +111,18 @@ export default async function AnalysisPage({
               <CardTitle>Outcomes</CardTitle>
               <CardDescription>How conversations ended, last 7 days</CardDescription>
             </div>
-            <Badge variant="success">86% resolved</Badge>
+            <Badge variant="success">{summary.successRate}% resolved</Badge>
           </CardHeader>
           <CardContent>
-            <DonutChart segments={outcomeBreakdown} total={128} label="calls" />
+            <DonutChart
+              segments={analytics.outcomes.map((item, index) => ({
+                label: item.label,
+                value: item.value,
+                color: outcomeColors[index % outcomeColors.length],
+              }))}
+              total={Math.max(1, summary.conversations)}
+              label="conversations"
+            />
           </CardContent>
         </Card>
 
@@ -99,9 +135,9 @@ export default async function AnalysisPage({
           </CardHeader>
           <CardContent className="space-y-4">
             {[
-              { label: "Positive", value: 68, icon: ThumbsUp, tone: "text-success", bar: "bg-success" },
-              { label: "Neutral", value: 24, icon: Minus, tone: "text-muted-foreground", bar: "bg-[#c9c8c2]" },
-              { label: "Negative", value: 8, icon: ThumbsDown, tone: "text-danger", bar: "bg-danger" },
+              { label: "Positive", value: analytics.sentiment.positive, icon: ThumbsUp, tone: "text-success", bar: "bg-success" },
+              { label: "Neutral", value: analytics.sentiment.neutral, icon: Minus, tone: "text-muted-foreground", bar: "bg-[#c9c8c2]" },
+              { label: "Negative", value: analytics.sentiment.negative, icon: ThumbsDown, tone: "text-danger", bar: "bg-danger" },
             ].map((item) => {
               const Icon = item.icon;
               return (
@@ -118,8 +154,8 @@ export default async function AnalysisPage({
               );
             })}
             <div className="rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-[10px] leading-relaxed text-muted-foreground">
-              Negative sentiment is concentrated in billing questions. Consider adding a billing
-              procedure and a dedicated escalation path.
+              Sentiment is inferred from transcript tone and outcome signals. Negative
+              conversations are routed to review when a human escalation is detected.
             </div>
           </CardContent>
         </Card>
@@ -129,23 +165,30 @@ export default async function AnalysisPage({
         <Card>
           <CardHeader className="pb-2">
             <div>
-              <CardTitle>Evaluation trend</CardTitle>
-              <CardDescription>LLM-judge score over the last 7 days</CardDescription>
+              <CardTitle>Quality trend</CardTitle>
+              <CardDescription>Success rate over the last {analytics.days} days</CardDescription>
             </div>
-            <span className="text-lg font-semibold tracking-[-0.03em]">91.4</span>
+            <span className="text-lg font-semibold tracking-[-0.03em]">
+              {summary.successRate}%
+            </span>
           </CardHeader>
           <CardContent>
-            <AreaChart data={weeklyScores.map((item) => item.value)} height={170} labels={false} color="#6d4aff" />
+            <AreaChart
+              data={analytics.series.map((point) => point.successRate)}
+              height={170}
+              labels={false}
+              color="#6d4aff"
+            />
             <div className="mt-2 flex justify-between px-1 text-[10px] text-subtle-foreground">
-              {weeklyScores.map((item) => (
-                <span key={item.label}>{item.label}</span>
+              {analytics.series.map((point) => (
+                <span key={point.date}>{point.label}</span>
               ))}
             </div>
             <div className="mt-4 grid grid-cols-3 gap-3 border-t border-border pt-3">
               {[
-                { label: "Task completion", value: "94%" },
-                { label: "Tone", value: "91%" },
-                { label: "Accuracy", value: "89%" },
+                { label: "Test pass rate", value: `${summary.testPassRate}%` },
+                { label: "Tool errors", value: `${summary.toolErrorRate}%` },
+                { label: "Channels", value: `${summary.channels}` },
               ].map((item) => (
                 <div key={item.label}>
                   <div className="text-[9px] uppercase tracking-wider text-subtle-foreground">
@@ -166,13 +209,13 @@ export default async function AnalysisPage({
             </div>
           </CardHeader>
           <CardContent className="space-y-2.5">
-            {topicBreakdown.map((topic) => (
+            {analytics.topics.map((topic) => (
               <div key={topic.label} className="flex items-center gap-2 text-[11px]">
                 <span className="w-32 truncate text-muted-foreground">{topic.label}</span>
                 <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-strong">
                   <div
                     className="h-full rounded-full bg-foreground/75"
-                    style={{ width: `${(topic.count / 42) * 100}%` }}
+                    style={{ width: `${(topic.count / maxTopic) * 100}%` }}
                   />
                 </div>
                 <span className="w-6 text-right font-mono text-[10px]">{topic.count}</span>
@@ -206,7 +249,12 @@ export default async function AnalysisPage({
             </Button>
           </CardHeader>
           <div className="divide-y divide-border">
-            {evaluations.map((conversation) => (
+            {analytics.evaluations.length === 0 ? (
+              <div className="px-5 py-6 text-center text-[11px] text-muted-foreground">
+                No scored conversations in this window yet.
+              </div>
+            ) : null}
+            {analytics.evaluations.map((conversation) => (
               <div key={conversation.id} className="flex items-center gap-3 px-5 py-3">
                 <span className="grid size-7 place-items-center rounded-full bg-surface-strong text-[9px] font-semibold text-muted-foreground">
                   {conversation.userName
@@ -242,20 +290,17 @@ export default async function AnalysisPage({
               </div>
             </CardHeader>
             <CardContent className="space-y-3">
-              {[
-                { label: "LLM inference", value: 41, color: "bg-foreground" },
-                { label: "Speech to text", value: 24, color: "bg-[#5b8cff]" },
-                { label: "Text to speech", value: 21, color: "bg-[#7cc4a4]" },
-                { label: "Telephony", value: 9, color: "bg-[#f0b35b]" },
-                { label: "Platform", value: 5, color: "bg-[#d9d8d3]" },
-              ].map((item) => (
+              {analytics.costBreakdown.map((item, index) => (
                 <div key={item.label}>
                   <div className="mb-1 flex items-center justify-between text-[10px]">
                     <span className="text-muted-foreground">{item.label}</span>
                     <span className="font-mono">{item.value}%</span>
                   </div>
                   <div className="h-1 overflow-hidden rounded-full bg-surface-strong">
-                    <div className={`h-full rounded-full ${item.color}`} style={{ width: `${item.value}%` }} />
+                    <div
+                      className={`h-full rounded-full ${costColors[index % costColors.length]}`}
+                      style={{ width: `${item.value}%` }}
+                    />
                   </div>
                 </div>
               ))}
@@ -268,10 +313,10 @@ export default async function AnalysisPage({
                 <Clock3 className="size-3.5 text-[#6d4aff]" /> Latency budget
               </div>
               <div className="mt-2 space-y-1.5 text-[10px] text-muted-foreground">
-                <div className="flex justify-between"><span>STT finalization</span><span className="font-mono">180 ms</span></div>
-                <div className="flex justify-between"><span>LLM first token</span><span className="font-mono">410 ms</span></div>
-                <div className="flex justify-between"><span>TTS first chunk</span><span className="font-mono">90 ms</span></div>
-                <div className="flex justify-between border-t border-border pt-1.5 font-medium text-foreground"><span>Total</span><span className="font-mono">680 ms</span></div>
+                <div className="flex justify-between"><span>STT finalization</span><span className="font-mono">{analytics.latency.sttMs} ms</span></div>
+                <div className="flex justify-between"><span>LLM first token</span><span className="font-mono">{analytics.latency.llmMs} ms</span></div>
+                <div className="flex justify-between"><span>TTS first chunk</span><span className="font-mono">{analytics.latency.ttsMs} ms</span></div>
+                <div className="flex justify-between border-t border-border pt-1.5 font-medium text-foreground"><span>Total</span><span className="font-mono">{analytics.latency.totalMs} ms</span></div>
               </div>
             </CardContent>
           </Card>

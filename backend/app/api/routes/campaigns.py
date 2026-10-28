@@ -464,6 +464,21 @@ def dial_campaign(campaign_id: str, session: SessionDep) -> CampaignDialResult:
     session.commit()
     session.refresh(campaign)
     session.refresh(call)
+    if campaign.status == "completed":
+        from app.webhooks import emit_event
+
+        emit_event(
+            session,
+            "campaign.completed",
+            {
+                "campaign_id": campaign.id,
+                "name": campaign.name,
+                "agent_id": campaign.agent_id,
+                "contacts": campaign.contacts,
+                "connected": campaign.connected,
+                "meetings_booked": campaign.meetings_booked,
+            },
+        )
 
     agents = agent_lookup(session)
     return CampaignDialResult(

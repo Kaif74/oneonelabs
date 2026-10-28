@@ -6,6 +6,7 @@ from app.knowledge import reindex_document
 from app.models import (
     Agent,
     AgentTest,
+    AnalyticsDaily,
     Call,
     ChannelDeployment,
     Conversation,
@@ -16,8 +17,11 @@ from app.models import (
     TestRun,
     Tool,
     ToolCall,
+    WebhookDelivery,
+    WebhookEndpoint,
     utcnow,
 )
+from app.webhooks import get_signing_secret
 
 TRANSCRIPT_CANCELLATION = [
     {
@@ -1903,4 +1907,164 @@ def seed_campaigns_data(session: Session) -> None:
         ),
     ]
     session.add_all(entries)
+    session.commit()
+
+
+def seed_analytics_data(session: Session) -> None:
+    if session.exec(select(AnalyticsDaily)).first() is not None:
+        return
+
+    today = utcnow().date()
+    current_weights = [0.14, 0.15, 0.16, 0.17, 0.18, 0.20]
+    previous_weights = [0.13, 0.14, 0.14, 0.15, 0.15, 0.15, 0.14]
+    rows: list[AnalyticsDaily] = []
+
+    for agent in session.exec(select(Agent)).all():
+        metrics = agent.metrics or {}
+        conversations = int(metrics.get("conversations", 0) or 0)
+        if conversations <= 0:
+            continue
+        success_rate = float(metrics.get("success_rate", 0) or 0)
+        avg_duration = float(metrics.get("avg_duration_sec", 0) or 0)
+        total_cost = float(metrics.get("total_cost", 0) or 0)
+        llm_cost = float(metrics.get("llm_cost", 0) or 0)
+        csat = float(metrics.get("csat", 0) or 0)
+        change = float(metrics.get("conversations_change", 0) or 0) / 100
+        previous_total = (
+            conversations / (1 + change) if change > -0.9 else conversations * 0.9
+        )
+
+        for offset, weight in zip(range(1, 7), current_weights, strict=False):
+            count = round(conversations * weight)
+            rows.append(
+                AnalyticsDaily(
+                    day=(today - timedelta(days=offset)).isoformat(),
+                    agent_id=agent.id,
+                    conversations=count,
+                    successful=round(count * success_rate / 100),
+                    avg_duration_sec=avg_duration,
+                    cost=round(total_cost * weight, 2),
+                    llm_cost=round(llm_cost * weight, 2),
+                    csat=csat,
+                )
+            )
+
+        for offset, weight in zip(range(7, 14), previous_weights, strict=False):
+            count = round(previous_total * weight)
+            rows.append(
+                AnalyticsDaily(
+                    day=(today - timedelta(days=offset)).isoformat(),
+                    agent_id=agent.id,
+                    conversations=count,
+                    successful=round(count * success_rate / 100),
+                    avg_duration_sec=avg_duration,
+                    cost=round(total_cost * weight, 2),
+                    llm_cost=round(llm_cost * weight, 2),
+                    csat=csat,
+                )
+            )
+
+        daily_count = max(1, round(conversations / 7))
+        daily_cost = total_cost / 7
+        daily_llm = llm_cost / 7
+        for offset in range(14, 31):
+            rows.append(
+                AnalyticsDaily(
+                    day=(today - timedelta(days=offset)).isoformat(),
+                    agent_id=agent.id,
+                    conversations=daily_count,
+                    successful=round(daily_count * success_rate / 100),
+                    avg_duration_sec=avg_duration,
+                    cost=round(daily_cost, 2),
+                    llm_cost=round(daily_llm, 2),
+                    csat=csat,
+                )
+            )
+
+    session.add_all(rows)
+    session.commit()
+
+
+def seed_webhooks_data(session: Session) -> None:
+    if session.exec(select(WebhookEndpoint)).first() is not None:
+        return
+
+    now = utcnow()
+    secret = get_signing_secret(session)
+    endpoints = [
+        WebhookEndpoint(
+            id="wh_events",
+            url="https://acme.com/hooks/oneone",
+            description="Production event mirror for the data warehouse.",
+            events=["conversation.ended", "tool.failed", "channel.created"],
+            status="active",
+            secret=secret,
+            max_retries=0,
+            failure_count=0,
+            last_delivery_at=now - timedelta(minutes=4),
+            created_at=now - timedelta(days=42),
+            updated_at=now - timedelta(minutes=4),
+        ),
+        WebhookEndpoint(
+            id="wh_crm",
+            url="https://acme.com/hooks/crm",
+            description="Sync new contacts into the CRM.",
+            events=["contact.created"],
+            status="active",
+            secret=secret,
+            max_retries=0,
+            failure_count=3,
+            last_delivery_at=now - timedelta(minutes=26),
+            last_error="HTTP 503",
+            created_at=now - timedelta(days=21),
+            updated_at=now - timedelta(minutes=26),
+        ),
+    ]
+    session.add_all(endpoints)
+    session.commit()
+
+    deliveries: list[WebhookDelivery] = []
+    for index in range(22):
+        created = now - timedelta(hours=index * 7 + 1)
+        deliveries.append(
+            WebhookDelivery(
+                endpoint_id="wh_events",
+                event="conversation.ended" if index % 3 else "tool.failed",
+                status="success",
+                status_code=200,
+                attempts=1,
+                latency_ms=round(118 + (index * 17) % 210, 2),
+                payload={
+                    "id": f"evt_seed_events_{index}",
+                    "type": "conversation.ended",
+                    "created": created.isoformat(),
+                    "data": {"conversation_id": f"conv_seed_{index}"},
+                },
+                response_body='{"ok":true}',
+                created_at=created,
+            )
+        )
+    for index in range(10):
+        failed = index in {1, 4, 8}
+        created = now - timedelta(hours=index * 11 + 2)
+        deliveries.append(
+            WebhookDelivery(
+                endpoint_id="wh_crm",
+                event="contact.created",
+                status="failed" if failed else "success",
+                status_code=503 if failed else 201,
+                attempts=3 if failed else 1,
+                latency_ms=round(402 + (index * 47) % 320, 2),
+                payload={
+                    "id": f"evt_seed_crm_{index}",
+                    "type": "contact.created",
+                    "created": created.isoformat(),
+                    "data": {"contact_id": f"user_seed_{index}"},
+                },
+                response_body="" if failed else '{"synced":true}',
+                error="HTTP 503" if failed else "",
+                created_at=created,
+            )
+        )
+    session.add_all(deliveries)
     session.commit()

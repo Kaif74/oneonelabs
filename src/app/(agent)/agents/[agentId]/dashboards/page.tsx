@@ -7,8 +7,18 @@ import { AreaChart, Sparkline } from "@/components/common/charts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getAgent, getAgentConversations, weeklyConversations } from "@/lib/mock-data";
-import { formatCurrency, formatDuration } from "@/lib/utils";
+import { getAgent } from "@/lib/mock-data";
+import {
+  getAgentAnalytics,
+  getAgentFromApi,
+  listConversations,
+} from "@/lib/oneone-api";
+import {
+  formatAnalyticsDelta,
+  formatAnalyticsValue,
+  formatCurrency,
+  formatDuration,
+} from "@/lib/utils";
 
 export default async function DashboardsPage({
   params,
@@ -16,10 +26,15 @@ export default async function DashboardsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const apiAgent = await getAgentFromApi(agentId);
+  const agent = apiAgent ?? getAgent(agentId);
   if (!agent) notFound();
-  const agentConversations = getAgentConversations(agent.id);
-  const total = agentConversations.reduce((sum, item) => sum + item.cost, 0);
+  const [analytics, agentConversations] = await Promise.all([
+    getAgentAnalytics(agent.id),
+    listConversations(agent.id),
+  ]);
+  if (!analytics) notFound();
+  const total = analytics.summary.totalCost;
 
   return (
     <PageShell>
@@ -40,23 +55,28 @@ export default async function DashboardsPage({
       <DashboardToolbar />
 
       <div className="grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-        {[
-          { label: "Conversations", value: "38", delta: "+12.4%", data: [12, 18, 15, 22, 19, 28, 25, 31, 27, 35] },
-          { label: "Success rate", value: `${agent.metrics.successRate}%`, delta: "+4.2%", data: [78, 80, 79, 82, 81, 84, 83, 85, 84, 86] },
-          { label: "Avg. duration", value: formatDuration(agent.metrics.avgDurationSec), delta: "+8s", data: [188, 196, 202, 210, 208, 220, 218, 226, 222, 228] },
-          { label: "Total cost", value: formatCurrency(total), delta: "-4.2%", data: [7, 6.5, 6.8, 6.2, 6.4, 5.9, 6.1, 5.7, 5.8, 5.6] },
-          { label: "Avg. cost", value: formatCurrency(agent.metrics.avgCost), delta: "-1.1%", data: [20, 19, 19, 18, 18, 18, 17, 18, 17, 18] },
-          { label: "CSAT", value: agent.metrics.csat || "4.7", delta: "+0.2", data: [44, 45, 45, 46, 45, 46, 47, 46, 47, 47] },
-        ].map((stat) => (
-          <div key={stat.label} className="bg-surface p-4">
+        {analytics.stats.map((stat) => (
+          <div key={stat.key} className="bg-surface p-4">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
               {stat.label}
             </div>
             <div className="mt-1 flex items-baseline justify-between gap-1">
-              <span className="text-xl font-semibold tracking-[-0.03em]">{stat.value}</span>
-              <span className="text-[9px] text-success">{stat.delta}</span>
+              <span className="text-xl font-semibold tracking-[-0.03em]">
+                {formatAnalyticsValue(stat)}
+              </span>
+              <span
+                className={`text-[9px] ${
+                  stat.positive ? "text-success" : "text-danger"
+                }`}
+              >
+                {formatAnalyticsDelta(stat)}
+              </span>
             </div>
-            <Sparkline data={stat.data} className="mt-1.5 w-full opacity-70" />
+            <Sparkline
+              data={stat.history.length > 1 ? stat.history : [stat.value, stat.value]}
+              className="mt-1.5 w-full opacity-70"
+              color={stat.positive ? "#16803c" : "#b42318"}
+            />
           </div>
         ))}
       </div>
@@ -74,20 +94,22 @@ export default async function DashboardsPage({
           </CardHeader>
           <CardContent>
             <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-semibold tracking-[-0.04em]">38</span>
+              <span className="text-3xl font-semibold tracking-[-0.04em]">
+                {analytics.summary.conversations.toLocaleString("en-US")}
+              </span>
               <span className="text-xs text-muted-foreground">conversations</span>
               <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                $7.31 total cost
+                {formatCurrency(total)} total cost
               </span>
             </div>
             <AreaChart
-              data={weeklyConversations.map((item) => item.conversations)}
+              data={analytics.series.map((item) => item.conversations)}
               height={230}
               labels={false}
             />
             <div className="mt-2 flex justify-between px-1 text-[10px] text-subtle-foreground">
-              {weeklyConversations.map((item) => (
-                <span key={item.day}>{item.day}</span>
+              {analytics.series.map((item) => (
+                <span key={item.date}>{item.label}</span>
               ))}
             </div>
           </CardContent>
@@ -150,7 +172,7 @@ export default async function DashboardsPage({
             <CardTitle>Conversation log</CardTitle>
             <CardDescription>Latest activity for this agent</CardDescription>
           </div>
-          <Badge variant="outline">{agentConversations.length} calls</Badge>
+          <Badge variant="outline">{agentConversations.length} recent</Badge>
         </CardHeader>
         <div className="divide-y divide-border">
           {agentConversations.map((conversation) => (

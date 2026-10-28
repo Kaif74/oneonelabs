@@ -182,6 +182,19 @@ def create_channel(payload: ChannelCreate, session: SessionDep) -> ChannelRead:
     session.add(channel)
     session.commit()
     session.refresh(channel)
+    from app.webhooks import emit_event
+
+    emit_event(
+        session,
+        "channel.created",
+        {
+            "channel_id": channel.id,
+            "kind": channel.kind,
+            "name": channel.name,
+            "status": channel.status,
+            "agent_id": channel.agent_id,
+        },
+    )
     return channel_read(session, channel)
 
 

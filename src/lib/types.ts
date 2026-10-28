@@ -395,6 +395,213 @@ export interface DncEntry {
   createdAt: string;
 }
 
+export type AnalyticsMetricKind =
+  | "count"
+  | "currency"
+  | "seconds"
+  | "percent"
+  | "rating";
+
+export interface AnalyticsStat {
+  key: string;
+  label: string;
+  value: number;
+  kind: AnalyticsMetricKind;
+  delta: number;
+  positive: boolean;
+  history: number[];
+}
+
+export interface AnalyticsPoint {
+  date: string;
+  label: string;
+  conversations: number;
+  calls: number;
+  cost: number;
+  llmCost: number;
+  avgDurationSec: number;
+  successRate: number;
+  csat: number;
+}
+
+export interface AnalyticsOutcome {
+  label: string;
+  value: number;
+}
+
+export interface AnalyticsSentiment {
+  positive: number;
+  neutral: number;
+  negative: number;
+}
+
+export interface AnalyticsTopic {
+  label: string;
+  count: number;
+  change: number;
+}
+
+export interface AnalyticsEvaluation {
+  id: string;
+  userName: string;
+  agentId: string;
+  agentName: string;
+  outcome: string;
+  sentiment: Sentiment;
+  summary: string;
+  score: number;
+  startedAt: string;
+}
+
+export interface AnalyticsCostSlice {
+  label: string;
+  value: number;
+  amount: number;
+}
+
+export interface AnalyticsLatency {
+  sttMs: number;
+  llmMs: number;
+  ttsMs: number;
+  totalMs: number;
+}
+
+export interface AnalyticsSummary {
+  conversations: number;
+  conversationsChange: number;
+  successRate: number;
+  successChange: number;
+  avgDurationSec: number;
+  durationChange: number;
+  totalCost: number;
+  costChange: number;
+  avgCost: number;
+  avgCostChange: number;
+  llmCost: number;
+  llmCostChange: number;
+  avgLlmCost: number;
+  avgLlmCostChange: number;
+  csat: number;
+  csatChange: number;
+  calls: number;
+  connectedCalls: number;
+  connectRate: number;
+  callsCost: number;
+  activeConversations: number;
+  liveAgents: number;
+  tests: number;
+  testPassRate: number;
+  tools: number;
+  toolErrorRate: number;
+  channels: number;
+  channelConversations24h: number;
+  campaignsActive: number;
+  campaignReached: number;
+  campaignMeetings: number;
+}
+
+export interface AnalyticsAgent {
+  id: string;
+  name: string;
+  initials: string;
+  color: AgentColor;
+  status: AgentStatus;
+  conversations: number;
+  successRate: number;
+  avgDurationSec: number;
+  totalCost: number;
+  avgCost: number;
+  llmCost: number;
+  csat: number;
+  sentiment: AnalyticsSentiment;
+  trend: number[];
+}
+
+export interface WorkspaceAnalytics {
+  days: number;
+  generatedAt: string;
+  summary: AnalyticsSummary;
+  series: AnalyticsPoint[];
+  stats: AnalyticsStat[];
+  byAgent: AnalyticsAgent[];
+  outcomes: AnalyticsOutcome[];
+  sentiment: AnalyticsSentiment;
+  topics: AnalyticsTopic[];
+  evaluations: AnalyticsEvaluation[];
+}
+
+export interface AgentAnalytics {
+  days: number;
+  generatedAt: string;
+  agentId: string;
+  agentName: string;
+  status: AgentStatus;
+  summary: AnalyticsSummary;
+  series: AnalyticsPoint[];
+  stats: AnalyticsStat[];
+  outcomes: AnalyticsOutcome[];
+  sentiment: AnalyticsSentiment;
+  topics: AnalyticsTopic[];
+  evaluations: AnalyticsEvaluation[];
+  costBreakdown: AnalyticsCostSlice[];
+  latency: AnalyticsLatency;
+}
+
+export type WebhookStatus = "active" | "paused";
+export type WebhookHealth = "healthy" | "failing";
+export type WebhookDeliveryStatus = "success" | "failed";
+
+export interface WebhookEndpoint {
+  id: string;
+  url: string;
+  description: string;
+  events: string[];
+  status: WebhookStatus;
+  health: WebhookHealth;
+  maxRetries: number;
+  failureCount: number;
+  deliveries7d: number;
+  successRate: number;
+  lastDeliveryAt: string | null;
+  lastError: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebhookDelivery {
+  id: number;
+  endpointId: string;
+  event: string;
+  status: WebhookDeliveryStatus;
+  statusCode: number | null;
+  attempts: number;
+  latencyMs: number;
+  responseBody: string;
+  error: string;
+  createdAt: string;
+}
+
+export interface WebhookStats {
+  endpoints: number;
+  active: number;
+  paused: number;
+  failing: number;
+  deliveries7d: number;
+  successRate: number;
+  lastDeliveryAt: string | null;
+}
+
+export interface WebhookEventInfo {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface WebhookTestResult {
+  endpointId: string;
+  delivery: WebhookDelivery;
+}
+
 export type WorkflowNodeKind = "trigger" | "agent" | "tool" | "logic" | "transfer" | "end";
 
 export interface WorkflowNode {

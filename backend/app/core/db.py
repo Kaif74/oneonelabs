@@ -29,6 +29,7 @@ def init_db() -> None:
 
     from app.models import Agent
     from app.seed import (
+        seed_analytics_data,
         seed_campaigns_data,
         seed_channels_data,
         seed_demo_data,
@@ -36,6 +37,7 @@ def init_db() -> None:
         seed_telephony_data,
         seed_tests_data,
         seed_tools_data,
+        seed_webhooks_data,
     )
 
     with Session(get_engine()) as session:
@@ -47,3 +49,5 @@ def init_db() -> None:
         seed_tests_data(session)
         seed_channels_data(session)
         seed_campaigns_data(session)
+        seed_analytics_data(session)
+        seed_webhooks_data(session)

@@ -372,6 +372,79 @@ class DoNotCallEntry(SQLModel, table=True):
     )
 
 
+class AnalyticsDaily(SQLModel, table=True):
+    __tablename__ = "analytics_daily"
+
+    id: int | None = Field(default=None, primary_key=True)
+    day: str = Field(max_length=10, index=True)
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
+    conversations: int = Field(default=0, ge=0)
+    successful: int = Field(default=0, ge=0)
+    avg_duration_sec: float = Field(default=0, ge=0)
+    cost: float = Field(default=0, ge=0)
+    llm_cost: float = Field(default=0, ge=0)
+    csat: float = Field(default=0, ge=0, le=5)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class AppSetting(SQLModel, table=True):
+    __tablename__ = "app_settings"
+
+    key: str = Field(primary_key=True, max_length=80)
+    value: str = Field(default="", sa_column=Column(Text, nullable=False))
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class WebhookEndpoint(SQLModel, table=True):
+    __tablename__ = "webhook_endpoints"
+
+    id: str = Field(primary_key=True, max_length=64)
+    url: str = Field(sa_column=Column(Text, nullable=False))
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    events: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    status: str = Field(default="active", max_length=16, index=True)
+    secret: str = Field(default="", sa_column=Column(Text, nullable=False))
+    max_retries: int = Field(default=2, ge=0, le=5)
+    failure_count: int = Field(default=0, ge=0)
+    last_delivery_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class WebhookDelivery(SQLModel, table=True):
+    __tablename__ = "webhook_deliveries"
+
+    id: int | None = Field(default=None, primary_key=True)
+    endpoint_id: str = Field(
+        foreign_key="webhook_endpoints.id", max_length=64, index=True
+    )
+    event: str = Field(max_length=80, index=True)
+    status: str = Field(default="failed", max_length=16, index=True)
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    attempts: int = Field(default=1, ge=1)
+    latency_ms: float = Field(default=0, ge=0)
+    payload: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    response_body: str = Field(default="", sa_column=Column(Text, nullable=False))
+    error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 

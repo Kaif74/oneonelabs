@@ -2,8 +2,8 @@
 
 An open-source, ElevenLabs Agents–style workspace for building, testing, and deploying
 voice and chat agents. The frontend is complete with rich mock data, and agents,
-conversations, knowledge, tools, telephony, tests, and live preview read from the
-FastAPI backend when it is running.
+conversations, knowledge, tools, telephony, tests, channels, outbound campaigns,
+analytics, and webhooks read from the FastAPI backend when it is running.
 
 - Warm, light, dense operator UI
 - Separate workspace and agent scopes
@@ -14,15 +14,17 @@ FastAPI backend when it is running.
 
 | Area | State |
 | --- | --- |
-| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, telephony, tests, channels, outbound, preview API-backed; other views mock/local) |
+| Frontend routes & interactions | Complete (agents, conversations, knowledge, tools, telephony, tests, channels, outbound, analytics, webhooks, preview API-backed; other views mock/local) |
 | Backend core + agents + conversations + knowledge + tools | Complete (SQLite, seeded, tested) |
 | Telephony | Complete (numbers, assignment, calls, carriers, stats, demo test calls) |
 | Tests & evals | Complete (suites, runs, checks, transcripts, batch runner) |
 | Channels | Complete (deployments, agent assignment, health, stats, snippets) |
 | Outbound campaigns | Complete (lifecycle, calling windows, simulated dialing, reports, DNC) |
+| Analytics | Complete (daily rollups, workspace/agent dashboards, outcomes, sentiment, topics, evaluations, cost, latency) |
+| Webhooks | Complete (signed delivery, retries, history, test events, secret rotation) |
 | Text runtime control plane + BYOK provider | Complete (REST + WebSocket) |
 | Pipecat audio transport | Complete (local Whisper STT + Flite TTS, WebSocket PCM16) |
-| Backend test suite | 53 passing; ruff clean |
+| Backend test suite | 59 passing; ruff clean |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
 | Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
@@ -39,8 +41,8 @@ npm run typecheck  # tsc --noEmit
 ```
 
 Most views run on mock data with no environment variables. The agents, conversations,
-knowledge, tools, telephony, tests, and live preview views use the local API when it is
-running:
+knowledge, tools, telephony, tests, channels, outbound, analytics, webhooks, and live
+preview views use the local API when it is running:
 
 ```bash
 # Optional; defaults to http://localhost:8000/api/v1
@@ -80,7 +82,8 @@ uv run pytest
 
 The API seeds four agents, seven conversations, five knowledge documents, seven
 tools, four phone numbers, eight calls, eight tests, six test-run records, five
-channel deployments, four outbound campaigns, and four do-not-call entries into SQLite
+channel deployments, four outbound campaigns, four do-not-call entries, seven days
+of analytics rollups, and two webhook endpoints with delivery history into SQLite
 on first start. See [`backend/README.md`](backend/README.md) for endpoints and
 configuration.
 
@@ -90,7 +93,7 @@ configuration.
 
 | Route | What it covers |
 | --- | --- |
-| `/` | Home dashboard: live activity, agent cards, conversation volume, performance, recent conversations, issues |
+| `/` | Home dashboard: live analytics, agent health, conversation volume, performance, recent conversations, issues |
 | `/agents` | Agent directory with status, channels, metrics, and creation flow |
 | `/architect` | Describe-an-agent flow that drafts a full agent proposal and hands off to the builder |
 | `/conversations` | Master–detail transcript viewer with filters, sentiment, latency, cost, and an audio player mock |
@@ -105,7 +108,7 @@ configuration.
 | `/channels` | API-backed channel deployments with agent assignment, greetings, domains, health, traffic, and deploy snippets |
 | `/whatsapp` | Meta setup checklist, sandbox chat preview, templates, messaging policy |
 | `/outbound` | API-backed campaigns with progress, pause/resume/launch, dialing, reports, calling windows, DNC management, and new-campaign wizard |
-| `/settings` | General, members, billing & usage, API keys, webhooks, data & compliance, limits & alerts |
+| `/settings` | General, members, billing & usage, API keys, API-backed webhooks, data & compliance, limits & alerts |
 
 ### Agent scope
 
@@ -116,11 +119,11 @@ Every agent has its own sidebar and workspace:
 | `/agents/[agentId]` | Agent Spotlight: readiness, live preview, metrics, recent conversations, setup checklist |
 | `.../agent` | Core configuration: prompt, first message, LLM, voice, language, temperature, tools, knowledge |
 | `.../architect` | Per-agent Architect for iterating on the design |
-| `.../dashboards` | Agent analytics: volume, success, cost, CSAT, latency |
+| `.../dashboards` | Agent analytics from API rollups: volume, success, cost, CSAT, recent conversations |
 | `.../procedures` | Step-by-step procedures the agent follows |
 | `.../workflow` | Node-based conversation/workflow canvas |
 | `.../knowledge-base` | Agent-scoped knowledge and retrieval settings |
-| `.../analysis` | Transcript analysis, evaluation criteria, insights |
+| `.../analysis` | API-backed transcript analysis: outcomes, sentiment, topics, evaluations, cost, latency |
 | `.../tools` | Agent-scoped tool assignments |
 | `.../guardrails` | Safety, moderation, PII, and escalation rules |
 | `.../tests` | Agent-scoped test suites and runs |
@@ -145,14 +148,15 @@ Every agent has its own sidebar and workspace:
 | Guardrails and analysis | Yes |
 | Version control with diffs and rollback | Yes |
 | Conversations (transcripts, sentiment, latency, cost, audio player) | Yes |
-| Workspace + agent analytics dashboards | Yes |
+| Workspace + agent analytics dashboards | Yes; API-backed rollups, deltas, outcomes, sentiment, topics, evaluations, cost, and latency |
 | Users and issues | Yes |
 | Phone numbers and SIP/Twilio routing | Yes; API-backed numbers, assignment, calls, carriers, demo test calls |
 | WhatsApp Business (templates, opt-in, 24-hour window) | Yes, mock |
 | Outbound campaigns (calling windows, retries, DNC) | Yes; API-backed campaigns, status lifecycle, simulated dialing, reports, and DNC management |
 | Channels (web widget, phone, SMS, Slack, email, Telegram, Teams) | Yes; API-backed deployments, assignment, health, and stats |
 | Integrations directory + credential vault | Yes, mock |
-| Workspace settings (members, billing, API keys, webhooks, compliance, limits) | Yes |
+| Workspace settings (members, billing, API keys, webhooks, compliance, limits) | Yes; webhook endpoints, deliveries, and signing secret are API-backed |
+| Webhooks | Yes; HMAC-SHA256 signatures, per-endpoint retries, delivery history, test events, pause/resume, secret rotation |
 | Architect (describe → proposal → build) | Yes |
 
 Voice providers shown in the UI: **Kokoro 82M, Piper, XTTS v2, Chatterbox** as open-source
@@ -180,24 +184,27 @@ src/
   lib/
     types.ts            Domain types
     mock-data.ts        All demo data (single source of truth)
+    oneone-api.ts       API client, mappers, and mock fallbacks
     nav.ts              Workspace and agent navigation
     utils.ts            cn(), formatters
 
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
     knowledge.py        Chunking, tokenization, lexical retrieval
     tools.py            Schema validation, webhook execution, retries, built-ins
     runtime.py          Session lifecycle, grounded replies, citations, streaming
     evals.py            Scenario replay, checks, run persistence, pass rates
+    analytics.py        Daily rollups, window metrics, outcomes, cost, latency
+    webhooks.py         Event catalog, HMAC signing, delivery, retries, emission
     audio.py            ffmpeg Whisper STT and Flite TTS helpers
     audio_pipeline.py   Pipecat VAD/STT/reply/TTS processors and lifecycle
     seed.py             Demo data mirroring the frontend
     core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, channels.py, campaigns.py, tools.py, meta.py
+    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, channels.py, campaigns.py, analytics.py, webhooks.py, tools.py, meta.py
   tests/                In-memory SQLite API tests
 ```
 
@@ -205,8 +212,9 @@ Design and implementation notes:
 
 - **Next.js 16 App Router**, React 19, TypeScript, Tailwind CSS 4.
 - Radix UI primitives are wrapped in `components/ui` so styling stays consistent.
-- Agent creation persists through the API; other mutations are local React state plus Sonner
-  toasts, and list views fall back to mock data when the API is offline.
+- Agent creation persists through the API; analytics and webhook settings are API-backed,
+  and remaining mutations are local React state plus Sonner toasts. List views fall back
+  to mock data when the API is offline.
 - Layouts are responsive from 390 px up; wide tables scroll inside their cards rather
   than forcing page-level overflow.
 - `⌘K` / `Ctrl+K` opens the command palette for navigation and quick actions.
@@ -227,14 +235,20 @@ runner, and cumulative pass rates. Channels covers deployments across web, phone
 WhatsApp, SMS, Slack, email, Telegram, and Teams with agent assignment, greetings,
 allowed domains, health, and 24-hour traffic stats. Outbound campaigns cover lifecycle
 status, calling windows, retries, audience progress, simulated dialing into the telephony
-call log, campaign reports, and do-not-call management.
+call log, campaign reports, and do-not-call management. Analytics adds daily rollups,
+workspace and per-agent dashboards, previous-window deltas, outcome scaling, sentiment,
+topics, evaluations, cost breakdowns, and latency; webhooks add workspace-level HMAC-SHA256
+signing, endpoint CRUD, per-endpoint retries, delivery history, test events, health, and
+event emission for conversation, tool, channel, and campaign changes.
 
 Next modules, each replacing a slice of mock data:
 
-1. **Analytics & webhooks** — event pipeline, dashboards, signed webhook delivery.
-2. **PostgreSQL + pgvector** — semantic retrieval, migrations, production persistence.
-3. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
+1. **PostgreSQL + pgvector + auth** — semantic retrieval, migrations, production
+   persistence, multi-tenant workspaces, and role-based access.
+2. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
    criteria and keyword checks.
+3. **Real telephony** — Twilio/Telnyx provisioning and dialing behind the existing
+   telephony contracts.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
 are optional adapters behind the same TTS interface. The current SQLite store is a
@@ -274,4 +288,11 @@ The outbound module was verified against the API with 4 campaigns (1 running, 1 
 1 draft, 1 completed), 1,006 contacts, 578 reached, a 61.0% connect rate, and 42 meetings;
 campaign creation, launch/pause/resume transitions, duplication, reports, and DNC add/remove
 all completed through the UI. The page rendered without horizontal overflow at 1440 px and
-390 px, with mobile tabs wrapping into a compact grid.
+390 px, with mobile tabs wrapping into a compact grid. The analytics dashboards were verified
+against the API at 1440 px and 390 px with 569 conversations, 78.6% success, $81.05 total
+cost, 8 calls at a 62.5% connect rate, outcome segments summing to the headline count, and
+the agent dashboard showing 5 recent conversations; no console errors were recorded. Webhook
+settings were verified with 2 endpoints and 32 deliveries at 90.6% success: secret rotation,
+adding a local endpoint, sending a signed `webhook.test` (HTTP 200 with an HMAC-SHA256
+signature at the receiver), viewing delivery history, and removing the endpoint all completed
+through the UI while the seeded endpoints stayed intact.

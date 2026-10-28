@@ -1,8 +1,8 @@
 # OneOne Labs API
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, the text/audio runtime, telephony, tests/evals, channels, and outbound campaigns
-are implemented.
+tools, the text/audio runtime, telephony, tests/evals, channels, outbound campaigns,
+analytics, and signed webhooks are implemented.
 
 ## Run
 
@@ -18,9 +18,9 @@ uv run uvicorn app.main:app --reload --port 8000
 
 SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
 documents, tools, tool-call history, phone numbers, calls, tests, test-run evidence,
-channel deployments, outbound campaigns, and do-not-call entries are seeded on first
-start. Override with `ONEONE_DATABASE_URL`, and turn seeding off with
-`ONEONE_SEED_DEMO_DATA=false`.
+channel deployments, outbound campaigns, do-not-call entries, analytics rollups, and
+webhook endpoints/deliveries are seeded on first start. Override with
+`ONEONE_DATABASE_URL`, and turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
 
 Webhook execution accepts private/loopback destinations by default so local endpoints
 work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
@@ -139,6 +139,23 @@ the default; both providers are local, so no API key is required. Check readines
 | POST | `/api/v1/campaigns/{id}/duplicate` | Copy a campaign as a fresh draft |
 | POST | `/api/v1/campaigns/{id}/dial` | Simulate the next dial and log a telephony call |
 | GET | `/api/v1/campaigns/{id}/calls` | Recent calls logged by the campaign |
+| GET | `/api/v1/analytics/overview` | Workspace analytics (`days`, 1–90) |
+| GET | `/api/v1/analytics/timeseries` | Series and stat cards (`days`, optional `agent_id`) |
+| GET | `/api/v1/analytics/agents` | Per-agent analytics for the workspace |
+| GET | `/api/v1/analytics/agents/{agent_id}` | Agent analytics, outcomes, cost, and latency |
+| GET | `/api/v1/analytics/health` | Analytics module health |
+| GET | `/api/v1/webhooks/events` | Webhook event catalog |
+| GET | `/api/v1/webhooks/stats` | Endpoint, delivery, success, and failing totals |
+| GET | `/api/v1/webhooks/signing-secret` | Workspace signing secret |
+| POST | `/api/v1/webhooks/signing-secret/rotate` | Rotate the workspace signing secret |
+| GET | `/api/v1/webhooks` | List endpoints (`status`, `q`) |
+| POST | `/api/v1/webhooks` | Add an endpoint and subscribe it to events |
+| GET | `/api/v1/webhooks/{id}` | Endpoint detail with 7-day health |
+| PATCH | `/api/v1/webhooks/{id}` | Update URL, events, description, status, or retries |
+| DELETE | `/api/v1/webhooks/{id}` | Remove an endpoint and its delivery history |
+| POST | `/api/v1/webhooks/{id}/test` | Send a signed `webhook.test` delivery |
+| GET | `/api/v1/webhooks/{id}/deliveries` | Delivery history (`limit`, `offset`) |
+| POST | `/api/v1/webhooks/{id}/deliveries` | Send a custom test payload |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
@@ -284,24 +301,55 @@ the traffic-weighted average first-response time across channels with traffic. F
 seeded deployments mirror the frontend: web, inbound phone, WhatsApp (setup), SMS
 (paused), and Slack.
 
+## Analytics
+
+Analytics is computed from `AnalyticsDaily` rollups plus live conversations in the window.
+`GET /analytics/overview` returns summary deltas, a daily series, stat cards, per-agent
+rows, outcomes, sentiment, topics, and recent evaluations. `GET /analytics/agents/{id}`
+adds cost slices and a latency budget. Previous-window snapshots drive the deltas.
+
+Outcome counts are scaled to the rollup conversation total so the donut segments sum to
+the headline count. Telephony cost is added only for calls without a `conversation_id`,
+so a call linked to a conversation is not counted twice. Seven days of rollups are
+seeded for the four demo agents.
+
+## Webhooks
+
+Endpoints live in `/api/v1/webhooks` and share a workspace-level signing secret stored in
+`AppSetting`. Deliveries POST a JSON envelope (`id`, `type`, `created`, `data`) with
+`X-OneOne-Signature: t=<unix>,v1=<hex HMAC-SHA256>` over `<t>.<body>`, a 2-second
+timeout, and per-endpoint retries with exponential backoff. `GET /webhooks/{id}/deliveries`
+returns the stored status, HTTP code, attempts, latency, response body, and error.
+
+The event catalog covers conversation start/end, tool success/failure, channel creation,
+campaign completion, test failure, and contact creation. The runtime, tool executor,
+channel route, and campaign dialer emit events after the corresponding change. Health is
+`failing` when an endpoint's 7-day success rate is below 90%; `POST /webhooks/{id}/test`
+forces a delivery even when the endpoint is paused. Rotating the secret updates every
+endpoint because the secret is workspace-level, so update receivers before the next
+delivery.
+
 ## Layout
 
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
   knowledge.py         Chunking, tokenization, lexical retrieval
   tools.py             Schema validation, webhook execution, retries, built-ins
   runtime.py           Session lifecycle, grounded replies, citations, streaming
   evals.py             Scenario replay, checks, run persistence, pass rates
+  analytics.py         Daily rollups, window metrics, outcomes, cost, latency
+  webhooks.py          Event catalog, HMAC signing, delivery, retries, emission
   audio.py             ffmpeg Whisper STT and Flite TTS helpers
   audio_pipeline.py    Pipecat VAD/STT/reply/TTS processors and lifecycle
   seed.py              Demo data mirroring the frontend
   core/config.py       ONEONE_* settings
   core/db.py           Engine, session, table creation
   api/routes/agents.py
+  api/routes/analytics.py
   api/routes/campaigns.py
   api/routes/channels.py
   api/routes/conversations.py
@@ -310,14 +358,15 @@ app/
   api/routes/telephony.py
   api/routes/tests.py
   api/routes/tools.py
+  api/routes/webhooks.py
 tests/
 ```
 
 ## Next
 
-1. Analytics and signed webhooks.
-2. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
-3. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
-4. PostgreSQL + pgvector for semantic retrieval and migrations.
+1. PostgreSQL + pgvector for semantic retrieval and migrations.
+2. Multi-tenant auth, workspace membership, and role-based access.
+3. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
+4. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
 5. Move tool auth secrets into a vault and add per-conversation tool budgets.
 6. Optional BYOK STT/TTS providers alongside the local audio pipeline.

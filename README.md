@@ -24,10 +24,11 @@ analytics, and webhooks read from the FastAPI backend when it is running.
 | Webhooks | Complete (signed delivery, retries, history, test events, secret rotation) |
 | Text runtime control plane + BYOK provider | Complete (REST + WebSocket) |
 | Pipecat audio transport | Complete (local Whisper STT + Flite TTS, WebSocket PCM16) |
-| Backend test suite | 59 passing; ruff clean |
+| Backend test suite | 73 passing; ruff clean |
 | Type check / production build | Passing |
 | Mobile + desktop visual QA | Passing (390 px and 1440 px, no overflow, no console errors) |
-| Persistence beyond SQLite, auth, real telephony | Not started — UI labels call this out where relevant |
+| Auth + multi-tenancy | Complete (hashed sessions, workspace roles, API keys, viewer read-only) |
+| PostgreSQL + pgvector + migrations | Complete (Alembic initial schema, HNSW index, hybrid retrieval) |
 
 ## Quick start
 
@@ -48,6 +49,21 @@ preview views use the local API when it is running:
 # Optional; defaults to http://localhost:8000/api/v1
 NEXT_PUBLIC_ONEONE_API_URL=http://localhost:8000/api/v1 npm run dev
 ```
+
+### Accounts and auth
+
+The API seeds two workspaces and three demo users. Sign in at `/login`:
+
+| Account | Email | Password | Access |
+| --- | --- | --- | --- |
+| Demo owner | `inni@oneonelabs.dev` | `oneone-demo` | Owner of Inni's workspace, admin of Acme Support |
+| Demo viewer | `viewer@oneonelabs.dev` | `oneone-demo` | Read-only member of Inni's workspace |
+| Acme owner | `maya@acme.com` | `oneone-demo` | Owner of the empty Acme Support workspace |
+
+Sessions are HttpOnly cookies backed by hashed tokens. `ONEONE_AUTH_REQUIRED=false`
+keeps the anonymous demo fallback available; set it to `true` to require a session.
+Every data route is scoped to the active workspace, and `POST /auth/workspaces` lets
+any signed-in user create another workspace.
 
 With the API up, the list pages render server-fetched data, **Preview → Start conversation**
 creates a real runtime session, streams assistant deltas over WebSocket, and shows knowledge
@@ -80,11 +96,11 @@ uv run uvicorn app.main:app --reload --port 8000
 uv run pytest
 ```
 
-The API seeds four agents, seven conversations, five knowledge documents, seven
-tools, four phone numbers, eight calls, eight tests, six test-run records, five
-channel deployments, four outbound campaigns, four do-not-call entries, seven days
-of analytics rollups, and two webhook endpoints with delivery history into SQLite
-on first start. See [`backend/README.md`](backend/README.md) for endpoints and
+The API seeds two workspaces, three users, and their memberships, four agents, seven
+conversations, five knowledge documents, seven tools, four phone numbers, eight calls,
+eight tests, six test-run records, five channel deployments, four outbound campaigns,
+four do-not-call entries, seven days of analytics rollups, and two webhook endpoints
+with delivery history into SQLite on first start. See [`backend/README.md`](backend/README.md) for endpoints and
 configuration.
 
 ## Routes
@@ -185,16 +201,21 @@ src/
     types.ts            Domain types
     mock-data.ts        All demo data (single source of truth)
     oneone-api.ts       API client, mappers, and mock fallbacks
+    oneone-auth.ts      Client auth API and member/API-key mapping
+    oneone-api-server.ts Server-only cookie forwarding and session lookup
+    auth-types.ts       Auth session types and demo fallback
     nav.ts              Workspace and agent navigation
     utils.ts            cn(), formatters
 
 backend/
   app/
     main.py             FastAPI app factory, CORS, lifespan
-    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting)
+    models.py           SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting, User, Workspace, WorkspaceMember, AuthSession, ApiKey)
     schemas.py          Request/response contracts
     services.py         Slug/id generation, defaults
-    knowledge.py        Chunking, tokenization, lexical retrieval
+    auth.py             Password hashing, sessions, API keys, roles, seeding
+    embeddings.py       Local hashed embeddings + optional remote provider
+    knowledge.py        Chunking, hybrid lexical + semantic retrieval
     tools.py            Schema validation, webhook execution, retries, built-ins
     runtime.py          Session lifecycle, grounded replies, citations, streaming
     evals.py            Scenario replay, checks, run persistence, pass rates
@@ -203,8 +224,9 @@ backend/
     audio.py            ffmpeg Whisper STT and Flite TTS helpers
     audio_pipeline.py   Pipecat VAD/STT/reply/TTS processors and lifecycle
     seed.py             Demo data mirroring the frontend
-    core/               Settings, engine, session, table creation
-    api/routes/         agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, channels.py, campaigns.py, analytics.py, webhooks.py, tools.py, meta.py
+    core/               Settings, engine, tenant-scoped session, table creation
+    api/routes/         auth.py, agents.py, conversations.py, knowledge.py, runtime.py, telephony.py, tests.py, channels.py, campaigns.py, analytics.py, webhooks.py, tools.py, meta.py
+  migrations/          Alembic environment and initial schema
   tests/                In-memory SQLite API tests
 ```
 
@@ -241,18 +263,23 @@ topics, evaluations, cost breakdowns, and latency; webhooks add workspace-level 
 signing, endpoint CRUD, per-endpoint retries, delivery history, test events, health, and
 event emission for conversation, tool, channel, and campaign changes.
 
+Authentication and tenancy add users, workspaces, memberships, hashed sessions, API keys,
+and owner/admin/member/viewer roles; tenant-scoped sessions filter and assign every table
+with a `workspace_id`. PostgreSQL support adds Alembic migrations, a pgvector
+`vector(768)` column, an HNSW cosine index, and hybrid lexical + semantic retrieval.
+
 Next modules, each replacing a slice of mock data:
 
-1. **PostgreSQL + pgvector + auth** — semantic retrieval, migrations, production
-   persistence, multi-tenant workspaces, and role-based access.
-2. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
+1. **LLM-as-judge evals** — scored transcripts and regression gates beyond deterministic
    criteria and keyword checks.
-3. **Real telephony** — Twilio/Telnyx provisioning and dialing behind the existing
+2. **Real telephony** — Twilio/Telnyx provisioning and dialing behind the existing
    telephony contracts.
+3. **BYOK voice providers** — optional hosted STT/TTS adapters alongside the local stack.
 
 Default voice stack stays fully open source (Kokoro/Piper/XTTS/Chatterbox); BYOK providers
-are optional adapters behind the same TTS interface. The current SQLite store is a
-development default; the models and API are written so PostgreSQL + pgvector can replace it.
+are optional adapters behind the same TTS interface. SQLite remains the zero-config
+development default; set `ONEONE_DATABASE_URL` to a Postgres URL to use pgvector semantic
+retrieval in production.
 
 ## Verification
 
@@ -295,4 +322,11 @@ the agent dashboard showing 5 recent conversations; no console errors were recor
 settings were verified with 2 endpoints and 32 deliveries at 90.6% success: secret rotation,
 adding a local endpoint, sending a signed `webhook.test` (HTTP 200 with an HMAC-SHA256
 signature at the receiver), viewing delivery history, and removing the endpoint all completed
-through the UI while the seeded endpoints stayed intact.
+through the UI while the seeded endpoints stayed intact. Auth and tenancy were verified
+end-to-end against a fresh SQLite seed: owner login, workspace switch to Acme Support
+(0 agents), workspace creation, sign-out, member invite/role change/removal, and API-key
+creation with a one-time secret plus revocation; the members page rendered at 390 px with
+no page overflow and no console errors. The same auth routes and seed were exercised
+against PostgreSQL/pgvector: migration applied, 24 tables created, the HNSW cosine index
+present, 768-dimension chunk embeddings stored, and cited semantic search returned the
+cancellation policy document.

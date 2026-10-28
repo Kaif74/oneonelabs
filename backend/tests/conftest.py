@@ -6,7 +6,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
-from app.core.db import get_session
+from app.auth import DEMO_WORKSPACE_ID, seed_auth_data
+from app.core.db import TenantSession, get_session
 from app.main import create_app
 from app.seed import (
     seed_analytics_data,
@@ -30,6 +31,8 @@ def engine() -> Engine:
     )
     SQLModel.metadata.create_all(test_engine)
     with Session(test_engine) as session:
+        seed_auth_data(session)
+    with TenantSession(test_engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         seed_demo_data(session)
         seed_knowledge_data(session)
         seed_tools_data(session)
@@ -47,7 +50,7 @@ def client(engine: Engine) -> Generator[TestClient, None, None]:
     app = create_app(init_storage=False, engine=engine)
 
     def override_session() -> Generator[Session, None, None]:
-        with Session(engine) as session:
+        with TenantSession(engine) as session:
             yield session
 
     app.dependency_overrides[get_session] = override_session

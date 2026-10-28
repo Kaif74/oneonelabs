@@ -5,6 +5,8 @@ from collections import Counter
 
 from sqlmodel import Session, select
 
+from app.core.config import get_settings
+from app.embeddings import cosine_similarity, embed_text, embed_texts
 from app.models import KnowledgeChunk, KnowledgeDocument, utcnow
 from app.schemas import KnowledgeSearchHit, KnowledgeSearchResponse
 
@@ -144,6 +146,7 @@ def reindex_document(session: Session, document: KnowledgeDocument) -> Knowledge
     session.flush()
 
     pieces = chunk_text(document.content)
+    vectors = embed_texts(pieces)
     total_tokens = 0
     for ordinal, piece in enumerate(pieces):
         tokens = estimate_tokens(piece)
@@ -154,6 +157,7 @@ def reindex_document(session: Session, document: KnowledgeDocument) -> Knowledge
                 ordinal=ordinal,
                 text=piece,
                 tokens=tokens,
+                embedding=vectors[ordinal],
             )
         )
 
@@ -213,12 +217,37 @@ def search_knowledge(
             if counts.get(term):
                 document_frequency[term] += 1
 
+    settings = get_settings()
+    query_embedding = embed_text(query)
+    semantic: dict[int, float] = {}
+    if session.get_bind().dialect.name == "postgresql":
+        try:
+            rows = session.exec(
+                select(
+                    KnowledgeChunk.id,
+                    KnowledgeChunk.embedding.cosine_distance(query_embedding),
+                )
+                .where(KnowledgeChunk.document_id.in_(list(document_lookup.keys())))
+                .order_by(KnowledgeChunk.embedding.cosine_distance(query_embedding))
+                .limit(max(top_k * 8, 40))
+            ).all()
+            for chunk_id, distance in rows:
+                if chunk_id is not None:
+                    semantic[chunk_id] = max(0.0, 1.0 - float(distance))
+        except Exception:  # pragma: no cover - falls back to in-process scoring
+            semantic = {}
+    else:
+        for chunk in chunks:
+            semantic[chunk.id or 0] = max(
+                0.0, cosine_similarity(query_embedding, chunk.embedding or [])
+            )
+
     total_chunks = len(chunks)
     scored: list[tuple[float, KnowledgeChunk]] = []
 
     for chunk in chunks:
         counts = token_counts[chunk.id]
-        score = 0.0
+        lexical = 0.0
         matched = 0
         for term in query_terms:
             frequency = counts.get(term, 0)
@@ -226,11 +255,17 @@ def search_knowledge(
                 continue
             matched += 1
             inverse_frequency = math.log((total_chunks + 1) / (document_frequency[term] + 1)) + 1
-            score += (1 + math.log(frequency)) * inverse_frequency
-        if score <= 0:
-            continue
-        coverage = matched / len(query_terms)
-        score *= 0.5 + coverage
+            lexical += (1 + math.log(frequency)) * inverse_frequency
+        if lexical > 0:
+            coverage = matched / len(query_terms)
+            lexical *= 0.5 + coverage
+
+        similarity = semantic.get(chunk.id or 0, 0.0)
+        score = lexical * (1.0 + 0.2 * similarity)
+        if lexical <= 0:
+            if not settings.embedding_configured or similarity < 0.35:
+                continue
+            score = similarity
         scored.append((score, chunk))
 
     scored.sort(key=lambda item: (-item[0], item[1].document_id, item[1].ordinal))

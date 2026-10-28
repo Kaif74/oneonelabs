@@ -4,6 +4,7 @@ import { GeistMono } from "geist/font/mono";
 import { Toaster } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CommandMenuProvider } from "@/components/shell/command-menu";
+import "@/lib/oneone-api-server";
 import "./globals.css";
 
 export const metadata: Metadata = {

@@ -9,9 +9,10 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.audio import audio_available, audio_status
 from app.core.config import get_settings
+from app.core.db import TenantSession
 from app.models import Agent, RuntimeSession
 from app.runtime import (
     RuntimeSessionError,
@@ -71,7 +72,7 @@ def summary_payload(runtime: RuntimeSession, agent: Agent) -> RuntimeSessionSumm
 
 
 @router.get("/status", response_model=RuntimeStatus)
-def runtime_status(session: SessionDep) -> RuntimeStatus:
+def runtime_status(session: WorkspaceSessionDep) -> RuntimeStatus:
     settings = get_settings()
     total = session.exec(select(func.count()).select_from(RuntimeSession)).one()
     active = session.exec(
@@ -97,7 +98,9 @@ def runtime_status(session: SessionDep) -> RuntimeStatus:
 
 
 @router.post("/sessions", response_model=RuntimeSessionRead, status_code=status.HTTP_201_CREATED)
-def create_session(payload: RuntimeSessionCreate, session: SessionDep) -> RuntimeSessionRead:
+def create_session(
+    payload: RuntimeSessionCreate, session: WorkspaceSessionDep
+) -> RuntimeSessionRead:
     agent = get_agent_or_404(session, payload.agent_id)
     try:
         runtime, _ = start_session(session, agent, payload)
@@ -108,7 +111,7 @@ def create_session(payload: RuntimeSessionCreate, session: SessionDep) -> Runtim
 
 @router.get("/sessions", response_model=RuntimeSessionList)
 def list_sessions(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
     session_status: Annotated[RuntimeSessionStatus | None, Query(alias="status")] = None,
@@ -138,7 +141,7 @@ def list_sessions(
 
 
 @router.get("/sessions/{session_id}", response_model=RuntimeSessionRead)
-def get_session(session_id: str, session: SessionDep) -> RuntimeSessionRead:
+def get_session(session_id: str, session: WorkspaceSessionDep) -> RuntimeSessionRead:
     runtime = get_runtime_or_404(session, session_id)
     agent = get_agent_or_404(session, runtime.agent_id)
     return session_payload(session, runtime, agent)
@@ -146,7 +149,7 @@ def get_session(session_id: str, session: SessionDep) -> RuntimeSessionRead:
 
 @router.post("/sessions/{session_id}/messages", response_model=RuntimeReply)
 def send_message(
-    session_id: str, payload: RuntimeMessageRequest, session: SessionDep
+    session_id: str, payload: RuntimeMessageRequest, session: WorkspaceSessionDep
 ) -> RuntimeReply:
     runtime = get_runtime_or_404(session, session_id)
     agent = get_agent_or_404(session, runtime.agent_id)
@@ -161,7 +164,7 @@ def send_message(
 
 @router.post("/sessions/{session_id}/end", response_model=RuntimeSessionRead)
 def finish_session(
-    session_id: str, payload: RuntimeEndRequest, session: SessionDep
+    session_id: str, payload: RuntimeEndRequest, session: WorkspaceSessionDep
 ) -> RuntimeSessionRead:
     runtime = get_runtime_or_404(session, session_id)
     agent = get_agent_or_404(session, runtime.agent_id)
@@ -170,22 +173,25 @@ def finish_session(
 
 
 def _load_for_websocket(engine: Engine, session_id: str) -> dict:
-    with Session(engine) as session:
+    with TenantSession(engine) as session:
         runtime = resolve_runtime(session, session_id)
+        session.workspace_id = runtime.workspace_id
         agent = resolve_agent(session, runtime.agent_id)
         return session_payload(session, runtime, agent).model_dump(mode="json")
 
 
 def _process_for_websocket(engine: Engine, session_id: str, text: str) -> dict:
-    with Session(engine) as session:
+    with TenantSession(engine) as session:
         runtime = resolve_runtime(session, session_id)
+        session.workspace_id = runtime.workspace_id
         agent = resolve_agent(session, runtime.agent_id)
         return process_message(session, runtime, agent, text).model_dump(mode="json")
 
 
 def _end_for_websocket(engine: Engine, session_id: str, outcome: str | None = None) -> dict:
-    with Session(engine) as session:
+    with TenantSession(engine) as session:
         runtime = resolve_runtime(session, session_id)
+        session.workspace_id = runtime.workspace_id
         agent = resolve_agent(session, runtime.agent_id)
         end_session(session, runtime, outcome=outcome)
         return session_payload(session, runtime, agent).model_dump(mode="json")

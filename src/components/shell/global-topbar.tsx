@@ -6,30 +6,20 @@ import { usePathname } from "next/navigation";
 import {
   Bell,
   BookOpen,
-  ChevronDown,
   Command,
   Compass,
   ExternalLink,
   Home,
-  LogOut,
   Menu,
   MessageSquare,
-  Settings,
   Sparkles,
-  User,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import type { AuthSession } from "@/lib/auth-types";
 import { GlobalSidebarContent } from "./sidebars";
 import { useCommandMenu } from "./command-menu";
+import { UserMenu } from "./user-menu";
 
 const titles: Record<string, string> = {
   "/": "Home",
@@ -50,7 +40,7 @@ const titles: Record<string, string> = {
   "/settings": "Settings",
 };
 
-export function GlobalTopbar() {
+export function GlobalTopbar({ session }: { session: AuthSession }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const { setOpen } = useCommandMenu();
@@ -70,7 +60,10 @@ export function GlobalTopbar() {
           </button>
           <SheetContent side="left" className="max-w-[280px] p-0" hideClose>
             <SheetTitle className="sr-only">Navigation</SheetTitle>
-            <GlobalSidebarContent onNavigate={() => setMobileOpen(false)} />
+            <GlobalSidebarContent
+              onNavigate={() => setMobileOpen(false)}
+              session={session}
+            />
           </SheetContent>
         </Sheet>
         <div className="flex items-center gap-2 text-[13px]">
@@ -113,31 +106,7 @@ export function GlobalTopbar() {
           <Bell className="size-4" />
           <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-[#6d4aff]" />
         </Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              className="ml-1 grid size-8 place-items-center rounded-full bg-[linear-gradient(145deg,#d9e7ff,#c6d4f7)] text-[11px] font-semibold text-[#23428c] ring-1 ring-inset ring-black/5 transition hover:brightness-95"
-            >
-              IN
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-52">
-            <DropdownMenuLabel>Inni</DropdownMenuLabel>
-            <DropdownMenuItem>
-              <User className="size-3.5" /> Profile
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link href="/settings">
-                <Settings className="size-3.5" /> Workspace settings
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem>
-              <LogOut className="size-3.5" /> Sign out
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <UserMenu session={session} />
       </div>
     </header>
   );

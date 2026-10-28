@@ -58,6 +58,7 @@ export async function createAgent(input: CreateAgentInput): Promise<CreatedAgent
   };
   const response = await fetch(`${API_BASE}/agents`, {
     method: "POST",
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       name: input.name,

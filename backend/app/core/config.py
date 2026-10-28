@@ -13,12 +13,20 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     seed_demo_data: bool = True
     allow_private_webhooks: bool = True
+    auth_required: bool = False
+    session_ttl_days: int = 30
 
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
     llm_timeout_seconds: float = 30
     llm_max_tokens: int = 500
+
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = ""
+    embedding_dimensions: int = 768
+    embedding_timeout_seconds: float = 20
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
@@ -38,6 +46,10 @@ class Settings(BaseSettings):
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_base_url and self.llm_model)
+
+    @property
+    def embedding_configured(self) -> bool:
+        return bool(self.embedding_base_url and self.embedding_model)
 
 
 @lru_cache

@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.models import Agent, ChannelDeployment, utcnow
 from app.schemas import (
     ChannelCreate,
@@ -79,7 +79,7 @@ def channel_read(session: Session, channel: ChannelDeployment) -> ChannelRead:
 
 @router.get("", response_model=ChannelList)
 def list_channels(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     kind: Annotated[ChannelKind | None, Query()] = None,
     channel_status: Annotated[
@@ -130,7 +130,7 @@ def list_channels(
 
 
 @router.get("/stats", response_model=ChannelStats)
-def channel_stats(session: SessionDep) -> ChannelStats:
+def channel_stats(session: WorkspaceSessionDep) -> ChannelStats:
     channels = session.exec(select(ChannelDeployment)).all()
     with_traffic = [
         channel for channel in channels if channel.conversations_24h > 0
@@ -155,7 +155,7 @@ def channel_stats(session: SessionDep) -> ChannelStats:
 
 
 @router.post("", response_model=ChannelRead, status_code=status.HTTP_201_CREATED)
-def create_channel(payload: ChannelCreate, session: SessionDep) -> ChannelRead:
+def create_channel(payload: ChannelCreate, session: WorkspaceSessionDep) -> ChannelRead:
     validate_agent(session, payload.agent_id)
 
     channel_id = payload.id or f"ch_{uuid4().hex[:10]}"
@@ -199,13 +199,13 @@ def create_channel(payload: ChannelCreate, session: SessionDep) -> ChannelRead:
 
 
 @router.get("/{channel_id}", response_model=ChannelRead)
-def get_channel(channel_id: str, session: SessionDep) -> ChannelRead:
+def get_channel(channel_id: str, session: WorkspaceSessionDep) -> ChannelRead:
     return channel_read(session, get_channel_or_404(session, channel_id))
 
 
 @router.patch("/{channel_id}", response_model=ChannelRead)
 def update_channel(
-    channel_id: str, payload: ChannelUpdate, session: SessionDep
+    channel_id: str, payload: ChannelUpdate, session: WorkspaceSessionDep
 ) -> ChannelRead:
     channel = get_channel_or_404(session, channel_id)
     data = payload.model_dump(exclude_unset=True)
@@ -224,7 +224,7 @@ def update_channel(
 
 
 @router.delete("/{channel_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_channel(channel_id: str, session: SessionDep) -> Response:
+def delete_channel(channel_id: str, session: WorkspaceSessionDep) -> Response:
     channel = get_channel_or_404(session, channel_id)
     session.delete(channel)
     session.commit()

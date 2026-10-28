@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.models import Agent, Conversation
 from app.schemas import (
     Channel,
@@ -29,7 +29,7 @@ def get_conversation_or_404(session: Session, conversation_id: str) -> Conversat
 
 @router.get("", response_model=ConversationList)
 def list_conversations(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
     channel: Annotated[Channel | None, Query()] = None,
@@ -70,7 +70,7 @@ def list_conversations(
 
 
 @router.post("", response_model=ConversationRead, status_code=status.HTTP_201_CREATED)
-def create_conversation(payload: ConversationCreate, session: SessionDep) -> Conversation:
+def create_conversation(payload: ConversationCreate, session: WorkspaceSessionDep) -> Conversation:
     agent = session.get(Agent, payload.agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{payload.agent_id}' not found")
@@ -110,13 +110,13 @@ def create_conversation(payload: ConversationCreate, session: SessionDep) -> Con
 
 
 @router.get("/{conversation_id}", response_model=ConversationRead)
-def get_conversation(conversation_id: str, session: SessionDep) -> Conversation:
+def get_conversation(conversation_id: str, session: WorkspaceSessionDep) -> Conversation:
     return get_conversation_or_404(session, conversation_id)
 
 
 @router.patch("/{conversation_id}", response_model=ConversationRead)
 def update_conversation(
-    conversation_id: str, payload: ConversationUpdate, session: SessionDep
+    conversation_id: str, payload: ConversationUpdate, session: WorkspaceSessionDep
 ) -> Conversation:
     conversation = get_conversation_or_404(session, conversation_id)
     data = payload.model_dump(exclude_unset=True)
@@ -138,7 +138,7 @@ def update_conversation(
 
 
 @router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_conversation(conversation_id: str, session: SessionDep) -> Response:
+def delete_conversation(conversation_id: str, session: WorkspaceSessionDep) -> Response:
     conversation = get_conversation_or_404(session, conversation_id)
     session.delete(conversation)
     session.commit()

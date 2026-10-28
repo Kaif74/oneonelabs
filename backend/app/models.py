@@ -1,18 +1,111 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, Column, DateTime, Text
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import JSON, Column, DateTime, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
+
+EMBEDDING_DIMENSIONS = 768
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class User(SQLModel, table=True):
+    __tablename__ = "users"
+
+    id: str = Field(primary_key=True, max_length=64)
+    email: str = Field(max_length=200, unique=True, index=True)
+    name: str = Field(max_length=120)
+    password_hash: str = Field(default="", sa_column=Column(Text, nullable=False))
+    avatar_color: str = Field(default="blue", max_length=16)
+    last_login_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class Workspace(SQLModel, table=True):
+    __tablename__ = "workspaces"
+
+    id: str = Field(primary_key=True, max_length=64)
+    name: str = Field(max_length=120)
+    slug: str = Field(max_length=120, unique=True, index=True)
+    plan: str = Field(default="builder", max_length=32)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class WorkspaceMember(SQLModel, table=True):
+    __tablename__ = "workspace_members"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "user_id", name="uq_workspace_members_pair"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    user_id: str = Field(foreign_key="users.id", max_length=64, index=True)
+    role: str = Field(default="member", max_length=16, index=True)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class AuthSession(SQLModel, table=True):
+    __tablename__ = "auth_sessions"
+
+    id: str = Field(primary_key=True, max_length=64)
+    user_id: str = Field(foreign_key="users.id", max_length=64, index=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    token_hash: str = Field(max_length=64, unique=True, index=True)
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    last_seen_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class ApiKey(SQLModel, table=True):
+    __tablename__ = "api_keys"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    name: str = Field(max_length=120)
+    prefix: str = Field(max_length=24, index=True)
+    key_hash: str = Field(max_length=64, unique=True, index=True)
+    role: str = Field(default="admin", max_length=16)
+    last_used_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    revoked_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class Agent(SQLModel, table=True):
     __tablename__ = "agents"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     name: str = Field(max_length=80, index=True)
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
     initials: str = Field(default="", max_length=4)
@@ -42,6 +135,7 @@ class Conversation(SQLModel, table=True):
     __tablename__ = "conversations"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
     agent_name: str = Field(max_length=80)
     user_name: str = Field(default="Anonymous", max_length=120)
@@ -74,6 +168,7 @@ class KnowledgeDocument(SQLModel, table=True):
     __tablename__ = "knowledge_documents"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     name: str = Field(max_length=240, index=True)
     type: str = Field(default="Text", max_length=16)
     content: str = Field(default="", sa_column=Column(Text, nullable=False))
@@ -95,18 +190,29 @@ class KnowledgeChunk(SQLModel, table=True):
     __tablename__ = "knowledge_chunks"
 
     id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     document_id: str = Field(foreign_key="knowledge_documents.id", index=True, max_length=64)
     ordinal: int = Field(default=0, ge=0)
     text: str = Field(sa_column=Column(Text, nullable=False))
     tokens: int = Field(default=0, ge=0)
-    embedding: list[float] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    embedding: list[float] | None = Field(
+        default=None,
+        sa_column=Column(
+            Vector(EMBEDDING_DIMENSIONS).with_variant(JSON(), "sqlite"),
+            nullable=True,
+        ),
+    )
 
 
 class Tool(SQLModel, table=True):
     __tablename__ = "tools"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "name", name="uq_tools_workspace_name"),
+    )
 
     id: str = Field(primary_key=True, max_length=64)
-    name: str = Field(max_length=64, unique=True, index=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    name: str = Field(max_length=64, index=True)
     kind: str = Field(default="webhook", max_length=16, index=True)
     method: str = Field(default="POST", max_length=8)
     endpoint: str = Field(default="", sa_column=Column(Text, nullable=False))
@@ -139,6 +245,7 @@ class ToolCall(SQLModel, table=True):
     __tablename__ = "tool_calls"
 
     id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     tool_id: str = Field(foreign_key="tools.id", index=True, max_length=64)
     tool_name: str = Field(max_length=64)
     agent_id: str | None = Field(default=None, max_length=64, index=True)
@@ -161,9 +268,13 @@ class ToolCall(SQLModel, table=True):
 
 class PhoneNumber(SQLModel, table=True):
     __tablename__ = "phone_numbers"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "number", name="uq_phone_numbers_workspace_number"),
+    )
 
     id: str = Field(primary_key=True, max_length=64)
-    number: str = Field(max_length=40, unique=True, index=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    number: str = Field(max_length=40, index=True)
     label: str = Field(max_length=120)
     provider: str = Field(default="Twilio", max_length=16, index=True)
     region: str = Field(default="United States", max_length=80)
@@ -197,6 +308,7 @@ class Call(SQLModel, table=True):
     __tablename__ = "calls"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     phone_number_id: str = Field(
         foreign_key="phone_numbers.id", max_length=64, index=True
     )
@@ -229,6 +341,7 @@ class AgentTest(SQLModel, table=True):
     __tablename__ = "agent_tests"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
     name: str = Field(max_length=120)
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
@@ -263,6 +376,7 @@ class TestRun(SQLModel, table=True):
     __tablename__ = "test_runs"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     test_id: str = Field(foreign_key="agent_tests.id", index=True, max_length=64)
     agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
     status: str = Field(default="passed", max_length=16, index=True)
@@ -292,6 +406,7 @@ class ChannelDeployment(SQLModel, table=True):
     __tablename__ = "channel_deployments"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     kind: str = Field(max_length=16, index=True)
     name: str = Field(max_length=80)
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
@@ -329,6 +444,7 @@ class OutboundCampaign(SQLModel, table=True):
     __tablename__ = "outbound_campaigns"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     name: str = Field(max_length=120, index=True)
     agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
     status: str = Field(default="draft", max_length=16, index=True)
@@ -362,9 +478,13 @@ class OutboundCampaign(SQLModel, table=True):
 
 class DoNotCallEntry(SQLModel, table=True):
     __tablename__ = "do_not_call_entries"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "phone", name="uq_dnc_workspace_phone"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
-    phone: str = Field(max_length=40, unique=True, index=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    phone: str = Field(max_length=40, index=True)
     reason: str = Field(default="Requested removal", max_length=120)
     source: str = Field(default="Manual", max_length=80)
     created_at: datetime = Field(
@@ -374,8 +494,14 @@ class DoNotCallEntry(SQLModel, table=True):
 
 class AnalyticsDaily(SQLModel, table=True):
     __tablename__ = "analytics_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "agent_id", "day", name="uq_analytics_workspace_agent_day"
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     day: str = Field(max_length=10, index=True)
     agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
     conversations: int = Field(default=0, ge=0)
@@ -392,6 +518,7 @@ class AnalyticsDaily(SQLModel, table=True):
 class AppSetting(SQLModel, table=True):
     __tablename__ = "app_settings"
 
+    workspace_id: str = Field(foreign_key="workspaces.id", primary_key=True, max_length=64)
     key: str = Field(primary_key=True, max_length=80)
     value: str = Field(default="", sa_column=Column(Text, nullable=False))
     updated_at: datetime = Field(
@@ -404,6 +531,7 @@ class WebhookEndpoint(SQLModel, table=True):
     __tablename__ = "webhook_endpoints"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     url: str = Field(sa_column=Column(Text, nullable=False))
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
     events: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
@@ -428,6 +556,7 @@ class WebhookDelivery(SQLModel, table=True):
     __tablename__ = "webhook_deliveries"
 
     id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     endpoint_id: str = Field(
         foreign_key="webhook_endpoints.id", max_length=64, index=True
     )
@@ -449,6 +578,7 @@ class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 
     id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
     conversation_id: str = Field(foreign_key="conversations.id", index=True, max_length=64)
     channel: str = Field(default="Web", max_length=16, index=True)

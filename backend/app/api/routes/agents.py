@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import String, cast, func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.models import Agent, Conversation, utcnow
 from app.schemas import (
     AgentCreate,
@@ -33,7 +33,7 @@ def get_agent_or_404(session: Session, agent_id: str) -> Agent:
 
 @router.get("", response_model=AgentList)
 def list_agents(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     agent_status: Annotated[AgentStatus | None, Query(alias="status")] = None,
     q: Annotated[str | None, Query(max_length=120)] = None,
@@ -68,7 +68,7 @@ def list_agents(
 
 
 @router.post("", response_model=AgentRead, status_code=status.HTTP_201_CREATED)
-def create_agent(payload: AgentCreate, session: SessionDep) -> Agent:
+def create_agent(payload: AgentCreate, session: WorkspaceSessionDep) -> Agent:
     agent_id = payload.id or unique_agent_id(session, payload.name)
     if session.get(Agent, agent_id) is not None:
         raise HTTPException(status_code=409, detail=f"Agent '{agent_id}' already exists")
@@ -88,12 +88,12 @@ def create_agent(payload: AgentCreate, session: SessionDep) -> Agent:
 
 
 @router.get("/{agent_id}", response_model=AgentRead)
-def get_agent(agent_id: str, session: SessionDep) -> Agent:
+def get_agent(agent_id: str, session: WorkspaceSessionDep) -> Agent:
     return get_agent_or_404(session, agent_id)
 
 
 @router.patch("/{agent_id}", response_model=AgentRead)
-def update_agent(agent_id: str, payload: AgentUpdate, session: SessionDep) -> Agent:
+def update_agent(agent_id: str, payload: AgentUpdate, session: WorkspaceSessionDep) -> Agent:
     agent = get_agent_or_404(session, agent_id)
     data = payload.model_dump(exclude_unset=True)
     setup = data.pop("setup", None)
@@ -118,7 +118,7 @@ def update_agent(agent_id: str, payload: AgentUpdate, session: SessionDep) -> Ag
 
 
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_agent(agent_id: str, session: SessionDep) -> Response:
+def delete_agent(agent_id: str, session: WorkspaceSessionDep) -> Response:
     agent = get_agent_or_404(session, agent_id)
     conversations = session.exec(
         select(Conversation).where(Conversation.agent_id == agent_id)
@@ -138,7 +138,7 @@ def delete_agent(agent_id: str, session: SessionDep) -> Response:
 def duplicate_agent(
     agent_id: str,
     payload: DuplicateAgentRequest,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
 ) -> Agent:
     source = get_agent_or_404(session, agent_id)
     name = payload.name or f"{source.name} Copy"

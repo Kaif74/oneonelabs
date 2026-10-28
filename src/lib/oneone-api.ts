@@ -65,13 +65,38 @@ import {
   workspaceAnalytics as mockWorkspaceAnalytics,
 } from "./mock-data";
 
-const API_BASE = (
+export const API_BASE = (
   process.env.NEXT_PUBLIC_ONEONE_API_URL ??
   process.env.ONEONE_API_URL ??
   "http://localhost:8000/api/v1"
 ).replace(/\/$/, "");
 
 const REQUEST_TIMEOUT_MS = 1500;
+
+interface ApiContext {
+  baseUrl: string;
+  headers: Record<string, string>;
+  credentials?: RequestCredentials;
+}
+
+type ApiContextProvider = () => ApiContext | Promise<ApiContext>;
+
+let apiContextProvider: ApiContextProvider | null = null;
+
+export function setApiContextProvider(provider: ApiContextProvider | null) {
+  apiContextProvider = provider;
+}
+
+async function resolveApiContext(): Promise<ApiContext> {
+  if (apiContextProvider) {
+    try {
+      return await apiContextProvider();
+    } catch {
+      // Fall through to the direct backend when no request context exists.
+    }
+  }
+  return { baseUrl: API_BASE, headers: {}, credentials: "include" };
+}
 
 interface ApiAgentMetrics {
   conversations: number;
@@ -596,8 +621,11 @@ async function apiGet<T>(path: string): Promise<T | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${API_BASE}${path}`, {
+    const context = await resolveApiContext();
+    const response = await fetch(`${context.baseUrl}${path}`, {
       cache: "no-store",
+      headers: context.headers,
+      credentials: context.credentials,
       signal: controller.signal,
     });
     if (!response.ok) return null;
@@ -618,10 +646,14 @@ async function apiSend<T>(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${API_BASE}${path}`, {
+    const context = await resolveApiContext();
+    const response = await fetch(`${context.baseUrl}${path}`, {
       method,
       cache: "no-store",
-      headers: body ? { "Content-Type": "application/json" } : undefined,
+      headers: body
+        ? { ...context.headers, "Content-Type": "application/json" }
+        : context.headers,
+      credentials: context.credentials,
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });

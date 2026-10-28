@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ChevronDown, Plus, Sparkles, Star } from "lucide-react";
+import { ChevronDown, Star } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { agentNav, workspaceFooterNav, workspaceNav } from "@/lib/nav";
 import { agents } from "@/lib/mock-data";
+import type { AuthSession } from "@/lib/auth-types";
 import { AgentAvatar, BrandMark } from "@/components/common/agent-avatar";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -18,13 +19,20 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { CommandMenuButton } from "./command-menu";
 import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
+import { WorkspaceSwitcher } from "./workspace-switcher";
 
 function isActivePath(pathname: string, href: string, exact?: boolean) {
   if (exact || href === "/") return pathname === href;
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
-export function GlobalSidebarContent({ onNavigate }: { onNavigate?: () => void }) {
+export function GlobalSidebarContent({
+  onNavigate,
+  session,
+}: {
+  onNavigate?: () => void;
+  session: AuthSession;
+}) {
   const pathname = usePathname();
 
   return (
@@ -128,50 +136,16 @@ export function GlobalSidebarContent({ onNavigate }: { onNavigate?: () => void }
             );
           })}
         </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              className="flex w-full items-center gap-2.5 rounded-lg border border-border bg-surface px-2 py-2 text-left shadow-[0_1px_1px_rgba(20,20,19,0.02)] transition hover:border-border-strong"
-            >
-              <span className="grid size-7 shrink-0 place-items-center rounded-md bg-[#dcf2e4] text-[10px] font-semibold text-[#17643a]">
-                I
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[11px] font-medium">Inni&apos;s workspace</span>
-                <span className="block text-[10px] text-muted-foreground">Builder plan</span>
-              </span>
-              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-[220px]">
-            <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
-            <DropdownMenuItem className="gap-2">
-              <span className="grid size-5 place-items-center rounded bg-[#dcf2e4] text-[9px] font-semibold text-[#17643a]">
-                I
-              </span>
-              Inni&apos;s workspace
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem>
-              <Plus className="size-3.5" /> Create workspace
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link href="/settings">
-                <Sparkles className="size-3.5" /> Workspace settings
-              </Link>
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <WorkspaceSwitcher session={session} onNavigate={onNavigate} />
       </div>
     </div>
   );
 }
 
-export function GlobalSidebar() {
+export function GlobalSidebar({ session }: { session: AuthSession }) {
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <GlobalSidebarContent />
+      <GlobalSidebarContent session={session} />
     </aside>
   );
 }
@@ -179,9 +153,11 @@ export function GlobalSidebar() {
 export function AgentSidebarContent({
   agentId,
   onNavigate,
+  session,
 }: {
   agentId: string;
   onNavigate?: () => void;
+  session: AuthSession;
 }) {
   const pathname = usePathname();
   const agent = agents.find((entry) => entry.id === agentId) ?? agents[0];
@@ -297,6 +273,9 @@ export function AgentSidebarContent({
         ))}
       </nav>
       <div className="mt-auto border-t border-border px-3 py-3">
+        <div className="mb-2">
+          <WorkspaceSwitcher session={session} onNavigate={onNavigate} compact />
+        </div>
         <div className="rounded-lg border border-border bg-surface p-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-medium text-muted-foreground">Monthly usage</span>
@@ -315,10 +294,16 @@ export function AgentSidebarContent({
   );
 }
 
-export function AgentSidebar({ agentId }: { agentId: string }) {
+export function AgentSidebar({
+  agentId,
+  session,
+}: {
+  agentId: string;
+  session: AuthSession;
+}) {
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <AgentSidebarContent agentId={agentId} />
+      <AgentSidebarContent agentId={agentId} session={session} />
     </aside>
   );
 }

@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.core.config import get_settings
 from app.models import Agent, Call, Conversation, PhoneNumber, utcnow
 from app.schemas import (
@@ -153,7 +153,7 @@ def number_read(session: Session, number: PhoneNumber) -> PhoneNumberRead:
 
 @router.get("/numbers", response_model=PhoneNumberList)
 def list_numbers(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     provider: Annotated[PhoneProvider | None, Query()] = None,
     number_status: Annotated[PhoneNumberStatus | None, Query(alias="status")] = None,
@@ -201,7 +201,7 @@ def list_numbers(
 
 
 @router.post("/numbers", response_model=PhoneNumberRead, status_code=status.HTTP_201_CREATED)
-def create_number(payload: PhoneNumberCreate, session: SessionDep) -> PhoneNumberRead:
+def create_number(payload: PhoneNumberCreate, session: WorkspaceSessionDep) -> PhoneNumberRead:
     validate_agent(session, payload.agent_id)
     validate_provider_config(payload.provider, payload.sip_uri)
 
@@ -247,13 +247,13 @@ def create_number(payload: PhoneNumberCreate, session: SessionDep) -> PhoneNumbe
 
 
 @router.get("/numbers/{number_id}", response_model=PhoneNumberRead)
-def get_number(number_id: str, session: SessionDep) -> PhoneNumberRead:
+def get_number(number_id: str, session: WorkspaceSessionDep) -> PhoneNumberRead:
     return number_read(session, get_number_or_404(session, number_id))
 
 
 @router.patch("/numbers/{number_id}", response_model=PhoneNumberRead)
 def update_number(
-    number_id: str, payload: PhoneNumberUpdate, session: SessionDep
+    number_id: str, payload: PhoneNumberUpdate, session: WorkspaceSessionDep
 ) -> PhoneNumberRead:
     number = get_number_or_404(session, number_id)
     data = payload.model_dump(exclude_unset=True)
@@ -277,7 +277,7 @@ def update_number(
 
 @router.put("/numbers/{number_id}/agent", response_model=PhoneNumberRead)
 def assign_number(
-    number_id: str, payload: PhoneNumberAssignRequest, session: SessionDep
+    number_id: str, payload: PhoneNumberAssignRequest, session: WorkspaceSessionDep
 ) -> PhoneNumberRead:
     number = get_number_or_404(session, number_id)
     validate_agent(session, payload.agent_id)
@@ -290,7 +290,7 @@ def assign_number(
 
 
 @router.delete("/numbers/{number_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_number(number_id: str, session: SessionDep) -> Response:
+def delete_number(number_id: str, session: WorkspaceSessionDep) -> Response:
     number = get_number_or_404(session, number_id)
     calls = session.exec(
         select(Call).where(Call.phone_number_id == number_id)
@@ -356,7 +356,7 @@ def record_call(session: Session, payload: CallCreate) -> Call:
 
 @router.get("/calls", response_model=CallList)
 def list_calls(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     phone_number_id: Annotated[str | None, Query(max_length=64)] = None,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
@@ -405,14 +405,14 @@ def list_calls(
 
 
 @router.post("/calls", response_model=CallRead, status_code=status.HTTP_201_CREATED)
-def create_call(payload: CallCreate, session: SessionDep) -> CallRead:
+def create_call(payload: CallCreate, session: WorkspaceSessionDep) -> CallRead:
     call = record_call(session, payload)
     numbers = {call.phone_number_id: get_number_or_404(session, call.phone_number_id)}
     return CallRead(**call_payload(call, numbers, agent_lookup(session)))
 
 
 @router.get("/calls/{call_id}", response_model=CallRead)
-def get_call(call_id: str, session: SessionDep) -> CallRead:
+def get_call(call_id: str, session: WorkspaceSessionDep) -> CallRead:
     call = get_call_or_404(session, call_id)
     numbers = {call.phone_number_id: get_number_or_404(session, call.phone_number_id)}
     return CallRead(**call_payload(call, numbers, agent_lookup(session)))
@@ -425,7 +425,7 @@ def get_call(call_id: str, session: SessionDep) -> CallRead:
 )
 def test_number(
     number_id: str,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     payload: TestCallRequest | None = None,
 ) -> CallRead:
     number = get_number_or_404(session, number_id)
@@ -451,7 +451,7 @@ def test_number(
 
 
 @router.get("/stats", response_model=TelephonyStats)
-def telephony_stats(session: SessionDep) -> TelephonyStats:
+def telephony_stats(session: WorkspaceSessionDep) -> TelephonyStats:
     numbers = session.exec(select(PhoneNumber)).all()
     cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=7)
     calls = session.exec(select(Call).where(Call.started_at >= cutoff)).all()
@@ -477,7 +477,7 @@ def telephony_stats(session: SessionDep) -> TelephonyStats:
 
 
 @router.get("/carriers", response_model=TelephonyCarrierList)
-def list_carriers(session: SessionDep) -> TelephonyCarrierList:
+def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
     settings = get_settings()
     numbers = session.exec(select(PhoneNumber)).all()
     counts = {provider: 0 for provider in PROVIDERS}

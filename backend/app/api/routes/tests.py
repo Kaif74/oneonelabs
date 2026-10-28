@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.evals import evaluate_test, run_read_payload
 from app.models import Agent, AgentTest, TestRun, utcnow
 from app.schemas import (
@@ -73,7 +73,7 @@ def test_payload(test: AgentTest, agents: dict[str, Agent]) -> dict[str, Any]:
 
 @router.get("", response_model=TestList)
 def list_tests(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
     test_type: Annotated[TestType | None, Query(alias="type")] = None,
@@ -117,7 +117,7 @@ def list_tests(
 
 
 @router.post("", response_model=TestRead, status_code=status.HTTP_201_CREATED)
-def create_test(payload: TestCreate, session: SessionDep) -> TestRead:
+def create_test(payload: TestCreate, session: WorkspaceSessionDep) -> TestRead:
     agent = get_agent_or_422(session, payload.agent_id)
 
     scenario = clean_list(payload.scenario, 2000)
@@ -148,7 +148,7 @@ def create_test(payload: TestCreate, session: SessionDep) -> TestRead:
 
 @router.get("/stats", response_model=TestStats)
 def test_stats(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
 ) -> TestStats:
     filters = [AgentTest.agent_id == agent_id] if agent_id else []
@@ -180,7 +180,7 @@ def test_stats(
 
 @router.get("/runs", response_model=TestRunList)
 def list_runs(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     test_id: Annotated[str | None, Query(max_length=64)] = None,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
@@ -221,7 +221,7 @@ def list_runs(
 
 
 @router.post("/run", response_model=BatchRunResult)
-def run_batch(payload: BatchRunRequest, session: SessionDep) -> BatchRunResult:
+def run_batch(payload: BatchRunRequest, session: WorkspaceSessionDep) -> BatchRunResult:
     started = datetime.now(UTC)
     filters = [AgentTest.enabled.is_(True)]
     if payload.agent_id is not None:
@@ -261,14 +261,14 @@ def run_batch(payload: BatchRunRequest, session: SessionDep) -> BatchRunResult:
 
 
 @router.get("/{test_id}", response_model=TestRead)
-def get_test(test_id: str, session: SessionDep) -> TestRead:
+def get_test(test_id: str, session: WorkspaceSessionDep) -> TestRead:
     test = get_test_or_404(session, test_id)
     return TestRead(**test_payload(test, agent_lookup(session)))
 
 
 @router.patch("/{test_id}", response_model=TestRead)
 def update_test(
-    test_id: str, payload: TestUpdate, session: SessionDep
+    test_id: str, payload: TestUpdate, session: WorkspaceSessionDep
 ) -> TestRead:
     test = get_test_or_404(session, test_id)
     data = payload.model_dump(exclude_unset=True)
@@ -292,7 +292,7 @@ def update_test(
 
 
 @router.delete("/{test_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_test(test_id: str, session: SessionDep) -> Response:
+def delete_test(test_id: str, session: WorkspaceSessionDep) -> Response:
     test = get_test_or_404(session, test_id)
     runs = session.exec(select(TestRun).where(TestRun.test_id == test_id)).all()
     for run in runs:
@@ -303,7 +303,7 @@ def delete_test(test_id: str, session: SessionDep) -> Response:
 
 
 @router.post("/{test_id}/run", response_model=TestRunRead)
-def run_test(test_id: str, session: SessionDep) -> TestRunRead:
+def run_test(test_id: str, session: WorkspaceSessionDep) -> TestRunRead:
     test = get_test_or_404(session, test_id)
     if not test.enabled:
         raise HTTPException(status_code=409, detail=f"Test '{test.name}' is disabled")
@@ -315,7 +315,7 @@ def run_test(test_id: str, session: SessionDep) -> TestRunRead:
 @router.get("/{test_id}/runs", response_model=TestRunList)
 def list_test_runs(
     test_id: str,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
 ) -> TestRunList:
     test = get_test_or_404(session, test_id)

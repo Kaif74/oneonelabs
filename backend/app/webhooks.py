@@ -70,27 +70,38 @@ def _new_secret() -> str:
     return f"whsec_{secrets.token_urlsafe(24)}"
 
 
-def get_signing_secret(session: Session) -> str:
-    setting = session.get(AppSetting, SECRET_SETTING_KEY)
+def get_signing_secret(session: Session, workspace_id: str) -> str:
+    setting = session.get(AppSetting, (workspace_id, SECRET_SETTING_KEY))
     if setting is None:
-        setting = AppSetting(key=SECRET_SETTING_KEY, value=_new_secret())
+        setting = AppSetting(
+            workspace_id=workspace_id,
+            key=SECRET_SETTING_KEY,
+            value=_new_secret(),
+        )
         session.add(setting)
         session.commit()
         session.refresh(setting)
     return setting.value
 
 
-def rotate_signing_secret(session: Session) -> str:
+def rotate_signing_secret(session: Session, workspace_id: str) -> str:
     secret = _new_secret()
-    setting = session.get(AppSetting, SECRET_SETTING_KEY)
+    setting = session.get(AppSetting, (workspace_id, SECRET_SETTING_KEY))
     if setting is None:
-        setting = AppSetting(key=SECRET_SETTING_KEY, value=secret)
+        setting = AppSetting(
+            workspace_id=workspace_id,
+            key=SECRET_SETTING_KEY,
+            value=secret,
+        )
         session.add(setting)
     else:
         setting.value = secret
         setting.updated_at = utcnow()
         session.add(setting)
-    for endpoint in session.exec(select(WebhookEndpoint)).all():
+    endpoints = session.exec(
+        select(WebhookEndpoint).where(WebhookEndpoint.workspace_id == workspace_id)
+    ).all()
+    for endpoint in endpoints:
         endpoint.secret = secret
         endpoint.updated_at = utcnow()
         session.add(endpoint)

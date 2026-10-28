@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.models import Agent, Conversation, Tool, ToolCall, utcnow
 from app.schemas import (
     ToolAssignRequest,
@@ -170,7 +170,7 @@ def list_tool_calls(
 
 @router.get("/calls", response_model=ToolCallList)
 def list_calls(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     tool_id: Annotated[str | None, Query(max_length=64)] = None,
     call_status: Annotated[ToolCallStatus | None, Query(alias="status")] = None,
@@ -190,7 +190,7 @@ def list_calls(
 
 
 @router.get("/stats", response_model=ToolStats)
-def stats(session: SessionDep) -> ToolStats:
+def stats(session: WorkspaceSessionDep) -> ToolStats:
     tools = session.exec(select(Tool)).all()
     calls = session.exec(select(ToolCall)).all()
     successes = sum(1 for call in calls if call.status == "success")
@@ -214,7 +214,7 @@ def stats(session: SessionDep) -> ToolStats:
 
 @router.get("", response_model=ToolList)
 def list_tools(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     kind: Annotated[ToolKind | None, Query()] = None,
     tool_status: Annotated[ToolStatus | None, Query(alias="status")] = None,
@@ -253,7 +253,7 @@ def list_tools(
 
 
 @router.post("", response_model=ToolRead, status_code=status.HTTP_201_CREATED)
-def create_tool(payload: ToolCreate, session: SessionDep) -> ToolRead:
+def create_tool(payload: ToolCreate, session: WorkspaceSessionDep) -> ToolRead:
     validate_agent_ids(session, payload.agent_ids)
     ensure_unique_name(session, payload.name)
 
@@ -270,13 +270,13 @@ def create_tool(payload: ToolCreate, session: SessionDep) -> ToolRead:
 
 
 @router.get("/{tool_id}", response_model=ToolRead)
-def get_tool(tool_id: str, session: SessionDep) -> ToolRead:
+def get_tool(tool_id: str, session: WorkspaceSessionDep) -> ToolRead:
     tool = get_tool_or_404(session, tool_id)
     return ToolRead(**tool_payload(tool, agent_lookup(session)))
 
 
 @router.patch("/{tool_id}", response_model=ToolRead)
-def update_tool(tool_id: str, payload: ToolUpdate, session: SessionDep) -> ToolRead:
+def update_tool(tool_id: str, payload: ToolUpdate, session: WorkspaceSessionDep) -> ToolRead:
     tool = get_tool_or_404(session, tool_id)
     data = payload.model_dump(exclude_unset=True)
 
@@ -306,7 +306,7 @@ def update_tool(tool_id: str, payload: ToolUpdate, session: SessionDep) -> ToolR
 
 
 @router.delete("/{tool_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_tool(tool_id: str, session: SessionDep) -> Response:
+def delete_tool(tool_id: str, session: WorkspaceSessionDep) -> Response:
     tool = get_tool_or_404(session, tool_id)
     calls = session.exec(select(ToolCall).where(ToolCall.tool_id == tool_id)).all()
     for call in calls:
@@ -317,7 +317,7 @@ def delete_tool(tool_id: str, session: SessionDep) -> Response:
 
 
 @router.put("/{tool_id}/agents", response_model=ToolRead)
-def assign_tool(tool_id: str, payload: ToolAssignRequest, session: SessionDep) -> ToolRead:
+def assign_tool(tool_id: str, payload: ToolAssignRequest, session: WorkspaceSessionDep) -> ToolRead:
     tool = get_tool_or_404(session, tool_id)
     validate_agent_ids(session, payload.agent_ids)
     tool.agent_ids = payload.agent_ids
@@ -329,7 +329,7 @@ def assign_tool(tool_id: str, payload: ToolAssignRequest, session: SessionDep) -
 
 
 @router.post("/{tool_id}/test", response_model=ToolCallRead)
-def test_tool(tool_id: str, payload: ToolTestRequest, session: SessionDep) -> ToolCall:
+def test_tool(tool_id: str, payload: ToolTestRequest, session: WorkspaceSessionDep) -> ToolCall:
     tool = get_tool_or_404(session, tool_id)
     if tool.status == "disabled":
         raise HTTPException(status_code=409, detail=f"Tool '{tool.name}' is disabled")
@@ -362,7 +362,7 @@ def test_tool(tool_id: str, payload: ToolTestRequest, session: SessionDep) -> To
 @router.get("/{tool_id}/calls", response_model=ToolCallList)
 def list_calls_for_tool(
     tool_id: str,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     call_status: Annotated[ToolCallStatus | None, Query(alias="status")] = None,
 ) -> ToolCallList:

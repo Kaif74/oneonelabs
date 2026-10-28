@@ -1171,3 +1171,85 @@ class WebhookSigningSecret(BaseModel):
 class WebhookTestResult(BaseModel):
     endpoint_id: str
     delivery: WebhookDeliveryRead
+
+class AuthUserRead(BaseModel):
+    id: str
+    email: str
+    name: str
+    avatar_color: str
+
+
+class AuthWorkspaceRead(BaseModel):
+    id: str
+    name: str
+    slug: str
+    plan: str
+    role: str
+
+
+class AuthSessionRead(BaseModel):
+    user: AuthUserRead
+    workspace: AuthWorkspaceRead
+    role: str
+    workspaces: list[AuthWorkspaceRead]
+    auth_mode: Literal["session", "api_key", "demo"] = "session"
+    token: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=8, max_length=200)
+    name: str = Field(min_length=1, max_length=120)
+    workspace_name: str = Field(min_length=1, max_length=120)
+
+
+class SwitchWorkspaceRequest(BaseModel):
+    workspace_id: str = Field(min_length=1, max_length=64)
+
+
+class WorkspaceCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class WorkspaceMemberRead(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    email: str
+    role: str
+    avatar_color: str
+    created_at: datetime
+
+
+class WorkspaceMemberCreate(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    name: str = Field(default="", max_length=120)
+    role: Literal["viewer", "member", "admin"] = "member"
+
+
+class WorkspaceMemberUpdate(BaseModel):
+    role: Literal["viewer", "member", "admin", "owner"]
+
+
+class ApiKeyRead(BaseModel):
+    id: str
+    name: str
+    prefix: str
+    role: str
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+
+class ApiKeyCreated(ApiKeyRead):
+    secret: str
+
+
+class ApiKeyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    role: Literal["admin", "member", "viewer"] = "admin"

@@ -2,7 +2,9 @@
 
 FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
 tools, the text/audio runtime, telephony, tests/evals, channels, outbound campaigns,
-analytics, and signed webhooks are implemented.
+analytics, and signed webhooks are implemented. Authentication, workspace tenancy, and
+role-based access are enforced across every data route; SQLite and PostgreSQL/pgvector
+are both supported.
 
 ## Run
 
@@ -19,8 +21,48 @@ uv run uvicorn app.main:app --reload --port 8000
 SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
 documents, tools, tool-call history, phone numbers, calls, tests, test-run evidence,
 channel deployments, outbound campaigns, do-not-call entries, analytics rollups, and
-webhook endpoints/deliveries are seeded on first start. Override with
-`ONEONE_DATABASE_URL`, and turn seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+webhook endpoints/deliveries are seeded on first start. Two workspaces, three users,
+and their memberships are seeded as well. Override with `ONEONE_DATABASE_URL`, and turn
+seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+
+### PostgreSQL + pgvector
+
+Point `ONEONE_DATABASE_URL` at a Postgres database with the `vector` extension available
+and run the migration:
+
+```bash
+docker run -d --name oneone-pg -e POSTGRES_PASSWORD=oneone -e POSTGRES_USER=oneone \
+  -e POSTGRES_DB=oneone -p 5433:5432 pgvector/pgvector:pg17
+
+cd backend
+$env:ONEONE_DATABASE_URL="postgresql+psycopg://oneone:oneone@127.0.0.1:5433/oneone"
+uv run alembic upgrade head
+uv run uvicorn app.main:app --port 8000
+```
+
+`alembic upgrade head` creates the schema, the `vector` extension, and the HNSW cosine
+index on `knowledge_chunks.embedding`. The app also bootstraps the extension and index on
+startup when the database user may create extensions. Embeddings default to a
+deterministic 768-dimension local hasher; set `ONEONE_EMBEDDING_BASE_URL`,
+`ONEONE_EMBEDDING_MODEL`, and `ONEONE_EMBEDDING_API_KEY` to use an OpenAI-compatible
+embedding provider instead.
+
+### Authentication
+
+The API seeds three demo accounts, all with password `oneone-demo`:
+
+| Account | Email | Access |
+| --- | --- | --- |
+| Demo owner | `inni@oneonelabs.dev` | Owner of Inni's workspace, admin of Acme Support |
+| Demo viewer | `viewer@oneonelabs.dev` | Read-only member of Inni's workspace |
+| Acme owner | `maya@acme.com` | Owner of the empty Acme Support workspace |
+
+Sessions are stored as SHA-256 hashes in `auth_sessions` and delivered as the HttpOnly
+`oneone_session` cookie; bearer tokens and `oneone_sk_` API keys are also accepted.
+`ONEONE_AUTH_REQUIRED=false` keeps the anonymous demo principal for local UI work; set it
+to `true` to require auth. Data routes run through a tenant-scoped session that filters
+every table with a `workspace_id` and rejects cross-workspace writes. Roles are owner,
+admin, member, and viewer; viewer is read-only.
 
 Webhook execution accepts private/loopback destinations by default so local endpoints
 work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
@@ -59,6 +101,20 @@ the default; both providers are local, so no API key is required. Check readines
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| POST | `/api/v1/auth/register` | Create a user and an owned workspace |
+| POST | `/api/v1/auth/login` | Start a session and set the HttpOnly cookie |
+| POST | `/api/v1/auth/logout` | Revoke the current session |
+| GET | `/api/v1/auth/me` | Current user, workspace, role, and memberships |
+| GET | `/api/v1/auth/workspaces` | List the caller's workspaces |
+| POST | `/api/v1/auth/workspaces` | Create a workspace owned by the caller |
+| POST | `/api/v1/auth/workspace` | Switch the active workspace |
+| GET | `/api/v1/auth/members` | List workspace members |
+| POST | `/api/v1/auth/members` | Add a member by email |
+| PATCH | `/api/v1/auth/members/{id}` | Change a member's role |
+| DELETE | `/api/v1/auth/members/{id}` | Remove a member |
+| GET | `/api/v1/auth/api-keys` | List workspace API keys |
+| POST | `/api/v1/auth/api-keys` | Create a key; the secret is returned once |
+| DELETE | `/api/v1/auth/api-keys/{id}` | Revoke an API key |
 | GET | `/api/v1/agents` | List/filter agents (`status`, `q`, `limit`, `offset`) |
 | POST | `/api/v1/agents` | Create an agent (slug id optional) |
 | GET | `/api/v1/agents/{id}` | Agent detail |
@@ -227,9 +283,11 @@ The first message is spoken automatically when a fresh session connects. If the 
 audio extra, ffmpeg, or the model is missing, the route returns an `error` event and
 closes with code 4403; the text transport continues to work.
 
-Knowledge retrieval is currently lexical (TF-IDF-style scoring over paragraph
-chunks). The chunk and citation contracts stay the same when pgvector semantic
-retrieval replaces the scorer in the Postgres pass.
+Knowledge retrieval is hybrid: lexical TF-IDF-style scoring over paragraph chunks plus
+cosine similarity over 768-dimension chunk embeddings. SQLite stores embeddings as JSON;
+Postgres stores them in a pgvector column with an HNSW cosine index. The embedding
+provider defaults to a local deterministic hasher, so semantic search works without an
+API key.
 
 ## Tests & evals
 
@@ -334,10 +392,12 @@ delivery.
 ```
 app/
   main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting)
+  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting, User, Workspace, WorkspaceMember, AuthSession, ApiKey)
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
-  knowledge.py         Chunking, tokenization, lexical retrieval
+  auth.py              Password hashing, sessions, API keys, roles, auth seeding
+  embeddings.py        Local hashed embeddings + optional remote provider
+  knowledge.py         Chunking, tokenization, hybrid retrieval
   tools.py             Schema validation, webhook execution, retries, built-ins
   runtime.py           Session lifecycle, grounded replies, citations, streaming
   evals.py             Scenario replay, checks, run persistence, pass rates
@@ -347,7 +407,8 @@ app/
   audio_pipeline.py    Pipecat VAD/STT/reply/TTS processors and lifecycle
   seed.py              Demo data mirroring the frontend
   core/config.py       ONEONE_* settings
-  core/db.py           Engine, session, table creation
+  core/db.py           Engine, tenant-scoped session, seeding, Postgres bootstrap
+  api/routes/auth.py
   api/routes/agents.py
   api/routes/analytics.py
   api/routes/campaigns.py
@@ -359,14 +420,13 @@ app/
   api/routes/tests.py
   api/routes/tools.py
   api/routes/webhooks.py
+migrations/            Alembic environment and initial schema
 tests/
 ```
 
 ## Next
 
-1. PostgreSQL + pgvector for semantic retrieval and migrations.
-2. Multi-tenant auth, workspace membership, and role-based access.
-3. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
-4. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
-5. Move tool auth secrets into a vault and add per-conversation tool budgets.
-6. Optional BYOK STT/TTS providers alongside the local audio pipeline.
+1. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
+2. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
+3. Move tool auth secrets into a vault and add per-conversation tool budgets.
+4. Optional BYOK STT/TTS providers alongside the local audio pipeline.

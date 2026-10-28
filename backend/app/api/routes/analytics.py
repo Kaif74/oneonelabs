@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query
 
 from app.analytics import agent_analytics, workspace_analytics
-from app.api.deps import SessionDep
+from app.api.deps import WorkspaceSessionDep
 from app.schemas import AgentAnalytics, AnalyticsAgentRead, WorkspaceAnalytics
 
 router = APIRouter(tags=["analytics"], prefix="/analytics")
@@ -11,7 +11,7 @@ router = APIRouter(tags=["analytics"], prefix="/analytics")
 
 @router.get("/overview", response_model=WorkspaceAnalytics)
 def analytics_overview(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     days: Annotated[int, Query(ge=1, le=90)] = 7,
 ) -> WorkspaceAnalytics:
     return workspace_analytics(session, days)
@@ -19,7 +19,7 @@ def analytics_overview(
 
 @router.get("/timeseries")
 def analytics_timeseries(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     days: Annotated[int, Query(ge=1, le=90)] = 7,
     agent_id: str | None = None,
 ) -> dict:
@@ -37,7 +37,7 @@ def analytics_timeseries(
 
 @router.get("/agents", response_model=list[AnalyticsAgentRead])
 def analytics_agents(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     days: Annotated[int, Query(ge=1, le=90)] = 7,
 ) -> list[AnalyticsAgentRead]:
     return workspace_analytics(session, days).by_agent
@@ -46,7 +46,7 @@ def analytics_agents(
 @router.get("/agents/{agent_id}", response_model=AgentAnalytics)
 def analytics_agent(
     agent_id: str,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     days: Annotated[int, Query(ge=1, le=90)] = 7,
 ) -> AgentAnalytics:
     try:

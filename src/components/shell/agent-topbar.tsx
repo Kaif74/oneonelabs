@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { Agent } from "@/lib/types";
+import type { AuthSession } from "@/lib/auth-types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -41,9 +42,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AgentSidebarContent } from "./sidebars";
+import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
 
-export function AgentTopbar({ agent }: { agent: Agent }) {
+export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [varsOpen, setVarsOpen] = React.useState(false);
   const [starred, setStarred] = React.useState(agent.id === "hotel-reservation-agent");
@@ -77,6 +79,7 @@ export function AgentTopbar({ agent }: { agent: Agent }) {
             <AgentSidebarContent
               agentId={agent.id}
               onNavigate={() => setMobileOpen(false)}
+              session={session}
             />
           </SheetContent>
         </Sheet>
@@ -215,6 +218,7 @@ export function AgentTopbar({ agent }: { agent: Agent }) {
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
+        <UserMenu session={session} />
       </div>
 
       <Dialog open={varsOpen} onOpenChange={setVarsOpen}>

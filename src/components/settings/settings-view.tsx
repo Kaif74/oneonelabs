@@ -70,6 +70,18 @@ import {
   testWebhookEndpoint,
   updateWebhookEndpoint,
 } from "@/lib/oneone-api";
+import {
+  createApiKey as createAuthApiKey,
+  inviteMember,
+  listApiKeys as listAuthApiKeys,
+  listMembers as listAuthMembers,
+  removeMember,
+  revokeApiKey,
+  updateMemberRole,
+  AuthApiError,
+  type AuthApiKey,
+  type AuthMember,
+} from "@/lib/oneone-auth";
 import type {
   WebhookDelivery,
   WebhookEndpoint,
@@ -346,10 +358,165 @@ const roleStyles: Record<Member["role"], string> = {
   Viewer: "bg-surface-strong text-muted-foreground",
 };
 
+const apiRoleToUi: Record<string, Member["role"]> = {
+  owner: "Owner",
+  admin: "Admin",
+  member: "Editor",
+  viewer: "Viewer",
+};
+
+const uiRoleToApi: Record<Member["role"], string> = {
+  Owner: "owner",
+  Admin: "admin",
+  Editor: "member",
+  Viewer: "viewer",
+};
+
+function initialsFor(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function timeAgo(value: string | null): string {
+  if (!value) return "Never";
+  const iso = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Recently";
+  const minutes = Math.max(0, Math.round((Date.now() - date.getTime()) / 60_000));
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.round(hours / 24);
+  if (days === 1) return "Yesterday";
+  if (days < 7) return `${days} days ago`;
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function memberFromApi(member: AuthMember): Member {
+  return {
+    id: member.id,
+    name: member.name,
+    email: member.email,
+    initials: initialsFor(member.name),
+    role: apiRoleToUi[member.role] ?? "Viewer",
+    status: "active",
+    lastActive: timeAgo(member.createdAt),
+  };
+}
+
+function apiKeyFromApi(key: AuthApiKey): ApiKey {
+  const scopes =
+    key.role === "admin"
+      ? ["agents:read", "agents:write", "conversations:write"]
+      : key.role === "viewer"
+        ? ["agents:read", "conversations:read"]
+        : ["agents:read", "agents:write", "tools:invoke"];
+  return {
+    id: key.id,
+    name: key.name,
+    prefix: key.prefix,
+    created: timeAgo(key.createdAt),
+    lastUsed: timeAgo(key.lastUsedAt),
+    scopes,
+  };
+}
+
 function MembersSettings() {
   const [members, setMembers] = React.useState(initialMembers);
   const [query, setQuery] = React.useState("");
   const [inviteOpen, setInviteOpen] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const remote = await listAuthMembers();
+        if (!cancelled) setMembers(remote.map(memberFromApi));
+      } catch {
+        // Keep the demo roster when the API is unreachable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleRoleChange(member: Member, role: Member["role"]) {
+    if (busyId) return;
+    setBusyId(member.id);
+    try {
+      const updated = await updateMemberRole(member.id, uiRoleToApi[role]);
+      setMembers((current) =>
+        current.map((item) => (item.id === member.id ? memberFromApi(updated) : item))
+      );
+      toast.success(`${member.name} is now ${role}`);
+    } catch (error) {
+      if (error instanceof AuthApiError) {
+        toast.error(error.message);
+      } else {
+        setMembers((current) =>
+          current.map((item) => (item.id === member.id ? { ...item, role } : item))
+        );
+        toast.success(`${member.name} is now ${role}`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRemove(member: Member) {
+    if (busyId) return;
+    setBusyId(member.id);
+    try {
+      await removeMember(member.id);
+      setMembers((current) => current.filter((item) => item.id !== member.id));
+      toast.success(`${member.name} removed`);
+    } catch (error) {
+      if (error instanceof AuthApiError) {
+        toast.error(error.message);
+      } else {
+        setMembers((current) => current.filter((item) => item.id !== member.id));
+        toast.success(`${member.name} removed`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleInvite(input: { email: string; role: Member["role"] }) {
+    try {
+      const created = await inviteMember({
+        email: input.email,
+        role: uiRoleToApi[input.role],
+      });
+      setMembers((current) => [...current, memberFromApi(created)]);
+      toast.success("Invite sent");
+    } catch (error) {
+      if (error instanceof AuthApiError) {
+        toast.error(error.message);
+        return false;
+      }
+      setMembers((current) => [
+        ...current,
+        {
+          id: `m_${Date.now()}`,
+          name: input.email.split("@")[0],
+          email: input.email,
+          initials: initialsFor(input.email),
+          role: input.role,
+          status: "invited",
+          lastActive: "Invite sent just now",
+        },
+      ]);
+      toast.success("Invite sent");
+    }
+    setInviteOpen(false);
+    return true;
+  }
 
   const filtered = members.filter((member) =>
     `${member.name} ${member.email} ${member.role}`.toLowerCase().includes(query.toLowerCase())
@@ -406,14 +573,10 @@ function MembersSettings() {
                     ) : (
                       <Select
                         value={member.role}
-                        onValueChange={(value) => {
-                          setMembers((current) =>
-                            current.map((item) =>
-                              item.id === member.id ? { ...item, role: value as Member["role"] } : item
-                            )
-                          );
-                          toast.success(`${member.name} is now ${value}`);
-                        }}
+                        disabled={busyId === member.id}
+                        onValueChange={(value) =>
+                          void handleRoleChange(member, value as Member["role"])
+                        }
                       >
                         <SelectTrigger className="h-7 w-[110px] text-[10px]">
                           <SelectValue />
@@ -453,10 +616,10 @@ function MembersSettings() {
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
                           destructive
-                          disabled={member.role === "Owner"}
-                          onSelect={() => {
-                            setMembers((current) => current.filter((item) => item.id !== member.id));
-                            toast.success(`${member.name} removed`);
+                          disabled={member.role === "Owner" || busyId === member.id}
+                          onSelect={(event) => {
+                            event.preventDefault();
+                            void handleRemove(member);
                           }}
                         >
                           <Trash2 className="size-3.5" /> Remove
@@ -496,11 +659,7 @@ function MembersSettings() {
       <InviteDialog
         open={inviteOpen}
         onOpenChange={setInviteOpen}
-        onInvite={(member) => {
-          setMembers((current) => [...current, member]);
-          setInviteOpen(false);
-          toast.success("Invite sent");
-        }}
+        onInvite={handleInvite}
       />
     </div>
   );
@@ -513,10 +672,11 @@ function InviteDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onInvite: (member: Member) => void;
+  onInvite: (input: { email: string; role: Member["role"] }) => Promise<boolean>;
 }) {
   const [email, setEmail] = React.useState("");
   const [role, setRole] = React.useState<Member["role"]>("Editor");
+  const [busy, setBusy] = React.useState(false);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -556,21 +716,18 @@ function InviteDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={!email.includes("@")}
+            disabled={!email.includes("@") || busy}
             onClick={() => {
-              onInvite({
-                id: `m_${Date.now()}`,
-                name: email.split("@")[0],
-                email,
-                initials: email.slice(0, 2).toUpperCase(),
-                role,
-                status: "invited",
-                lastActive: "Invite sent just now",
-              });
-              setEmail("");
+              if (busy) return;
+              setBusy(true);
+              void onInvite({ email: email.trim(), role })
+                .then((ok) => {
+                  if (ok) setEmail("");
+                })
+                .finally(() => setBusy(false));
             }}
           >
-            Send invite
+            {busy ? "Sending..." : "Send invite"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -737,9 +894,120 @@ const initialKeys: ApiKey[] = [
 function ApiKeysSettings() {
   const [keys, setKeys] = React.useState(initialKeys);
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [revealed, setRevealed] = React.useState<{ name: string; secret: string } | null>(null);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const remote = await listAuthApiKeys();
+        if (!cancelled) {
+          setKeys(remote.filter((key) => !key.revokedAt).map(apiKeyFromApi));
+        }
+      } catch (error) {
+        if (
+          !cancelled &&
+          error instanceof AuthApiError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          setKeys([]);
+        }
+        // Otherwise keep the demo keys when the API is unreachable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleRevoke(key: ApiKey) {
+    if (busyId) return;
+    setBusyId(key.id);
+    try {
+      await revokeApiKey(key.id);
+      setKeys((current) => current.filter((item) => item.id !== key.id));
+      toast.success(`${key.name} revoked`);
+    } catch (error) {
+      if (error instanceof AuthApiError) {
+        toast.error(error.message);
+      } else {
+        setKeys((current) => current.filter((item) => item.id !== key.id));
+        toast.success(`${key.name} revoked`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleCreate(input: { name: string; scope: string }) {
+    const role =
+      input.scope === "read" ? "viewer" : input.scope === "all" ? "admin" : "member";
+    try {
+      const created = await createAuthApiKey({ name: input.name, role });
+      setKeys((current) => [apiKeyFromApi(created), ...current]);
+      setRevealed({ name: created.name, secret: created.secret });
+      toast.success("API key created", {
+        description: "Copy it now — it is only shown once.",
+      });
+    } catch (error) {
+      if (error instanceof AuthApiError) {
+        toast.error(error.message);
+        return false;
+      }
+      setKeys((current) => [
+        {
+          id: `key_${Date.now()}`,
+          name: input.name,
+          prefix: `oo_live_${Math.random().toString(16).slice(2, 6)}`,
+          created: "Just now",
+          lastUsed: "Never",
+          scopes:
+            input.scope === "all"
+              ? ["agents:read", "agents:write", "conversations:write"]
+              : input.scope === "read"
+                ? ["agents:read", "conversations:read"]
+                : input.scope === "calls"
+                  ? ["calls:write", "conversations:write"]
+                  : ["agents:write"],
+        },
+        ...current,
+      ]);
+      toast.success("API key created", { description: "Demo key created locally." });
+    }
+    setCreateOpen(false);
+    return true;
+  }
 
   return (
     <div className="space-y-4">
+      {revealed ? (
+        <div className="rounded-xl border border-success/25 bg-success-soft p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] font-medium text-success">
+              Copy “{revealed.name}” now — it will not be shown again.
+            </div>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  if (navigator.clipboard) navigator.clipboard.writeText(revealed.secret);
+                  toast.success("API key copied");
+                }}
+              >
+                <Copy className="size-3" /> Copy key
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => setRevealed(null)}>
+                Dismiss
+              </Button>
+            </div>
+          </div>
+          <div className="mt-2 break-all rounded-lg border border-border bg-surface px-2.5 py-2 font-mono text-[10px] text-foreground">
+            {revealed.secret}
+          </div>
+        </div>
+      ) : null}
       <Panel
         title="API keys"
         description="Authenticate server-side SDK calls and webhook management."
@@ -759,9 +1027,7 @@ function ApiKeysSettings() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[11px] font-medium">{key.name}</span>
-                    <Badge variant={key.prefix.includes("live") ? "success" : "neutral"}>
-                      {key.prefix.includes("live") ? "Live" : "Test"}
-                    </Badge>
+                    <Badge variant="success">Active</Badge>
                   </div>
                   <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
                     {key.prefix}••••••••••••
@@ -785,8 +1051,8 @@ function ApiKeysSettings() {
                     variant="ghost"
                     size="xs"
                     onClick={() => {
-                      if (navigator.clipboard) navigator.clipboard.writeText(`${key.prefix}_demo`);
-                      toast.success("Key copied");
+                      if (navigator.clipboard) navigator.clipboard.writeText(key.prefix);
+                      toast.success("Key prefix copied");
                     }}
                   >
                     <Copy className="size-3" /> Copy
@@ -795,10 +1061,8 @@ function ApiKeysSettings() {
                     variant="ghost"
                     size="xs"
                     className="text-danger"
-                    onClick={() => {
-                      setKeys((current) => current.filter((item) => item.id !== key.id));
-                      toast.success(`${key.name} revoked`);
-                    }}
+                    disabled={busyId === key.id}
+                    onClick={() => void handleRevoke(key)}
                   >
                     Revoke
                   </Button>
@@ -827,11 +1091,7 @@ function ApiKeysSettings() {
       <CreateKeyDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
-        onCreate={(key) => {
-          setKeys((current) => [key, ...current]);
-          setCreateOpen(false);
-          toast.success("API key created", { description: "Copy it now — it is only shown once." });
-        }}
+        onCreate={handleCreate}
       />
     </div>
   );
@@ -844,10 +1104,11 @@ function CreateKeyDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (key: ApiKey) => void;
+  onCreate: (input: { name: string; scope: string }) => Promise<boolean>;
 }) {
   const [name, setName] = React.useState("");
   const [scope, setScope] = React.useState("all");
+  const [busy, setBusy] = React.useState(false);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -892,27 +1153,18 @@ function CreateKeyDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={!name.trim()}
+            disabled={!name.trim() || busy}
             onClick={() => {
-              onCreate({
-                id: `key_${Date.now()}`,
-                name: name.trim(),
-                prefix: `oo_live_${Math.random().toString(16).slice(2, 6)}`,
-                created: "Just now",
-                lastUsed: "Never",
-                scopes:
-                  scope === "all"
-                    ? ["agents:read", "agents:write", "conversations:write"]
-                    : scope === "read"
-                      ? ["agents:read", "conversations:read"]
-                      : scope === "calls"
-                        ? ["calls:write", "conversations:write"]
-                        : ["agents:write"],
-              });
-              setName("");
+              if (busy) return;
+              setBusy(true);
+              void onCreate({ name: name.trim(), scope })
+                .then((ok) => {
+                  if (ok) setName("");
+                })
+                .finally(() => setBusy(false));
             }}
           >
-            Create key
+            {busy ? "Creating..." : "Create key"}
           </Button>
         </DialogFooter>
       </DialogContent>

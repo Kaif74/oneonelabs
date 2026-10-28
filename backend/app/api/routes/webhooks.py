@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import SessionDep
+from app.api.deps import WorkspaceSessionDep
 from app.models import WebhookDelivery, WebhookEndpoint, utcnow
 from app.schemas import (
     WebhookDeliveryList,
@@ -122,7 +122,7 @@ def list_events() -> list[WebhookEventInfo]:
 
 
 @router.get("/stats", response_model=WebhookStats)
-def webhook_stats(session: SessionDep) -> WebhookStats:
+def webhook_stats(session: WorkspaceSessionDep) -> WebhookStats:
     endpoints = session.exec(select(WebhookEndpoint)).all()
     reads = [_endpoint_read(session, endpoint) for endpoint in endpoints]
     deliveries = session.exec(select(WebhookDelivery)).all()
@@ -144,18 +144,18 @@ def webhook_stats(session: SessionDep) -> WebhookStats:
 
 
 @router.get("/signing-secret", response_model=WebhookSigningSecret)
-def signing_secret(session: SessionDep) -> WebhookSigningSecret:
-    return WebhookSigningSecret(secret=get_signing_secret(session))
+def signing_secret(session: WorkspaceSessionDep) -> WebhookSigningSecret:
+    return WebhookSigningSecret(secret=get_signing_secret(session, session.workspace_id))
 
 
 @router.post("/signing-secret/rotate", response_model=WebhookSigningSecret)
-def rotate_secret(session: SessionDep) -> WebhookSigningSecret:
-    return WebhookSigningSecret(secret=rotate_signing_secret(session))
+def rotate_secret(session: WorkspaceSessionDep) -> WebhookSigningSecret:
+    return WebhookSigningSecret(secret=rotate_signing_secret(session, session.workspace_id))
 
 
 @router.get("", response_model=WebhookEndpointList)
 def list_endpoints(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     status_filter: Annotated[
         str | None, Query(alias="status", pattern="^(active|paused)$")
     ] = None,
@@ -181,7 +181,7 @@ def list_endpoints(
 
 @router.post("", response_model=WebhookEndpointRead, status_code=status.HTTP_201_CREATED)
 def create_endpoint(
-    payload: WebhookEndpointCreate, session: SessionDep
+    payload: WebhookEndpointCreate, session: WorkspaceSessionDep
 ) -> WebhookEndpointRead:
     endpoint_id = payload.id or f"wh_{uuid4().hex[:10]}"
     if session.get(WebhookEndpoint, endpoint_id) is not None:
@@ -194,7 +194,7 @@ def create_endpoint(
         description=payload.description.strip(),
         events=_validate_events(payload.events),
         status=payload.status,
-        secret=get_signing_secret(session),
+        secret=get_signing_secret(session, session.workspace_id),
         max_retries=payload.max_retries,
     )
     session.add(endpoint)
@@ -204,13 +204,13 @@ def create_endpoint(
 
 
 @router.get("/{endpoint_id}", response_model=WebhookEndpointRead)
-def get_endpoint(endpoint_id: str, session: SessionDep) -> WebhookEndpointRead:
+def get_endpoint(endpoint_id: str, session: WorkspaceSessionDep) -> WebhookEndpointRead:
     return _endpoint_read(session, get_endpoint_or_404(session, endpoint_id))
 
 
 @router.patch("/{endpoint_id}", response_model=WebhookEndpointRead)
 def update_endpoint(
-    endpoint_id: str, payload: WebhookEndpointUpdate, session: SessionDep
+    endpoint_id: str, payload: WebhookEndpointUpdate, session: WorkspaceSessionDep
 ) -> WebhookEndpointRead:
     endpoint = get_endpoint_or_404(session, endpoint_id)
     data = payload.model_dump(exclude_unset=True)
@@ -232,7 +232,7 @@ def update_endpoint(
 
 
 @router.delete("/{endpoint_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_endpoint(endpoint_id: str, session: SessionDep) -> None:
+def delete_endpoint(endpoint_id: str, session: WorkspaceSessionDep) -> None:
     endpoint = get_endpoint_or_404(session, endpoint_id)
     deliveries = session.exec(
         select(WebhookDelivery).where(WebhookDelivery.endpoint_id == endpoint_id)
@@ -244,7 +244,7 @@ def delete_endpoint(endpoint_id: str, session: SessionDep) -> None:
 
 
 @router.post("/{endpoint_id}/test", response_model=WebhookTestResult)
-def test_endpoint(endpoint_id: str, session: SessionDep) -> WebhookTestResult:
+def test_endpoint(endpoint_id: str, session: WorkspaceSessionDep) -> WebhookTestResult:
     endpoint = get_endpoint_or_404(session, endpoint_id)
     delivery = deliver_event(
         session,
@@ -266,7 +266,7 @@ def test_endpoint(endpoint_id: str, session: SessionDep) -> WebhookTestResult:
 @router.get("/{endpoint_id}/deliveries", response_model=WebhookDeliveryList)
 def list_deliveries(
     endpoint_id: str,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> WebhookDeliveryList:
@@ -294,7 +294,7 @@ def list_deliveries(
 @router.post("/{endpoint_id}/deliveries", response_model=WebhookTestResult)
 def send_test_event(
     endpoint_id: str,
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     payload: dict[str, Any] | None = None,
 ) -> WebhookTestResult:
     endpoint = get_endpoint_or_404(session, endpoint_id)

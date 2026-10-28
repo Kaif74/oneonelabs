@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.knowledge import reindex_document, search_knowledge
 from app.models import Agent, KnowledgeChunk, KnowledgeDocument, utcnow
 from app.schemas import (
@@ -75,7 +75,7 @@ def document_payload(
 
 @router.get("/documents", response_model=KnowledgeDocumentList)
 def list_documents(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
     doc_status: Annotated[DocumentStatus | None, Query(alias="status")] = None,
@@ -119,7 +119,7 @@ def list_documents(
     status_code=status.HTTP_201_CREATED,
 )
 def create_document(
-    payload: KnowledgeDocumentCreate, session: SessionDep
+    payload: KnowledgeDocumentCreate, session: WorkspaceSessionDep
 ) -> KnowledgeDocumentDetail:
     validate_agent_ids(session, payload.agent_ids)
 
@@ -145,7 +145,7 @@ def create_document(
 
 
 @router.get("/documents/{document_id}", response_model=KnowledgeDocumentDetail)
-def get_document(document_id: str, session: SessionDep) -> KnowledgeDocumentDetail:
+def get_document(document_id: str, session: WorkspaceSessionDep) -> KnowledgeDocumentDetail:
     document = get_document_or_404(session, document_id)
     agents = agent_lookup(session)
     return KnowledgeDocumentDetail(**document_payload(document, agents, include_content=True))
@@ -153,7 +153,7 @@ def get_document(document_id: str, session: SessionDep) -> KnowledgeDocumentDeta
 
 @router.patch("/documents/{document_id}", response_model=KnowledgeDocumentDetail)
 def update_document(
-    document_id: str, payload: KnowledgeDocumentUpdate, session: SessionDep
+    document_id: str, payload: KnowledgeDocumentUpdate, session: WorkspaceSessionDep
 ) -> KnowledgeDocumentDetail:
     document = get_document_or_404(session, document_id)
     data = payload.model_dump(exclude_unset=True)
@@ -179,7 +179,7 @@ def update_document(
 
 
 @router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_document(document_id: str, session: SessionDep) -> Response:
+def delete_document(document_id: str, session: WorkspaceSessionDep) -> Response:
     document = get_document_or_404(session, document_id)
     chunks = session.exec(
         select(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id)
@@ -192,7 +192,7 @@ def delete_document(document_id: str, session: SessionDep) -> Response:
 
 
 @router.post("/documents/{document_id}/reindex", response_model=KnowledgeDocumentDetail)
-def reindex(document_id: str, session: SessionDep) -> KnowledgeDocumentDetail:
+def reindex(document_id: str, session: WorkspaceSessionDep) -> KnowledgeDocumentDetail:
     document = get_document_or_404(session, document_id)
     reindex_document(session, document)
     session.commit()
@@ -202,7 +202,7 @@ def reindex(document_id: str, session: SessionDep) -> KnowledgeDocumentDetail:
 
 
 @router.get("/documents/{document_id}/chunks", response_model=KnowledgeChunkList)
-def list_chunks(document_id: str, session: SessionDep) -> KnowledgeChunkList:
+def list_chunks(document_id: str, session: WorkspaceSessionDep) -> KnowledgeChunkList:
     get_document_or_404(session, document_id)
     chunks = session.exec(
         select(KnowledgeChunk)
@@ -217,7 +217,9 @@ def list_chunks(document_id: str, session: SessionDep) -> KnowledgeChunkList:
 
 
 @router.post("/search", response_model=KnowledgeSearchResponse)
-def search(payload: KnowledgeSearchRequest, session: SessionDep) -> KnowledgeSearchResponse:
+def search(
+    payload: KnowledgeSearchRequest, session: WorkspaceSessionDep
+) -> KnowledgeSearchResponse:
     if payload.agent_id is not None and session.get(Agent, payload.agent_id) is None:
         raise HTTPException(status_code=404, detail=f"Agent '{payload.agent_id}' not found")
     return search_knowledge(
@@ -229,7 +231,7 @@ def search(payload: KnowledgeSearchRequest, session: SessionDep) -> KnowledgeSea
 
 
 @router.get("/stats", response_model=KnowledgeStats)
-def stats(session: SessionDep) -> KnowledgeStats:
+def stats(session: WorkspaceSessionDep) -> KnowledgeStats:
     documents = session.exec(select(KnowledgeDocument)).all()
     status_counts = {"indexed": 0, "processing": 0, "failed": 0}
     for document in documents:

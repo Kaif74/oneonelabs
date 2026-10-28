@@ -2,6 +2,7 @@ from datetime import timedelta
 
 from sqlmodel import Session, select
 
+from app.auth import DEMO_WORKSPACE_ID
 from app.knowledge import reindex_document
 from app.models import (
     Agent,
@@ -1990,7 +1991,8 @@ def seed_webhooks_data(session: Session) -> None:
         return
 
     now = utcnow()
-    secret = get_signing_secret(session)
+    workspace_id = getattr(session, "workspace_id", None) or DEMO_WORKSPACE_ID
+    secret = get_signing_secret(session, workspace_id)
     endpoints = [
         WebhookEndpoint(
             id="wh_events",

@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, SessionDep
+from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.models import Agent, Call, DoNotCallEntry, OutboundCampaign, PhoneNumber, utcnow
 from app.schemas import (
     CallStatus,
@@ -117,7 +117,7 @@ def campaign_call_filter(campaign_id: str):
 
 @router.get("", response_model=CampaignList)
 def list_campaigns(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     campaign_status: Annotated[CampaignStatus | None, Query(alias="status")] = None,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
@@ -162,7 +162,7 @@ def list_campaigns(
 
 
 @router.get("/stats", response_model=CampaignStats)
-def campaign_stats(session: SessionDep) -> CampaignStats:
+def campaign_stats(session: WorkspaceSessionDep) -> CampaignStats:
     campaigns = session.exec(select(OutboundCampaign)).all()
     with_rate = [campaign for campaign in campaigns if campaign.connect_rate > 0]
     dnc_entries = session.exec(
@@ -189,7 +189,7 @@ def campaign_stats(session: SessionDep) -> CampaignStats:
 
 
 @router.post("", response_model=CampaignRead, status_code=status.HTTP_201_CREATED)
-def create_campaign(payload: CampaignCreate, session: SessionDep) -> CampaignRead:
+def create_campaign(payload: CampaignCreate, session: WorkspaceSessionDep) -> CampaignRead:
     agent = validate_agent(session, payload.agent_id)
     validate_window(payload.calling_window_start, payload.calling_window_end)
 
@@ -221,7 +221,7 @@ def create_campaign(payload: CampaignCreate, session: SessionDep) -> CampaignRea
 
 @router.get("/dnc", response_model=DncEntryList)
 def list_dnc_entries(
-    session: SessionDep,
+    session: WorkspaceSessionDep,
     pagination: PaginationDep,
     q: Annotated[str | None, Query(max_length=120)] = None,
 ) -> DncEntryList:
@@ -256,7 +256,7 @@ def list_dnc_entries(
 
 
 @router.post("/dnc", response_model=DncEntryRead, status_code=status.HTTP_201_CREATED)
-def create_dnc_entry(payload: DncEntryCreate, session: SessionDep) -> DncEntryRead:
+def create_dnc_entry(payload: DncEntryCreate, session: WorkspaceSessionDep) -> DncEntryRead:
     phone = payload.phone.strip()
     existing = session.exec(
         select(DoNotCallEntry).where(func.lower(DoNotCallEntry.phone) == phone.lower())
@@ -276,7 +276,7 @@ def create_dnc_entry(payload: DncEntryCreate, session: SessionDep) -> DncEntryRe
 
 
 @router.delete("/dnc/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_dnc_entry(entry_id: int, session: SessionDep) -> Response:
+def delete_dnc_entry(entry_id: int, session: WorkspaceSessionDep) -> Response:
     entry = session.get(DoNotCallEntry, entry_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"DNC entry '{entry_id}' not found")
@@ -286,13 +286,13 @@ def delete_dnc_entry(entry_id: int, session: SessionDep) -> Response:
 
 
 @router.get("/{campaign_id}", response_model=CampaignRead)
-def get_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
+def get_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
     return campaign_read(session, get_campaign_or_404(session, campaign_id))
 
 
 @router.patch("/{campaign_id}", response_model=CampaignRead)
 def update_campaign(
-    campaign_id: str, payload: CampaignUpdate, session: SessionDep
+    campaign_id: str, payload: CampaignUpdate, session: WorkspaceSessionDep
 ) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
     data = payload.model_dump(exclude_unset=True)
@@ -316,7 +316,7 @@ def update_campaign(
 
 
 @router.delete("/{campaign_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_campaign(campaign_id: str, session: SessionDep) -> Response:
+def delete_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Response:
     campaign = get_campaign_or_404(session, campaign_id)
     session.delete(campaign)
     session.commit()
@@ -324,7 +324,7 @@ def delete_campaign(campaign_id: str, session: SessionDep) -> Response:
 
 
 @router.post("/{campaign_id}/pause", response_model=CampaignRead)
-def pause_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
+def pause_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status != "running":
         raise HTTPException(status_code=409, detail="Only running campaigns can be paused")
@@ -337,7 +337,7 @@ def pause_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
 
 
 @router.post("/{campaign_id}/resume", response_model=CampaignRead)
-def resume_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
+def resume_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status not in ("paused", "scheduled", "draft"):
         raise HTTPException(
@@ -355,7 +355,7 @@ def resume_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
 
 
 @router.post("/{campaign_id}/duplicate", response_model=CampaignRead, status_code=201)
-def duplicate_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
+def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
     source = get_campaign_or_404(session, campaign_id)
     copy = OutboundCampaign(
         id=f"camp_{uuid4().hex[:10]}",
@@ -382,7 +382,7 @@ def duplicate_campaign(campaign_id: str, session: SessionDep) -> CampaignRead:
 
 
 @router.post("/{campaign_id}/dial", response_model=CampaignDialResult)
-def dial_campaign(campaign_id: str, session: SessionDep) -> CampaignDialResult:
+def dial_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignDialResult:
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status != "running":
         raise HTTPException(status_code=409, detail="Campaign must be running to dial")
@@ -491,7 +491,7 @@ def dial_campaign(campaign_id: str, session: SessionDep) -> CampaignDialResult:
 
 @router.get("/{campaign_id}/calls", response_model=CampaignCallList)
 def list_campaign_calls(
-    campaign_id: str, session: SessionDep, limit: int = Query(default=10, ge=1, le=50)
+    campaign_id: str, session: WorkspaceSessionDep, limit: int = Query(default=10, ge=1, le=50)
 ) -> CampaignCallList:
     get_campaign_or_404(session, campaign_id)
     calls = session.exec(

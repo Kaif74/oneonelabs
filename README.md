@@ -107,6 +107,10 @@ frontend waits for a healthy backend. Health checks are exposed on both containe
 Set `ONEONE_COOKIE_SECURE=true` when serving over HTTPS; secure cookies are rejected on
 plain HTTP.
 
+The API logs one line per request with a request id, returns `X-Request-ID`, and exposes
+Prometheus text metrics at `/metrics` (request counts and latency by method, route
+template, and status). Set `ONEONE_METRICS_TOKEN` to require a bearer token when scraping.
+
 ## Authentication and invitations
 
 - `ONEONE_REGISTRATION_ENABLED=false` by default. `POST /api/v1/auth/register` returns
@@ -149,6 +153,7 @@ template.
 | `ONEONE_ALLOWED_HOSTS` | No | Trusted Host allowlist; defaults to `*` |
 | `ONEONE_CORS_ORIGINS` | No | JSON list; defaults to `ONEONE_FRONTEND_URL` |
 | `ONEONE_AUTO_CREATE_TABLES` | No | `false` in production; migrations own the schema |
+| `ONEONE_METRICS_TOKEN` | No | Bearer token required to scrape `/metrics`; empty allows unauthenticated scrapes |
 
 The runtime requires a configured LLM. There is no canned-reply fallback: if the model is
 unavailable the request fails with an error. Knowledge retrieval is lexical-only unless an

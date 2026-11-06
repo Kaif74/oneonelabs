@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     cors_origins: list[str] = []
     allowed_hosts: list[str] = ["*"]
     log_level: str = "INFO"
+    metrics_token: str = ""
 
     # Bootstrap: creates the first owner when the users table is empty.
     bootstrap_email: str = ""

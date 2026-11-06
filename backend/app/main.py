@@ -1,9 +1,10 @@
+import hmac
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
@@ -15,11 +16,19 @@ from app.api.router import api_router, embed_router, meta_router
 from app.core.config import get_settings
 from app.core.db import get_engine, init_db
 from app.embeddings import EmbeddingProviderError, EmbeddingUnavailableError
+from app.observability import record_request, render_metrics
 
 logger = logging.getLogger("oneone.api")
 _REQUEST_ID = "X-Request-ID"
 _MAX_BODY_BYTES = 10 * 1024 * 1024
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _route_label(request: Request) -> str:
+    """Return the matched route template so metrics stay low-cardinality."""
+    route = request.scope.get("route")
+    path = getattr(route, "path", None)
+    return path if isinstance(path, str) and path else "unmatched"
 
 
 @asynccontextmanager
@@ -61,6 +70,12 @@ class ProductionMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
         except Exception:
             logger.exception("Unhandled request failure request_id=%s", request_id)
+            record_request(
+                method=request.method,
+                route=_route_label(request),
+                status_code=500,
+                duration_seconds=time.perf_counter() - started,
+            )
             return JSONResponse(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 content={"detail": "Internal server error", "request_id": request_id},
@@ -87,6 +102,12 @@ class ProductionMiddleware(BaseHTTPMiddleware):
             response.status_code,
             elapsed_ms,
             request_id,
+        )
+        record_request(
+            method=request.method,
+            route=_route_label(request),
+            status_code=response.status_code,
+            duration_seconds=elapsed_ms / 1000,
         )
         return response
 
@@ -136,6 +157,27 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
                 "database": "ok",
                 "environment": settings.environment,
             }
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics(request: Request) -> Response:
+        current = get_settings()
+        if current.metrics_token:
+            authorization = request.headers.get("authorization", "")
+            expected = f"Bearer {current.metrics_token}"
+            if not hmac.compare_digest(authorization, expected):
+                return Response(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content="Unauthorized\n",
+                    media_type="text/plain; charset=utf-8",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return Response(
+            content=render_metrics(
+                environment=current.environment,
+                version=app.version,
+            ),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     app.include_router(meta_router)

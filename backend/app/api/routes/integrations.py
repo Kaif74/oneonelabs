@@ -4,11 +4,13 @@ from fastapi import APIRouter, HTTPException, Response, status
 from sqlmodel import select
 
 from app.api.deps import WorkspaceSessionDep
+from app.integrations import IntegrationCheckError, test_integration
 from app.models import Integration, utcnow
 from app.schemas import (
     IntegrationCreate,
     IntegrationList,
     IntegrationRead,
+    IntegrationTestResult,
     IntegrationUpdate,
 )
 from app.security import encrypt_secret
@@ -54,12 +56,42 @@ def create_integration(
         name=payload.name.strip(),
         config=payload.config,
         credentials_encrypted=encrypted,
-        status="connected" if encrypted else "disconnected",
+        # Credentials are stored but not verified until the connection test runs.
+        status="disconnected",
     )
     session.add(integration)
     session.commit()
     session.refresh(integration)
     return _read(integration)
+
+
+@router.post("/{integration_id}/test", response_model=IntegrationTestResult)
+def check_integration(
+    integration_id: str, session: WorkspaceSessionDep
+) -> IntegrationTestResult:
+    integration = session.get(Integration, integration_id)
+    if integration is None:
+        raise HTTPException(status_code=404, detail="Integration not found")
+    try:
+        detail = test_integration(integration)
+    except IntegrationCheckError as exc:
+        integration.status = "error"
+        integration.updated_at = utcnow()
+        session.add(integration)
+        session.commit()
+        session.refresh(integration)
+        return IntegrationTestResult(
+            integration=_read(integration), ok=False, detail=str(exc)
+        )
+    integration.status = "connected"
+    integration.last_synced_at = utcnow()
+    integration.updated_at = utcnow()
+    session.add(integration)
+    session.commit()
+    session.refresh(integration)
+    return IntegrationTestResult(
+        integration=_read(integration), ok=True, detail=detail
+    )
 
 
 @router.patch("/{integration_id}", response_model=IntegrationRead)
@@ -70,6 +102,11 @@ def update_integration(
     if integration is None:
         raise HTTPException(status_code=404, detail="Integration not found")
     data = payload.model_dump(exclude_unset=True)
+    if data.get("status") == "connected":
+        raise HTTPException(
+            status_code=409,
+            detail="Run the connection test to mark an integration as connected",
+        )
     credentials = data.pop("credentials", None)
     for field, value in data.items():
         setattr(integration, field, value)
@@ -80,7 +117,8 @@ def update_integration(
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        integration.status = "connected" if integration.credentials_encrypted else "disconnected"
+        # New credentials invalidate the previous verification.
+        integration.status = "disconnected"
     integration.updated_at = utcnow()
     session.add(integration)
     session.commit()

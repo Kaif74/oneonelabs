@@ -2896,6 +2896,32 @@ export async function updateIntegration(
   return mapIntegration(data);
 }
 
+export interface IntegrationTestResult {
+  integration: Integration;
+  ok: boolean;
+  detail: string;
+}
+
+export async function testIntegration(
+  integrationId: string
+): Promise<IntegrationTestResult> {
+  const data = await apiSend<{
+    integration: ApiIntegration;
+    ok: boolean;
+    detail: string;
+  }>(
+    `/integrations/${encodeURIComponent(integrationId)}/test`,
+    "POST",
+    {},
+    30_000
+  );
+  return {
+    integration: mapIntegration(data.integration),
+    ok: data.ok,
+    detail: data.detail,
+  };
+}
+
 export async function deleteIntegration(integrationId: string): Promise<void> {
   await apiSend<Record<string, never>>(
     `/integrations/${encodeURIComponent(integrationId)}`,

@@ -1615,3 +1615,9 @@ class IntegrationRead(BaseModel):
 class IntegrationList(BaseModel):
     items: list[IntegrationRead]
     total: int
+
+
+class IntegrationTestResult(BaseModel):
+    integration: IntegrationRead
+    ok: bool
+    detail: str

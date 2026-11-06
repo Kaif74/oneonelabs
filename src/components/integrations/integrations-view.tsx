@@ -19,6 +19,7 @@ import {
   createIntegration,
   deleteIntegration,
   listIntegrations,
+  testIntegration,
   updateIntegration,
 } from "@/lib/oneone-api";
 import { PageShell } from "@/components/common/page-shell";
@@ -144,17 +145,43 @@ export function IntegrationsView() {
     }
   }
 
-  async function setStatus(item: Integration, status: Integration["status"]) {
+  async function testConnection(item: Integration) {
     setBusyId(item.id);
     try {
-      const updated = await updateIntegration(item.id, { status });
-      setItems((current) => current.map((entry) => (entry.id === item.id ? updated : entry)));
-      setSelected(null);
-      toast.success(
-        status === "connected" ? `${item.name} connected` : `${item.name} disconnected`
+      const result = await testIntegration(item.id);
+      setItems((current) =>
+        current.map((entry) =>
+          entry.id === item.id ? result.integration : entry
+        )
       );
+      setSelected(result.integration);
+      if (result.ok) {
+        toast.success(`${item.name} connected`, { description: result.detail });
+      } else {
+        toast.error(`${item.name} could not connect`, {
+          description: result.detail,
+        });
+      }
     } catch (cause) {
-      toast.error("Could not update integration", {
+      toast.error("Could not test the integration", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function disconnect(item: Integration) {
+    setBusyId(item.id);
+    try {
+      const updated = await updateIntegration(item.id, { status: "disconnected" });
+      setItems((current) =>
+        current.map((entry) => (entry.id === item.id ? updated : entry))
+      );
+      setSelected(updated);
+      toast.success(`${item.name} disconnected`);
+    } catch (cause) {
+      toast.error("Could not disconnect the integration", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
     } finally {
@@ -272,7 +299,7 @@ export function IntegrationsView() {
                 <Plug className="mx-auto size-5 text-subtle-foreground" />
                 <p className="mt-2 text-xs font-medium">No integrations found</p>
                 <p className="mt-1 text-[11px] text-muted-foreground">
-                  Add a provider and its credentials to start syncing.
+                  Add a provider and its credentials, then run the connection test.
                 </p>
               </div>
             ) : null}
@@ -318,7 +345,8 @@ export function IntegrationsView() {
         item={selected}
         busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setSelected(null)}
-        onStatus={(item, status) => void setStatus(item, status)}
+        onTest={(item) => void testConnection(item)}
+        onDisconnect={(item) => void disconnect(item)}
         onDelete={(item) => void remove(item)}
       />
 
@@ -405,7 +433,7 @@ function IntegrationCard({ item, onOpen }: { item: Integration; onOpen: () => vo
         </div>
         <p className="mt-2.5 flex-1 text-[11px] leading-relaxed text-muted-foreground">
           {item.hasCredentials
-            ? "Credentials stored. Last sync " + formatDate(item.lastSyncedAt) + "."
+            ? "Credentials stored. Last verified " + formatDate(item.lastSyncedAt) + "."
             : "No credentials stored yet."}
         </p>
         <div className="mt-3 flex items-center justify-between border-t border-border pt-3">
@@ -430,13 +458,15 @@ function IntegrationDialog({
   item,
   busy,
   onOpenChange,
-  onStatus,
+  onTest,
+  onDisconnect,
   onDelete,
 }: {
   item: Integration | null;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
-  onStatus: (item: Integration, status: Integration["status"]) => void;
+  onTest: (item: Integration) => void;
+  onDisconnect: (item: Integration) => void;
   onDelete: (item: Integration) => void;
 }) {
   return (
@@ -470,7 +500,7 @@ function IntegrationDialog({
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-3 px-3 py-2">
-                  <span className="text-[10px] text-muted-foreground">Last synced</span>
+                  <span className="text-[10px] text-muted-foreground">Last verified</span>
                   <span className="text-[11px]">{formatDate(item.lastSyncedAt)}</span>
                 </div>
               </div>
@@ -498,20 +528,20 @@ function IntegrationDialog({
                   variant="secondary"
                   size="sm"
                   disabled={busy}
-                  onClick={() => onStatus(item, "disconnected")}
+                  onClick={() => onDisconnect(item)}
                 >
                   Disconnect
                 </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => onStatus(item, "connected")}
-                >
-                  Mark connected
-                </Button>
-              )}
+              ) : null}
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy || !item.hasCredentials}
+                onClick={() => onTest(item)}
+              >
+                {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                Test connection
+              </Button>
             </DialogFooter>
           </>
         ) : null}

@@ -207,6 +207,23 @@ setup until a real connector exists. The web widget requires an assigned, active
 agent. Public session creation and messages are rate-limited in-process, so the
 supported deployment is a single API instance until the limiter moves to Redis.
 
+## Data lifecycle
+
+Owners and admins can download a JSON archive, purge customer data behind a typed
+confirmation phrase, and set conversation retention under **Settings → Data & privacy**.
+
+Retention is enforced by a separate, idempotent command rather than an in-process timer,
+so it works safely with any number of API replicas:
+
+```bash
+cd backend
+uv run python -m app.retention
+```
+
+Schedule it (cron, systemd timer, or your platform scheduler). It deletes conversations
+older than each workspace's `retention_days` and the runtime sessions and tool calls
+attached to them, keeps calls and issues but unlinks them, and prints per-workspace counts.
+
 ## Voices
 
 Voices are a read-only server catalog backed by the local Flite voices (`slt`, `kal`,

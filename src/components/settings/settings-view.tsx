@@ -658,8 +658,9 @@ function DataSettings() {
         <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-[10px] leading-relaxed text-muted-foreground">
           <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
           <span>
-            Stored in <code className="font-mono">{retention.storage}</code>. Changing this
-            value records the policy; use purge below to delete existing data now.
+            Stored in <code className="font-mono">{retention.storage}</code>. The retention job
+            (<code className="font-mono">python -m app.retention</code>) deletes expired
+            conversations; use purge below to delete existing data now.
           </span>
         </div>
       </Panel>

@@ -1,22 +1,46 @@
+import csv
+import io
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.carrier import CarrierRequestError, CarrierUnavailableError, place_outbound_call
-from app.compliance import DncViolationError, ensure_not_dnc
-from app.models import Agent, Call, DoNotCallEntry, OutboundCampaign, PhoneNumber, utcnow
+from app.compliance import (
+    DncViolationError,
+    ensure_not_dnc,
+    is_on_dnc,
+    normalize_phone,
+)
+from app.models import (
+    Agent,
+    Call,
+    CampaignContact,
+    DoNotCallEntry,
+    OutboundCampaign,
+    PhoneNumber,
+    Workspace,
+    utcnow,
+)
 from app.schemas import (
     CampaignCallList,
     CampaignCallRead,
+    CampaignContactBulkCreate,
+    CampaignContactImportResult,
+    CampaignContactList,
+    CampaignContactRead,
     CampaignCreate,
     CampaignDialRequest,
     CampaignDialResult,
     CampaignList,
     CampaignRead,
+    CampaignRunRequest,
+    CampaignRunResult,
     CampaignStats,
     CampaignStatus,
     CampaignUpdate,
@@ -114,6 +138,390 @@ def call_payload(
 
 def campaign_call_filter(campaign_id: str):
     return Call.summary.like(f"Outbound campaign [{campaign_id}]%")  # type: ignore[attr-defined]
+
+
+def contact_payload(contact: CampaignContact) -> dict[str, object]:
+    return {
+        "id": contact.id,
+        "campaign_id": contact.campaign_id,
+        "phone": contact.phone,
+        "name": contact.name,
+        "status": contact.status,
+        "attempts": contact.attempts,
+        "last_attempt_at": contact.last_attempt_at,
+        "last_call_id": contact.last_call_id,
+        "created_at": contact.created_at,
+        "updated_at": contact.updated_at,
+    }
+
+
+def _current_hour(session: Session) -> int:
+    workspace_id = getattr(session, "workspace_id", None)
+    workspace = session.get(Workspace, workspace_id) if workspace_id else None
+    timezone = workspace.timezone if workspace else "UTC"
+    try:
+        zone = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = UTC
+    return datetime.now(zone).hour
+
+
+def _calling_window_open(session: Session, campaign: OutboundCampaign) -> bool:
+    hour = _current_hour(session)
+    return campaign.calling_window_start <= hour < campaign.calling_window_end
+
+
+def _refresh_campaign_counts(session: Session, campaign: OutboundCampaign) -> None:
+    contacts = session.exec(
+        select(CampaignContact).where(CampaignContact.campaign_id == campaign.id)
+    ).all()
+    campaign.contacts = len(contacts)
+    campaign.completed = sum(1 for contact in contacts if contact.attempts > 0)
+    if contacts and all(
+        contact.status in {"completed", "dnc", "failed"} for contact in contacts
+    ):
+        campaign.status = "completed"
+    campaign.updated_at = utcnow()
+    session.add(campaign)
+
+
+def _import_contacts(
+    session: Session,
+    campaign: OutboundCampaign,
+    rows: list[tuple[str, str]],
+) -> CampaignContactImportResult:
+    existing = {
+        contact.phone
+        for contact in session.exec(
+            select(CampaignContact).where(CampaignContact.campaign_id == campaign.id)
+        ).all()
+    }
+    dnc_numbers = {
+        normalize_phone(entry.phone)
+        for entry in session.exec(select(DoNotCallEntry)).all()
+    }
+    imported = skipped = invalid = dnc = 0
+    for raw_phone, raw_name in rows:
+        phone = normalize_phone(str(raw_phone or ""))
+        if not 10 <= len(phone) <= 15:
+            invalid += 1
+            continue
+        if phone in existing:
+            skipped += 1
+            continue
+        existing.add(phone)
+        on_dnc = phone in dnc_numbers
+        session.add(
+            CampaignContact(
+                campaign_id=campaign.id,
+                phone=phone,
+                name=str(raw_name or "").strip()[:120],
+                status="dnc" if on_dnc else "pending",
+            )
+        )
+        imported += 1
+        if on_dnc:
+            dnc += 1
+
+    session.flush()
+    _refresh_campaign_counts(session, campaign)
+    session.commit()
+    total = session.exec(
+        select(func.count())
+        .select_from(CampaignContact)
+        .where(CampaignContact.campaign_id == campaign.id)
+    ).one()
+    return CampaignContactImportResult(
+        imported=imported,
+        skipped=skipped,
+        invalid=invalid,
+        dnc=dnc,
+        total=total,
+    )
+
+
+def _contact_eligible(
+    contact: CampaignContact, campaign: OutboundCampaign, now: datetime
+) -> bool:
+    if contact.status == "pending":
+        return True
+    if contact.status != "dialed" or contact.attempts >= campaign.max_attempts:
+        return False
+    if contact.last_attempt_at is None:
+        return True
+    delays = campaign.retry_delays_minutes or []
+    delay = delays[min(contact.attempts - 1, len(delays) - 1)] if delays else 0
+    last_attempt = contact.last_attempt_at
+    if last_attempt.tzinfo is None:
+        last_attempt = last_attempt.replace(tzinfo=UTC)
+    return (now - last_attempt).total_seconds() >= delay * 60
+
+
+@router.post(
+    "/{campaign_id}/contacts",
+    response_model=CampaignContactImportResult,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_contacts(
+    campaign_id: str,
+    payload: CampaignContactBulkCreate,
+    session: WorkspaceSessionDep,
+) -> CampaignContactImportResult:
+    campaign = get_campaign_or_404(session, campaign_id)
+    return _import_contacts(
+        session,
+        campaign,
+        [(contact.phone, contact.name) for contact in payload.contacts],
+    )
+
+
+@router.post(
+    "/{campaign_id}/contacts/import",
+    response_model=CampaignContactImportResult,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_contacts_csv(
+    campaign_id: str,
+    session: WorkspaceSessionDep,
+    file: Annotated[UploadFile, File()],
+) -> CampaignContactImportResult:
+    campaign = get_campaign_or_404(session, campaign_id)
+    raw = await file.read()
+    if len(raw) > 2_000_000:
+        raise HTTPException(status_code=413, detail="The contact file is too large")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=422, detail="The contact file must be UTF-8 CSV"
+        ) from exc
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=422, detail="The CSV file needs a header row")
+    columns = {name.strip().lower(): name for name in reader.fieldnames if name}
+    phone_key = (
+        columns.get("phone") or columns.get("number") or columns.get("to_number")
+    )
+    if phone_key is None:
+        raise HTTPException(
+            status_code=422,
+            detail="The CSV file needs a phone, number, or to_number column",
+        )
+    name_key = columns.get("name") or columns.get("full_name")
+    rows = [
+        (row.get(phone_key, ""), row.get(name_key, "") if name_key else "")
+        for row in reader
+    ]
+    if not rows:
+        raise HTTPException(status_code=422, detail="The CSV file has no contacts")
+    if len(rows) > 5000:
+        raise HTTPException(
+            status_code=422, detail="Import at most 5000 contacts at a time"
+        )
+    return _import_contacts(session, campaign, rows)
+
+
+@router.get("/{campaign_id}/contacts", response_model=CampaignContactList)
+def list_contacts(
+    campaign_id: str,
+    session: WorkspaceSessionDep,
+    pagination: PaginationDep,
+    contact_status: Annotated[str | None, Query(alias="status")] = None,
+) -> CampaignContactList:
+    get_campaign_or_404(session, campaign_id)
+    limit, offset = pagination
+    filters = [CampaignContact.campaign_id == campaign_id]
+    if contact_status:
+        filters.append(CampaignContact.status == contact_status)
+    total = session.exec(
+        select(func.count()).select_from(CampaignContact).where(*filters)
+    ).one()
+    contacts = session.exec(
+        select(CampaignContact)
+        .where(*filters)
+        .order_by(CampaignContact.created_at, CampaignContact.id)
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    return CampaignContactList(
+        items=[CampaignContactRead(**contact_payload(contact)) for contact in contacts],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.delete(
+    "/{campaign_id}/contacts/{contact_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_contact(
+    campaign_id: str,
+    contact_id: int,
+    session: WorkspaceSessionDep,
+) -> Response:
+    campaign = get_campaign_or_404(session, campaign_id)
+    contact = session.get(CampaignContact, contact_id)
+    if contact is None or contact.campaign_id != campaign.id:
+        raise HTTPException(status_code=404, detail="Contact not found")
+    session.delete(contact)
+    session.flush()
+    _refresh_campaign_counts(session, campaign)
+    session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/{campaign_id}/run", response_model=CampaignRunResult)
+def run_campaign(
+    campaign_id: str,
+    payload: CampaignRunRequest,
+    session: WorkspaceSessionDep,
+) -> CampaignRunResult:
+    campaign = get_campaign_or_404(session, campaign_id)
+    if campaign.status != "running":
+        raise HTTPException(status_code=409, detail="Campaign must be running to dial")
+    if not campaign.consent_confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail="Confirm calling consent before dialing this campaign",
+        )
+    if not _calling_window_open(session, campaign):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The calling window is closed. Dialing is allowed between "
+                f"{campaign.calling_window_start}:00 and {campaign.calling_window_end}:00."
+            ),
+        )
+
+    contacts = session.exec(
+        select(CampaignContact).where(CampaignContact.campaign_id == campaign.id)
+    ).all()
+    if not contacts:
+        raise HTTPException(
+            status_code=409,
+            detail="Import contacts before running this campaign",
+        )
+
+    number = session.exec(
+        select(PhoneNumber)
+        .where(PhoneNumber.status == "active", PhoneNumber.agent_id == campaign.agent_id)
+        .order_by(PhoneNumber.id)
+    ).first()
+    if number is None:
+        number = session.exec(
+            select(PhoneNumber).where(PhoneNumber.status == "active").order_by(PhoneNumber.id)
+        ).first()
+    if number is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Assign an active phone number before running a campaign",
+        )
+
+    now = utcnow()
+    eligible = [
+        contact
+        for contact in contacts
+        if _contact_eligible(contact, campaign, now)
+    ][: payload.limit]
+    dialed = skipped = failed = 0
+    errors: list[str] = []
+    calls: list[CampaignCallRead] = []
+    error_status = status.HTTP_409_CONFLICT
+    agents = agent_lookup(session)
+
+    for contact in eligible:
+        if is_on_dnc(session, contact.phone):
+            contact.status = "dnc"
+            contact.updated_at = now
+            session.add(contact)
+            skipped += 1
+            continue
+        try:
+            result = place_outbound_call(
+                number, contact.phone, agent_id=campaign.agent_id
+            )
+        except CarrierUnavailableError as exc:
+            failed += 1
+            errors.append(str(exc))
+            error_status = status.HTTP_409_CONFLICT
+            break
+        except CarrierRequestError as exc:
+            failed += 1
+            errors.append(str(exc))
+            error_status = status.HTTP_502_BAD_GATEWAY
+            break
+
+        call = Call(
+            id=f"call_{uuid4().hex[:10]}",
+            phone_number_id=number.id,
+            agent_id=campaign.agent_id,
+            direction="outbound",
+            from_number=result.from_number,
+            to_number=result.to_number,
+            status="in_progress",
+            outcome="Dialing",
+            sentiment="neutral",
+            duration_sec=0,
+            cost=0,
+            summary=(
+                f"Outbound campaign [{campaign.id}] {campaign.name}. "
+                f"Contact {contact.name or contact.phone}."
+            ),
+            provider_call_id=result.provider_call_id,
+            started_at=now,
+        )
+        session.add(call)
+        session.flush()
+
+        contact.attempts += 1
+        contact.last_attempt_at = now
+        contact.last_call_id = call.id
+        contact.status = (
+            "completed" if contact.attempts >= campaign.max_attempts else "dialed"
+        )
+        contact.updated_at = now
+        session.add(contact)
+        dialed += 1
+        calls.append(
+            CampaignCallRead(
+                **call_payload(call, {number.id: number}, agents)  # type: ignore[arg-type]
+            )
+        )
+        _refresh_campaign_counts(session, campaign)
+        session.commit()
+
+    _refresh_campaign_counts(session, campaign)
+    session.commit()
+    session.refresh(campaign)
+
+    if dialed == 0 and errors:
+        raise HTTPException(status_code=error_status, detail=errors[0])
+
+    if campaign.status == "completed":
+        from app.webhooks import emit_event
+
+        emit_event(
+            session,
+            "campaign.completed",
+            {
+                "campaign_id": campaign.id,
+                "name": campaign.name,
+                "agent_id": campaign.agent_id,
+                "contacts": campaign.contacts,
+                "connected": campaign.connected,
+                "meetings_booked": campaign.meetings_booked,
+            },
+        )
+
+    return CampaignRunResult(
+        campaign=campaign_read(session, campaign),
+        dialed=dialed,
+        skipped=skipped,
+        failed=failed,
+        errors=errors,
+        calls=calls,
+    )
 
 
 @router.get("", response_model=CampaignList)

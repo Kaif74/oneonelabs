@@ -25,20 +25,26 @@ import type {
   Agent,
   Campaign,
   CampaignCall,
+  CampaignContact,
   CampaignStats,
   DncEntry,
 } from "@/lib/types";
 import {
   createCampaign,
   createDncEntry,
+  deleteCampaignContact,
   deleteDncEntry,
   dialCampaign,
   duplicateCampaign,
   getCampaignStats,
+  importCampaignContactsCsv,
   listCampaignCalls,
+  listCampaignContacts,
+  listCampaigns,
   listDncEntries,
   pauseCampaign,
   resumeCampaign,
+  runCampaign,
 } from "@/lib/oneone-api";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -145,6 +151,7 @@ export function OutboundView({
   const [dncOpen, setDncOpen] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [dialTarget, setDialTarget] = React.useState<Campaign | null>(null);
+  const [contactsTarget, setContactsTarget] = React.useState<Campaign | null>(null);
 
   const filtered = campaigns.filter(
     (campaign) => tab === "all" || campaign.status === tab
@@ -163,6 +170,47 @@ export function OutboundView({
 
   async function refreshStats() {
     setSummary(await getCampaignStats());
+  }
+
+  async function refreshCampaigns() {
+    setCampaigns(await listCampaigns());
+    await refreshStats();
+  }
+
+  async function runBatch(campaign: Campaign) {
+    if (busyId) return;
+    setBusyId(campaign.id);
+    try {
+      const result = await runCampaign(campaign.id, 5);
+      replaceCampaign(result.campaign);
+      await refreshStats();
+      const detail = [
+        `${result.dialed} dialed`,
+        result.skipped ? `${result.skipped} skipped` : null,
+        result.failed ? `${result.failed} failed` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (result.failed) {
+        toast.error("Some calls could not be placed", {
+          description: result.errors[0] ?? detail,
+        });
+      } else {
+        toast.success(
+          result.dialed === 0 ? "No contacts are due right now" : "Batch dialed",
+          { description: detail || "All due contacts are already handled." }
+        );
+      }
+      if (contactsTarget?.id === campaign.id) {
+        setContactsTarget(result.campaign);
+      }
+    } catch (cause) {
+      toast.error("Could not run the campaign", {
+        description: cause instanceof Error ? cause.message : "Check the carrier configuration.",
+      });
+    } finally {
+      setBusyId(null);
+    }
   }
 
   async function toggle(campaign: Campaign) {
@@ -242,11 +290,34 @@ export function OutboundView({
     }
   }
 
-  async function addCampaign(input: Parameters<typeof createCampaign>[0]) {
+  async function addCampaign(
+    input: Parameters<typeof createCampaign>[0],
+    file?: File | null
+  ) {
     try {
       const created = await createCampaign(input);
       setCampaigns((current) => [created, ...current]);
-      await refreshStats();
+      if (file) {
+        try {
+          const imported = await importCampaignContactsCsv(created.id, file);
+          toast.success(`${imported.imported} contacts imported`, {
+            description: [
+              imported.skipped ? `${imported.skipped} duplicates skipped` : null,
+              imported.invalid ? `${imported.invalid} invalid rows` : null,
+              imported.dnc ? `${imported.dnc} already on do-not-call` : null,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          });
+        } catch (cause) {
+          toast.error("Campaign created, but the contacts could not be imported", {
+            description: cause instanceof Error ? cause.message : "Check the CSV file.",
+          });
+        }
+        await refreshCampaigns();
+      } else {
+        await refreshStats();
+      }
       return created;
     } catch (cause) {
       toast.error("Could not create campaign", {
@@ -267,7 +338,7 @@ export function OutboundView({
               variant="secondary"
               size="sm"
               onClick={() => {
-                const header = "name,phone,timezone\n";
+                const header = "phone,name\n";
                 const blob = new Blob([header], { type: "text/csv" });
                 const url = URL.createObjectURL(blob);
                 const link = document.createElement("a");
@@ -408,7 +479,7 @@ export function OutboundView({
                         <Button
                           variant="secondary"
                           size="xs"
-                          onClick={() => setDialTarget(campaign)}
+                          onClick={() => void runBatch(campaign)}
                           disabled={busy}
                         >
                           {busy ? (
@@ -416,7 +487,7 @@ export function OutboundView({
                           ) : (
                             <PhoneOutgoing className="size-3" />
                           )}
-                          Dial next
+                          Run batch
                         </Button>
                       ) : null}
                       {campaign.status === "draft" || campaign.status === "scheduled" ? (
@@ -447,6 +518,12 @@ export function OutboundView({
                         <DropdownMenuContent align="end">
                           <DropdownMenuItem onSelect={() => openReport(campaign)}>
                             <ArrowUpRight className="size-3.5" /> View report
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => setContactsTarget(campaign)}>
+                            <Users className="size-3.5" /> Contacts & imports
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => setDialTarget(campaign)}>
+                            <PhoneOutgoing className="size-3.5" /> Dial a number
                           </DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => duplicate(campaign)}>
                             <Plus className="size-3.5" /> Duplicate
@@ -649,6 +726,14 @@ export function OutboundView({
         onOpenChange={(open) => !open && setDialTarget(null)}
         onDial={dial}
       />
+
+      <CampaignContactsDialog
+        campaign={contactsTarget}
+        busy={Boolean(busyId)}
+        onOpenChange={(open) => !open && setContactsTarget(null)}
+        onChanged={refreshCampaigns}
+        onRun={runBatch}
+      />
     </PageShell>
   );
 }
@@ -722,11 +807,15 @@ function NewCampaignDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   agents: Agent[];
-  onCreate: (input: Parameters<typeof createCampaign>[0]) => Promise<Campaign | null>;
+  onCreate: (
+    input: Parameters<typeof createCampaign>[0],
+    file?: File | null
+  ) => Promise<Campaign | null>;
 }) {
   const [name, setName] = React.useState("");
   const [agentId, setAgentId] = React.useState("");
-  const [contacts, setContacts] = React.useState("250");
+  const [file, setFile] = React.useState<File | null>(null);
+  const [contactCount, setContactCount] = React.useState(0);
   const [schedule, setSchedule] = React.useState("now");
   const [windowStart, setWindowStart] = React.useState("9");
   const [windowEnd, setWindowEnd] = React.useState("17");
@@ -736,7 +825,8 @@ function NewCampaignDialog({
     if (!open) return;
     setName("");
     setAgentId(agents[0]?.id ?? "");
-    setContacts("250");
+    setFile(null);
+    setContactCount(0);
     setSchedule("now");
     setWindowStart("9");
     setWindowEnd("17");
@@ -750,18 +840,21 @@ function NewCampaignDialog({
       schedule === "tomorrow"
         ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
         : null;
-    const created = await onCreate({
-      name: name.trim(),
-      agentId,
-      status: schedule === "tomorrow" ? "scheduled" : "draft",
-      contacts: Number(contacts) || 0,
-      startDate,
-      callingWindowStart: Number(windowStart),
-      callingWindowEnd: Number(windowEnd),
-      maxAttempts: 3,
-      retryDelaysMinutes: [240, 1440, 4320],
-      consentConfirmed: true,
-    });
+    const created = await onCreate(
+      {
+        name: name.trim(),
+        agentId,
+        status: schedule === "tomorrow" ? "scheduled" : "draft",
+        contacts: 0,
+        startDate,
+        callingWindowStart: Number(windowStart),
+        callingWindowEnd: Number(windowEnd),
+        maxAttempts: 3,
+        retryDelaysMinutes: [240, 1440, 4320],
+        consentConfirmed: true,
+      },
+      file
+    );
     setSubmitting(false);
     if (!created) return;
     onOpenChange(false);
@@ -769,7 +862,9 @@ function NewCampaignDialog({
       description:
         schedule === "tomorrow"
           ? "It is scheduled. Launch it when you are ready to dial."
-          : "Review the audience, then launch when you're ready.",
+          : file
+            ? "Contacts are queued. Launch it when you're ready to dial."
+            : "Open Contacts & imports to add an audience before dialing.",
     });
   }
 
@@ -804,26 +899,17 @@ function NewCampaignDialog({
               </SelectContent>
             </Select>
           </Field>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Contacts">
-              <Input
-                value={contacts}
-                onChange={(event) => setContacts(event.target.value.replace(/\D/g, ""))}
-                inputMode="numeric"
-              />
-            </Field>
-            <Field label="Start">
-              <Select value={schedule} onValueChange={setSchedule}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="now">When launched</SelectItem>
-                  <SelectItem value="tomorrow">Tomorrow, 9:00 AM</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-          </div>
+          <Field label="Start">
+            <Select value={schedule} onValueChange={setSchedule}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="now">When launched</SelectItem>
+                <SelectItem value="tomorrow">Tomorrow, 9:00 AM</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Calling window opens">
               <Select
@@ -871,10 +957,12 @@ function NewCampaignDialog({
               <Upload className="size-4" />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-[11px] font-medium">Upload a contact list</span>
+              <span className="block text-[11px] font-medium">
+                {file ? file.name : "Upload a contact list"}
+              </span>
               <span className="block text-[10px] text-muted-foreground">
-                CSV with a phone column. Rows are counted and deduped against the
-                do-not-call list before dialing.
+                CSV with a phone column and optional name. Contacts are imported and checked
+                against the do-not-call list when the campaign is created.
               </span>
             </span>
             <input
@@ -882,8 +970,12 @@ function NewCampaignDialog({
               accept=".csv,text/csv"
               className="sr-only"
               onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (!file) return;
+                const selected = event.target.files?.[0] ?? null;
+                setFile(selected);
+                if (!selected) {
+                  setContactCount(0);
+                  return;
+                }
                 const reader = new FileReader();
                 reader.onload = () => {
                   const text = typeof reader.result === "string" ? reader.result : "";
@@ -892,20 +984,23 @@ function NewCampaignDialog({
                     .map((line) => line.trim())
                     .filter(Boolean);
                   const count = Math.max(0, rows.length - 1);
-                  setContacts(String(count));
-                  toast.success(`${count} contacts loaded from ${file.name}`);
+                  setContactCount(count);
+                  toast.success(`${count} rows loaded from ${selected.name}`);
                 };
                 reader.onerror = () => {
+                  setFile(null);
+                  setContactCount(0);
                   toast.error("Could not read the contact file");
                 };
-                reader.readAsText(file);
+                reader.readAsText(selected);
                 event.target.value = "";
               }}
             />
           </label>
           <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-surface-subtle p-3 text-[10px]">
             <div className="flex items-center gap-1.5">
-              <Users className="size-3 text-muted-foreground" /> {contacts || 0} contacts
+              <Users className="size-3 text-muted-foreground" />
+              {file ? `${contactCount} rows in ${file.name}` : "No contacts selected"}
             </div>
             <div className="flex items-center gap-1.5">
               <CalendarDays className="size-3 text-muted-foreground" />{" "}
@@ -927,6 +1022,226 @@ function NewCampaignDialog({
             {submitting ? "Creating..." : "Create campaign"}
           </Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const contactStatusMeta: Record<
+  CampaignContact["status"],
+  { label: string; variant: "neutral" | "info" | "success" | "warning" | "danger" }
+> = {
+  pending: { label: "Pending", variant: "neutral" },
+  dialed: { label: "Dialed", variant: "info" },
+  completed: { label: "Completed", variant: "success" },
+  dnc: { label: "Do not call", variant: "warning" },
+  failed: { label: "Failed", variant: "danger" },
+};
+
+function CampaignContactsDialog({
+  campaign,
+  busy,
+  onOpenChange,
+  onChanged,
+  onRun,
+}: {
+  campaign: Campaign | null;
+  busy: boolean;
+  onOpenChange: (open: boolean) => void;
+  onChanged: () => Promise<void>;
+  onRun: (campaign: Campaign) => Promise<void>;
+}) {
+  const [contacts, setContacts] = React.useState<CampaignContact[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [importing, setImporting] = React.useState(false);
+  const [removingId, setRemovingId] = React.useState<number | null>(null);
+
+  async function load() {
+    if (!campaign) return;
+    setLoading(true);
+    try {
+      setContacts(await listCampaignContacts(campaign.id, { limit: 200 }));
+    } catch (cause) {
+      toast.error("Could not load campaign contacts", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  React.useEffect(() => {
+    if (!campaign) {
+      setContacts([]);
+      return;
+    }
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [campaign?.id]);
+
+  async function importFile(file: File) {
+    if (!campaign || importing) return;
+    setImporting(true);
+    try {
+      const result = await importCampaignContactsCsv(campaign.id, file);
+      toast.success(`${result.imported} contacts imported`, {
+        description: [
+          result.skipped ? `${result.skipped} duplicates skipped` : null,
+          result.invalid ? `${result.invalid} invalid rows` : null,
+          result.dnc ? `${result.dnc} already on do-not-call` : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+      await onChanged();
+      await load();
+    } catch (cause) {
+      toast.error("Could not import contacts", {
+        description: cause instanceof Error ? cause.message : "Check the CSV file.",
+      });
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function remove(contact: CampaignContact) {
+    if (!campaign || removingId !== null) return;
+    setRemovingId(contact.id);
+    try {
+      await deleteCampaignContact(campaign.id, contact.id);
+      setContacts((current) => current.filter((item) => item.id !== contact.id));
+      await onChanged();
+      toast.success(`${contact.phone} removed`);
+    } catch (cause) {
+      toast.error("Could not remove the contact", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setRemovingId(null);
+    }
+  }
+
+  async function run() {
+    if (!campaign) return;
+    await onRun(campaign);
+    await load();
+  }
+
+  const counts = contacts.reduce<Record<string, number>>((totals, contact) => {
+    totals[contact.status] = (totals[contact.status] ?? 0) + 1;
+    return totals;
+  }, {});
+
+  return (
+    <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-2xl">
+        {campaign ? (
+          <>
+            <DialogHeader>
+              <DialogTitle>Contacts · {campaign.name}</DialogTitle>
+              <DialogDescription>
+                Import a CSV, review the audience, and dial the next eligible batch. Numbers on
+                the do-not-call list are skipped automatically.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogBody className="space-y-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-3 py-2 text-[11px] font-medium transition hover:border-foreground/30">
+                  {importing ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="size-3.5" />
+                  )}
+                  Import CSV
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    className="sr-only"
+                    disabled={importing}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = "";
+                      if (file) void importFile(file);
+                    }}
+                  />
+                </label>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void run()}
+                  disabled={busy || campaign.status !== "running"}
+                >
+                  {busy ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <PhoneOutgoing className="size-3.5" />
+                  )}
+                  Run next batch
+                </Button>
+                <span className="ml-auto text-[10px] text-muted-foreground">
+                  {contacts.length} contacts · {counts.pending ?? 0} pending ·{" "}
+                  {counts.dnc ?? 0} do-not-call
+                </span>
+              </div>
+
+              <div className="max-h-80 overflow-y-auto rounded-lg border border-border">
+                {loading ? (
+                  <div className="flex items-center gap-2 px-3 py-6 text-[11px] text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" /> Loading contacts...
+                  </div>
+                ) : contacts.length === 0 ? (
+                  <div className="px-3 py-8 text-center text-[11px] text-muted-foreground">
+                    No contacts yet. Import a CSV with a phone column to build the audience.
+                  </div>
+                ) : (
+                  contacts.map((contact) => {
+                    const meta = contactStatusMeta[contact.status];
+                    return (
+                      <div
+                        key={contact.id}
+                        className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5 text-[10px] last:border-0"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-mono text-[11px] font-medium">{contact.phone}</div>
+                          <div className="text-[9px] text-muted-foreground">
+                            {contact.name || "No name"} · {contact.attempts} attempt
+                            {contact.attempts === 1 ? "" : "s"}
+                          </div>
+                        </div>
+                        <Badge variant={meta.variant} dot>
+                          {meta.label}
+                        </Badge>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Remove ${contact.phone}`}
+                          disabled={removingId === contact.id}
+                          onClick={() => void remove(contact)}
+                        >
+                          {removingId === contact.id ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="size-3.5" />
+                          )}
+                        </Button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <p className="text-[10px] leading-relaxed text-muted-foreground">
+                The runner dials contacts that are pending, or dialed contacts whose retry delay
+                has elapsed and that still have attempts remaining.
+              </p>
+            </DialogBody>
+            <DialogFooter>
+              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+                Close
+              </Button>
+            </DialogFooter>
+          </>
+        ) : null}
       </DialogContent>
     </Dialog>
   );

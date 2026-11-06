@@ -169,6 +169,12 @@ Carrier status and inbound webhooks are verified with the provider signature. Nu
 registered from numbers the operator already owns (E.164 or a SIP URI); the UI does not
 invent "purchased" numbers.
 
+Campaign audiences are imported as CSV or JSON per campaign and stored as contact rows.
+The runner dials only eligible contacts: pending contacts, or previously dialed contacts
+whose retry delay has elapsed and that still have attempts remaining. It re-checks the
+do-not-call list before every call and refuses to dial outside the campaign calling window
+or without recorded consent. Imported contacts are deduplicated by normalized phone number.
+
 ## Voices
 
 Voices are a read-only server catalog backed by the local Flite voices (`slt`, `kal`,

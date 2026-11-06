@@ -933,6 +933,56 @@ class CampaignDialResult(BaseModel):
     call: CampaignCallRead
 
 
+class CampaignContactCreate(BaseModel):
+    phone: str = Field(min_length=3, max_length=40)
+    name: str = Field(default="", max_length=120)
+
+
+class CampaignContactBulkCreate(BaseModel):
+    contacts: list[CampaignContactCreate] = Field(min_length=1, max_length=5000)
+
+
+class CampaignContactRead(BaseModel):
+    id: int
+    campaign_id: str
+    phone: str
+    name: str
+    status: str
+    attempts: int
+    last_attempt_at: datetime | None
+    last_call_id: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CampaignContactList(BaseModel):
+    items: list[CampaignContactRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class CampaignContactImportResult(BaseModel):
+    imported: int
+    skipped: int
+    invalid: int
+    dnc: int
+    total: int
+
+
+class CampaignRunRequest(BaseModel):
+    limit: int = Field(default=5, ge=1, le=25)
+
+
+class CampaignRunResult(BaseModel):
+    campaign: CampaignRead
+    dialed: int
+    skipped: int
+    failed: int
+    errors: list[str]
+    calls: list[CampaignCallRead]
+
+
 class DncEntryCreate(BaseModel):
     phone: str = Field(min_length=3, max_length=40)
     reason: str = Field(default="Requested removal", max_length=120)

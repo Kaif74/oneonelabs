@@ -422,6 +422,43 @@ export interface CampaignCall {
   startedAt: string;
 }
 
+export type CampaignContactStatus =
+  | "pending"
+  | "dialed"
+  | "completed"
+  | "dnc"
+  | "failed";
+
+export interface CampaignContact {
+  id: number;
+  campaignId: string;
+  phone: string;
+  name: string;
+  status: CampaignContactStatus;
+  attempts: number;
+  lastAttemptAt: string | null;
+  lastCallId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CampaignContactImportResult {
+  imported: number;
+  skipped: number;
+  invalid: number;
+  dnc: number;
+  total: number;
+}
+
+export interface CampaignRunResult {
+  campaign: Campaign;
+  dialed: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+  calls: CampaignCall[];
+}
+
 export interface DncEntry {
   id: number;
   phone: string;

@@ -520,6 +520,34 @@ class OutboundCampaign(SQLModel, table=True):
     )
 
 
+class CampaignContact(SQLModel, table=True):
+    __tablename__ = "campaign_contacts"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "phone", name="uq_campaign_contacts_phone"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    campaign_id: str = Field(
+        foreign_key="outbound_campaigns.id", max_length=64, index=True
+    )
+    phone: str = Field(max_length=40, index=True)
+    name: str = Field(default="", max_length=120)
+    status: str = Field(default="pending", max_length=16, index=True)
+    attempts: int = Field(default=0, ge=0)
+    last_attempt_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_call_id: str | None = Field(default=None, max_length=64)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class DoNotCallEntry(SQLModel, table=True):
     __tablename__ = "do_not_call_entries"
     __table_args__ = (

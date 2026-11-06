@@ -11,6 +11,10 @@ import type {
   AnalyticsSummary,
   Campaign,
   CampaignCall,
+  CampaignContact,
+  CampaignContactImportResult,
+  CampaignContactStatus,
+  CampaignRunResult,
   CampaignStats,
   CampaignStatus,
   Channel,
@@ -467,6 +471,36 @@ interface ApiCampaignCall {
   duration_sec: number;
   cost: number;
   started_at: string;
+}
+
+interface ApiCampaignContact {
+  id: number;
+  campaign_id: string;
+  phone: string;
+  name: string;
+  status: string;
+  attempts: number;
+  last_attempt_at: string | null;
+  last_call_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiCampaignContactImportResult {
+  imported: number;
+  skipped: number;
+  invalid: number;
+  dnc: number;
+  total: number;
+}
+
+interface ApiCampaignRunResult {
+  campaign: ApiCampaign;
+  dialed: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+  calls: ApiCampaignCall[];
 }
 
 interface ApiDncEntry {
@@ -1062,6 +1096,41 @@ function mapCampaignCall(call: ApiCampaignCall): CampaignCall {
     durationSec: call.duration_sec,
     cost: call.cost,
     startedAt: ensureUtc(call.started_at),
+  };
+}
+
+const CAMPAIGN_CONTACT_STATUSES: CampaignContactStatus[] = [
+  "pending",
+  "dialed",
+  "completed",
+  "dnc",
+  "failed",
+];
+
+function mapCampaignContact(contact: ApiCampaignContact): CampaignContact {
+  return {
+    id: contact.id,
+    campaignId: contact.campaign_id,
+    phone: contact.phone,
+    name: contact.name,
+    status: oneOf(CAMPAIGN_CONTACT_STATUSES, contact.status, "pending"),
+    attempts: contact.attempts,
+    lastAttemptAt: contact.last_attempt_at ? ensureUtc(contact.last_attempt_at) : null,
+    lastCallId: contact.last_call_id,
+    createdAt: ensureUtc(contact.created_at),
+    updatedAt: ensureUtc(contact.updated_at),
+  };
+}
+
+function mapCampaignContactImport(
+  result: ApiCampaignContactImportResult
+): CampaignContactImportResult {
+  return {
+    imported: result.imported,
+    skipped: result.skipped,
+    invalid: result.invalid,
+    dnc: result.dnc,
+    total: result.total,
   };
 }
 
@@ -2230,6 +2299,83 @@ export async function listCampaignCalls(
     `/campaigns/${encodeURIComponent(campaignId)}/calls?limit=${limit}`
   );
   return data.items.map(mapCampaignCall);
+}
+
+export interface NewCampaignContact {
+  phone: string;
+  name?: string;
+}
+
+export async function importCampaignContacts(
+  campaignId: string,
+  contacts: NewCampaignContact[]
+): Promise<CampaignContactImportResult> {
+  const data = await apiSend<ApiCampaignContactImportResult>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts`,
+    "POST",
+    {
+      contacts: contacts.map((contact) => ({
+        phone: contact.phone,
+        name: contact.name ?? "",
+      })),
+    }
+  );
+  return mapCampaignContactImport(data);
+}
+
+export async function importCampaignContactsCsv(
+  campaignId: string,
+  file: File
+): Promise<CampaignContactImportResult> {
+  const form = new FormData();
+  form.append("file", file);
+  const data = await apiUpload<ApiCampaignContactImportResult>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts/import`,
+    form
+  );
+  return mapCampaignContactImport(data);
+}
+
+export async function listCampaignContacts(
+  campaignId: string,
+  options: { limit?: number; status?: CampaignContactStatus } = {}
+): Promise<CampaignContact[]> {
+  const query = new URLSearchParams({ limit: String(options.limit ?? 100) });
+  if (options.status) query.set("status", options.status);
+  const data = await apiGet<ApiList<ApiCampaignContact>>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts?${query}`
+  );
+  return data.items.map(mapCampaignContact);
+}
+
+export async function deleteCampaignContact(
+  campaignId: string,
+  contactId: number
+): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts/${contactId}`,
+    "DELETE"
+  );
+}
+
+export async function runCampaign(
+  campaignId: string,
+  limit = 5
+): Promise<CampaignRunResult> {
+  const data = await apiSend<ApiCampaignRunResult>(
+    `/campaigns/${encodeURIComponent(campaignId)}/run`,
+    "POST",
+    { limit },
+    60_000
+  );
+  return {
+    campaign: mapCampaign(data.campaign),
+    dialed: data.dialed,
+    skipped: data.skipped,
+    failed: data.failed,
+    errors: data.errors,
+    calls: data.calls.map(mapCampaignCall),
+  };
 }
 
 export async function listDncEntries(): Promise<DncEntry[]> {

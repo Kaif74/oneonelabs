@@ -230,6 +230,229 @@ def test_campaign_dnc_crud(client: TestClient) -> None:
     assert client.get("/api/v1/campaigns/dnc").json()["total"] == 4
 
 
+def test_campaign_contact_import_json(client: TestClient) -> None:
+    imported = client.post(
+        "/api/v1/campaigns/camp_01/contacts",
+        json={
+            "contacts": [
+                {"phone": "+1 (415) 555-0100", "name": "Ada Lovelace"},
+                {"phone": "415-555-0100", "name": "Duplicate Ada"},
+                {"phone": "+1 (212) 555-0148", "name": "On DNC"},
+                {"phone": "12345", "name": "Invalid"},
+                {"phone": "+1 (646) 555-0111"},
+            ]
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    result = imported.json()
+    assert result["imported"] == 3
+    assert result["skipped"] == 1
+    assert result["invalid"] == 1
+    assert result["dnc"] == 1
+    assert result["total"] == 3
+
+    listing = client.get("/api/v1/campaigns/camp_01/contacts")
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["total"] == 3
+    assert [item["phone"] for item in body["items"]] == [
+        "4155550100",
+        "2125550148",
+        "6465550111",
+    ]
+    assert body["items"][0]["name"] == "Ada Lovelace"
+    assert body["items"][0]["status"] == "pending"
+    assert body["items"][1]["status"] == "dnc"
+
+    campaign = client.get("/api/v1/campaigns/camp_01").json()
+    assert campaign["contacts"] == 3
+    assert campaign["completed"] == 0
+
+    dnc_only = client.get(
+        "/api/v1/campaigns/camp_01/contacts", params={"status": "dnc"}
+    ).json()
+    assert dnc_only["total"] == 1
+
+    contact_id = body["items"][2]["id"]
+    removed = client.delete(f"/api/v1/campaigns/camp_01/contacts/{contact_id}")
+    assert removed.status_code == 204
+    assert client.get("/api/v1/campaigns/camp_01/contacts").json()["total"] == 2
+    assert client.get("/api/v1/campaigns/camp_01").json()["contacts"] == 2
+
+
+def test_campaign_contact_import_csv(client: TestClient) -> None:
+    imported = client.post(
+        "/api/v1/campaigns/camp_01/contacts/import",
+        files={
+            "file": (
+                "contacts.csv",
+                (
+                    b"phone,full_name\n"
+                    b"+1 (415) 555-0200,Grace Hopper\n"
+                    b"+1 (415) 555-0177,Regulatory DNC\n"
+                    b"not-a-phone,Broken Row\n"
+                ),
+                "text/csv",
+            )
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    result = imported.json()
+    assert result["imported"] == 2
+    assert result["dnc"] == 1
+    assert result["invalid"] == 1
+    assert result["total"] == 2
+
+    listing = client.get("/api/v1/campaigns/camp_01/contacts").json()
+    by_phone = {item["phone"]: item for item in listing["items"]}
+    assert by_phone["4155550200"]["name"] == "Grace Hopper"
+    assert by_phone["4155550200"]["status"] == "pending"
+    assert by_phone["4155550177"]["status"] == "dnc"
+
+    missing_header = client.post(
+        "/api/v1/campaigns/camp_01/contacts/import",
+        files={"file": ("contacts.csv", b"email\nada@example.com\n", "text/csv")},
+    )
+    assert missing_header.status_code == 422
+    assert "phone, number, or to_number" in missing_header.json()["detail"]
+
+    empty = client.post(
+        "/api/v1/campaigns/camp_01/contacts/import",
+        files={"file": ("contacts.csv", b"phone\n", "text/csv")},
+    )
+    assert empty.status_code == 422
+
+
+def test_campaign_run_dials_eligible_contacts(client: TestClient, monkeypatch) -> None:
+    from app.carrier import DialResult
+
+    monkeypatch.setattr(
+        "app.api.routes.campaigns._current_hour", lambda session: 10
+    )
+    dialed_numbers: list[str] = []
+
+    def fake_dial(number, to_number, agent_id=None):
+        dialed_numbers.append(to_number)
+        return DialResult(
+            provider_call_id=f"CA_run_{len(dialed_numbers)}",
+            from_number=number.number,
+            to_number=to_number,
+        )
+
+    monkeypatch.setattr("app.api.routes.campaigns.place_outbound_call", fake_dial)
+
+    client.post(
+        "/api/v1/campaigns/camp_01/contacts",
+        json={
+            "contacts": [
+                {"phone": "+1 (415) 555-0300", "name": "First"},
+                {"phone": "+1 (415) 555-0301", "name": "Second"},
+                {"phone": "+1 (415) 555-0399", "name": "Added to DNC later"},
+            ]
+        },
+    )
+    # Added to the list after import: the runner must re-check before dialing.
+    client.post(
+        "/api/v1/campaigns/dnc",
+        json={"phone": "+1 (415) 555-0399", "reason": "Requested removal"},
+    )
+
+    run = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert run.status_code == 200, run.text
+    body = run.json()
+    assert body["dialed"] == 2
+    assert body["skipped"] == 1
+    assert body["failed"] == 0
+    assert body["errors"] == []
+    assert dialed_numbers == ["4155550300", "4155550301"]
+    assert body["campaign"]["contacts"] == 3
+    assert body["campaign"]["completed"] == 2
+    assert body["campaign"]["status"] == "running"
+    assert len(body["calls"]) == 2
+    assert body["calls"][0]["status"] == "in_progress"
+    assert body["calls"][0]["to_number"] == "4155550300"
+
+    contacts = client.get("/api/v1/campaigns/camp_01/contacts").json()["items"]
+    statuses = {contact["phone"]: contact["status"] for contact in contacts}
+    assert statuses["4155550300"] == "dialed"
+    assert statuses["4155550301"] == "dialed"
+    assert statuses["4155550399"] == "dnc"
+
+    calls = client.get("/api/v1/campaigns/camp_01/calls").json()
+    assert calls["total"] == 2
+
+
+def test_campaign_run_enforces_window_consent_and_contacts(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
+    monkeypatch.setattr(
+        "app.api.routes.campaigns.place_outbound_call",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("dial should not be attempted")
+        ),
+    )
+
+    no_contacts = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert no_contacts.status_code == 409
+    assert "Import contacts" in no_contacts.json()["detail"]
+
+    client.post(
+        "/api/v1/campaigns/camp_01/contacts",
+        json={"contacts": [{"phone": "+1 (415) 555-0400"}]},
+    )
+
+    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 23)
+    closed = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert closed.status_code == 409
+    assert "calling window is closed" in closed.json()["detail"].lower()
+
+    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
+    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
+    no_consent = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert no_consent.status_code == 409
+    assert "consent" in no_consent.json()["detail"].lower()
+
+    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": True})
+    client.post("/api/v1/campaigns/camp_01/pause")
+    paused = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert paused.status_code == 409
+    assert "must be running" in paused.json()["detail"]
+
+
+def test_campaign_run_stops_at_max_attempts(client: TestClient, monkeypatch) -> None:
+    from app.carrier import DialResult
+
+    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
+    monkeypatch.setattr(
+        "app.api.routes.campaigns.place_outbound_call",
+        lambda number, to_number, agent_id=None: DialResult(
+            provider_call_id="CA_max_attempts",
+            from_number=number.number,
+            to_number=to_number,
+        ),
+    )
+
+    client.post(
+        "/api/v1/campaigns/camp_01/contacts",
+        json={"contacts": [{"phone": "+1 (415) 555-0500", "name": "Once"}]},
+    )
+    client.patch("/api/v1/campaigns/camp_01", json={"max_attempts": 1})
+
+    first = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert first.status_code == 200, first.text
+    assert first.json()["dialed"] == 1
+
+    contacts = client.get("/api/v1/campaigns/camp_01/contacts").json()["items"]
+    assert contacts[0]["status"] == "completed"
+    assert contacts[0]["attempts"] == 1
+
+    second = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert second.status_code == 409
+    assert "must be running" in second.json()["detail"]
+    assert client.get("/api/v1/campaigns/camp_01").json()["status"] == "completed"
+
+
 def test_campaign_validation(client: TestClient) -> None:
     unknown_agent = client.post(
         "/api/v1/campaigns",

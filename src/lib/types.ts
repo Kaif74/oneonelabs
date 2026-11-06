@@ -692,3 +692,33 @@ export interface WorkflowEdge {
   to: string;
   label?: string;
 }
+
+export type DataPurgeScope =
+  | "conversations"
+  | "end_users"
+  | "campaigns"
+  | "knowledge"
+  | "all";
+
+export interface DataRetention {
+  workspaceId: string;
+  workspaceName: string;
+  retentionDays: number;
+  storage: string;
+  updatedAt: string;
+}
+
+export interface DataPurgeResult {
+  scope: DataPurgeScope;
+  deleted: Record<string, number>;
+  unlinked: Record<string, number>;
+  deletedTotal: number;
+  purgedAt: string;
+}
+
+export interface WorkspaceDataExportSummary {
+  schemaVersion: string;
+  generatedAt: string;
+  workspaceId: string;
+  counts: Record<string, number>;
+}

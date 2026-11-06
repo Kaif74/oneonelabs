@@ -85,7 +85,16 @@ import {
   type AuthMember,
   type WorkspaceSettings,
 } from "@/lib/oneone-auth";
+import {
+  exportWorkspaceData,
+  getDataRetention,
+  purgeWorkspaceData,
+  updateDataRetention,
+} from "@/lib/oneone-data";
 import type {
+  DataPurgeResult,
+  DataPurgeScope,
+  DataRetention,
   WebhookDelivery,
   WebhookEndpoint,
   WebhookEventInfo,
@@ -97,6 +106,7 @@ type SectionId =
   | "general"
   | "members"
   | "billing"
+  | "data"
   | "api-keys"
   | "webhooks";
 
@@ -109,6 +119,7 @@ const sections: {
   { id: "general", label: "General", icon: Building2, group: "Workspace" },
   { id: "members", label: "Members", icon: Users, group: "Workspace" },
   { id: "billing", label: "Billing & usage", icon: CreditCard, group: "Workspace" },
+  { id: "data", label: "Data & privacy", icon: Database, group: "Workspace" },
   { id: "api-keys", label: "API keys", icon: KeyRound, group: "Developers" },
   { id: "webhooks", label: "Webhooks", icon: Webhook, group: "Developers" },
 ];
@@ -161,6 +172,7 @@ export function SettingsView() {
           {active === "general" ? <GeneralSettings /> : null}
           {active === "members" ? <MembersSettings /> : null}
           {active === "billing" ? <BillingSettings /> : null}
+          {active === "data" ? <DataSettings /> : null}
           {active === "api-keys" ? <ApiKeysSettings /> : null}
           {active === "webhooks" ? <WebhooksSettings /> : null}
         </div>
@@ -421,6 +433,394 @@ function GeneralSettings() {
         </p>
       </Panel>
     </div>
+  );
+}
+
+const purgeScopes: {
+  value: DataPurgeScope;
+  label: string;
+  detail: string;
+}[] = [
+  {
+    value: "conversations",
+    label: "Conversations",
+    detail:
+      "Transcripts, runtime sessions, and linked tool calls. Calls and issues are kept and unlinked.",
+  },
+  {
+    value: "end_users",
+    label: "End users",
+    detail: "End-user profiles. Conversations are kept and unlinked.",
+  },
+  {
+    value: "campaigns",
+    label: "Campaigns",
+    detail: "Outbound campaigns and their imported contacts.",
+  },
+  {
+    value: "knowledge",
+    label: "Knowledge",
+    detail: "Knowledge documents and their indexed chunks.",
+  },
+  {
+    value: "all",
+    label: "All customer data",
+    detail:
+      "All of the above plus calls, issues, analytics, tool calls, and webhook deliveries. Agents, tools, and settings are kept.",
+  },
+];
+
+function DataSettings() {
+  const [retention, setRetention] = React.useState<DataRetention | null>(null);
+  const [retentionDays, setRetentionDays] = React.useState("90");
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState(false);
+  const [exporting, setExporting] = React.useState(false);
+  const [purgeOpen, setPurgeOpen] = React.useState(false);
+  const [lastPurge, setLastPurge] = React.useState<DataPurgeResult | null>(null);
+
+  const apply = React.useCallback((next: DataRetention) => {
+    setRetention(next);
+    setRetentionDays(String(next.retentionDays));
+  }, []);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      apply(await getDataRetention());
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load data settings.");
+    } finally {
+      setLoading(false);
+    }
+  }, [apply]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function handleExport() {
+    setExporting(true);
+    try {
+      const { blob, filename } = await exportWorkspaceData();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast.success("Export downloaded", { description: filename });
+    } catch (cause) {
+      toast.error("Could not export workspace data", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function saveRetention() {
+    const parsed = Number(retentionDays);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
+      toast.error("Retention must be a whole number between 1 and 3650 days.");
+      return;
+    }
+    setSaving(true);
+    try {
+      apply(await updateDataRetention(parsed));
+      toast.success("Retention updated");
+    } catch (cause) {
+      toast.error("Could not update retention", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handlePurge(input: {
+    confirmation: string;
+    scope: DataPurgeScope;
+  }): Promise<DataPurgeResult | null> {
+    try {
+      const result = await purgeWorkspaceData(input);
+      setLastPurge(result);
+      toast.success("Workspace data purged", {
+        description: `${result.deletedTotal} row${result.deletedTotal === 1 ? "" : "s"} deleted.`,
+      });
+      return result;
+    } catch (cause) {
+      toast.error("Could not purge workspace data", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+      return null;
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 py-10 text-[11px] text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" /> Loading data settings...
+      </div>
+    );
+  }
+
+  if (error || !retention) {
+    return (
+      <div className="flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+        <span className="flex items-center gap-2">
+          <AlertTriangle className="size-3.5" /> {error ?? "Data settings unavailable."}
+        </span>
+        <Button variant="secondary" size="xs" onClick={() => void load()}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <Panel
+        title="Export workspace data"
+        description="Download a JSON archive of this workspace for backup, migration, or a data request."
+        footer={
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => void handleExport()}
+            disabled={exporting}
+          >
+            {exporting ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Download className="size-3.5" />
+            )}
+            Export JSON
+          </Button>
+        }
+      >
+        <div className="grid gap-2 sm:grid-cols-3">
+          {[
+            { label: "Workspace", value: retention.workspaceName },
+            { label: "Schema version", value: "1.0" },
+            { label: "Retention", value: `${retention.retentionDays} days` },
+          ].map((item) => (
+            <div
+              key={item.label}
+              className="rounded-lg border border-border bg-surface-subtle px-3 py-2"
+            >
+              <div className="text-[9px] uppercase tracking-[0.06em] text-subtle-foreground">
+                {item.label}
+              </div>
+              <div className="mt-0.5 truncate text-[11px] font-medium">{item.value}</div>
+            </div>
+          ))}
+        </div>
+        <p className="text-[10px] leading-relaxed text-muted-foreground">
+          The archive contains agents, conversations with transcripts, end users, campaigns,
+          calls, knowledge metadata, channels, integrations, guardrails, procedures, workflow,
+          tools, tests, versions, issues, phone numbers, and webhook endpoints. Credentials and
+          signing secrets are removed.
+        </p>
+      </Panel>
+
+      <Panel
+        title="Retention"
+        description="How long conversation data is kept before it is eligible for deletion."
+        footer={
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => void saveRetention()}
+            disabled={saving}
+          >
+            {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Save retention
+          </Button>
+        }
+      >
+        <Field
+          label="Conversation retention (days)"
+          description="Whole number between 1 and 3650 days."
+        >
+          <Input
+            type="number"
+            min={1}
+            max={3650}
+            value={retentionDays}
+            onChange={(event) => setRetentionDays(event.target.value)}
+          />
+        </Field>
+        <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-[10px] leading-relaxed text-muted-foreground">
+          <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
+          <span>
+            Stored in <code className="font-mono">{retention.storage}</code>. Changing this
+            value records the policy; use purge below to delete existing data now.
+          </span>
+        </div>
+      </Panel>
+
+      <Panel
+        title="Delete workspace data"
+        description="Permanently remove customer data from this workspace. This cannot be undone."
+        footer={
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => setPurgeOpen(true)}
+          >
+            <Trash2 className="size-3.5" /> Purge data
+          </Button>
+        }
+      >
+        <div className="flex items-start gap-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-3">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-danger" />
+          <div className="text-[10px] leading-relaxed text-danger">
+            Workspace members, users, API keys, agents, tools, and workspace settings are never
+            deleted. Every purge requires the confirmation phrase shown in the dialog.
+          </div>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {purgeScopes.map((scope) => (
+            <div key={scope.value} className="rounded-lg border border-border px-3 py-2.5">
+              <div className="text-[11px] font-medium">{scope.label}</div>
+              <div className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">
+                {scope.detail}
+              </div>
+            </div>
+          ))}
+        </div>
+        {lastPurge ? (
+          <div className="rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-[10px] text-muted-foreground">
+            Last purge · {lastPurge.scope} · {lastPurge.deletedTotal} rows deleted
+            {Object.keys(lastPurge.deleted).length > 0
+              ? ` (${Object.entries(lastPurge.deleted)
+                  .map(([table, count]) => `${table}: ${count}`)
+                  .join(", ")})`
+              : ""}
+          </div>
+        ) : null}
+      </Panel>
+
+      <PurgeDataDialog
+        open={purgeOpen}
+        onOpenChange={setPurgeOpen}
+        workspaceName={retention.workspaceName}
+        onPurge={handlePurge}
+      />
+    </div>
+  );
+}
+
+function PurgeDataDialog({
+  open,
+  onOpenChange,
+  workspaceName,
+  onPurge,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  workspaceName: string;
+  onPurge: (input: {
+    confirmation: string;
+    scope: DataPurgeScope;
+  }) => Promise<DataPurgeResult | null>;
+}) {
+  const [scope, setScope] = React.useState<DataPurgeScope>("conversations");
+  const [confirmation, setConfirmation] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!open) {
+      setScope("conversations");
+      setConfirmation("");
+    }
+  }, [open]);
+
+  const expected = `PURGE ${workspaceName}`;
+  const normalized = confirmation.trim().toLowerCase();
+  const matches =
+    normalized === workspaceName.trim().toLowerCase() || normalized === expected.toLowerCase();
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Purge workspace data</DialogTitle>
+          <DialogDescription>
+            This permanently deletes the selected data from {workspaceName}. It cannot be
+            undone.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="space-y-3">
+          <Field label="Scope">
+            <Select
+              value={scope}
+              onValueChange={(value) => setScope(value as DataPurgeScope)}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {purgeScopes.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+          <p className="text-[10px] leading-relaxed text-muted-foreground">
+            {purgeScopes.find((option) => option.value === scope)?.detail}
+          </p>
+          <Field
+            label="Type the confirmation phrase"
+            description={`Type ${expected} to continue.`}
+          >
+            <Input
+              value={confirmation}
+              onChange={(event) => setConfirmation(event.target.value)}
+              placeholder={expected}
+              autoComplete="off"
+            />
+          </Field>
+          <div className="rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 font-mono text-[10px] text-danger">
+            {expected}
+          </div>
+        </DialogBody>
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => onOpenChange(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={!matches || busy}
+            onClick={() => {
+              if (busy || !matches) return;
+              setBusy(true);
+              void onPurge({ confirmation: confirmation.trim(), scope })
+                .then((result) => {
+                  if (result) onOpenChange(false);
+                })
+                .finally(() => setBusy(false));
+            }}
+          >
+            {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+            Delete data
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

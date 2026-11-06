@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { WorkflowView } from "@/components/workflow/workflow-view";
-import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi } from "@/lib/oneone-api";
 
 export default async function AgentWorkflowPage({
   params,
@@ -8,7 +8,7 @@ export default async function AgentWorkflowPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   return <WorkflowView agentId={agent.id} />;
 }

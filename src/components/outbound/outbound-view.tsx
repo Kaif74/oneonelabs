@@ -144,6 +144,7 @@ export function OutboundView({
   const [reportLoading, setReportLoading] = React.useState(false);
   const [dncOpen, setDncOpen] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [dialTarget, setDialTarget] = React.useState<Campaign | null>(null);
 
   const filtered = campaigns.filter(
     (campaign) => tab === "all" || campaign.status === tab
@@ -167,76 +168,92 @@ export function OutboundView({
   async function toggle(campaign: Campaign) {
     if (busyId) return;
     setBusyId(campaign.id);
-    const updated =
-      campaign.status === "running"
-        ? await pauseCampaign(campaign.id)
-        : await resumeCampaign(campaign.id);
-    setBusyId(null);
-    if (!updated) {
+    try {
+      const updated =
+        campaign.status === "running"
+          ? await pauseCampaign(campaign.id)
+          : await resumeCampaign(campaign.id);
+      replaceCampaign(updated);
+      await refreshStats();
+      toast.success(
+        `${updated.name} ${updated.status === "running" ? "started" : "paused"}`
+      );
+    } catch (cause) {
       toast.error("Campaign could not be updated", {
-        description: "The API did not respond. Check that the backend is running.",
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
-      return;
+    } finally {
+      setBusyId(null);
     }
-    replaceCampaign(updated);
-    await refreshStats();
-    toast.success(
-      `${updated.name} ${updated.status === "running" ? "started" : "paused"}`
-    );
   }
 
-  async function dial(campaign: Campaign) {
+  async function dial(campaign: Campaign, toNumber: string) {
     if (busyId) return;
     setBusyId(campaign.id);
-    const result = await dialCampaign(campaign.id);
-    setBusyId(null);
-    if (!result) {
-      toast.error("Dial could not be simulated", {
-        description: "The API did not respond. Check that the backend is running.",
+    try {
+      const result = await dialCampaign(campaign.id, toNumber);
+      replaceCampaign(result.campaign);
+      await refreshStats();
+      setDialTarget(null);
+      toast.success(`Dialed ${result.call.toNumber}`, {
+        description: `${result.call.outcome} · ${durationLabel(result.call.durationSec)} · attempt ${result.campaign.completed} of ${result.campaign.contacts}`,
       });
-      return;
+    } catch (cause) {
+      toast.error("Could not place the call", {
+        description: cause instanceof Error ? cause.message : "Check the carrier configuration.",
+      });
+    } finally {
+      setBusyId(null);
     }
-    replaceCampaign(result.campaign);
-    await refreshStats();
-    toast.success(`Dialed ${result.call.toNumber}`, {
-      description: `${result.call.outcome} · ${durationLabel(result.call.durationSec)} · attempt ${result.campaign.completed} of ${result.campaign.contacts}`,
-    });
   }
 
   async function duplicate(campaign: Campaign) {
     if (busyId) return;
     setBusyId(campaign.id);
-    const copy = await duplicateCampaign(campaign.id);
-    setBusyId(null);
-    if (!copy) {
-      toast.error("Campaign could not be duplicated", {
-        description: "The API did not respond. Check that the backend is running.",
+    try {
+      const copy = await duplicateCampaign(campaign.id);
+      setCampaigns((current) => [...current, copy]);
+      await refreshStats();
+      setTab("all");
+      toast.success("Campaign duplicated", {
+        description: `${copy.name} is a draft with a fresh audience.`,
       });
-      return;
+    } catch (cause) {
+      toast.error("Campaign could not be duplicated", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
     }
-    setCampaigns((current) => [...current, copy]);
-    await refreshStats();
-    setTab("all");
-    toast.success("Campaign duplicated", {
-      description: `${copy.name} is a draft with a fresh audience.`,
-    });
   }
 
   async function openReport(campaign: Campaign) {
     setReportCampaign(campaign);
     setReportCalls([]);
     setReportLoading(true);
-    const calls = await listCampaignCalls(campaign.id, 20);
-    setReportCalls(calls);
-    setReportLoading(false);
+    try {
+      setReportCalls(await listCampaignCalls(campaign.id, 20));
+    } catch (cause) {
+      toast.error("Could not load campaign calls", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setReportLoading(false);
+    }
   }
 
   async function addCampaign(input: Parameters<typeof createCampaign>[0]) {
-    const created = await createCampaign(input);
-    if (!created) return null;
-    setCampaigns((current) => [created, ...current]);
-    await refreshStats();
-    return created;
+    try {
+      const created = await createCampaign(input);
+      setCampaigns((current) => [created, ...current]);
+      await refreshStats();
+      return created;
+    } catch (cause) {
+      toast.error("Could not create campaign", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+      return null;
+    }
   }
 
   return (
@@ -391,7 +408,7 @@ export function OutboundView({
                         <Button
                           variant="secondary"
                           size="xs"
-                          onClick={() => dial(campaign)}
+                          onClick={() => setDialTarget(campaign)}
                           disabled={busy}
                         >
                           {busy ? (
@@ -625,7 +642,74 @@ export function OutboundView({
         onOpenChange={setDncOpen}
         onChanged={refreshStats}
       />
+
+      <DialDialog
+        campaign={dialTarget}
+        busy={Boolean(busyId)}
+        onOpenChange={(open) => !open && setDialTarget(null)}
+        onDial={dial}
+      />
     </PageShell>
+  );
+}
+
+function DialDialog({
+  campaign,
+  busy,
+  onOpenChange,
+  onDial,
+}: {
+  campaign: Campaign | null;
+  busy: boolean;
+  onOpenChange: (open: boolean) => void;
+  onDial: (campaign: Campaign, toNumber: string) => Promise<void>;
+}) {
+  const [toNumber, setToNumber] = React.useState("");
+
+  React.useEffect(() => {
+    if (!campaign) setToNumber("");
+  }, [campaign]);
+
+  async function submit() {
+    if (!campaign || !toNumber.trim()) return;
+    await onDial(campaign, toNumber.trim());
+  }
+
+  return (
+    <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>Dial the next contact</DialogTitle>
+          <DialogDescription>
+            {campaign?.name ?? "Campaign"} dials one number at a time through the configured
+            carrier. The number is checked against the do-not-call list first.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          <Field label="Destination number" description="E.164 format, e.g. +14155550123.">
+            <Input
+              value={toNumber}
+              onChange={(event) => setToNumber(event.target.value)}
+              placeholder="+14155550123"
+            />
+          </Field>
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busy || !toNumber.trim()}
+            onClick={() => void submit()}
+          >
+            {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Place call
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -679,12 +763,7 @@ function NewCampaignDialog({
       consentConfirmed: true,
     });
     setSubmitting(false);
-    if (!created) {
-      toast.error("Campaign could not be created", {
-        description: "The API did not respond. Check that the backend is running.",
-      });
-      return;
-    }
+    if (!created) return;
     onOpenChange(false);
     toast.success("Campaign created", {
       description:
@@ -787,21 +866,43 @@ function NewCampaignDialog({
               </Select>
             </Field>
           </div>
-          <button
-            type="button"
-            onClick={() => toast("CSV picker is mocked in this build")}
-            className="flex w-full items-center gap-3 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-4 py-4 text-left transition hover:border-foreground/30"
-          >
+          <label className="flex w-full cursor-pointer items-center gap-3 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-4 py-4 text-left transition hover:border-foreground/30">
             <span className="grid size-8 place-items-center rounded-lg bg-surface text-muted-foreground">
               <Upload className="size-4" />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-[11px] font-medium">Upload a contact list</span>
               <span className="block text-[10px] text-muted-foreground">
-                CSV with name, phone, and timezone. Deduped against the do-not-call list.
+                CSV with a phone column. Rows are counted and deduped against the
+                do-not-call list before dialing.
               </span>
             </span>
-          </button>
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              className="sr-only"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const text = typeof reader.result === "string" ? reader.result : "";
+                  const rows = text
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .filter(Boolean);
+                  const count = Math.max(0, rows.length - 1);
+                  setContacts(String(count));
+                  toast.success(`${count} contacts loaded from ${file.name}`);
+                };
+                reader.onerror = () => {
+                  toast.error("Could not read the contact file");
+                };
+                reader.readAsText(file);
+                event.target.value = "";
+              }}
+            />
+          </label>
           <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-surface-subtle p-3 text-[10px]">
             <div className="flex items-center gap-1.5">
               <Users className="size-3 text-muted-foreground" /> {contacts || 0} contacts
@@ -951,36 +1052,45 @@ function DncDialog({
     setLoading(true);
     setPhone("");
     setReason("Requested removal");
-    listDncEntries().then((items) => {
-      setEntries(items);
-      setLoading(false);
-    });
+    listDncEntries()
+      .then((items) => setEntries(items))
+      .catch((cause: unknown) => {
+        toast.error("Could not load the do-not-call list", {
+          description: cause instanceof Error ? cause.message : "Check the API connection.",
+        });
+      })
+      .finally(() => setLoading(false));
   }, [open]);
 
   async function add() {
     if (saving || !phone.trim()) return;
     setSaving(true);
-    const entry = await createDncEntry({ phone: phone.trim(), reason });
-    setSaving(false);
-    if (!entry) {
-      toast.error("Number could not be added to the DNC list");
-      return;
+    try {
+      const entry = await createDncEntry({ phone: phone.trim(), reason });
+      setEntries((current) => [entry, ...current]);
+      setPhone("");
+      await onChanged();
+      toast.success(`${entry.phone} added to the do-not-call list`);
+    } catch (cause) {
+      toast.error("Number could not be added to the DNC list", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSaving(false);
     }
-    setEntries((current) => [entry, ...current]);
-    setPhone("");
-    await onChanged();
-    toast.success(`${entry.phone} added to the do-not-call list`);
   }
 
   async function remove(entry: DncEntry) {
-    const ok = await deleteDncEntry(entry.id);
-    if (!ok) {
-      toast.error("Number could not be removed");
-      return;
+    try {
+      await deleteDncEntry(entry.id);
+      setEntries((current) => current.filter((item) => item.id !== entry.id));
+      await onChanged();
+      toast.success(`${entry.phone} removed from the do-not-call list`);
+    } catch (cause) {
+      toast.error("Number could not be removed", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
     }
-    setEntries((current) => current.filter((item) => item.id !== entry.id));
-    await onChanged();
-    toast.success(`${entry.phone} removed from the do-not-call list`);
   }
 
   return (

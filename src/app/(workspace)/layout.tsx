@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { GlobalSidebar } from "@/components/shell/sidebars";
 import { GlobalTopbar } from "@/components/shell/global-topbar";
-import { fallbackAuthSession } from "@/lib/auth-types";
+import { listAgents } from "@/lib/oneone-api";
 import { getServerAuthSession } from "@/lib/oneone-api-server";
 
 export default async function WorkspaceLayout({
@@ -11,13 +11,15 @@ export default async function WorkspaceLayout({
 }) {
   const { session, unauthorized } = await getServerAuthSession();
   if (unauthorized) redirect("/login");
-  const auth = session ?? fallbackAuthSession;
+  if (!session) redirect("/login");
+  const auth = session;
+  const agents = await listAgents();
 
   return (
     <div className="min-h-dvh">
-      <GlobalSidebar session={auth} />
+      <GlobalSidebar session={auth} agents={agents} />
       <div className="lg:pl-[248px]">
-        <GlobalTopbar session={auth} />
+        <GlobalTopbar session={auth} agents={agents} />
         <main className="min-h-[calc(100dvh-3.5rem)]">{children}</main>
       </div>
     </div>

@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
 import { LinkTabs, type NavTab } from "@/components/common/nav-tabs";
-import { DashboardToolbar } from "@/components/dashboard/dashboard-toolbar";
 import { AreaChart, Sparkline } from "@/components/common/charts";
 import { AgentAvatar } from "@/components/common/agent-avatar";
 import { AgentStatusBadge } from "@/components/common/status-badge";
@@ -19,11 +18,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
-import { issues, workspace } from "@/lib/mock-data";
+import { getAuthSession } from "@/lib/oneone-auth";
 import {
+  getIssueStats,
   getWorkspaceAnalytics,
   listAgents,
   listConversations,
+  listIssues,
 } from "@/lib/oneone-api";
 import {
   formatAnalyticsDelta,
@@ -34,19 +35,15 @@ import {
 
 const tabs: NavTab[] = [
   { label: "General", href: "/" },
-  { label: "Evaluation", href: "/agents/hotel-reservation-agent/analysis" },
-  { label: "Data Collection", href: "/agents/hotel-reservation-agent/analysis" },
-  { label: "Workflow", href: "/agents/hotel-reservation-agent/workflow" },
-  { label: "Procedures", href: "/agents/hotel-reservation-agent/procedures" },
-  { label: "Audio", href: "/voices" },
-  { label: "Queue", href: "/phone-numbers" },
+  { label: "Agents", href: "/agents" },
+  { label: "Conversations", href: "/conversations" },
+  { label: "Issues", href: "/issues" },
+  { label: "Voices", href: "/voices" },
+  { label: "Phone Numbers", href: "/phone-numbers" },
   { label: "Tools", href: "/tools" },
-  { label: "LLMs", href: "/agents/hotel-reservation-agent/agent#llm" },
-  { label: "Topics", href: "/agents/hotel-reservation-agent/analysis" },
   { label: "Knowledge Base", href: "/knowledge-base" },
-  { label: "Guardrails", href: "/agents/hotel-reservation-agent/guardrails" },
-  { label: "Advanced", href: "/agents/hotel-reservation-agent/settings" },
-  { label: "Testing", href: "/agents/hotel-reservation-agent/tests" },
+  { label: "Integrations", href: "/integrations" },
+  { label: "Settings", href: "/settings" },
 ];
 
 const outcomeVariant: Record<
@@ -63,14 +60,19 @@ const outcomeVariant: Record<
 };
 
 export default async function HomePage() {
-  const [analytics, agents, conversations] = await Promise.all([
+  const [analytics, agents, conversations, issues, issueStats, session] = await Promise.all([
     getWorkspaceAnalytics(),
     listAgents(),
     listConversations(),
+    listIssues(),
+    getIssueStats(),
+    getAuthSession(),
   ]);
   const summary = analytics.summary;
   const recent = conversations.slice(0, 5);
-  const openIssues = issues.filter((issue) => issue.status !== "resolved").length;
+  const openIssues = issueStats.open + issueStats.investigating;
+  const workspaceName = session?.workspace.name ?? "Workspace";
+  const firstName = session?.user.name.trim().split(/\s+/)[0] ?? "there";
   const totalConversations = summary.conversations;
   const analyticsByAgent = new Map(
     analytics.byAgent.map((agent) => [agent.id, agent])
@@ -102,15 +104,15 @@ export default async function HomePage() {
             <ChevronRight className="size-3" />
           </button>
           <p className="mt-6 text-[11px] font-medium text-muted-foreground">
-            {workspace.name}
+            {workspaceName}
           </p>
           <h1 className="mt-1 text-[28px] font-semibold leading-8 tracking-[-0.035em]">
-            Good afternoon, Inni
+            Good afternoon, {firstName}
           </h1>
         </div>
         <div className="hidden items-center gap-2 sm:flex">
           <Button variant="secondary" size="sm" asChild>
-            <Link href="/agents/hotel-reservation-agent/dashboards">
+            <Link href={activeAgent ? `/agents/${activeAgent.id}/dashboards` : "/agents"}>
               View dashboards <ArrowUpRight className="size-3.5" />
             </Link>
           </Button>
@@ -120,9 +122,6 @@ export default async function HomePage() {
 
       <div className="mt-6">
         <LinkTabs tabs={tabs} active="General" />
-      </div>
-      <div className="mt-4">
-        <DashboardToolbar />
       </div>
 
       <div className="grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
@@ -279,7 +278,7 @@ export default async function HomePage() {
                   <Badge variant="warning">{openIssues} open</Badge>
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                  {issues[0].title}
+                  {issues[0]?.title ?? "No open issues. Your agents are running cleanly."}
                 </p>
                 <Link
                   href="/issues"
@@ -508,18 +507,18 @@ export default async function HomePage() {
             </div>
           </Link>
         ))}
-        <button
-          type="button"
+        <Link
+          href="/agents"
           className="flex min-h-[155px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border-strong bg-surface-subtle/50 p-4 text-muted-foreground transition hover:border-[#c4c3bd] hover:bg-surface-subtle hover:text-foreground"
         >
           <span className="grid size-8 place-items-center rounded-full border border-border bg-surface">
             <Plus className="size-4" />
           </span>
-          <span className="text-xs font-medium">Create an agent</span>
+          <span className="text-xs font-medium">Manage agents</span>
           <span className="text-[10px] text-subtle-foreground">
-            Start blank or from a template
+            Create, configure, and monitor
           </span>
-        </button>
+        </Link>
       </div>
 
       <div className="mt-7 grid gap-3 rounded-xl border border-border bg-surface p-4 sm:grid-cols-3">
@@ -530,8 +529,7 @@ export default async function HomePage() {
           <div>
             <div className="text-xs font-medium">Live analytics</div>
             <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              Metrics are computed by FastAPI from conversation rollups, with a rich mock
-              fallback if the API is offline.
+              Metrics are computed by the API from your workspace&apos;s conversation rollups.
             </p>
           </div>
         </div>
@@ -542,7 +540,7 @@ export default async function HomePage() {
           <div>
             <div className="text-xs font-medium">Open-source voice stack</div>
             <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              Kokoro, Piper, XTTS, and Chatterbox with optional BYO provider keys.
+              The server exposes its Flite voice catalog. Attach a carrier to place real calls.
             </p>
           </div>
         </div>
@@ -551,10 +549,9 @@ export default async function HomePage() {
             <CircleAlert className="size-4" />
           </span>
           <div>
-            <div className="text-xs font-medium">Next milestone</div>
+            <div className="text-xs font-medium">Invite-only access</div>
             <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              Move the workspace to PostgreSQL + pgvector, then add multi-tenant auth and
-              role-based access.
+              Public registration is disabled. Invite teammates from workspace settings.
             </p>
           </div>
         </div>

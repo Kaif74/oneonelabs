@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { GuardrailsView } from "@/components/guardrails/guardrails-view";
-import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi } from "@/lib/oneone-api";
 
 export default async function AgentGuardrailsPage({
   params,
@@ -8,7 +8,7 @@ export default async function AgentGuardrailsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
-  return <GuardrailsView />;
+  return <GuardrailsView agentId={agent.id} />;
 }

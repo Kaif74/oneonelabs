@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { IssuesView } from "@/components/issues/issues-view";
-import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi } from "@/lib/oneone-api";
 
 export default async function AgentIssuesPage({
   params,
@@ -8,7 +8,7 @@ export default async function AgentIssuesPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   return <IssuesView agentId={agent.id} />;
 }

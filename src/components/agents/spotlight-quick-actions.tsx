@@ -42,7 +42,7 @@ export function StartConversationRow({ className }: { className?: string }) {
       <span className="min-w-0 flex-1">
         <span className="block text-xs font-medium text-foreground">Start a conversation</span>
         <span className="block text-[10px] text-muted-foreground">
-          Test the agent in a mock web call
+          Test the agent in a live web call
         </span>
       </span>
       <ChevronRight className="size-4 text-subtle-foreground transition group-hover:translate-x-0.5 group-hover:text-foreground" />

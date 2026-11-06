@@ -3,17 +3,11 @@
 import * as React from "react";
 import Link from "next/link";
 import {
-  ArrowLeft,
   BarChart3,
-  CheckCheck,
   ChevronDown,
   Download,
-  Flag,
-  Pause,
-  Play,
   Search,
   Star,
-  Volume2,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { Conversation, TranscriptItem } from "@/lib/types";
@@ -33,7 +27,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { agents } from "@/lib/mock-data";
 import { cn, formatCurrency, formatDuration } from "@/lib/utils";
 
 const outcomeVariant: Record<
@@ -54,11 +47,6 @@ const sentimentDot = {
   neutral: "bg-muted-foreground",
   negative: "bg-danger",
 };
-
-const waveform = Array.from({ length: 64 }, (_, index) => {
-  const value = Math.sin(index * 0.7) * 0.5 + Math.cos(index * 0.23) * 0.5;
-  return Number((16 + Math.abs(value) * 68).toFixed(2));
-});
 
 function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Conversation }) {
   if (item.role === "system") {
@@ -98,16 +86,16 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
   }
 
   const isAgent = item.role === "agent";
-  const agentMeta = agents.find((entry) => entry.name === agent?.agentName);
+  const agentInitials = (agent?.agentName ?? "AI")
+    .split(" ")
+    .map((part) => part[0])
+    .join("")
+    .slice(0, 2);
 
   return (
     <div className={cn("flex items-start gap-2.5", !isAgent && "flex-row-reverse")}>
       {isAgent ? (
-        <AgentAvatar
-          initials={agentMeta?.initials ?? "AI"}
-          color={agentMeta?.color ?? "stone"}
-          size="sm"
-        />
+        <AgentAvatar initials={agentInitials} color="stone" size="sm" />
       ) : (
         <span className="grid size-7 shrink-0 place-items-center rounded-full bg-surface-strong text-[9px] font-semibold text-muted-foreground">
           {agent?.userName
@@ -133,7 +121,7 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
             !isAgent && "text-right"
           )}
         >
-          {isAgent ? agentMeta?.voiceName ?? "Agent" : agent?.userName.split(" ")[0] ?? "User"} ·{" "}
+          {isAgent ? agent?.agentName ?? "Agent" : agent?.userName.split(" ")[0] ?? "User"} ·{" "}
           {item.time}
         </div>
       </div>
@@ -153,10 +141,6 @@ export function ConversationsView({
   const [channel, setChannel] = React.useState("all");
   const [outcome, setOutcome] = React.useState("all");
   const [tab, setTab] = React.useState("transcript");
-  const [flagged, setFlagged] = React.useState(false);
-  const [reviewed, setReviewed] = React.useState(false);
-  const [playing, setPlaying] = React.useState(false);
-  const [elapsed, setElapsed] = React.useState(0);
 
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   const filtered = items.filter((item) => {
@@ -171,26 +155,45 @@ export function ConversationsView({
   });
 
   React.useEffect(() => {
-    if (!playing || !selected) return;
-    const interval = window.setInterval(() => {
-      setElapsed((current) => {
-        if (current >= selected.durationSec) {
-          setPlaying(false);
-          return 0;
-        }
-        return current + 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [playing, selected]);
-
-  React.useEffect(() => {
-    setPlaying(false);
-    setElapsed(0);
-    setFlagged(false);
-    setReviewed(false);
     setTab("transcript");
   }, [selectedId]);
+
+  function exportCsv() {
+    const header = ["id", "user", "email", "agent", "channel", "outcome", "duration_sec", "cost"];
+    const rows = filtered.map((item) => [
+      item.id,
+      item.userName,
+      item.userEmail,
+      item.agentName,
+      item.channel,
+      item.outcome,
+      String(item.durationSec),
+      String(item.cost),
+    ]);
+    const csv = [header, ...rows]
+      .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
+      .join("\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "conversations.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+    toast.success("Conversations exported");
+  }
+
+  async function copyTranscript() {
+    if (!selected) return;
+    const text = selected.transcript
+      .map((item) => `${item.role}: ${item.text}`)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success("Transcript copied");
+    } catch {
+      toast.error("Could not copy the transcript");
+    }
+  }
 
   return (
     <PageShell className="pb-6">
@@ -206,13 +209,14 @@ export function ConversationsView({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => toast.success("Export queued (CSV + audio links)")}
+              onClick={exportCsv}
+              disabled={filtered.length === 0}
             >
               <Download className="size-3.5" /> Export
             </Button>
             {!agentId ? (
               <Button variant="secondary" size="sm" asChild>
-                <Link href="/agents/hotel-reservation-agent/analysis">
+                <Link href="/agents">
                   <BarChart3 className="size-3.5" /> Analytics
                 </Link>
               </Button>
@@ -370,7 +374,6 @@ export function ConversationsView({
                       <Badge variant={outcomeVariant[selected.outcome] ?? "neutral"}>
                         {selected.outcome}
                       </Badge>
-                      {reviewed ? <CheckCheck className="size-3.5 text-success" /> : null}
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
                       <span>{selected.userEmail}</span>
@@ -385,75 +388,20 @@ export function ConversationsView({
                 </div>
                 <div className="flex items-center gap-1">
                   <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={() => {
-                      setFlagged((value) => !value);
-                      toast(flagged ? "Flag removed" : "Conversation flagged for review");
-                    }}
-                    aria-label="Flag conversation"
-                  >
-                    <Flag className={flagged ? "size-3.5 fill-warning text-warning" : "size-3.5"} />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={() => {
-                      setReviewed((value) => !value);
-                      toast(reviewed ? "Marked as unreviewed" : "Marked as reviewed");
-                    }}
-                    aria-label="Mark reviewed"
-                  >
-                    <CheckCheck className={reviewed ? "size-3.5 text-success" : "size-3.5"} />
-                  </Button>
-                  <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => toast.success("Transcript copied")}
+                    onClick={() => void copyTranscript()}
                   >
-                    <Download className="size-3.5" /> Export
+                    <Download className="size-3.5" /> Copy transcript
                   </Button>
                 </div>
               </div>
 
               <div className="border-b border-border px-4 py-2.5">
-                <div className="flex items-center gap-3">
-                  <Button
-                    variant="primary"
-                    size="icon-sm"
-                    className="rounded-full"
-                    onClick={() => setPlaying((value) => !value)}
-                    aria-label={playing ? "Pause recording" : "Play recording"}
-                  >
-                    {playing ? <Pause className="size-3.5" /> : <Play className="ml-0.5 size-3.5" />}
-                  </Button>
-                  <div className="flex h-8 flex-1 items-center gap-[2px]">
-                    {waveform.map((height, index) => {
-                      const played = elapsed / selected.durationSec;
-                      const passed = index / waveform.length <= played;
-                      return (
-                        <span
-                          key={index}
-                          className={cn(
-                            "w-full rounded-full transition-colors",
-                            playing && passed ? "bg-foreground/80" : passed ? "bg-foreground/70" : "bg-foreground/15",
-                            playing && index / waveform.length <= played + 0.02 && "animate-wave"
-                          )}
-                          style={{
-                            height: `${height}%`,
-                            animationDelay: `${(index % 6) * 90}ms`,
-                          }}
-                        />
-                      );
-                    })}
-                  </div>
-                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                    {Math.floor(elapsed / 60)}:{(elapsed % 60).toString().padStart(2, "0")} /{" "}
-                    {Math.floor(selected.durationSec / 60)}:
-                    {(selected.durationSec % 60).toString().padStart(2, "0")}
-                  </span>
-                  <Volume2 className="hidden size-3.5 shrink-0 text-muted-foreground sm:block" />
-                </div>
+                <p className="text-[10px] text-muted-foreground">
+                  Audio recordings are not stored for this conversation. The transcript below is
+                  the full record of the session.
+                </p>
               </div>
 
               <div className="flex items-center justify-between border-b border-border px-4">
@@ -540,9 +488,8 @@ export function ConversationsView({
                         <Badge variant="outline">score {selected.score}/100</Badge>
                       </div>
                       <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-                        The agent achieved the caller&apos;s goal and confirmed the next step.
-                        Evaluation is generated by the analysis module; scores are mocked in this
-                        milestone.
+                        Evaluation scores are produced by the analysis module from the conversation
+                        outcome, tone, and task completion signals.
                       </p>
                     </div>
                   </TabsContent>

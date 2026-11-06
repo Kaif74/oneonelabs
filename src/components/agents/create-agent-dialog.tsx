@@ -2,8 +2,9 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import { Plus, Sparkles } from "lucide-react";
+import { Loader2, Plus, Sparkles } from "lucide-react";
 import { toast } from "sonner";
+import type { Voice } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -24,36 +25,62 @@ import {
 } from "@/components/ui/select";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { voices } from "@/lib/mock-data";
-import { createAgent } from "@/lib/oneone-client";
+import { createAgent, listVoices } from "@/lib/oneone-api";
 
-export function CreateAgentButton({
-  variant = "default",
-  className,
+function CreateAgentDialog({
+  open,
+  onOpenChange,
+  initialTemplate,
 }: {
-  variant?: "default" | "icon" | "menu-item";
-  className?: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialTemplate: string;
 }) {
-  const [open, setOpen] = React.useState(false);
   const [name, setName] = React.useState("");
   const [description, setDescription] = React.useState("");
-  const [template, setTemplate] = React.useState("blank");
-  const [voice, setVoice] = React.useState("aria");
+  const [template, setTemplate] = React.useState(initialTemplate);
+  const [voice, setVoice] = React.useState("");
+  const [voices, setVoices] = React.useState<Voice[]>([]);
+  const [voicesError, setVoicesError] = React.useState<string | null>(null);
   const [creating, setCreating] = React.useState(false);
   const router = useRouter();
 
+  React.useEffect(() => {
+    if (open) setTemplate(initialTemplate);
+  }, [open, initialTemplate]);
+
+  React.useEffect(() => {
+    if (!open || voices.length > 0) return;
+    let cancelled = false;
+    void listVoices()
+      .then((items) => {
+        if (cancelled) return;
+        setVoices(items);
+        setVoice(items[0]?.id ?? "");
+        setVoicesError(items.length === 0 ? "No voices are configured on the server." : null);
+      })
+      .catch((cause) => {
+        if (cancelled) return;
+        setVoicesError(
+          cause instanceof Error ? cause.message : "Could not load the voice catalog."
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, voices.length]);
+
   async function create() {
-    if (!name.trim() || creating) return;
+    if (!name.trim() || !voice || creating) return;
     setCreating(true);
     try {
       const agent = await createAgent({
         name: name.trim(),
         description: description.trim(),
         voiceId: voice,
-        voiceName: voices.find((item) => item.id === voice)?.name ?? "Aria",
         template,
       });
-      setOpen(false);
+      onOpenChange(false);
       setName("");
       setDescription("");
       toast.success("Agent created", {
@@ -61,14 +88,16 @@ export function CreateAgentButton({
       });
       router.push(`/agents/${agent.id}/agent`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not create the agent.");
+      toast.error("Could not create the agent", {
+        description: error instanceof Error ? error.message : "Check the API connection.",
+      });
     } finally {
       setCreating(false);
     }
   }
 
-  const dialog = (
-    <Dialog open={open} onOpenChange={setOpen}>
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Create a new agent</DialogTitle>
@@ -110,12 +139,12 @@ export function CreateAgentButton({
               </Select>
             </Field>
             <Field label="Voice">
-              <Select value={voice} onValueChange={setVoice}>
+              <Select value={voice} onValueChange={setVoice} disabled={voices.length === 0}>
                 <SelectTrigger>
-                  <SelectValue />
+                  <SelectValue placeholder={voices.length === 0 ? "No voices" : "Select a voice"} />
                 </SelectTrigger>
                 <SelectContent>
-                  {voices.slice(0, 5).map((item) => (
+                  {voices.map((item) => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.name} · {item.provider}
                     </SelectItem>
@@ -124,29 +153,51 @@ export function CreateAgentButton({
               </Select>
             </Field>
           </div>
+          {voicesError ? (
+            <p className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[10px] text-danger">
+              {voicesError}
+            </p>
+          ) : null}
           <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5">
             <Sparkles className="mt-0.5 size-3.5 shrink-0 text-[#8b5cf6]" />
             <p className="text-[11px] leading-relaxed text-muted-foreground">
-              Tip: describe the outcome, guardrails, and tools you need. Architect can draft
-              the full configuration for you.
+              Tip: describe the outcome, guardrails, and tools you need after the agent is
+              created.
             </p>
           </div>
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
+          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           <Button
             variant="primary"
             size="sm"
-            onClick={create}
-            disabled={!name.trim() || creating}
+            onClick={() => void create()}
+            disabled={!name.trim() || !voice || creating}
           >
-            {creating ? "Creating..." : "Create agent"}
+            {creating ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Create agent
           </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+export function CreateAgentButton({
+  variant = "default",
+  className,
+  initialTemplate = "blank",
+}: {
+  variant?: "default" | "icon" | "menu-item";
+  className?: string;
+  initialTemplate?: string;
+}) {
+  const [open, setOpen] = React.useState(false);
+
+  const dialog = (
+    <CreateAgentDialog open={open} onOpenChange={setOpen} initialTemplate={initialTemplate} />
   );
 
   if (variant === "menu-item") {
@@ -190,6 +241,46 @@ export function CreateAgentButton({
         <Plus className="size-3.5" /> New agent
       </Button>
       {dialog}
+    </>
+  );
+}
+
+export function CreateAgentTemplateButton({
+  template,
+  name,
+  description,
+  icon,
+  tone,
+}: {
+  template: string;
+  name: string;
+  description: string;
+  icon: React.ReactNode;
+  tone: string;
+}) {
+  const [open, setOpen] = React.useState(false);
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-4 text-left transition hover:border-border-strong hover:shadow-[0_8px_24px_-18px_rgba(20,20,19,0.3)]"
+      >
+        <span className={`grid size-9 shrink-0 place-items-center rounded-lg text-base ${tone}`}>
+          {icon}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold">{name}</span>
+            <Plus className="size-3.5 text-subtle-foreground transition group-hover:text-foreground" />
+          </span>
+          <span className="mt-1 block text-[11px] leading-relaxed text-muted-foreground">
+            {description}
+          </span>
+        </span>
+      </button>
+      <CreateAgentDialog open={open} onOpenChange={setOpen} initialTemplate={template} />
     </>
   );
 }

@@ -10,49 +10,19 @@ import {
   Mail,
   ShieldCheck,
   Sparkles,
-  User,
-  Building2,
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { BrandMark } from "@/components/common/agent-avatar";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
-import { login, register } from "@/lib/oneone-auth";
-import { cn } from "@/lib/utils";
+import { login } from "@/lib/oneone-auth";
 
-type Mode = "login" | "register";
-
-const demoAccounts = [
-  {
-    label: "Owner demo",
-    description: "Inni · full workspace",
-    email: "inni@oneonelabs.dev",
-    password: "oneone-demo",
-  },
-  {
-    label: "Viewer demo",
-    description: "Ravi · read-only",
-    email: "viewer@oneonelabs.dev",
-    password: "oneone-demo",
-  },
-  {
-    label: "Acme owner",
-    description: "Maya · empty workspace",
-    email: "maya@acme.com",
-    password: "oneone-demo",
-  },
-];
-
-export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
+export function AuthForm() {
   const router = useRouter();
-  const [mode, setMode] = React.useState<Mode>(initialMode);
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
-  const [name, setName] = React.useState("");
-  const [workspaceName, setWorkspaceName] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const [demoBusy, setDemoBusy] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
   function finish() {
@@ -66,18 +36,8 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
     setBusy(true);
     setError(null);
     try {
-      if (mode === "login") {
-        await login(email.trim(), password);
-        toast.success("Welcome back");
-      } else {
-        await register({
-          email: email.trim(),
-          password,
-          name: name.trim(),
-          workspaceName: workspaceName.trim(),
-        });
-        toast.success("Workspace created");
-      }
+      await login(email.trim(), password);
+      toast.success("Welcome back");
       finish();
     } catch (caught) {
       const message =
@@ -85,21 +45,6 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
       setError(message);
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function handleDemo(account: (typeof demoAccounts)[number]) {
-    if (demoBusy || busy) return;
-    setDemoBusy(account.email);
-    setError(null);
-    try {
-      await login(account.email, account.password);
-      toast.success(`Signed in as ${account.label.toLowerCase()}`);
-      finish();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Demo login failed");
-    } finally {
-      setDemoBusy(null);
     }
   }
 
@@ -132,7 +77,7 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
               {
                 icon: Zap,
                 title: "One workspace, every channel",
-                body: "Web, phone, WhatsApp, SMS, and Slack share the same agent and knowledge.",
+                body: "Web, phone, SMS, and Slack share the same agent and knowledge.",
               },
               {
                 icon: ShieldCheck,
@@ -181,67 +126,12 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
             </span>
           </div>
 
-          <div className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5">
-            {(["login", "register"] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => {
-                  setMode(item);
-                  setError(null);
-                }}
-                className={cn(
-                  "rounded-[7px] px-3 py-1.5 text-[11px] font-medium transition",
-                  mode === item
-                    ? "bg-surface text-foreground shadow-[0_1px_2px_rgba(20,20,19,0.06)]"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                {item === "login" ? "Sign in" : "Create account"}
-              </button>
-            ))}
-          </div>
-
-          <h2 className="mt-5 text-[22px] font-semibold tracking-[-0.03em]">
-            {mode === "login" ? "Welcome back" : "Start a new workspace"}
-          </h2>
+          <h2 className="text-[22px] font-semibold tracking-[-0.03em]">Welcome back</h2>
           <p className="mt-1 text-[12px] text-muted-foreground">
-            {mode === "login"
-              ? "Sign in to your workspace, or use a demo account below."
-              : "Create an owner account and an isolated workspace in one step."}
+            Sign in to your workspace.
           </p>
 
           <form className="mt-5 space-y-3.5" onSubmit={handleSubmit}>
-            {mode === "register" ? (
-              <>
-                <Field label="Your name">
-                  <div className="relative">
-                    <User className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
-                    <Input
-                      value={name}
-                      onChange={(event) => setName(event.target.value)}
-                      placeholder="Maya Chen"
-                      className="pl-9"
-                      required
-                      autoComplete="name"
-                    />
-                  </div>
-                </Field>
-                <Field label="Workspace name">
-                  <div className="relative">
-                    <Building2 className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
-                    <Input
-                      value={workspaceName}
-                      onChange={(event) => setWorkspaceName(event.target.value)}
-                      placeholder="Acme Support"
-                      className="pl-9"
-                      required
-                    />
-                  </div>
-                </Field>
-              </>
-            ) : null}
-
             <Field label="Work email">
               <div className="relative">
                 <Mail className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
@@ -257,10 +147,7 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
               </div>
             </Field>
 
-            <Field
-              label="Password"
-              hint={mode === "register" ? "8+ characters" : undefined}
-            >
+            <Field label="Password">
               <div className="relative">
                 <Lock className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
                 <Input
@@ -270,8 +157,8 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
                   placeholder="••••••••••"
                   className="pl-9"
                   required
-                  minLength={mode === "register" ? 8 : 1}
-                  autoComplete={mode === "login" ? "current-password" : "new-password"}
+                  minLength={1}
+                  autoComplete="current-password"
                 />
               </div>
             </Field>
@@ -290,49 +177,13 @@ export function AuthForm({ initialMode = "login" }: { initialMode?: Mode }) {
               disabled={busy}
             >
               {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
-              {mode === "login" ? "Sign in" : "Create workspace"}
+              Sign in
               {!busy ? <ArrowRight className="size-3.5" /> : null}
             </Button>
           </form>
 
-          <div className="my-5 flex items-center gap-3">
-            <div className="h-px flex-1 bg-border" />
-            <span className="text-[10px] uppercase tracking-[0.08em] text-subtle-foreground">
-              Demo accounts
-            </span>
-            <div className="h-px flex-1 bg-border" />
-          </div>
-
-          <div className="grid gap-1.5">
-            {demoAccounts.map((account) => (
-              <button
-                key={account.email}
-                type="button"
-                disabled={demoBusy !== null || busy}
-                onClick={() => void handleDemo(account)}
-                className="flex items-center gap-3 rounded-lg border border-border bg-surface px-3 py-2 text-left transition hover:border-border-strong hover:bg-surface-subtle disabled:opacity-60"
-              >
-                <span className="grid size-7 shrink-0 place-items-center rounded-md bg-surface-strong text-[10px] font-semibold text-muted-foreground">
-                  {account.label.slice(0, 2).toUpperCase()}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[11px] font-medium">{account.label}</span>
-                  <span className="block text-[10px] text-muted-foreground">
-                    {account.description}
-                  </span>
-                </span>
-                {demoBusy === account.email ? (
-                  <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-                ) : (
-                  <ArrowRight className="size-3.5 text-subtle-foreground" />
-                )}
-              </button>
-            ))}
-          </div>
-
-          <p className="mt-5 text-center text-[10px] leading-relaxed text-subtle-foreground">
-            Demo passwords are <span className="font-mono text-muted-foreground">oneone-demo</span>.
-            Sessions are stored in an HttpOnly cookie and hashed in the database.
+          <p className="mt-5 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-center text-[10px] leading-relaxed text-muted-foreground">
+            OneOne is invite-only. Ask a workspace owner to send you an invitation.
           </p>
         </div>
       </main>

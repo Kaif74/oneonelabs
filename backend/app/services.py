@@ -1,11 +1,30 @@
 import re
+from uuid import uuid4
 
-from sqlmodel import Session
+from sqlalchemy import func
+from sqlmodel import Session, select
 
-from app.models import Agent
+from app.models import Agent, AgentVersion
 from app.schemas import AgentSetup
 
 _SLUG_STRIP = re.compile(r"[^a-z0-9]+")
+
+SNAPSHOT_FIELDS = (
+    "name",
+    "description",
+    "color",
+    "status",
+    "voice_id",
+    "voice_name",
+    "llm_provider",
+    "llm_model",
+    "language",
+    "temperature",
+    "tags",
+    "first_message",
+    "system_prompt",
+    "setup",
+)
 
 
 def slugify(value: str) -> str:
@@ -54,6 +73,28 @@ def unique_agent_id(session: Session, base: str) -> str:
 
 
 def unique_conversation_id() -> str:
-    from uuid import uuid4
-
     return f"conv_{uuid4().hex[:10]}"
+
+
+def agent_snapshot(agent: Agent) -> dict:
+    return {field: getattr(agent, field) for field in SNAPSHOT_FIELDS}
+
+
+def record_agent_version(
+    session: Session, agent: Agent, *, created_by: str = "", label: str = ""
+) -> AgentVersion:
+    latest = session.exec(
+        select(func.max(AgentVersion.version)).where(AgentVersion.agent_id == agent.id)
+    ).one()
+    version = AgentVersion(
+        id=f"ver_{uuid4().hex[:12]}",
+        agent_id=agent.id,
+        version=(latest or 0) + 1,
+        label=label[:120],
+        snapshot=agent_snapshot(agent),
+        created_by=created_by,
+    )
+    session.add(version)
+    session.commit()
+    session.refresh(version)
+    return version

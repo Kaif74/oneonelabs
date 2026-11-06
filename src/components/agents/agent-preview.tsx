@@ -44,14 +44,6 @@ const bars = Array.from({ length: 42 }, (_, index) => {
   return 18 + Math.abs(wave) * 54;
 });
 
-const demoLines = [
-  { at: 1, role: "agent", text: "Thanks for calling Innl's Boutique Hotel. I'm Aria. How can I help you today?" },
-  { at: 4, role: "user", text: "Hi, do you have a king room available this weekend?" },
-  { at: 8, role: "agent", text: "Let me check. We have a king room for Friday and Saturday at $289 a night. Would you like me to hold it?" },
-  { at: 13, role: "user", text: "Yes, that would be great." },
-  { at: 16, role: "agent", text: "Perfect. I just need your name and email, and I'll send the confirmation right away." },
-];
-
 const previewContext = React.createContext<{
   openPreview: () => void;
   closePreview: () => void;
@@ -79,7 +71,7 @@ export function AgentPreviewProvider({
   const [callState, setCallState] = React.useState<"idle" | "connecting" | "live" | "ended">(
     "idle"
   );
-  const [transport, setTransport] = React.useState<"backend" | "mock" | null>(null);
+  const [transport, setTransport] = React.useState<"backend" | null>(null);
   const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [seconds, setSeconds] = React.useState(0);
   const [muted, setMuted] = React.useState(false);
@@ -103,12 +95,6 @@ export function AgentPreviewProvider({
     const interval = window.setInterval(() => setSeconds((value) => value + 1), 1000);
     return () => window.clearInterval(interval);
   }, [callState]);
-
-  React.useEffect(() => {
-    if (callState !== "connecting" || transport !== "mock") return;
-    const timeout = window.setTimeout(() => setCallState("live"), 900);
-    return () => window.clearTimeout(timeout);
-  }, [callState, transport]);
 
   React.useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ block: "nearest" });
@@ -323,11 +309,15 @@ export function AgentPreviewProvider({
       );
       connectSocket(session.id, audioMode);
       if (!audioMode) setCallState("live");
-    } catch {
+    } catch (error) {
       if (callTokenRef.current !== token) return;
       stopAudio();
-      setTransport("mock");
-      toast.info("Runtime API unavailable — using the built-in preview demo.");
+      setCallState("idle");
+      setTransport(null);
+      toast.error("Could not start the runtime session.", {
+        description:
+          error instanceof Error ? error.message : "Check that the API is running and try again.",
+      });
     }
   }
 
@@ -355,53 +345,44 @@ export function AgentPreviewProvider({
     const text = message.trim();
     setMessage("");
 
-    if (transport === "backend" && sessionId) {
-      const socket = socketRef.current;
-      if (socket?.readyState === WebSocket.OPEN) {
-        if (!audioMode) setMessages((current) => [...current, { role: "user", text }]);
-        socket.send(JSON.stringify({ type: "user_message", text }));
-        return;
-      }
+    if (transport !== "backend" || !sessionId) {
+      toast.error("This conversation is not connected to the runtime.");
+      return;
+    }
 
-      setMessages((current) => [...current, { role: "user", text }]);
-      setPendingReply(true);
-      try {
-        const reply = await sendRuntimeMessage(sessionId, text);
-        setMessages((current) => [
-          ...current,
-          {
-            role: "agent",
-            text: reply.message.text,
-            citations: reply.citations,
-            tools: reply.tool_calls.map((call) => call.name),
-          },
-        ]);
-        if (reply.session_status === "ended") setCallState("ended");
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "The runtime did not answer.");
-        setMessages((current) => [
-          ...current,
-          {
-            role: "agent",
-            text: "I couldn't reach the runtime just now. Please try that again.",
-          },
-        ]);
-      } finally {
-        setPendingReply(false);
-      }
+    const socket = socketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      if (!audioMode) setMessages((current) => [...current, { role: "user", text }]);
+      socket.send(JSON.stringify({ type: "user_message", text }));
       return;
     }
 
     setMessages((current) => [...current, { role: "user", text }]);
-    window.setTimeout(() => {
+    setPendingReply(true);
+    try {
+      const reply = await sendRuntimeMessage(sessionId, text);
       setMessages((current) => [
         ...current,
         {
           role: "agent",
-          text: "The backend runtime isn't reachable right now, so this is a demo reply. Start the API on port 8000 for grounded answers, citations, and tool calls.",
+          text: reply.message.text,
+          citations: reply.citations,
+          tools: reply.tool_calls.map((call) => call.name),
         },
       ]);
-    }, 700);
+      if (reply.session_status === "ended") setCallState("ended");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The runtime did not answer.");
+      setMessages((current) => [
+        ...current,
+        {
+          role: "agent",
+          text: "I couldn't reach the runtime just now. Please try that again.",
+        },
+      ]);
+    } finally {
+      setPendingReply(false);
+    }
   }
 
   function formatTimer(value: number) {
@@ -414,8 +395,6 @@ export function AgentPreviewProvider({
     () => ({ openPreview: () => setOpen(true), closePreview: () => setOpen(false) }),
     []
   );
-
-  const visibleLines = transport === "mock" ? demoLines.filter((line) => seconds >= line.at) : [];
 
   return (
     <previewContext.Provider value={value}>
@@ -597,37 +576,6 @@ export function AgentPreviewProvider({
                         Warming up the runtime...
                       </div>
                     ) : null}
-                    {visibleLines.map((line) => (
-                      <div
-                        key={`${line.at}-${line.role}`}
-                        className={
-                          line.role === "agent"
-                            ? "flex items-start gap-2.5"
-                            : "flex flex-row-reverse items-start gap-2.5"
-                        }
-                      >
-                        {line.role === "agent" ? (
-                          <AgentAvatar
-                            initials={agent.initials}
-                            color={agent.color}
-                            size="sm"
-                          />
-                        ) : (
-                          <span className="grid size-7 shrink-0 place-items-center rounded-full bg-surface-strong text-[10px] font-medium">
-                            You
-                          </span>
-                        )}
-                        <div
-                          className={
-                            line.role === "agent"
-                              ? "max-w-[290px] rounded-xl rounded-tl-sm border border-border bg-surface px-3 py-2 text-xs leading-relaxed"
-                              : "max-w-[290px] rounded-xl rounded-tr-sm bg-foreground px-3 py-2 text-xs leading-relaxed text-white"
-                          }
-                        >
-                          {line.text}
-                        </div>
-                      </div>
-                    ))}
                     {messages.map((item, index) => {
                       const sources = item.citations
                         ?.map((citation) => citation.document_name)
@@ -742,9 +690,7 @@ export function AgentPreviewProvider({
                 ? audioMode
                   ? "Voice preview — local Whisper STT, Pipecat pipeline, and Flite TTS."
                   : "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Switch to Voice for the audio pipeline."
-                : transport === "mock"
-                  ? "Runtime API unavailable — showing the built-in demo. Start the backend on port 8000 to go live."
-                  : "Start a preview to connect to the OneOne runtime. Voice uses the local Pipecat audio pipeline."}
+                : "Start a preview to connect to the OneOne runtime. Voice uses the local Pipecat audio pipeline."}
               <AudioLines className="ml-auto size-3.5" />
             </div>
           </div>

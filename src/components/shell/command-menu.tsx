@@ -23,7 +23,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { AgentAvatar } from "@/components/common/agent-avatar";
-import { agents } from "@/lib/mock-data";
+import { listAgents } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
 
 interface CommandItem {
@@ -36,7 +36,7 @@ interface CommandItem {
   shortcut?: string;
 }
 
-const items: CommandItem[] = [
+const baseItems: CommandItem[] = [
   {
     id: "home",
     label: "Home",
@@ -100,14 +100,6 @@ const items: CommandItem[] = [
     href: "/settings",
     icon: <Settings className="size-3.5" />,
   },
-  ...agents.map((agent) => ({
-    id: `agent-${agent.id}`,
-    label: agent.name,
-    group: "Agents",
-    href: `/agents/${agent.id}`,
-    icon: <AgentAvatar initials={agent.initials} color={agent.color} size="xs" />,
-    keywords: agent.description,
-  })),
 ];
 
 const CommandContext = React.createContext<{
@@ -123,7 +115,22 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [selected, setSelected] = React.useState(0);
+  const [agents, setAgents] = React.useState<Awaited<ReturnType<typeof listAgents>>>([]);
   const router = useRouter();
+
+  React.useEffect(() => {
+    let cancelled = false;
+    if (open && agents.length === 0) {
+      listAgents()
+        .then((items) => {
+          if (!cancelled) setAgents(items);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [open, agents.length]);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -143,6 +150,20 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
     }
   }, [open]);
 
+  const items = React.useMemo<CommandItem[]>(() => {
+    return [
+      ...baseItems,
+      ...agents.map((agent) => ({
+        id: `agent-${agent.id}`,
+        label: agent.name,
+        group: "Agents",
+        href: `/agents/${agent.id}`,
+        icon: <AgentAvatar initials={agent.initials} color={agent.color} size="xs" />,
+        keywords: agent.description,
+      })),
+    ];
+  }, [agents]);
+
   const filtered = React.useMemo(() => {
     const normalized = query.trim().toLowerCase();
     if (!normalized) return items;
@@ -151,7 +172,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
         .toLowerCase()
         .includes(normalized)
     );
-  }, [query]);
+  }, [query, items]);
 
   const groups = React.useMemo(() => {
     const map = new Map<string, CommandItem[]>();

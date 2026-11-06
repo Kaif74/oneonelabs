@@ -104,6 +104,7 @@ async function runtimeRequest<T>(path: string, init: RequestInit): Promise<T> {
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       ...init,
+      credentials: "include",
       signal: controller.signal,
       headers: {
         "Content-Type": "application/json",

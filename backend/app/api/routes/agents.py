@@ -4,8 +4,26 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import String, cast, func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, WorkspaceSessionDep
-from app.models import Agent, Conversation, utcnow
+from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
+from app.models import (
+    Agent,
+    AgentTest,
+    AgentVersion,
+    AgentWorkflow,
+    AnalyticsDaily,
+    Call,
+    ChannelDeployment,
+    Conversation,
+    Guardrail,
+    Issue,
+    OutboundCampaign,
+    PhoneNumber,
+    Procedure,
+    RuntimeSession,
+    TestRun,
+    ToolCall,
+    utcnow,
+)
 from app.schemas import (
     AgentCreate,
     AgentList,
@@ -18,8 +36,10 @@ from app.services import (
     default_metrics,
     default_setup,
     initials_for,
+    record_agent_version,
     unique_agent_id,
 )
+from app.voices import voice_by_id
 
 router = APIRouter(tags=["agents"], prefix="/agents")
 
@@ -29,6 +49,99 @@ def get_agent_or_404(session: Session, agent_id: str) -> Agent:
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     return agent
+
+
+def _resolve_voice(voice_id: str | None, voice_name: str | None) -> tuple[str, str] | None:
+    if voice_id is None:
+        return None
+    voice = voice_by_id(voice_id)
+    if voice is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown voice '{voice_id}'. Use GET /voices for the catalog.",
+        )
+    return voice.id, voice.name
+
+
+def _delete_agent_dependencies(session: Session, agent_id: str) -> None:
+    campaigns = session.exec(
+        select(OutboundCampaign).where(OutboundCampaign.agent_id == agent_id)
+    ).all()
+    if campaigns:
+        raise HTTPException(
+            status_code=409,
+            detail="Reassign or delete outbound campaigns before deleting this agent",
+        )
+
+    conversations = session.exec(
+        select(Conversation).where(Conversation.agent_id == agent_id)
+    ).all()
+    conversation_ids = [conversation.id for conversation in conversations]
+    if conversation_ids:
+        for runtime in session.exec(
+            select(RuntimeSession).where(RuntimeSession.conversation_id.in_(conversation_ids))
+        ).all():
+            session.delete(runtime)
+        for call in session.exec(
+            select(Call).where(Call.conversation_id.in_(conversation_ids))
+        ).all():
+            call.conversation_id = None
+            session.add(call)
+        for tool_call in session.exec(
+            select(ToolCall).where(ToolCall.conversation_id.in_(conversation_ids))
+        ).all():
+            tool_call.conversation_id = None
+            session.add(tool_call)
+        for issue in session.exec(
+            select(Issue).where(Issue.conversation_id.in_(conversation_ids))
+        ).all():
+            issue.conversation_id = None
+            session.add(issue)
+    for conversation in conversations:
+        session.delete(conversation)
+
+    for test in session.exec(select(AgentTest).where(AgentTest.agent_id == agent_id)).all():
+        for run in session.exec(select(TestRun).where(TestRun.test_id == test.id)).all():
+            session.delete(run)
+        session.delete(test)
+
+    for version in session.exec(
+        select(AgentVersion).where(AgentVersion.agent_id == agent_id)
+    ).all():
+        session.delete(version)
+    for workflow in session.exec(
+        select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)
+    ).all():
+        session.delete(workflow)
+    for guardrail in session.exec(
+        select(Guardrail).where(Guardrail.agent_id == agent_id)
+    ).all():
+        session.delete(guardrail)
+    for procedure in session.exec(
+        select(Procedure).where(Procedure.agent_id == agent_id)
+    ).all():
+        session.delete(procedure)
+    for analytics in session.exec(
+        select(AnalyticsDaily).where(AnalyticsDaily.agent_id == agent_id)
+    ).all():
+        session.delete(analytics)
+
+    for number in session.exec(
+        select(PhoneNumber).where(PhoneNumber.agent_id == agent_id)
+    ).all():
+        number.agent_id = None
+        session.add(number)
+    for deployment in session.exec(
+        select(ChannelDeployment).where(ChannelDeployment.agent_id == agent_id)
+    ).all():
+        deployment.agent_id = None
+        session.add(deployment)
+    for call in session.exec(select(Call).where(Call.agent_id == agent_id)).all():
+        call.agent_id = None
+        session.add(call)
+    for issue in session.exec(select(Issue).where(Issue.agent_id == agent_id)).all():
+        issue.agent_id = None
+        session.add(issue)
 
 
 @router.get("", response_model=AgentList)
@@ -68,12 +181,18 @@ def list_agents(
 
 
 @router.post("", response_model=AgentRead, status_code=status.HTTP_201_CREATED)
-def create_agent(payload: AgentCreate, session: WorkspaceSessionDep) -> Agent:
+def create_agent(
+    payload: AgentCreate, session: WorkspaceSessionDep, principal: PrincipalDep
+) -> Agent:
     agent_id = payload.id or unique_agent_id(session, payload.name)
     if session.get(Agent, agent_id) is not None:
         raise HTTPException(status_code=409, detail=f"Agent '{agent_id}' already exists")
 
     data = payload.model_dump(exclude={"id"})
+    voice = _resolve_voice(payload.voice_id, payload.voice_name)
+    if voice is not None:
+        data["voice_id"], data["voice_name"] = voice
+
     agent = Agent(
         id=agent_id,
         initials=initials_for(payload.name),
@@ -84,6 +203,9 @@ def create_agent(payload: AgentCreate, session: WorkspaceSessionDep) -> Agent:
     session.add(agent)
     session.commit()
     session.refresh(agent)
+    record_agent_version(
+        session, agent, created_by=principal.user.id, label="Initial version"
+    )
     return agent
 
 
@@ -93,10 +215,22 @@ def get_agent(agent_id: str, session: WorkspaceSessionDep) -> Agent:
 
 
 @router.patch("/{agent_id}", response_model=AgentRead)
-def update_agent(agent_id: str, payload: AgentUpdate, session: WorkspaceSessionDep) -> Agent:
+def update_agent(
+    agent_id: str,
+    payload: AgentUpdate,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+) -> Agent:
     agent = get_agent_or_404(session, agent_id)
     data = payload.model_dump(exclude_unset=True)
     setup = data.pop("setup", None)
+    # The catalog owns display names; callers only select a voice id.
+    data.pop("voice_name", None)
+
+    if "voice_id" in data:
+        voice = _resolve_voice(data["voice_id"], None)
+        if voice is not None:
+            data["voice_id"], data["voice_name"] = voice
 
     for field, value in data.items():
         setattr(agent, field, value)
@@ -114,17 +248,14 @@ def update_agent(agent_id: str, payload: AgentUpdate, session: WorkspaceSessionD
     session.add(agent)
     session.commit()
     session.refresh(agent)
+    record_agent_version(session, agent, created_by=principal.user.id, label="Updated")
     return agent
 
 
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_agent(agent_id: str, session: WorkspaceSessionDep) -> Response:
     agent = get_agent_or_404(session, agent_id)
-    conversations = session.exec(
-        select(Conversation).where(Conversation.agent_id == agent_id)
-    ).all()
-    for conversation in conversations:
-        session.delete(conversation)
+    _delete_agent_dependencies(session, agent_id)
     session.delete(agent)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -139,6 +270,7 @@ def duplicate_agent(
     agent_id: str,
     payload: DuplicateAgentRequest,
     session: WorkspaceSessionDep,
+    principal: PrincipalDep,
 ) -> Agent:
     source = get_agent_or_404(session, agent_id)
     name = payload.name or f"{source.name} Copy"
@@ -169,4 +301,10 @@ def duplicate_agent(
     session.add(duplicate)
     session.commit()
     session.refresh(duplicate)
+    record_agent_version(
+        session,
+        duplicate,
+        created_by=principal.user.id,
+        label=f"Duplicated from {source.name}",
+    )
     return duplicate

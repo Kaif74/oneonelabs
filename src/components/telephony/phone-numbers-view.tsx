@@ -54,13 +54,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  agents as mockAgents,
-  phoneCalls as mockCalls,
-  phoneNumbers as initialNumbers,
-  telephonyCarriers as mockCarriers,
-  telephonyStats as mockStats,
-} from "@/lib/mock-data";
-import {
   assignPhoneNumberAgent,
   createPhoneNumber,
   deletePhoneNumber,
@@ -167,40 +160,24 @@ function relativeCallTime(iso: string) {
   return `${days}d ago`;
 }
 
-function localNumber(input: NewPhoneNumber): PhoneNumber {
-  const monthlyCost = input.monthlyCost ?? monthlyFor(input.provider);
-  return {
-    id: `pn_${Date.now()}`,
-    number: input.number,
-    label: input.label,
-    provider: input.provider,
-    region: input.region,
-    agentId: input.agentId ?? null,
-    agentName:
-      mockAgents.find((agent) => agent.id === input.agentId)?.name ?? null,
-    status: input.status ?? "provisioning",
-    inbound: 0,
-    monthly: formatMonthly(monthlyCost),
-  };
-}
-
 export function PhoneNumbersView({
-  items = initialNumbers,
-  agentItems = mockAgents,
-  calls = mockCalls,
-  stats = mockStats,
-  carriers = mockCarriers,
+  items,
+  agentItems,
+  calls,
+  stats,
+  carriers,
 }: {
-  items?: PhoneNumber[];
-  agentItems?: Agent[];
-  calls?: PhoneCall[];
-  stats?: TelephonyStats;
-  carriers?: TelephonyCarrier[];
+  items: PhoneNumber[];
+  agentItems: Agent[];
+  calls: PhoneCall[];
+  stats: TelephonyStats;
+  carriers: TelephonyCarrier[];
 }) {
   const [numbers, setNumbers] = React.useState(items);
   const [recentCalls, setRecentCalls] = React.useState(calls);
   const [buyOpen, setBuyOpen] = React.useState(false);
   const [buyProvider, setBuyProvider] = React.useState<PhoneNumber["provider"]>("Twilio");
+  const [testNumber, setTestNumber] = React.useState<PhoneNumber | null>(null);
   const [query, setQuery] = React.useState("");
   const [callFilter, setCallFilter] = React.useState<"all" | "inbound" | "outbound">(
     "all"
@@ -220,94 +197,65 @@ export function PhoneNumbersView({
 
   async function handleAssign(number: PhoneNumber, value: string) {
     const agentId = value === "unassigned" ? null : value;
-    const agent = agentItems.find((item) => item.id === agentId);
-    setNumbers((current) =>
-      current.map((item) =>
-        item.id === number.id
-          ? { ...item, agentId, agentName: agent?.name ?? null }
-          : item
-      )
-    );
-
-    const updated = await assignPhoneNumberAgent(number.id, agentId);
-    if (updated) {
+    try {
+      const updated = await assignPhoneNumberAgent(number.id, agentId);
       setNumbers((current) =>
         current.map((item) => (item.id === updated.id ? updated : item))
       );
       toast.success(
-        agentId ? `Number attached to ${updated.agentName ?? agent?.name}` : "Number unassigned"
+        agentId ? `Number attached to ${updated.agentName ?? "agent"}` : "Number unassigned"
       );
-    } else {
-      toast.success(
-        agentId ? `Number attached to ${agent?.name} locally` : "Number unassigned locally"
-      );
+    } catch (cause) {
+      toast.error("Could not assign the number", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
     }
   }
 
   async function handleBuy(input: NewPhoneNumber) {
-    const created = await createPhoneNumber(input);
-    if (created) {
+    try {
+      const created = await createPhoneNumber(input);
       setNumbers((current) => [created, ...current]);
-      toast.success(`${created.number} provisioned`, {
-        description: "Carrier provisioning is simulated until credentials are configured.",
+      toast.success(`${created.number} added`, {
+        description: "The number is stored and ready to attach to an agent.",
       });
-      return;
+    } catch (cause) {
+      toast.error("Could not add the number", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
     }
-
-    const fallback = localNumber(input);
-    setNumbers((current) => [fallback, ...current]);
-    toast.success(`${fallback.number} provisioned`, {
-      description: "Demo purchase — the telephony API is unavailable.",
-    });
   }
 
   async function handleRelease(number: PhoneNumber) {
-    const released = await deletePhoneNumber(number.id);
-    setNumbers((current) => current.filter((item) => item.id !== number.id));
-    setRecentCalls((current) =>
-      current.filter((call) => call.phoneNumberId !== number.id)
-    );
-    toast.success(`${number.number} released`, {
-      description: released
-        ? "The number and its call history were removed."
-        : "Removed locally — the telephony API is unavailable.",
-    });
+    try {
+      await deletePhoneNumber(number.id);
+      setNumbers((current) => current.filter((item) => item.id !== number.id));
+      setRecentCalls((current) =>
+        current.filter((call) => call.phoneNumberId !== number.id)
+      );
+      toast.success(`${number.number} released`, {
+        description: "The number and its call history were removed.",
+      });
+    } catch (cause) {
+      toast.error("Could not release the number", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    }
   }
 
-  async function handleTestCall(number: PhoneNumber) {
-    const call = await placeTestCall(number.id);
-    if (call) {
+  async function handleTestCall(number: PhoneNumber, toNumber: string) {
+    try {
+      const call = await placeTestCall(number.id, toNumber);
       setRecentCalls((current) => [call, ...current]);
-      toast.success("Test call logged", {
-        description: `Outbound call to ${call.toNumber} created in demo mode.`,
+      setTestNumber(null);
+      toast.success("Test call placed", {
+        description: `Dialing ${call.toNumber} from ${number.number}.`,
       });
-      return;
+    } catch (cause) {
+      toast.error("Could not place the test call", {
+        description: cause instanceof Error ? cause.message : "Check the carrier configuration.",
+      });
     }
-
-    const now = new Date().toISOString();
-    const fallback: PhoneCall = {
-      id: `call_${Date.now()}`,
-      phoneNumberId: number.id,
-      phoneNumber: number.number,
-      agentId: number.agentId,
-      agentName: number.agentName ?? null,
-      direction: "outbound",
-      fromNumber: number.number,
-      toNumber: "+1 (415) 555-0100",
-      status: "completed",
-      outcome: "Test call",
-      sentiment: "neutral",
-      durationSec: 0,
-      cost: 0,
-      summary: "Simulated test call from the phone numbers console.",
-      recordingUrl: "",
-      conversationId: null,
-      startedAt: now,
-    };
-    setRecentCalls((current) => [fallback, ...current]);
-    toast.success("Test call simulated", {
-      description: "The telephony API is unavailable; the call was logged locally.",
-    });
   }
 
   function connectSip() {
@@ -333,7 +281,7 @@ export function PhoneNumbersView({
                 setBuyOpen(true);
               }}
             >
-              <Plus className="size-3.5" /> Buy number
+              <Plus className="size-3.5" /> Add number
             </Button>
           </>
         }
@@ -477,7 +425,7 @@ export function PhoneNumbersView({
                         </button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem onSelect={() => void handleTestCall(number)}>
+                        <DropdownMenuItem onSelect={() => setTestNumber(number)}>
                           <PhoneCallIcon className="size-3.5" /> Test call
                         </DropdownMenuItem>
                         <DropdownMenuItem
@@ -526,7 +474,7 @@ export function PhoneNumbersView({
                     <h3 className="text-xs font-semibold">{carrier.provider}</h3>
                     <Badge
                       variant={
-                        carrier.mode === "demo"
+                        carrier.mode === "unconfigured"
                           ? "neutral"
                           : carrier.mode === "byok"
                             ? "purple"
@@ -534,8 +482,8 @@ export function PhoneNumbersView({
                       }
                       dot
                     >
-                      {carrier.mode === "demo"
-                        ? "Demo"
+                      {carrier.mode === "unconfigured"
+                        ? "Not configured"
                         : carrier.mode === "byok"
                           ? "BYOK"
                           : "Connected"}
@@ -692,6 +640,12 @@ export function PhoneNumbersView({
         onOpenChange={setBuyOpen}
         onBuy={handleBuy}
       />
+
+      <TestCallDialog
+        number={testNumber}
+        onOpenChange={(open) => !open && setTestNumber(null)}
+        onCall={handleTestCall}
+      />
     </PageShell>
   );
 }
@@ -710,7 +664,7 @@ function BuyNumberDialog({
   const [country, setCountry] = React.useState<(typeof countryOptions)[number]["value"]>(
     "us"
   );
-  const [areaCode, setAreaCode] = React.useState("415");
+  const [phoneNumber, setPhoneNumber] = React.useState("");
   const [carrier, setCarrier] = React.useState(carrierValue(initialProvider));
   const [label, setLabel] = React.useState("New number");
   const [submitting, setSubmitting] = React.useState(false);
@@ -723,33 +677,14 @@ function BuyNumberDialog({
     carrierOptions.find((option) => option.value === carrier)?.provider ?? "Twilio";
 
   async function submit() {
-    const area = areaCode.replace(/\D/g, "").slice(-3) || "415";
-    const suffix = String(Math.floor(1000 + Math.random() * 9000));
+    const number = phoneNumber.trim();
     const displayLabel = label.trim() || "New number";
-    let number: string;
-    let region: string;
-
-    if (provider === "SIP trunk") {
-      const handle =
-        displayLabel
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-|-$/g, "") || "oneone";
-      number = `${handle}-trunk`;
-      region = "Custom";
-    } else if (country === "uk") {
-      number = `+44 20 7946 ${suffix}`;
-      region = "London, UK";
-    } else if (country === "ca") {
-      number = `+1 (${area}) 555-${suffix}`;
-      region = "Toronto, CA";
-    } else if (country === "au") {
-      number = `+61 2 5550 ${suffix}`;
-      region = "Sydney, AU";
-    } else {
-      number = `+1 (${area}) 555-${suffix}`;
-      region = "San Francisco, US";
+    if (!number) {
+      toast.error("Enter the phone number or SIP handle you own.");
+      return;
     }
+    const region =
+      countryOptions.find((option) => option.value === country)?.label ?? "Custom";
 
     setSubmitting(true);
     try {
@@ -758,15 +693,16 @@ function BuyNumberDialog({
         label: displayLabel,
         provider,
         region,
-        status: "provisioning",
+        status: "active",
         monthlyCost: monthlyFor(provider),
         ...(provider === "SIP trunk"
           ? {
-              sipUri: `sip:${number}@voice.oneone.local`,
-              sipUsername: number.replace(/-trunk$/, ""),
+              sipUri: number.startsWith("sip:") ? number : `sip:${number}`,
+              sipUsername: displayLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
             }
           : {}),
       });
+      setPhoneNumber("");
       onOpenChange(false);
     } finally {
       setSubmitting(false);
@@ -777,13 +713,23 @@ function BuyNumberDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Buy a phone number</DialogTitle>
+          <DialogTitle>Add a phone number</DialogTitle>
           <DialogDescription>
-            Numbers are provisioned through your connected carrier. Billing starts after
-            activation.
+            Register a number you already own with your carrier. Outbound dialing uses the
+            configured carrier credentials.
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
+          <Field
+            label="Number or SIP URI"
+            description="E.164 format for PSTN numbers, or a SIP URI for trunks."
+          >
+            <Input
+              value={phoneNumber}
+              onChange={(event) => setPhoneNumber(event.target.value)}
+              placeholder="+14155550123"
+            />
+          </Field>
           <Field label="Country">
             <Select value={country} onValueChange={(value) => setCountry(value as typeof country)}>
               <SelectTrigger>
@@ -797,13 +743,6 @@ function BuyNumberDialog({
                 ))}
               </SelectContent>
             </Select>
-          </Field>
-          <Field label="Area code or city">
-            <Input
-              value={areaCode}
-              onChange={(event) => setAreaCode(event.target.value)}
-              placeholder="San Francisco (415)"
-            />
           </Field>
           <Field label="Carrier">
             <Select value={carrier} onValueChange={setCarrier}>
@@ -838,10 +777,73 @@ function BuyNumberDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={submitting}
+            disabled={submitting || !phoneNumber.trim()}
             onClick={() => void submit()}
           >
-            {submitting ? "Provisioning..." : "Buy number"}
+            {submitting ? "Saving..." : "Add number"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function TestCallDialog({
+  number,
+  onOpenChange,
+  onCall,
+}: {
+  number: PhoneNumber | null;
+  onOpenChange: (open: boolean) => void;
+  onCall: (number: PhoneNumber, toNumber: string) => Promise<void>;
+}) {
+  const [toNumber, setToNumber] = React.useState("");
+  const [calling, setCalling] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!number) setToNumber("");
+  }, [number]);
+
+  async function submit() {
+    if (!number || !toNumber.trim()) return;
+    setCalling(true);
+    try {
+      await onCall(number, toNumber.trim());
+    } finally {
+      setCalling(false);
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(number)} onOpenChange={onOpenChange}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>Place a test call</DialogTitle>
+          <DialogDescription>
+            Dial a real number from {number?.number ?? "this line"} using the configured
+            carrier.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          <Field label="Destination number" description="E.164 format, e.g. +14155550123.">
+            <Input
+              value={toNumber}
+              onChange={(event) => setToNumber(event.target.value)}
+              placeholder="+14155550123"
+            />
+          </Field>
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={calling || !toNumber.trim()}
+            onClick={() => void submit()}
+          >
+            {calling ? "Dialing..." : "Place call"}
           </Button>
         </DialogFooter>
       </DialogContent>

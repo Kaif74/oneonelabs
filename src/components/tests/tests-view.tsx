@@ -119,12 +119,18 @@ export function TestsView({
     tests.find((test) => test.status === "not_run");
 
   async function refresh() {
-    const [nextTests, nextStats] = await Promise.all([
-      listTests(agentId),
-      getTestStats(agentId),
-    ]);
-    setTests(nextTests);
-    setSummary(nextStats);
+    try {
+      const [nextTests, nextStats] = await Promise.all([
+        listTests(agentId),
+        getTestStats(agentId),
+      ]);
+      setTests(nextTests);
+      setSummary(nextStats);
+    } catch (cause) {
+      toast.error("Could not refresh tests", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    }
   }
 
   async function runTest(test: AgentTest) {
@@ -133,25 +139,26 @@ export function TestsView({
     toast(`Running “${test.name}”...`, {
       description: "Replaying the scenario against the agent.",
     });
-    const run = await runAgentTest(test.id);
-    setRunningId(null);
-    if (!run) {
+    try {
+      const run = await runAgentTest(test.id);
+      setResult(run);
+      setResultOpen(true);
+      await refresh();
+      if (run.status === "passed") {
+        toast.success(`“${test.name}” passed`, {
+          description: `${run.checks.length} checks · ${latencyLabel(run.latencyMs)} · ${run.turns} turns`,
+        });
+      } else {
+        toast.error(`“${test.name}” failed`, {
+          description: `Score ${run.score}% · ${run.checks.filter((check) => !check.passed).length} failing checks`,
+        });
+      }
+    } catch (cause) {
       toast.error("Test could not run", {
-        description: "The API did not respond. Check that the backend is running.",
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
-      return;
-    }
-    setResult(run);
-    setResultOpen(true);
-    await refresh();
-    if (run.status === "passed") {
-      toast.success(`“${test.name}” passed`, {
-        description: `${run.checks.length} checks · ${latencyLabel(run.latencyMs)} · ${run.turns} turns`,
-      });
-    } else {
-      toast.error(`“${test.name}” failed`, {
-        description: `Score ${run.score}% · ${run.checks.filter((check) => !check.passed).length} failing checks`,
-      });
+    } finally {
+      setRunningId(null);
     }
   }
 
@@ -161,42 +168,50 @@ export function TestsView({
     toast("Running failing tests...", {
       description: agentId ? "Only this agent's suite" : "Across the workspace",
     });
-    const batch = await runAgentTestBatch({ agentId, onlyFailing: true });
-    setBatchRunning(false);
-    if (!batch) {
+    try {
+      const batch = await runAgentTestBatch({ agentId, onlyFailing: true });
+      await refresh();
+      if (batch.total === 0) {
+        toast.success("Everything is passing", {
+          description: "No failing or unrun tests were found.",
+        });
+        return;
+      }
+      const description = `${batch.passed} passed · ${batch.failed} failed · ${latencyLabel(batch.tookMs)}`;
+      if (batch.failed > 0) {
+        toast.error(`${batch.failed} of ${batch.total} tests failed`, { description });
+      } else {
+        toast.success(`${batch.passed} tests passed`, { description });
+      }
+    } catch (cause) {
       toast.error("Suite run failed", {
-        description: "The API did not respond. Check that the backend is running.",
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
-      return;
-    }
-    await refresh();
-    if (batch.total === 0) {
-      toast.success("Everything is passing", {
-        description: "No failing or unrun tests were found.",
-      });
-      return;
-    }
-    const description = `${batch.passed} passed · ${batch.failed} failed · ${latencyLabel(batch.tookMs)}`;
-    if (batch.failed > 0) {
-      toast.error(`${batch.failed} of ${batch.total} tests failed`, { description });
-    } else {
-      toast.success(`${batch.passed} tests passed`, { description });
+    } finally {
+      setBatchRunning(false);
     }
   }
 
   async function viewLastRun(test: AgentTest) {
     if (loadingRunFor) return;
     setLoadingRunFor(test.id);
-    const runs = await listTestRuns(test.id, 1);
-    setLoadingRunFor(null);
-    if (!runs.length) {
-      toast("No runs yet", {
-        description: "Run the test to record checks and a transcript.",
+    try {
+      const runs = await listTestRuns(test.id, 1);
+      if (!runs.length) {
+        toast("No runs yet", {
+          description: "Run the test to record checks and a transcript.",
+        });
+        return;
+      }
+      setResult(runs[0]);
+      setResultOpen(true);
+    } catch (cause) {
+      toast.error("Could not load the last run", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
-      return;
+    } finally {
+      setLoadingRunFor(null);
     }
-    setResult(runs[0]);
-    setResultOpen(true);
   }
 
   return (

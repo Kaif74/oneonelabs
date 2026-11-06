@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -8,33 +9,26 @@ from uuid import uuid4
 
 from sqlmodel import Session, select
 
+from app.core.config import get_settings
 from app.models import (
     ApiKey,
     AuthSession,
+    Invitation,
     User,
     Workspace,
     WorkspaceMember,
     utcnow,
 )
-
-DEMO_WORKSPACE_ID = "ws_demo"
-DEMO_USER_ID = "usr_inni"
-DEMO_EMAIL = "inni@oneonelabs.dev"
-DEMO_PASSWORD = "oneone-demo"
-DEMO_WORKSPACE_NAME = "Inni's workspace"
-ACME_WORKSPACE_ID = "ws_acme"
-ACME_USER_ID = "usr_maya"
-ACME_EMAIL = "maya@acme.com"
-VIEWER_USER_ID = "usr_viewer"
-VIEWER_EMAIL = "viewer@oneonelabs.dev"
+from app.security import validate_password
 
 SESSION_COOKIE = "oneone_session"
 SESSION_PREFIX = "oneone_sess_"
 API_KEY_PREFIX = "oneone_sk_"
-SESSION_TTL_DAYS = 30
+INVITE_PREFIX = "oneone_inv_"
 
 ROLE_RANK = {"viewer": 1, "member": 2, "admin": 3, "owner": 4}
 ROLES = tuple(ROLE_RANK)
+_SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 
 
 @dataclass
@@ -90,20 +84,59 @@ def as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def slugify(value: str) -> str:
+    slug = _SLUG_STRIP.sub("-", value.lower()).strip("-")
+    return slug[:100] or f"workspace-{uuid4().hex[:6]}"
+
+
+def unique_workspace_slug(session: Session, base: str) -> str:
+    slug = slugify(base)
+    index = 2
+    while session.exec(select(Workspace).where(Workspace.slug == slug)).first():
+        slug = f"{slugify(base)[: 100 - len(str(index)) - 1]}-{index}"
+        index += 1
+    return slug
+
+
+def create_workspace(
+    session: Session, name: str, owner: User, *, plan: str = "pro"
+) -> tuple[Workspace, WorkspaceMember]:
+    workspace = Workspace(
+        id=f"ws_{uuid4().hex[:12]}",
+        name=name.strip()[:120] or "Workspace",
+        slug=unique_workspace_slug(session, name),
+        plan=plan,
+    )
+    membership = WorkspaceMember(
+        id=f"wsm_{uuid4().hex[:12]}",
+        workspace_id=workspace.id,
+        user_id=owner.id,
+        role="owner",
+    )
+    session.add(workspace)
+    session.add(membership)
+    session.commit()
+    session.refresh(workspace)
+    session.refresh(membership)
+    return workspace, membership
+
+
 def create_auth_session(
     session: Session,
     user: User,
     workspace: Workspace,
     *,
-    ttl_days: int = SESSION_TTL_DAYS,
+    ttl_days: int | None = None,
 ) -> tuple[str, AuthSession]:
+    settings = get_settings()
     token = f"{SESSION_PREFIX}{secrets.token_urlsafe(32)}"
     record = AuthSession(
         id=f"sess_{uuid4().hex[:16]}",
         user_id=user.id,
         workspace_id=workspace.id,
         token_hash=token_hash(token),
-        expires_at=utcnow() + timedelta(days=ttl_days),
+        expires_at=utcnow()
+        + timedelta(days=ttl_days if ttl_days is not None else settings.session_ttl_days),
     )
     session.add(record)
     session.commit()
@@ -204,98 +237,133 @@ def memberships_for_user(session: Session, user_id: str) -> list[tuple[Workspace
     return result
 
 
-def ensure_demo_identity(session: Session) -> tuple[User, Workspace]:
-    workspace = session.get(Workspace, DEMO_WORKSPACE_ID)
-    if workspace is None:
-        workspace = Workspace(
-            id=DEMO_WORKSPACE_ID,
-            name=DEMO_WORKSPACE_NAME,
-            slug="inni",
-            plan="builder",
-        )
-        session.add(workspace)
-    user = session.get(User, DEMO_USER_ID)
-    if user is None:
-        user = User(
-            id=DEMO_USER_ID,
-            email=DEMO_EMAIL,
-            name="Inni",
-            password_hash=hash_password(DEMO_PASSWORD),
-            avatar_color="blue",
-        )
-        session.add(user)
+def bootstrap_owner(session: Session) -> User | None:
+    """Create the first owner from environment variables when the DB is empty."""
+    settings = get_settings()
+    if not settings.bootstrap_configured:
+        return None
+    existing = session.exec(select(User)).first()
+    if existing is not None:
+        return existing
+    validate_password(settings.bootstrap_password)
+    email = normalize_email(settings.bootstrap_email)
+    workspace = Workspace(
+        id=f"ws_{uuid4().hex[:12]}",
+        name=settings.bootstrap_workspace_name.strip()[:120] or "Workspace",
+        slug=unique_workspace_slug(session, settings.bootstrap_workspace_name),
+        plan="pro",
+    )
+    user = User(
+        id=f"usr_{uuid4().hex[:12]}",
+        email=email,
+        name=email.split("@")[0].replace(".", " ").title()[:120],
+        password_hash=hash_password(settings.bootstrap_password),
+        avatar_color="blue",
+    )
+    session.add(workspace)
+    session.add(user)
     session.commit()
     session.refresh(workspace)
     session.refresh(user)
-    membership = _membership(session, workspace.id, user.id)
-    if membership is None:
-        session.add(
-            WorkspaceMember(
-                id=f"wsm_{uuid4().hex[:12]}",
-                workspace_id=workspace.id,
-                user_id=user.id,
-                role="owner",
-            )
+    session.add(
+        WorkspaceMember(
+            id=f"wsm_{uuid4().hex[:12]}",
+            workspace_id=workspace.id,
+            user_id=user.id,
+            role="owner",
         )
-        session.commit()
-    return user, workspace
-
-
-def seed_auth_data(session: Session) -> None:
-    demo_user, demo_workspace = ensure_demo_identity(session)
-
-    acme = session.get(Workspace, ACME_WORKSPACE_ID)
-    if acme is None:
-        acme = Workspace(
-            id=ACME_WORKSPACE_ID,
-            name="Acme Support",
-            slug="acme-support",
-            plan="enterprise",
-        )
-        session.add(acme)
-    maya = session.get(User, ACME_USER_ID)
-    if maya is None:
-        maya = User(
-            id=ACME_USER_ID,
-            email=ACME_EMAIL,
-            name="Maya Chen",
-            password_hash=hash_password(DEMO_PASSWORD),
-            avatar_color="green",
-        )
-        session.add(maya)
-    viewer = session.get(User, VIEWER_USER_ID)
-    if viewer is None:
-        viewer = User(
-            id=VIEWER_USER_ID,
-            email=VIEWER_EMAIL,
-            name="Ravi Patel",
-            password_hash=hash_password(DEMO_PASSWORD),
-            avatar_color="amber",
-        )
-        session.add(viewer)
+    )
     session.commit()
+    return user
 
-    for workspace, user, role in (
-        (demo_workspace, demo_user, "owner"),
-        (acme, maya, "owner"),
-        (acme, demo_user, "admin"),
-        (demo_workspace, viewer, "viewer"),
+
+def create_invitation(
+    session: Session,
+    workspace_id: str,
+    email: str,
+    role: str,
+    invited_by: str,
+) -> tuple[str, Invitation]:
+    settings = get_settings()
+    token = f"{INVITE_PREFIX}{secrets.token_urlsafe(32)}"
+    record = Invitation(
+        id=f"inv_{uuid4().hex[:12]}",
+        workspace_id=workspace_id,
+        email=normalize_email(email),
+        role=role,
+        token_hash=token_hash(token),
+        invited_by=invited_by,
+        expires_at=utcnow() + timedelta(hours=settings.invite_ttl_hours),
+    )
+    session.add(record)
+    session.commit()
+    session.refresh(record)
+    return token, record
+
+
+def accept_invitation(
+    session: Session, token: str, name: str, password: str
+) -> tuple[User, Workspace, WorkspaceMember]:
+    record = session.exec(
+        select(Invitation).where(Invitation.token_hash == token_hash(token))
+    ).first()
+    if (
+        record is None
+        or record.accepted_at is not None
+        or as_utc(record.expires_at) <= utcnow()
     ):
-        if _membership(session, workspace.id, user.id) is None:
-            session.add(
-                WorkspaceMember(
-                    id=f"wsm_{uuid4().hex[:12]}",
-                    workspace_id=workspace.id,
-                    user_id=user.id,
-                    role=role,
-                )
-            )
+        raise ValueError("This invitation is invalid or has expired")
+    existing = session.exec(select(User).where(User.email == record.email)).first()
+    if existing is not None:
+        raise ValueError("An account with this email already exists. Sign in instead.")
+    validate_password(password)
+    user = User(
+        id=f"usr_{uuid4().hex[:12]}",
+        email=record.email,
+        name=name.strip()[:120] or record.email.split("@")[0].title(),
+        password_hash=hash_password(password),
+        avatar_color="violet",
+    )
+    workspace = session.get(Workspace, record.workspace_id)
+    if workspace is None:
+        raise ValueError("This invitation is no longer valid")
+    membership = WorkspaceMember(
+        id=f"wsm_{uuid4().hex[:12]}",
+        workspace_id=workspace.id,
+        user_id=user.id,
+        role=record.role,
+    )
+    record.accepted_at = utcnow()
+    session.add(user)
+    session.add(membership)
+    session.add(record)
+    session.commit()
+    session.refresh(user)
+    session.refresh(membership)
+    return user, workspace, membership
+
+
+def change_password(session: Session, user: User, current: str, new: str) -> None:
+    if not verify_password(current, user.password_hash):
+        raise ValueError("Current password is incorrect")
+    validate_password(new)
+    user.password_hash = hash_password(new)
+    user.updated_at = utcnow()
+    session.add(user)
+    # Revoke every other session after a credential change.
+    sessions = session.exec(
+        select(AuthSession).where(AuthSession.user_id == user.id)
+    ).all()
+    for record in sessions:
+        session.delete(record)
     session.commit()
 
 
 def create_api_key(
     session: Session, workspace_id: str, name: str, role: str = "admin"
 ) -> tuple[str, ApiKey]:
+    if role not in ROLES:
+        raise ValueError("Unknown role")
     secret = f"{API_KEY_PREFIX}{secrets.token_urlsafe(24)}"
     record = ApiKey(
         id=f"key_{uuid4().hex[:12]}",

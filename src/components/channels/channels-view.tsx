@@ -16,7 +16,6 @@ import {
   Radio,
   RefreshCw,
   Send,
-  Settings2,
   Sparkles,
   Users,
 } from "lucide-react";
@@ -101,14 +100,9 @@ function uptimeLabel(uptime: number): string {
 function checklistFor(channel: ChannelDeployment): string[] {
   const raw = channel.config.checklist;
   if (Array.isArray(raw)) {
-    const items = raw.filter((item): item is string => typeof item === "string");
-    if (items.length) return items;
+    return raw.filter((item): item is string => typeof item === "string");
   }
-  return [
-    "Meta Business account connected",
-    "Phone number verified",
-    "Message template approved",
-  ];
+  return [];
 }
 
 export function ChannelsView({
@@ -162,16 +156,23 @@ const call = await oneone.calls.create({
   async function refresh() {
     if (refreshing) return;
     setRefreshing(true);
-    const [nextChannels, nextStats] = await Promise.all([
-      listChannels(),
-      getChannelStats(),
-    ]);
-    setChannels(nextChannels);
-    setSummary(nextStats);
-    setRefreshing(false);
-    toast("Channel health refreshed", {
-      description: `${nextStats.live} live · ${nextStats.total} configured`,
-    });
+    try {
+      const [nextChannels, nextStats] = await Promise.all([
+        listChannels(),
+        getChannelStats(),
+      ]);
+      setChannels(nextChannels);
+      setSummary(nextStats);
+      toast("Channel health refreshed", {
+        description: `${nextStats.live} live · ${nextStats.total} configured`,
+      });
+    } catch (cause) {
+      toast.error("Could not refresh channel health", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setRefreshing(false);
+    }
   }
 
   function copySnippet() {
@@ -185,29 +186,36 @@ const call = await oneone.calls.create({
     channel: ChannelDeployment,
     patch: Parameters<typeof updateChannel>[1]
   ): Promise<boolean> {
-    const updated = await updateChannel(channel.id, patch);
-    if (!updated) {
+    try {
+      const updated = await updateChannel(channel.id, patch);
+      setChannels((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item))
+      );
+      setSummary(await getChannelStats());
+      toast.success(`${updated.name} updated`);
+      return true;
+    } catch (cause) {
       toast.error("Channel could not be updated", {
-        description: "The API did not respond. Check that the backend is running.",
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
       return false;
     }
-    setChannels((current) =>
-      current.map((item) => (item.id === updated.id ? updated : item))
-    );
-    setSummary(await getChannelStats());
-    toast.success(`${updated.name} updated`);
-    return true;
   }
 
   async function addChannel(
     input: Parameters<typeof createChannel>[0]
   ): Promise<ChannelDeployment | null> {
-    const created = await createChannel(input);
-    if (!created) return null;
-    setChannels((current) => [...current, created]);
-    setSummary(await getChannelStats());
-    return created;
+    try {
+      const created = await createChannel(input);
+      setChannels((current) => [...current, created]);
+      setSummary(await getChannelStats());
+      return created;
+    } catch (cause) {
+      toast.error("Channel could not be added", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+      return null;
+    }
   }
 
   return (
@@ -216,18 +224,9 @@ const call = await oneone.calls.create({
         title="Channels"
         description="Deploy the same agent across web, phone, messaging, and the tools your team already uses."
         actions={
-          <>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => toast("Routing rules are mocked in this build")}
-            >
-              <Settings2 className="size-3.5" /> Routing rules
-            </Button>
-            <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
-              <Plus className="size-3.5" /> Add channel
-            </Button>
-          </>
+          <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
+            <Plus className="size-3.5" /> Add channel
+          </Button>
         }
       />
 
@@ -579,12 +578,7 @@ function AddChannelDialog({
       config: {},
     });
     setSubmitting(false);
-    if (!created) {
-      toast.error("Channel could not be added", {
-        description: "The API did not respond. Check that the backend is running.",
-      });
-      return;
-    }
+    if (!created) return;
     onOpenChange(false);
     toast.success(`${created.name} added`, {
       description: "Finish setup, then route traffic to it.",

@@ -2,18 +2,25 @@
 
 import * as React from "react";
 import {
+  AlertTriangle,
   ArrowUpRight,
-  Check,
   Code2,
-  Filter,
+  Loader2,
   Plug,
   Plus,
   Search,
   ShieldCheck,
+  Trash2,
   Webhook,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { Integration } from "@/lib/types";
+import {
+  createIntegration,
+  deleteIntegration,
+  listIntegrations,
+  updateIntegration,
+} from "@/lib/oneone-api";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -28,66 +35,154 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, Input } from "@/components/ui/input";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { integrations as initialIntegrations } from "@/lib/mock-data";
-import { cn } from "@/lib/utils";
+import { Field, Input, Textarea } from "@/components/ui/input";
 
-const categories = [
-  "All",
-  "Telephony",
-  "CRM",
-  "Messaging",
-  "Scheduling",
-  "Collaboration",
-  "Automation",
-  "Developer",
-];
+function parseCredentials(value: string): Record<string, string> {
+  const credentials: Record<string, string> = {};
+  for (const line of value.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes("=")) continue;
+    const index = trimmed.indexOf("=");
+    const key = trimmed.slice(0, index).trim();
+    const secret = trimmed.slice(index + 1).trim();
+    if (key) credentials[key] = secret;
+  }
+  return credentials;
+}
 
-const scopes = [
-  "Read agent configuration",
-  "Write conversation events",
-  "Sync contacts and metadata",
-];
+function statusVariant(status: Integration["status"]): "success" | "warning" | "danger" {
+  if (status === "connected") return "success";
+  if (status === "error") return "danger";
+  return "warning";
+}
+
+function formatDate(value: string | null): string {
+  if (!value) return "Never";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
 
 export function IntegrationsView() {
-  const [items, setItems] = React.useState(initialIntegrations);
+  const [items, setItems] = React.useState<Integration[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
-  const [category, setCategory] = React.useState("All");
   const [selected, setSelected] = React.useState<Integration | null>(null);
-
-  const filtered = items.filter((item) => {
-    const matchesCategory = category === "All" || item.category === category;
-    const matchesQuery = `${item.name} ${item.description} ${item.category}`
-      .toLowerCase()
-      .includes(query.toLowerCase());
-    return matchesCategory && matchesQuery;
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [form, setForm] = React.useState({
+    provider: "",
+    name: "",
+    config: "",
+    credentials: "",
   });
+  const [saving, setSaving] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
 
-  const availableFiltered = filtered.filter((item) => !item.connected);
-  const connectedFiltered = filtered.filter((item) => item.connected);
-  const connected = items.filter((item) => item.connected);
-  const available = items.filter((item) => !item.connected);
+  const refresh = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      setItems(await listIntegrations());
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load integrations.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-  function setConnected(item: Integration, next: boolean) {
-    setItems((current) =>
-      current.map((entry) =>
-        entry.id === item.id ? { ...entry, connected: next } : entry
-      )
-    );
-    setSelected(null);
-    toast.success(next ? `${item.name} connected` : `${item.name} disconnected`, {
-      description: next
-        ? "You can now use it inside tools, workflows, and agent actions."
-        : "Existing agent actions that depend on it will pause.",
-    });
+  React.useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const filtered = items.filter((item) =>
+    `${item.name} ${item.provider} ${item.status}`
+      .toLowerCase()
+      .includes(query.toLowerCase())
+  );
+  const connected = filtered.filter((item) => item.status === "connected");
+  const other = filtered.filter((item) => item.status !== "connected");
+
+  async function submitCreate() {
+    if (!form.provider.trim() || !form.name.trim()) {
+      toast.error("Provider and name are required.");
+      return;
+    }
+    setSaving(true);
+    try {
+      let config: Record<string, unknown> = {};
+      if (form.config.trim()) {
+        try {
+          config = JSON.parse(form.config) as Record<string, unknown>;
+        } catch {
+          toast.error("Config must be valid JSON.");
+          setSaving(false);
+          return;
+        }
+      }
+      await createIntegration({
+        provider: form.provider.trim(),
+        name: form.name.trim(),
+        config,
+        credentials: parseCredentials(form.credentials),
+      });
+      toast.success("Integration saved");
+      setCreateOpen(false);
+      setForm({ provider: "", name: "", config: "", credentials: "" });
+      await refresh();
+    } catch (cause) {
+      toast.error("Could not save integration", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function setStatus(item: Integration, status: Integration["status"]) {
+    setBusyId(item.id);
+    try {
+      const updated = await updateIntegration(item.id, { status });
+      setItems((current) => current.map((entry) => (entry.id === item.id ? updated : entry)));
+      setSelected(null);
+      toast.success(
+        status === "connected" ? `${item.name} connected` : `${item.name} disconnected`
+      );
+    } catch (cause) {
+      toast.error("Could not update integration", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function remove(item: Integration) {
+    setBusyId(item.id);
+    try {
+      await deleteIntegration(item.id);
+      setItems((current) => current.filter((entry) => entry.id !== item.id));
+      setSelected(null);
+      toast.success("Integration deleted");
+    } catch (cause) {
+      toast.error("Could not delete integration", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
   }
 
   return (
     <PageShell>
       <PageHeader
         title="Integrations"
-        description="Connect the tools your business already runs on. Integrations become reusable agent actions."
+        description="Connect the tools your business already runs on. Credentials are encrypted at rest."
         actions={
           <>
             <Button
@@ -97,12 +192,8 @@ export function IntegrationsView() {
             >
               <Code2 className="size-3.5" /> API access
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => toast("Custom integration builder is mocked")}
-            >
-              <Plus className="size-3.5" /> Custom integration
+            <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="size-3.5" /> New integration
             </Button>
           </>
         }
@@ -110,10 +201,10 @@ export function IntegrationsView() {
 
       <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
         {[
-          { label: "Connected", value: connected.length, detail: "active in this workspace" },
-          { label: "Available", value: available.length, detail: "one-click connections" },
-          { label: "Categories", value: categories.length - 1, detail: "native + developer" },
-          { label: "Events · 30d", value: "12.4k", detail: "sent to connected systems" },
+          { label: "Total", value: items.length, detail: "configured connections" },
+          { label: "Connected", value: items.filter((item) => item.status === "connected").length, detail: "active in this workspace" },
+          { label: "Errors", value: items.filter((item) => item.status === "error").length, detail: "need attention" },
+          { label: "With credentials", value: items.filter((item) => item.hasCredentials).length, detail: "encrypted at rest" },
         ].map((stat) => (
           <div key={stat.label} className="bg-surface px-4 py-3.5">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
@@ -125,16 +216,18 @@ export function IntegrationsView() {
         ))}
       </div>
 
+      {error ? (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="size-3.5" /> {error}
+          </span>
+          <Button variant="secondary" size="xs" onClick={() => void refresh()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
+
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <Tabs value={category} onValueChange={setCategory}>
-          <TabsList className="h-auto flex-wrap gap-0.5 p-1">
-            {categories.map((item) => (
-              <TabsTrigger key={item} value={item}>
-                {item}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
         <div className="relative ml-auto min-w-[200px] max-w-[300px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
           <Input
@@ -146,56 +239,46 @@ export function IntegrationsView() {
         </div>
       </div>
 
-      {connected.length > 0 ? (
-        <div className="mb-6">
-          <div className="mb-2 flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">
-            <span className="size-1.5 rounded-full bg-success" /> Connected
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            {connectedFiltered.map((item) => (
-              <IntegrationCard
-                key={item.id}
-                item={item}
-                onOpen={() => setSelected(item)}
-              />
-            ))}
-          </div>
+      {loading ? (
+        <div className="flex items-center gap-2 py-10 text-[11px] text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" /> Loading integrations...
         </div>
-      ) : null}
-
-      <div>
-        <div className="mb-2 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">
-            <Plug className="size-3" /> Available · {availableFiltered.length}
-          </div>
-          {category !== "All" || query ? (
-            <button
-              type="button"
-              onClick={() => {
-                setCategory("All");
-                setQuery("");
-              }}
-              className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
-            >
-              <Filter className="size-3" /> Clear filters
-            </button>
+      ) : (
+        <>
+          {connected.length > 0 ? (
+            <div className="mb-6">
+              <div className="mb-2 flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">
+                <span className="size-1.5 rounded-full bg-success" /> Connected
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                {connected.map((item) => (
+                  <IntegrationCard key={item.id} item={item} onOpen={() => setSelected(item)} />
+                ))}
+              </div>
+            </div>
           ) : null}
-        </div>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          {availableFiltered.map((item) => (
-            <IntegrationCard key={item.id} item={item} onOpen={() => setSelected(item)} />
-          ))}
-        </div>
-        {availableFiltered.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border-strong px-6 py-14 text-center">
-            <Plug className="mx-auto size-5 text-subtle-foreground" />
-            <p className="mt-2 text-xs font-medium">No integrations found</p>
-            <p className="mt-1 text-[11px] text-muted-foreground">
-              Try a different category, or build a custom integration.
-            </p>
+
+          <div>
+            <div className="mb-2 flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">
+              <Plug className="size-3" /> Other · {other.length}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {other.map((item) => (
+                <IntegrationCard key={item.id} item={item} onOpen={() => setSelected(item)} />
+              ))}
+            </div>
+            {filtered.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border-strong px-6 py-14 text-center">
+                <Plug className="mx-auto size-5 text-subtle-foreground" />
+                <p className="mt-2 text-xs font-medium">No integrations found</p>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Add a provider and its credentials to start syncing.
+                </p>
+              </div>
+            ) : null}
           </div>
-        ) : null}
-      </div>
+        </>
+      )}
 
       <div className="mt-6 grid gap-3 lg:grid-cols-2">
         <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
@@ -205,17 +288,14 @@ export function IntegrationsView() {
             </span>
             <h3 className="mt-3 text-[13px] font-semibold">Build your own action</h3>
             <p className="mt-1 max-w-lg text-[11px] leading-relaxed text-muted-foreground">
-              Expose any HTTP endpoint as a typed tool. OneOne generates the schema from a
-              sample request and validates arguments before every call.
+              Expose any HTTP endpoint as a typed tool. OneOne validates arguments before every
+              call.
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               <Button variant="secondary" size="sm" asChild>
                 <a href="/tools">
                   Open Tools <ArrowUpRight className="size-3.5" />
                 </a>
-              </Button>
-              <Button variant="ghost" size="sm" onClick={() => toast("Webhook docs open in the docs site")}>
-                Read the docs
               </Button>
             </div>
           </CardContent>
@@ -227,73 +307,117 @@ export function IntegrationsView() {
             </span>
             <h3 className="mt-3 text-[13px] font-semibold">Secrets stay in the vault</h3>
             <p className="mt-1 max-w-lg text-[11px] leading-relaxed text-muted-foreground">
-              OAuth tokens and API keys are encrypted at rest and never appear in transcripts,
-              logs, or tool payloads. Rotate credentials without republishing agents.
+              Credentials are encrypted with the workspace secret key and never appear in
+              transcripts, logs, or tool payloads.
             </p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => toast("Opened credential vault (mock)")}
-              >
-                Manage credentials
-              </Button>
-            </div>
           </CardContent>
         </Card>
       </div>
 
       <IntegrationDialog
         item={selected}
+        busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setSelected(null)}
-        onToggle={setConnected}
+        onStatus={(item, status) => void setStatus(item, status)}
+        onDelete={(item) => void remove(item)}
       />
+
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>New integration</DialogTitle>
+            <DialogDescription>
+              Add a provider and optional credentials. Credentials are encrypted at rest.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="space-y-3">
+            <Field label="Provider" description="e.g. salesforce, hubspot, twilio">
+              <Input
+                value={form.provider}
+                onChange={(event) =>
+                  setForm((current) => ({ ...current, provider: event.target.value }))
+                }
+                placeholder="salesforce"
+              />
+            </Field>
+            <Field label="Display name">
+              <Input
+                value={form.name}
+                onChange={(event) =>
+                  setForm((current) => ({ ...current, name: event.target.value }))
+                }
+                placeholder="Salesforce production"
+              />
+            </Field>
+            <Field label="Config" description="Optional JSON object.">
+              <Textarea
+                value={form.config}
+                onChange={(event) =>
+                  setForm((current) => ({ ...current, config: event.target.value }))
+                }
+                placeholder='{"instance_url": "https://example.my.salesforce.com"}'
+                className="min-h-20 font-mono text-[11px]"
+              />
+            </Field>
+            <Field label="Credentials" description="One KEY=value per line.">
+              <Textarea
+                value={form.credentials}
+                onChange={(event) =>
+                  setForm((current) => ({ ...current, credentials: event.target.value }))
+                }
+                placeholder={"client_id=...\nclient_secret=..."}
+                className="min-h-20 font-mono text-[11px]"
+              />
+            </Field>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => void submitCreate()} disabled={saving}>
+              {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
+              Save integration
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageShell>
   );
 }
 
-function IntegrationCard({
-  item,
-  onOpen,
-}: {
-  item: Integration;
-  onOpen: () => void;
-}) {
+function IntegrationCard({ item, onOpen }: { item: Integration; onOpen: () => void }) {
   return (
     <Card className="group flex flex-col transition hover:border-border-strong">
       <CardContent className="flex flex-1 flex-col p-4">
         <div className="flex items-start gap-3">
-          <span
-            className="grid size-9 shrink-0 place-items-center rounded-lg text-[10px] font-bold text-white"
-            style={{ backgroundColor: item.color }}
-          >
-            {item.initials}
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-surface-strong text-[10px] font-bold uppercase text-muted-foreground">
+            {item.provider.slice(0, 2)}
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <h3 className="truncate text-xs font-semibold">{item.name}</h3>
-              {item.connected ? (
-                <Badge variant="success" dot>
-                  Connected
-                </Badge>
-              ) : null}
+              <Badge variant={statusVariant(item.status)} dot>
+                {item.status}
+              </Badge>
             </div>
-            <div className="text-[10px] text-subtle-foreground">{item.category}</div>
+            <div className="text-[10px] text-subtle-foreground">{item.provider}</div>
           </div>
         </div>
         <p className="mt-2.5 flex-1 text-[11px] leading-relaxed text-muted-foreground">
-          {item.description}
+          {item.hasCredentials
+            ? "Credentials stored. Last sync " + formatDate(item.lastSyncedAt) + "."
+            : "No credentials stored yet."}
         </p>
         <div className="mt-3 flex items-center justify-between border-t border-border pt-3">
           <span className="text-[10px] text-subtle-foreground">
-            {item.connected ? "Used by 2 agents" : "Not connected"}
+            Updated {formatDate(item.updatedAt)}
           </span>
           <Button
-            variant={item.connected ? "ghost" : "secondary"}
+            variant={item.status === "connected" ? "ghost" : "secondary"}
             size="xs"
             onClick={onOpen}
           >
-            {item.connected ? "Manage" : "Connect"}
+            {item.status === "connected" ? "Manage" : "Configure"}
             <ArrowUpRight className="size-3" />
           </Button>
         </div>
@@ -304,12 +428,16 @@ function IntegrationCard({
 
 function IntegrationDialog({
   item,
+  busy,
   onOpenChange,
-  onToggle,
+  onStatus,
+  onDelete,
 }: {
   item: Integration | null;
+  busy: boolean;
   onOpenChange: (open: boolean) => void;
-  onToggle: (item: Integration, connected: boolean) => void;
+  onStatus: (item: Integration, status: Integration["status"]) => void;
+  onDelete: (item: Integration) => void;
 }) {
   return (
     <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>
@@ -318,67 +446,71 @@ function IntegrationDialog({
           <>
             <DialogHeader>
               <div className="flex items-center gap-3">
-                <span
-                  className="grid size-10 place-items-center rounded-lg text-[11px] font-bold text-white"
-                  style={{ backgroundColor: item.color }}
-                >
-                  {item.initials}
+                <span className="grid size-10 place-items-center rounded-lg bg-surface-strong text-[11px] font-bold uppercase text-muted-foreground">
+                  {item.provider.slice(0, 2)}
                 </span>
                 <div>
-                  <DialogTitle>{item.connected ? `Manage ${item.name}` : `Connect ${item.name}`}</DialogTitle>
-                  <DialogDescription>{item.category} integration</DialogDescription>
+                  <DialogTitle>{item.name}</DialogTitle>
+                  <DialogDescription>{item.provider} integration</DialogDescription>
                 </div>
               </div>
             </DialogHeader>
             <DialogBody className="space-y-3">
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                {item.description}
-              </p>
-              <div className="space-y-2 rounded-lg border border-border bg-surface-subtle p-3">
-                <div className="text-[10px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">
-                  Requested permissions
+              <div className="divide-y divide-border rounded-lg border border-border">
+                <div className="flex items-center justify-between gap-3 px-3 py-2">
+                  <span className="text-[10px] text-muted-foreground">Status</span>
+                  <Badge variant={statusVariant(item.status)} dot>
+                    {item.status}
+                  </Badge>
                 </div>
-                {scopes.map((scope) => (
-                  <div key={scope} className="flex items-center gap-2 text-[11px]">
-                    <Check className="size-3 text-success" /> {scope}
-                  </div>
-                ))}
+                <div className="flex items-center justify-between gap-3 px-3 py-2">
+                  <span className="text-[10px] text-muted-foreground">Credentials</span>
+                  <span className="text-[11px]">
+                    {item.hasCredentials ? "Stored (encrypted)" : "Not configured"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 px-3 py-2">
+                  <span className="text-[10px] text-muted-foreground">Last synced</span>
+                  <span className="text-[11px]">{formatDate(item.lastSyncedAt)}</span>
+                </div>
               </div>
-              {!item.connected ? (
-                <Field label="Connection name">
-                  <Input placeholder={`${item.name} · production`} />
-                </Field>
-              ) : (
-                <div className="flex items-center gap-2 rounded-lg border border-border px-3 py-2.5 text-[10px] text-muted-foreground">
-                  <ShieldCheck className="size-3.5 shrink-0 text-success" />
-                  Credentials verified · last synced 4 minutes ago
+              <div>
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
+                  Config
                 </div>
-              )}
+                <pre className="max-h-40 overflow-auto rounded-lg border border-border bg-surface-subtle p-3 text-[10px] leading-relaxed text-muted-foreground">
+                  {JSON.stringify(item.config, null, 2)}
+                </pre>
+              </div>
             </DialogBody>
             <DialogFooter>
-              {item.connected ? (
-                <>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="mr-auto text-danger"
-                    onClick={() => onToggle(item, false)}
-                  >
-                    Disconnect
-                  </Button>
-                  <Button variant="secondary" size="sm" onClick={() => onToggle(item, true)}>
-                    Save changes
-                  </Button>
-                </>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="mr-auto text-danger"
+                disabled={busy}
+                onClick={() => onDelete(item)}
+              >
+                <Trash2 className="size-3.5" /> Delete
+              </Button>
+              {item.status === "connected" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => onStatus(item, "disconnected")}
+                >
+                  Disconnect
+                </Button>
               ) : (
-                <>
-                  <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-                    Cancel
-                  </Button>
-                  <Button variant="primary" size="sm" onClick={() => onToggle(item, true)}>
-                    Authorize & connect
-                  </Button>
-                </>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => onStatus(item, "connected")}
+                >
+                  Mark connected
+                </Button>
               )}
             </DialogFooter>
           </>

@@ -7,13 +7,21 @@ from app.api.routes import (
     campaigns,
     channels,
     conversations,
+    end_users,
+    guardrails,
+    integrations,
+    issues,
     knowledge,
     meta,
+    procedures,
     runtime,
     telephony,
     tests,
     tools,
+    versions,
+    voices,
     webhooks,
+    workflow,
 )
 
 api_router = APIRouter()
@@ -23,11 +31,19 @@ api_router.include_router(auth.router)
 api_router.include_router(campaigns.router)
 api_router.include_router(channels.router)
 api_router.include_router(conversations.router)
+api_router.include_router(end_users.router)
+api_router.include_router(guardrails.router)
+api_router.include_router(integrations.router)
+api_router.include_router(issues.router)
 api_router.include_router(knowledge.router)
+api_router.include_router(procedures.router)
 api_router.include_router(runtime.router)
 api_router.include_router(telephony.router)
 api_router.include_router(tests.router)
 api_router.include_router(tools.router)
+api_router.include_router(versions.router)
+api_router.include_router(voices.router)
 api_router.include_router(webhooks.router)
+api_router.include_router(workflow.router)
 
 meta_router = meta.router

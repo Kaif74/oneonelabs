@@ -1,19 +1,18 @@
 "use client";
 
 import * as React from "react";
+import { useRouter } from "next/navigation";
 import {
   AudioLines,
   ChevronRight,
-  CircleHelp,
   Info,
-  Play,
+  Loader2,
   Save,
   Sparkles,
-  Timer,
-  Volume2,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { Agent } from "@/lib/types";
+import type { Agent, Voice } from "@/lib/types";
+import { listVoices, updateAgent } from "@/lib/oneone-api";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -29,9 +28,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
-import { Switch } from "@/components/ui/switch";
-import { voices } from "@/lib/mock-data";
-import { cn } from "@/lib/utils";
 
 const llmProviders: Record<string, string[]> = {
   "Local / vLLM": ["Qwen 3 32B", "Qwen 3 8B", "Llama 3.3 70B", "Mistral Small 3.2"],
@@ -43,6 +39,7 @@ const llmProviders: Record<string, string[]> = {
 };
 
 export function AgentConfig({ agent }: { agent: Agent }) {
+  const router = useRouter();
   const [name, setName] = React.useState(agent.name);
   const [description, setDescription] = React.useState(agent.description);
   const [firstMessage, setFirstMessage] = React.useState(agent.firstMessage);
@@ -50,28 +47,43 @@ export function AgentConfig({ agent }: { agent: Agent }) {
   const [language, setLanguage] = React.useState(agent.language);
   const [provider, setProvider] = React.useState(agent.llmProvider);
   const [model, setModel] = React.useState(agent.llmModel);
-  const [temperature, setTemperature] = React.useState([0.4]);
-  const [maxTokens, setMaxTokens] = React.useState("1024");
+  const [temperature, setTemperature] = React.useState([agent.temperature]);
   const [voiceId, setVoiceId] = React.useState(agent.voiceId);
-  const [turnDetection, setTurnDetection] = React.useState("semantic");
-  const [sensitivity, setSensitivity] = React.useState([62]);
-  const [interruptions, setInterruptions] = React.useState(true);
-  const [voicemail, setVoicemail] = React.useState(false);
-  const [recording, setRecording] = React.useState(true);
+  const [voices, setVoices] = React.useState<Voice[]>([]);
+  const [voicesLoading, setVoicesLoading] = React.useState(true);
+  const [voicesError, setVoicesError] = React.useState<string | null>(null);
   const [dirty, setDirty] = React.useState(false);
-  const [playing, setPlaying] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
 
-  const voice = voices.find((item) => item.id === voiceId) ?? voices[0];
+  React.useEffect(() => {
+    let cancelled = false;
+    setVoicesLoading(true);
+    listVoices()
+      .then((items) => {
+        if (!cancelled) {
+          setVoices(items);
+          setVoicesError(null);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) {
+          setVoicesError(
+            cause instanceof Error ? cause.message : "Could not load the voice catalog."
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setVoicesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const voice = voices.find((item) => item.id === voiceId) ?? null;
 
   function mark() {
     setDirty(true);
-  }
-
-  function save() {
-    setDirty(false);
-    toast.success("Agent configuration saved", {
-      description: "Mock save complete. The FastAPI agents API lands next.",
-    });
   }
 
   function reset() {
@@ -82,26 +94,45 @@ export function AgentConfig({ agent }: { agent: Agent }) {
     setLanguage(agent.language);
     setProvider(agent.llmProvider);
     setModel(agent.llmModel);
-    setTemperature([0.4]);
-    setMaxTokens("1024");
+    setTemperature([agent.temperature]);
     setVoiceId(agent.voiceId);
-    setTurnDetection("semantic");
-    setSensitivity([62]);
-    setInterruptions(true);
-    setVoicemail(false);
-    setRecording(true);
     setDirty(false);
     toast("Changes discarded");
-  }
-
-  function previewVoice() {
-    setPlaying(true);
-    window.setTimeout(() => setPlaying(false), 3200);
   }
 
   function insertVariable(variable: string) {
     setSystemPrompt((current) => `${current}\n{{${variable}}}`);
     mark();
+  }
+
+  async function save() {
+    if (!name.trim()) {
+      toast.error("The agent needs a name.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateAgent(agent.id, {
+        name: name.trim(),
+        description: description.trim(),
+        firstMessage,
+        systemPrompt,
+        language,
+        llmProvider: provider,
+        llmModel: model,
+        temperature: temperature[0],
+        voiceId,
+      });
+      setDirty(false);
+      toast.success("Agent configuration saved");
+      router.refresh();
+    } catch (cause) {
+      toast.error("Could not save agent", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -120,11 +151,16 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                 <span className="size-1.5 rounded-full bg-success" /> All changes saved
               </span>
             )}
-            <Button variant="ghost" size="sm" onClick={reset} disabled={!dirty}>
+            <Button variant="ghost" size="sm" onClick={reset} disabled={!dirty || saving}>
               Discard
             </Button>
-            <Button variant="primary" size="sm" onClick={save}>
-              <Save className="size-3.5" /> Save changes
+            <Button variant="primary" size="sm" onClick={() => void save()} disabled={saving}>
+              {saving ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Save className="size-3.5" />
+              )}
+              Save changes
             </Button>
           </>
         }
@@ -176,11 +212,7 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                   </SelectContent>
                 </Select>
               </Field>
-              <Field
-                label="Description"
-                hint="Shown to your team"
-                className="sm:col-span-2"
-              >
+              <Field label="Description" hint="Shown to your team" className="sm:col-span-2">
                 <Textarea
                   value={description}
                   onChange={(event) => {
@@ -233,8 +265,8 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                 />
               </Field>
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-[10px] uppercase tracking-wider text-subtle-foreground">
-                  Insert
+                <span className="mr-1 flex items-center gap-1 text-[10px] uppercase tracking-wider text-subtle-foreground">
+                  <Sparkles className="size-3" /> Insert
                 </span>
                 {["current_date", "current_time", "guest_name", "reservation_id"].map(
                   (variable) => (
@@ -248,13 +280,6 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                     </button>
                   )
                 )}
-                <button
-                  type="button"
-                  onClick={() => toast("Prompt enhancer is a mock in this milestone")}
-                  className="ml-auto flex items-center gap-1 text-[10px] font-medium text-[#6d4aff] hover:underline"
-                >
-                  <Sparkles className="size-3" /> Improve with AI
-                </button>
               </div>
             </CardContent>
           </Card>
@@ -264,11 +289,11 @@ export function AgentConfig({ agent }: { agent: Agent }) {
               <div>
                 <CardTitle>Language model</CardTitle>
                 <CardDescription>
-                  Open-source models run locally; provider keys are optional.
+                  The provider and model the runtime calls for this agent.
                 </CardDescription>
               </div>
-              <Badge variant="success" dot>
-                Connected
+              <Badge variant={model ? "success" : "warning"} dot>
+                {model ? "Configured" : "Not configured"}
               </Badge>
             </CardHeader>
             <CardContent className="grid gap-4 sm:grid-cols-2">
@@ -331,21 +356,11 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                   />
                 </div>
               </Field>
-              <Field label="Max response tokens" description="Longer limits can increase latency.">
-                <Input
-                  value={maxTokens}
-                  onChange={(event) => {
-                    setMaxTokens(event.target.value);
-                    mark();
-                  }}
-                  inputMode="numeric"
-                />
-              </Field>
               <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 sm:col-span-2">
                 <Info className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  This agent currently runs on a shared local vLLM pool. Add a Groq, OpenAI, or
-                  Together key in provider settings to route traffic through a hosted model.
+                  The runtime uses the workspace LLM endpoint. The provider and model here are
+                  stored with the agent so you can switch models without changing server config.
                 </p>
               </div>
             </CardContent>
@@ -362,24 +377,32 @@ export function AgentConfig({ agent }: { agent: Agent }) {
               <AudioLines className="size-4 text-muted-foreground" />
             </CardHeader>
             <CardContent className="space-y-3">
+              {voicesError ? (
+                <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[10px] text-danger">
+                  {voicesError}
+                </div>
+              ) : null}
               <Select
                 value={voiceId}
                 onValueChange={(value) => {
                   setVoiceId(value);
                   mark();
                 }}
+                disabled={voicesLoading || voices.length === 0}
               >
                 <SelectTrigger className="h-auto py-2">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <AgentAvatar
-                      initials={voice.name.slice(0, 2).toUpperCase()}
-                      color={voice.color}
+                      initials={(voice?.name ?? voiceId).slice(0, 2).toUpperCase()}
+                      color="stone"
                       size="sm"
                     />
                     <div className="min-w-0 text-left">
-                      <div className="truncate text-xs font-medium">{voice.name}</div>
+                      <div className="truncate text-xs font-medium">
+                        {voice?.name ?? voiceId}
+                      </div>
                       <div className="truncate text-[10px] text-muted-foreground">
-                        {voice.provider} · {voice.language}
+                        {voice ? `${voice.provider} · ${voice.language}` : "Loading catalog..."}
                       </div>
                     </div>
                   </div>
@@ -393,81 +416,12 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                 </SelectContent>
               </Select>
               <div className="rounded-lg border border-border bg-surface-subtle p-2.5">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={previewVoice}
-                    className="grid size-8 shrink-0 place-items-center rounded-full bg-foreground text-white transition hover:bg-[#2b2b29]"
-                    aria-label="Preview voice"
-                  >
-                    {playing ? (
-                      <span className="flex items-end gap-[2px]">
-                        {[6, 12, 9, 14].map((height, index) => (
-                          <span
-                            key={index}
-                            className="w-[2px] animate-wave rounded-full bg-white"
-                            style={{
-                              height,
-                              animationDelay: `${index * 100}ms`,
-                            }}
-                          />
-                        ))}
-                      </span>
-                    ) : (
-                      <Play className="ml-0.5 size-3.5" />
-                    )}
-                  </button>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[10px] font-medium">
-                      {playing ? "Playing sample..." : `Preview ${voice.name}`}
-                    </div>
-                    <div className="text-[9px] text-subtle-foreground">
-                      {voice.provider} · {voice.sampleRate}
-                    </div>
-                  </div>
-                  <Volume2 className="size-3.5 text-muted-foreground" />
+                <div className="text-[10px] font-medium">
+                  {voice ? voice.name : voiceId || "No voice selected"}
                 </div>
-                <div className="mt-2 flex h-8 items-center gap-[3px]">
-                  {Array.from({ length: 36 }).map((_, index) => (
-                    <span
-                      key={index}
-                      className={cn(
-                        "w-full rounded-full",
-                        playing ? "animate-wave bg-foreground/60" : "bg-foreground/15"
-                      )}
-                      style={{
-                        height: playing ? `${25 + Math.abs(Math.sin(index * 0.8)) * 70}%` : "18%",
-                        animationDelay: `${(index % 7) * 90}ms`,
-                      }}
-                    />
-                  ))}
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Sample rate">
-                  <Select defaultValue={voice.sampleRate}>
-                    <SelectTrigger className="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="24 kHz">24 kHz</SelectItem>
-                      <SelectItem value="22.05 kHz">22.05 kHz</SelectItem>
-                      <SelectItem value="16 kHz">16 kHz</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
-                <Field label="Output">
-                  <Select defaultValue="PCM">
-                    <SelectTrigger className="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="PCM">PCM</SelectItem>
-                      <SelectItem value="Opus">Opus</SelectItem>
-                      <SelectItem value="MP3">MP3</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
+                <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
+                  {voice?.description || "Pick a voice from the server catalog."}
+                </p>
               </div>
               <Button variant="secondary" size="sm" asChild className="w-full">
                 <a href="/voices">
@@ -477,116 +431,15 @@ export function AgentConfig({ agent }: { agent: Agent }) {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader className="pb-3">
-              <div>
-                <CardTitle>Turn detection</CardTitle>
-                <CardDescription>When the agent stops listening and replies.</CardDescription>
+          <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
+            <CardContent className="p-4">
+              <div className="flex items-center gap-2 text-xs font-medium">
+                <Sparkles className="size-3.5 text-[#6d4aff]" /> Snapshot on save
               </div>
-              <Timer className="size-4 text-muted-foreground" />
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <Field label="Detection mode">
-                <Select
-                  value={turnDetection}
-                  onValueChange={(value) => {
-                    setTurnDetection(value);
-                    mark();
-                  }}
-                >
-                  <SelectTrigger className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="semantic">Semantic VAD</SelectItem>
-                    <SelectItem value="silero">Silero VAD</SelectItem>
-                    <SelectItem value="manual">Manual / push to talk</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field
-                label="Sensitivity"
-                hint={`${sensitivity[0]}%`}
-                description="Higher values respond faster but may interrupt the caller."
-              >
-                <div className="pt-1.5">
-                  <Slider
-                    value={sensitivity}
-                    min={0}
-                    max={100}
-                    step={1}
-                    onValueChange={(value) => {
-                      setSensitivity(value);
-                      mark();
-                    }}
-                  />
-                </div>
-              </Field>
-              <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
-                <div>
-                  <div className="text-[11px] font-medium">Allow interruptions</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    Let callers barge in while the agent speaks.
-                  </div>
-                </div>
-                <Switch
-                  checked={interruptions}
-                  onCheckedChange={(value) => {
-                    setInterruptions(value);
-                    mark();
-                  }}
-                />
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader className="pb-3">
-              <div>
-                <CardTitle>Call behavior</CardTitle>
-                <CardDescription>Limits and end-of-call handling.</CardDescription>
-              </div>
-              <CircleHelp className="size-4 text-muted-foreground" />
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Max duration">
-                  <Input defaultValue="15 min" className="h-8 text-xs" />
-                </Field>
-                <Field label="Idle timeout">
-                  <Input defaultValue="20 sec" className="h-8 text-xs" />
-                </Field>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[11px] font-medium">Voicemail detection</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    Leave a message when an answering machine answers.
-                  </div>
-                </div>
-                <Switch
-                  checked={voicemail}
-                  onCheckedChange={(value) => {
-                    setVoicemail(value);
-                    mark();
-                  }}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[11px] font-medium">Call recording</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    Store audio for review and evaluations.
-                  </div>
-                </div>
-                <Switch
-                  checked={recording}
-                  onCheckedChange={(value) => {
-                    setRecording(value);
-                    mark();
-                  }}
-                />
-              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                Every save records a version snapshot so you can restore this configuration
+                later from the Versions tab.
+              </p>
             </CardContent>
           </Card>
         </div>

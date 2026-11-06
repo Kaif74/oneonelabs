@@ -1,9 +1,15 @@
 from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.auth import hash_password, verify_password
+from app.auth import bootstrap_owner, hash_password, verify_password
+from app.core.config import get_settings
+from app.models import User
+
+TEST_PASSWORD = "Test-Password-123"
 
 
-def login(client: TestClient, email: str, password: str = "oneone-demo"):
+def login(client: TestClient, email: str, password: str = TEST_PASSWORD):
     return client.post(
         "/api/v1/auth/login", json={"email": email, "password": password}
     )
@@ -38,12 +44,37 @@ def test_login_rejects_bad_password(client: TestClient) -> None:
     assert response.status_code == 401
 
 
-def test_register_creates_workspace_and_owner(client: TestClient) -> None:
+def test_anonymous_requests_are_rejected(anonymous_client: TestClient) -> None:
+    assert anonymous_client.get("/api/v1/agents").status_code == 401
+    assert anonymous_client.get("/api/v1/auth/me").status_code == 401
+    assert anonymous_client.get("/api/v1/auth/workspace").status_code == 401
+
+
+def test_registration_is_disabled_by_default(client: TestClient) -> None:
     response = client.post(
         "/api/v1/auth/register",
         json={
             "email": "new@example.com",
-            "password": "a-strong-password",
+            "password": "New-Password-123",
+            "name": "New Owner",
+            "workspace_name": "New Workspace",
+        },
+    )
+    assert response.status_code == 403
+    assert "invitation" in response.json()["detail"].lower()
+
+
+def test_register_creates_workspace_when_enabled(
+    client: TestClient, monkeypatch
+) -> None:
+    settings = get_settings().model_copy(update={"registration_enabled": True})
+    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
+
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "new@example.com",
+            "password": "New-Password-123",
             "name": "New Owner",
             "workspace_name": "New Workspace",
         },
@@ -59,12 +90,29 @@ def test_register_creates_workspace_and_owner(client: TestClient) -> None:
         "/api/v1/auth/register",
         json={
             "email": "new@example.com",
-            "password": "a-strong-password",
+            "password": "New-Password-123",
             "name": "New Owner",
             "workspace_name": "Another Workspace",
         },
     )
     assert duplicate.status_code == 409
+
+
+def test_register_rejects_weak_passwords(client: TestClient, monkeypatch) -> None:
+    settings = get_settings().model_copy(update={"registration_enabled": True})
+    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
+
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "weak@example.com",
+            "password": "alllowercase12",
+            "name": "Weak Password",
+            "workspace_name": "Weak Workspace",
+        },
+    )
+    assert response.status_code == 400
+    assert "three of" in response.json()["detail"].lower()
 
 
 def test_workspace_switch_scopes_data(client: TestClient) -> None:
@@ -141,16 +189,60 @@ def test_member_management_requires_admin(client: TestClient) -> None:
     assert denied.status_code == 403
 
 
-def test_owner_can_add_member_and_api_key(client: TestClient) -> None:
-    login(client, "inni@oneonelabs.dev")
+def test_owner_invites_and_new_user_accepts(client: TestClient) -> None:
     added = client.post(
         "/api/v1/auth/members",
         json={"email": "teammate@example.com", "name": "Teammate", "role": "member"},
     )
     assert added.status_code == 201
-    assert added.json()["role"] == "member"
-    assert added.json()["name"] == "Teammate"
+    body = added.json()
+    assert body["member"] is None
+    assert body["invitation"]["email"] == "teammate@example.com"
+    assert body["invite_url"] and "token=" in body["invite_url"]
+    token = body["invite_url"].split("token=", 1)[1]
 
+    pending = client.get("/api/v1/auth/invitations").json()
+    assert any(item["email"] == "teammate@example.com" for item in pending)
+
+    client.cookies.clear()
+    accepted = client.post(
+        "/api/v1/auth/accept-invite",
+        json={
+            "token": token,
+            "name": "Teammate",
+            "password": "Teammate-Password-1",
+        },
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["role"] == "member"
+    assert accepted.json()["workspace"]["id"] == "ws_demo"
+    assert client.get("/api/v1/auth/me").json()["user"]["email"] == "teammate@example.com"
+
+    client.cookies.clear()
+    reused = client.post(
+        "/api/v1/auth/accept-invite",
+        json={
+            "token": token,
+            "name": "Teammate",
+            "password": "Teammate-Password-1",
+        },
+    )
+    assert reused.status_code == 400
+
+
+def test_owner_safeguards(client: TestClient) -> None:
+    members = client.get("/api/v1/auth/members").json()
+    owner = next(member for member in members if member["role"] == "owner")
+    demote = client.patch(
+        f"/api/v1/auth/members/{owner['id']}", json={"role": "admin"}
+    )
+    assert demote.status_code == 400
+    remove = client.delete(f"/api/v1/auth/members/{owner['id']}")
+    assert remove.status_code == 400
+
+
+def test_owner_can_add_member_and_api_key(client: TestClient) -> None:
+    login(client, "inni@oneonelabs.dev")
     key = client.post(
         "/api/v1/auth/api-keys", json={"name": "CI key", "role": "admin"}
     )
@@ -171,10 +263,54 @@ def test_owner_can_add_member_and_api_key(client: TestClient) -> None:
     assert client.get("/api/v1/agents", headers=headers).status_code == 401
 
 
+def test_password_change_revokes_sessions(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/auth/password",
+        json={
+            "current_password": TEST_PASSWORD,
+            "new_password": "Rotated-Password-456",
+        },
+    )
+    assert response.status_code == 200
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+    old = login(client, "inni@oneonelabs.dev", TEST_PASSWORD)
+    assert old.status_code == 401
+    new = login(client, "inni@oneonelabs.dev", "Rotated-Password-456")
+    assert new.status_code == 200
+
+
 def test_logout_clears_session(client: TestClient) -> None:
     login(client, "inni@oneonelabs.dev")
     assert client.get("/api/v1/auth/me").status_code == 200
     logout = client.post("/api/v1/auth/logout")
     assert logout.status_code == 200
-    # Auth is optional in development, so the request falls back to the demo principal.
-    assert client.get("/api/v1/auth/me").json()["auth_mode"] == "demo"
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_bootstrap_owner_from_environment(monkeypatch) -> None:
+    bootstrap_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(bootstrap_engine)
+    settings = get_settings().model_copy(
+        update={
+            "bootstrap_email": "owner@example.com",
+            "bootstrap_password": "Bootstrap-Password-123",
+            "bootstrap_workspace_name": "Bootstrapped",
+        }
+    )
+    monkeypatch.setattr("app.auth.get_settings", lambda: settings)
+
+    with Session(bootstrap_engine) as session:
+        user = bootstrap_owner(session)
+        assert user is not None
+        assert user.email == "owner@example.com"
+        assert verify_password("Bootstrap-Password-123", user.password_hash)
+        assert session.exec(select(User)).first() is not None
+
+    with Session(bootstrap_engine) as session:
+        assert bootstrap_owner(session) is not None
+        assert len(session.exec(select(User)).all()) == 1

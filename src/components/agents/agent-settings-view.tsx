@@ -1,10 +1,12 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Copy,
-  Database,
   KeyRound,
+  Loader2,
   Plus,
   Save,
   ShieldAlert,
@@ -16,6 +18,7 @@ import type { Agent } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AgentAvatar } from "@/components/common/agent-avatar";
+import { AgentStatusBadge } from "@/components/common/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -28,7 +31,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, Input, Label, Textarea } from "@/components/ui/input";
+import { Field, Input, Textarea } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -36,24 +39,92 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
+import { deleteAgent, updateAgent } from "@/lib/oneone-api";
+
+const languages = ["English (US)", "English (UK)", "Spanish (ES)", "German (DE)"];
 
 export function AgentSettingsView({ agent }: { agent: Agent }) {
+  const router = useRouter();
+  const [name, setName] = React.useState(agent.name);
+  const [description, setDescription] = React.useState(agent.description);
+  const [language, setLanguage] = React.useState(agent.language);
+  const [tags, setTags] = React.useState<string[]>(agent.tags);
+  const [tagDraft, setTagDraft] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
   const [confirmOpen, setConfirmOpen] = React.useState(false);
-  const [webhookEvents, setWebhookEvents] = React.useState(true);
+  const [confirmName, setConfirmName] = React.useState("");
+  const [deleting, setDeleting] = React.useState(false);
+
+  const dirty =
+    name !== agent.name ||
+    description !== agent.description ||
+    language !== agent.language ||
+    tags.join("\u0000") !== agent.tags.join("\u0000");
+
+  function addTag() {
+    const value = tagDraft.trim();
+    if (!value || tags.includes(value) || tags.length >= 12) return;
+    setTags((current) => [...current, value]);
+    setTagDraft("");
+  }
+
+  async function save() {
+    if (!name.trim()) {
+      toast.error("The agent needs a name.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateAgent(agent.id, {
+        name: name.trim(),
+        description: description.trim(),
+        language,
+        tags,
+      });
+      toast.success("Agent settings saved");
+      router.refresh();
+    } catch (cause) {
+      toast.error("Could not save agent settings", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function remove() {
+    if (confirmName.trim() !== agent.name) {
+      toast.error("Type the agent name to confirm deletion.");
+      return;
+    }
+    setDeleting(true);
+    try {
+      await deleteAgent(agent.id);
+      toast.success(`${agent.name} deleted`);
+      router.push("/agents");
+      router.refresh();
+    } catch (cause) {
+      toast.error("Could not delete the agent", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+      setDeleting(false);
+    }
+  }
 
   return (
     <PageShell>
       <PageHeader
         title="Agent settings"
-        description="Identity, retention, and integration details for this agent."
+        description="Identity, access, and lifecycle details for this agent."
         actions={
           <Button
             variant="primary"
             size="sm"
-            onClick={() => toast.success("Agent settings saved")}
+            onClick={() => void save()}
+            disabled={!dirty || saving}
           >
-            <Save className="size-3.5" /> Save changes
+            {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+            Save changes
           </Button>
         }
       />
@@ -75,38 +146,67 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
             </CardHeader>
             <CardContent className="grid gap-4 sm:grid-cols-2">
               <Field label="Name">
-                <Input defaultValue={agent.name} />
+                <Input value={name} onChange={(event) => setName(event.target.value)} />
               </Field>
               <Field label="Language">
-                <Select defaultValue={agent.language}>
+                <Select value={language} onValueChange={setLanguage}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="English (US)">English (US)</SelectItem>
-                    <SelectItem value="English (UK)">English (UK)</SelectItem>
-                    <SelectItem value="Spanish (ES)">Spanish (ES)</SelectItem>
-                    <SelectItem value="German (DE)">German (DE)</SelectItem>
+                    {languages.map((option) => (
+                      <SelectItem key={option} value={option}>
+                        {option}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </Field>
               <Field label="Description" className="sm:col-span-2">
-                <Textarea defaultValue={agent.description} className="min-h-16" />
+                <Textarea
+                  value={description}
+                  onChange={(event) => setDescription(event.target.value)}
+                  className="min-h-16"
+                />
               </Field>
               <Field label="Tags" hint="Used for filtering" className="sm:col-span-2">
-                <div className="flex flex-wrap gap-1.5 rounded-lg border border-border bg-surface p-2">
-                  {agent.tags.map((tag) => (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-surface p-2">
+                  {tags.map((tag) => (
                     <Badge key={tag} variant="outline" className="gap-1">
                       {tag}
-                      <span className="text-subtle-foreground">×</span>
+                      <button
+                        type="button"
+                        onClick={() => setTags((current) => current.filter((item) => item !== tag))}
+                        className="text-subtle-foreground hover:text-foreground"
+                        aria-label={`Remove ${tag}`}
+                      >
+                        ×
+                      </button>
                     </Badge>
                   ))}
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
-                  >
-                    <Plus className="size-3" /> Add tag
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <Input
+                      value={tagDraft}
+                      onChange={(event) => setTagDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          addTag();
+                        }
+                      }}
+                      placeholder="Add tag"
+                      className="h-7 w-28 border-0 bg-transparent px-1 text-[10px] shadow-none focus-visible:ring-0"
+                    />
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      onClick={addTag}
+                      disabled={!tagDraft.trim() || tags.length >= 12}
+                      aria-label="Add tag"
+                    >
+                      <Plus className="size-3" />
+                    </Button>
+                  </div>
                 </div>
               </Field>
             </CardContent>
@@ -117,87 +217,19 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
               <div>
                 <CardTitle>Webhooks</CardTitle>
                 <CardDescription>
-                  Stream call events to your backend or an automation platform.
+                  Call events are delivered by the workspace webhook endpoints.
                 </CardDescription>
               </div>
               <Webhook className="size-4 text-muted-foreground" />
             </CardHeader>
-            <CardContent className="space-y-3">
-              <Field label="Endpoint URL">
-                <Input defaultValue="https://api.innl.example/webhooks/agents" className="font-mono text-xs" />
-              </Field>
-              <Field label="Signing secret">
-                <div className="flex gap-2">
-                  <Input defaultValue="whsec_••••••••••••••••" className="font-mono text-xs" />
-                  <Button variant="secondary" size="icon" aria-label="Copy secret">
-                    <Copy className="size-3.5" />
-                  </Button>
-                </div>
-              </Field>
-              <div className="flex items-center justify-between border-t border-border pt-3">
-                <div>
-                  <div className="text-[11px] font-medium">Send conversation events</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    conversation.started, transcript.updated, conversation.ended
-                  </div>
-                </div>
-                <Switch checked={webhookEvents} onCheckedChange={setWebhookEvents} />
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => toast.success("Test event delivered (mock)")}
-              >
-                Send test event
+            <CardContent className="flex flex-wrap items-center justify-between gap-3">
+              <p className="max-w-md text-[11px] leading-relaxed text-muted-foreground">
+                Endpoints, event subscriptions, signing secrets, and delivery history are managed
+                at the workspace level. Changes apply to every agent in the workspace.
+              </p>
+              <Button variant="secondary" size="sm" asChild>
+                <Link href="/settings">Manage webhooks</Link>
               </Button>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <div>
-                <CardTitle>Data & retention</CardTitle>
-                <CardDescription>Control what is stored after a call ends.</CardDescription>
-              </div>
-              <Database className="size-4 text-muted-foreground" />
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <Field label="Retain transcripts">
-                <Select defaultValue="90">
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="7">7 days</SelectItem>
-                    <SelectItem value="30">30 days</SelectItem>
-                    <SelectItem value="90">90 days</SelectItem>
-                    <SelectItem value="365">1 year</SelectItem>
-                    <SelectItem value="forever">Indefinitely</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field label="Retain audio recordings">
-                <Select defaultValue="30">
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="0">Do not store audio</SelectItem>
-                    <SelectItem value="7">7 days</SelectItem>
-                    <SelectItem value="30">30 days</SelectItem>
-                    <SelectItem value="90">90 days</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <div className="flex items-center justify-between border-t border-border pt-3">
-                <div>
-                  <div className="text-[11px] font-medium">Redact PII before storage</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    Emails, phone numbers, and card numbers are masked.
-                  </div>
-                </div>
-                <Switch defaultChecked />
-              </div>
             </CardContent>
           </Card>
 
@@ -215,7 +247,7 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
               <div>
                 <div className="text-[11px] font-medium">Delete agent</div>
                 <div className="text-[10px] text-muted-foreground">
-                  Conversation history is retained under your data policy.
+                  This removes the agent, its versions, and tool bindings.
                 </div>
               </div>
               <Button variant="danger" size="sm" onClick={() => setConfirmOpen(true)}>
@@ -234,17 +266,23 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
               </div>
             </CardHeader>
             <CardContent className="space-y-2.5 text-[10px]">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-muted-foreground">Status</span>
+                <AgentStatusBadge status={agent.status} />
+              </div>
               {[
                 ["Agent ID", agent.id],
-                ["Workspace", "Inni's workspace"],
-                ["Created", "Oct 12, 2026"],
-                ["Version", "v12 · draft"],
-                ["Runtime", "Pipecat 0.0.9x"],
-                ["Region", "us-west-2"],
+                ["Voice", `${agent.voiceName} (${agent.voiceId})`],
+                ["Model", `${agent.llmProvider} · ${agent.llmModel}`],
+                ["Language", agent.language],
+                ["Temperature", agent.temperature.toFixed(2)],
+                ["Updated", agent.updatedAt],
               ].map(([label, value]) => (
                 <div key={label} className="flex items-center justify-between gap-3">
                   <span className="text-muted-foreground">{label}</span>
-                  <span className="font-mono text-foreground">{value}</span>
+                  <span className="max-w-[190px] truncate font-mono text-foreground" title={value}>
+                    {value}
+                  </span>
                 </div>
               ))}
               <Button
@@ -252,8 +290,10 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
                 size="sm"
                 className="mt-2 w-full"
                 onClick={() => {
-                  if (navigator.clipboard) navigator.clipboard.writeText(agent.id);
-                  toast.success("Agent ID copied");
+                  void navigator.clipboard
+                    .writeText(agent.id)
+                    .then(() => toast.success("Agent ID copied"))
+                    .catch(() => toast.error("Could not copy the agent ID"));
                 }}
               >
                 <Copy className="size-3.5" /> Copy agent ID
@@ -275,9 +315,7 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
                 managed at the workspace level.
               </p>
               <Button variant="secondary" size="sm" className="mt-3 w-full" asChild>
-                <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
-                  View API docs
-                </a>
+                <Link href="/settings">Manage API keys</Link>
               </Button>
             </CardContent>
           </Card>
@@ -295,7 +333,11 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
           </DialogHeader>
           <DialogBody>
             <Field label="Type the agent name to confirm">
-              <Input placeholder={agent.name} />
+              <Input
+                value={confirmName}
+                onChange={(event) => setConfirmName(event.target.value)}
+                placeholder={agent.name}
+              />
             </Field>
           </DialogBody>
           <DialogFooter>
@@ -305,11 +347,10 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
             <Button
               variant="danger"
               size="sm"
-              onClick={() => {
-                setConfirmOpen(false);
-                toast("Delete is disabled in the prototype");
-              }}
+              onClick={() => void remove()}
+              disabled={confirmName.trim() !== agent.name || deleting}
             >
+              {deleting ? <Loader2 className="size-3.5 animate-spin" /> : null}
               Delete agent
             </Button>
           </DialogFooter>

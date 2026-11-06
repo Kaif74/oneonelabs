@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { AgentSettingsView } from "@/components/agents/agent-settings-view";
-import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi } from "@/lib/oneone-api";
 
 export default async function AgentSettingsPage({
   params,
@@ -8,7 +8,7 @@ export default async function AgentSettingsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   return <AgentSettingsView agent={agent} />;
 }

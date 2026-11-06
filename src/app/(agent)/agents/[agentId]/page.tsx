@@ -28,24 +28,16 @@ import {
   StartConversationRow,
 } from "@/components/agents/spotlight-quick-actions";
 import {
-  agentTests,
-  getAgent,
-  getAgentConversations,
-  knowledgeDocuments,
-  tools,
-} from "@/lib/mock-data";
-import { listPhoneNumbers } from "@/lib/oneone-api";
+  getAgentFromApi,
+  listConversations,
+  listKnowledgeDocuments,
+  listPhoneNumbers,
+  listTests,
+  listTools,
+} from "@/lib/oneone-api";
 import { formatCurrency, formatDuration } from "@/lib/utils";
 
 const waveform = [34, 62, 46, 88, 58, 100, 72, 47, 82, 54, 68, 38, 74, 52, 90, 44, 66, 36];
-
-const setupItems = [
-  { key: "voice", label: "Choose a voice", detail: "Aria · Kokoro 82M" },
-  { key: "prompt", label: "Write the prompt", detail: "System prompt and first message" },
-  { key: "knowledge", label: "Add knowledge", detail: "6 sources indexed" },
-  { key: "tools", label: "Connect tools", detail: "4 webhooks · 3 built-in" },
-  { key: "test", label: "Run a test", detail: "Booking happy path passing" },
-];
 
 export default async function SpotlightPage({
   params,
@@ -53,16 +45,63 @@ export default async function SpotlightPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
 
-  const agentConversations = getAgentConversations(agent.id);
+  const [agentConversations, agentTests, knowledge, tools, attachedNumbers] =
+    await Promise.all([
+      listConversations(agent.id),
+      listTests(agent.id),
+      listKnowledgeDocuments(agent.id),
+      listTools(agent.id),
+      listPhoneNumbers(agent.id),
+    ]);
+
   const recent = agentConversations.slice(0, 4);
-  const items = setupItems.filter((item) => agent.setup[item.key as keyof typeof agent.setup]);
-  const progress = Math.round((items.length / setupItems.length) * 100);
   const testsPassing = agentTests.filter((test) => test.status === "passed").length;
-  const attachedNumbers = await listPhoneNumbers(agent.id);
   const attachedProviders = [...new Set(attachedNumbers.map((number) => number.provider))];
+
+  const setupItems = [
+    {
+      key: "voice",
+      label: "Choose a voice",
+      detail: agent.voiceName || agent.voiceId,
+    },
+    {
+      key: "prompt",
+      label: "Write the prompt",
+      detail: "System prompt and first message",
+    },
+    {
+      key: "knowledge",
+      label: "Add knowledge",
+      detail:
+        knowledge.length > 0
+          ? `${knowledge.length} source${knowledge.length === 1 ? "" : "s"} indexed`
+          : "No sources indexed",
+    },
+    {
+      key: "tools",
+      label: "Connect tools",
+      detail:
+        tools.length > 0
+          ? `${tools.length} tool${tools.length === 1 ? "" : "s"} configured`
+          : "No tools configured",
+    },
+    {
+      key: "test",
+      label: "Run a test",
+      detail:
+        agentTests.length > 0
+          ? `${testsPassing}/${agentTests.length} passing`
+          : "No tests created",
+    },
+  ] as const;
+
+  const completedSetup = setupItems.filter(
+    (item) => agent.setup[item.key as keyof typeof agent.setup]
+  );
+  const progress = Math.round((completedSetup.length / setupItems.length) * 100);
 
   return (
     <PageShell>
@@ -91,19 +130,14 @@ export default async function SpotlightPage({
           <div className="relative grid items-center gap-8 lg:grid-cols-[1.15fr_0.85fr]">
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 text-[10px] font-medium text-muted-foreground shadow-[0_1px_1px_rgba(20,20,19,0.02)]">
-                  <span className="size-1.5 rounded-full bg-success" />
-                  Agent is live
-                </div>
                 <AgentStatusBadge status={agent.status} />
                 <Badge variant="outline">{agent.language}</Badge>
               </div>
               <h2 className="mt-4 text-[26px] font-semibold leading-8 tracking-[-0.04em] sm:text-[30px]">
-                Ready to chat
+                {agent.name}
               </h2>
               <p className="mt-1.5 max-w-lg text-[13px] leading-relaxed text-muted-foreground">
-                {agent.name} is answering on web and phone. Start a demo call or jump straight
-                into configuration.
+                {agent.description || "Start a conversation or jump straight into configuration."}
               </p>
 
               <div className="mt-5 flex items-center gap-2">
@@ -188,17 +222,10 @@ export default async function SpotlightPage({
                     <div>
                       <div className="text-[10px] font-medium">{agent.voiceName}</div>
                       <div className="text-[9px] text-subtle-foreground">
-                        Kokoro 82M · 24 kHz
+                        {agent.llmProvider} · {agent.llmModel}
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    aria-label="Play voice sample"
-                    className="grid size-7 place-items-center rounded-full bg-foreground text-white"
-                  >
-                    <span className="ml-0.5 size-0 border-y-[4px] border-l-[6px] border-y-transparent border-l-white" />
-                  </button>
                 </div>
               </div>
             </div>
@@ -209,12 +236,12 @@ export default async function SpotlightPage({
             {
               label: "Conversations",
               value: agent.metrics.conversations.toLocaleString(),
-              detail: "+12.4% this week",
+              detail: "All time",
             },
             {
               label: "Success rate",
               value: `${agent.metrics.successRate}%`,
-              detail: "158 successful",
+              detail: "Resolved conversations",
             },
             {
               label: "Avg. duration",
@@ -296,7 +323,7 @@ export default async function SpotlightPage({
                     {formatDuration(conversation.durationSec)}
                   </span>
                   <span className="w-20 text-right text-[10px] text-subtle-foreground">
-                    {conversation.startedAt.split(", ")[1]}
+                    {conversation.startedAt}
                   </span>
                 </div>
                 <ChevronRight className="size-3.5 shrink-0 text-subtle-foreground" />
@@ -304,7 +331,7 @@ export default async function SpotlightPage({
             ))}
             {recent.length === 0 ? (
               <div className="px-5 py-10 text-center text-xs text-muted-foreground">
-                No conversations yet. Start a test call to generate your first one.
+                No conversations yet. Start a conversation to generate your first one.
               </div>
             ) : null}
           </div>
@@ -374,8 +401,11 @@ export default async function SpotlightPage({
         {[
           {
             label: "Knowledge Base",
-            value: `${knowledgeDocuments.length} sources`,
-            detail: "282 indexed chunks",
+            value: `${knowledge.length} sources`,
+            detail:
+              knowledge.reduce((total, document) => total + document.chunks, 0) > 0
+                ? `${knowledge.reduce((total, document) => total + document.chunks, 0)} indexed chunks`
+                : "No chunks indexed",
             href: `/agents/${agent.id}/knowledge-base`,
             icon: BookOpen,
             tone: "bg-[#eef3ff] text-[#2d5bb8]",
@@ -383,7 +413,10 @@ export default async function SpotlightPage({
           {
             label: "Tools",
             value: `${tools.length} configured`,
-            detail: "121 tool calls this week",
+            detail:
+              tools.length > 0
+                ? `${tools.filter((tool) => tool.status === "ready").length} ready`
+                : "No tools configured",
             href: `/agents/${agent.id}/tools`,
             icon: Wrench,
             tone: "bg-[#fdf6e9] text-[#8a6114]",
@@ -391,7 +424,7 @@ export default async function SpotlightPage({
           {
             label: "Tests",
             value: `${testsPassing}/${agentTests.length} passing`,
-            detail: "Last run 18 minutes ago",
+            detail: agentTests.length > 0 ? "Across configured tests" : "No tests created",
             href: `/agents/${agent.id}/tests`,
             icon: FlaskConical,
             tone: "bg-[#eef7ef] text-[#237a43]",
@@ -435,10 +468,10 @@ export default async function SpotlightPage({
       <div className="mt-6 flex items-center justify-between rounded-xl border border-border bg-[linear-gradient(110deg,#fcfbf7,#f7f4ff)] px-4 py-3">
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
           <Sparkles className="size-3.5 text-[#6d4aff]" />
-          Want to change how this agent behaves? Describe it in natural language.
+          Need to change how this agent behaves? Update its prompt, voice, and tools.
         </div>
         <Button variant="secondary" size="sm" asChild>
-          <Link href={`/agents/${agent.id}/architect`}>Open Architect</Link>
+          <Link href={`/agents/${agent.id}/agent`}>Configure agent</Link>
         </Button>
       </div>
     </PageShell>

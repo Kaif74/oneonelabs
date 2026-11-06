@@ -117,25 +117,45 @@ def test_campaign_lifecycle(client: TestClient) -> None:
     assert copied_delete.status_code == 204
 
 
-def test_campaign_dial_logs_call_and_updates_progress(client: TestClient) -> None:
-    dialed = client.post("/api/v1/campaigns/camp_01/dial")
+def test_campaign_dial_logs_call_and_updates_progress(
+    client: TestClient, monkeypatch
+) -> None:
+    from app.carrier import DialResult
+
+    monkeypatch.setattr(
+        "app.api.routes.campaigns.place_outbound_call",
+        lambda number, to_number, agent_id=None: DialResult(
+            provider_call_id="CA_campaign_test",
+            from_number=number.number,
+            to_number=to_number,
+        ),
+    )
+
+    missing_number = client.post("/api/v1/campaigns/camp_01/dial", json={})
+    assert missing_number.status_code == 422
+
+    dialed = client.post(
+        "/api/v1/campaigns/camp_01/dial",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
     assert dialed.status_code == 200
     body = dialed.json()
     campaign = body["campaign"]
     call = body["call"]
 
     assert campaign["completed"] == 269
-    assert campaign["connected"] == 173
-    assert campaign["connect_rate"] == 64.3
+    assert campaign["connected"] == 172
+    assert campaign["connect_rate"] == 64
     assert campaign["status"] == "running"
 
-    assert call["status"] == "completed"
-    assert call["outcome"] == "Connected"
+    assert call["status"] == "in_progress"
+    assert call["outcome"] == "Dialing"
     assert call["agent_id"] == "lead-qualification-agent"
     assert call["agent_name"] == "Lead Qualification Agent"
-    assert call["phone_number"] == "+1 (415) 555-0138"
-    assert call["to_number"].startswith("+1 (415) 555-")
-    assert call["duration_sec"] > 0
+    assert call["phone_number"] == "+1 (646) 555-0192"
+    assert call["to_number"] == "+1 (415) 555-0123"
+    assert call["provider_call_id"] == "CA_campaign_test"
+    assert call["duration_sec"] == 0
 
     calls = client.get("/api/v1/campaigns/camp_01/calls")
     assert calls.status_code == 200
@@ -147,8 +167,36 @@ def test_campaign_dial_logs_call_and_updates_progress(client: TestClient) -> Non
     ).json()
     assert telephony_calls["total"] == 3
 
-    not_running = client.post("/api/v1/campaigns/camp_04/dial")
+    not_running = client.post(
+        "/api/v1/campaigns/camp_04/dial",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
     assert not_running.status_code == 409
+
+
+def test_campaign_dial_requires_consent_and_dnc(client: TestClient, monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "app.api.routes.campaigns.place_outbound_call",
+        lambda number, to_number, agent_id=None: calls.append(to_number),
+    )
+
+    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
+    blocked = client.post(
+        "/api/v1/campaigns/camp_01/dial",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
+    assert blocked.status_code == 409
+    assert "consent" in blocked.json()["detail"].lower()
+
+    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": True})
+    dnc = client.post(
+        "/api/v1/campaigns/camp_01/dial",
+        json={"to_number": "+1 (646) 555-0121"},
+    )
+    assert dnc.status_code == 409
+    assert "do-not-call" in dnc.json()["detail"].lower()
+    assert calls == []
 
 
 def test_campaign_dnc_crud(client: TestClient) -> None:

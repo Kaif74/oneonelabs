@@ -3,17 +3,15 @@
 import * as React from "react";
 import {
   Database,
-  Download,
   FileText,
   Globe2,
-  Link2,
+  Loader2,
   MoreHorizontal,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
   Trash2,
-  UploadCloud,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { KnowledgeDocument } from "@/lib/types";
@@ -47,9 +45,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { knowledgeDocuments } from "@/lib/mock-data";
+import {
+  createKnowledgeDocument,
+  deleteKnowledgeDocument,
+  listKnowledgeDocuments,
+  reindexKnowledgeDocument,
+  searchKnowledge,
+  type KnowledgeSearchHit,
+} from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
 
 const typeStyles: Record<string, string> = {
@@ -60,6 +63,15 @@ const typeStyles: Record<string, string> = {
   Text: "bg-[#f5f4f0] text-[#5f5f59]",
   HTML: "bg-[#fdf6e9] text-[#8a6114]",
 };
+
+const documentTypes: KnowledgeDocument["type"][] = [
+  "Text",
+  "Markdown",
+  "URL",
+  "HTML",
+  "CSV",
+  "PDF",
+];
 
 function TypeIcon({ type }: { type: string }) {
   const Icon = type === "URL" ? Globe2 : FileText;
@@ -72,15 +84,36 @@ function TypeIcon({ type }: { type: string }) {
 
 export function KnowledgeBaseView({
   agentId,
-  items = knowledgeDocuments,
+  items: initialItems = [],
 }: {
   agentId?: string;
   items?: KnowledgeDocument[];
 }) {
+  const [items, setItems] = React.useState<KnowledgeDocument[]>(initialItems);
+  const [loading, setLoading] = React.useState(initialItems.length === 0);
+  const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
   const [addOpen, setAddOpen] = React.useState(false);
   const [retrievalQuery, setRetrievalQuery] = React.useState("");
-  const [retrievalResult, setRetrievalResult] = React.useState<string | null>(null);
+  const [retrievalHits, setRetrievalHits] = React.useState<KnowledgeSearchHit[] | null>(null);
+  const [searching, setSearching] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+
+  const refresh = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      setItems(await listKnowledgeDocuments(agentId));
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load knowledge documents.");
+    } finally {
+      setLoading(false);
+    }
+  }, [agentId]);
+
+  React.useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
   const filtered = items.filter((item) =>
     `${item.name} ${item.type}`.toLowerCase().includes(query.toLowerCase())
@@ -88,11 +121,73 @@ export function KnowledgeBaseView({
   const chunks = items.reduce((sum, item) => sum + item.chunks, 0);
   const tokens = items.reduce((sum, item) => sum + Number.parseFloat(item.tokens), 0);
 
-  function testRetrieval() {
+  async function testRetrieval() {
     if (!retrievalQuery.trim()) return;
-    setRetrievalResult(
-      "Guests may cancel free of charge up to 48 hours before check-in. Cancellations inside 48 hours are charged one night plus tax. (Hotel Policies.pdf · chunk 12)"
-    );
+    setSearching(true);
+    try {
+      setRetrievalHits(await searchKnowledge(retrievalQuery.trim(), agentId, 5));
+    } catch (cause) {
+      toast.error("Could not search the knowledge base", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  async function reindex(document: KnowledgeDocument) {
+    setBusyId(document.id);
+    try {
+      const updated = await reindexKnowledgeDocument(document.id);
+      setItems((current) =>
+        current.map((item) => (item.id === document.id ? updated : item))
+      );
+      toast.success("Source re-indexed");
+    } catch (cause) {
+      toast.error("Could not re-index the source", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function remove(document: KnowledgeDocument) {
+    if (!window.confirm(`Delete “${document.name}”? This cannot be undone.`)) return;
+    setBusyId(document.id);
+    try {
+      await deleteKnowledgeDocument(document.id);
+      setItems((current) => current.filter((item) => item.id !== document.id));
+      toast.success("Source deleted");
+    } catch (cause) {
+      toast.error("Could not delete the source", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function addSource(input: {
+    name: string;
+    type: KnowledgeDocument["type"];
+    content: string;
+  }) {
+    try {
+      const created = await createKnowledgeDocument({
+        name: input.name,
+        type: input.type,
+        content: input.content,
+        agentIds: agentId ? [agentId] : [],
+      });
+      setItems((current) => [created, ...current]);
+      toast.success("Source indexed");
+      setAddOpen(false);
+    } catch (cause) {
+      toast.error("Could not add the source", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    }
   }
 
   return (
@@ -114,6 +209,15 @@ export function KnowledgeBaseView({
         }
       />
 
+      {error ? (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+          <span>{error}</span>
+          <Button variant="secondary" size="xs" onClick={() => void refresh()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
+
       <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
         {[
           { label: "Sources", value: items.length, detail: "PDF, URL, CSV, Markdown" },
@@ -121,7 +225,7 @@ export function KnowledgeBaseView({
           {
             label: "Embedding tokens",
             value: `${tokens.toFixed(1)}k`,
-            detail: "BAAI/bge-m3 · 1024d",
+            detail: "indexed text",
           },
           { label: "Retrieval top-k", value: 6, detail: "per agent turn" },
         ].map((stat) => (
@@ -147,17 +251,6 @@ export function KnowledgeBaseView({
                 className="h-8 pl-8 text-xs"
               />
             </div>
-            <Select defaultValue="all">
-              <SelectTrigger className="h-8 w-auto min-w-[130px] text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All sources</SelectItem>
-                <SelectItem value="indexed">Indexed</SelectItem>
-                <SelectItem value="processing">Processing</SelectItem>
-                <SelectItem value="failed">Failed</SelectItem>
-              </SelectContent>
-            </Select>
             <span className="text-[10px] text-subtle-foreground">{filtered.length} sources</span>
           </div>
           <div className="overflow-x-auto">
@@ -216,19 +309,16 @@ export function KnowledgeBaseView({
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
                           <DropdownMenuItem
-                            onSelect={() => toast.success("Re-indexing source (mock)")}
+                            disabled={busyId === doc.id}
+                            onSelect={() => void reindex(doc)}
                           >
                             <RefreshCw className="size-3.5" /> Re-index
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            onSelect={() => toast.success("Download started (mock)")}
-                          >
-                            <Download className="size-3.5" /> Download
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
                             destructive
-                            onSelect={() => toast("Delete is disabled in the prototype")}
+                            disabled={busyId === doc.id}
+                            onSelect={() => void remove(doc)}
                           >
                             <Trash2 className="size-3.5" /> Delete
                           </DropdownMenuItem>
@@ -240,7 +330,12 @@ export function KnowledgeBaseView({
               </tbody>
             </table>
           </div>
-          {filtered.length === 0 ? (
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 px-4 py-14 text-[11px] text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" /> Loading sources...
+            </div>
+          ) : null}
+          {!loading && filtered.length === 0 ? (
             <div className="px-4 py-14 text-center">
               <Database className="mx-auto size-6 text-border-strong" />
               <p className="mt-2 text-xs font-medium">No sources match that search</p>
@@ -263,31 +358,47 @@ export function KnowledgeBaseView({
                 placeholder="What is the cancellation policy?"
                 className="h-8 text-xs"
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") testRetrieval();
+                  if (event.key === "Enter") void testRetrieval();
                 }}
               />
               <Button
                 variant="secondary"
                 size="sm"
                 className="w-full"
-                onClick={testRetrieval}
-                disabled={!retrievalQuery.trim()}
+                onClick={() => void testRetrieval()}
+                disabled={!retrievalQuery.trim() || searching}
               >
-                <Search className="size-3.5" /> Search knowledge
+                {searching ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Search className="size-3.5" />
+                )}
+                Search knowledge
               </Button>
-              {retrievalResult ? (
-                <div className="rounded-lg border border-border bg-surface-subtle p-3">
-                  <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-wider text-subtle-foreground">
-                    <FileText className="size-3" /> Top result · 0.89
-                  </div>
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                    {retrievalResult}
-                  </p>
-                  <div className="mt-2 flex gap-1">
-                    <Badge variant="outline">Hotel Policies.pdf</Badge>
-                    <Badge variant="outline">chunk 12</Badge>
-                  </div>
+              {retrievalHits && retrievalHits.length > 0 ? (
+                <div className="space-y-2">
+                  {retrievalHits.map((hit) => (
+                    <div
+                      key={hit.chunkId}
+                      className="rounded-lg border border-border bg-surface-subtle p-3"
+                    >
+                      <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-wider text-subtle-foreground">
+                        <FileText className="size-3" /> Top result · {hit.score.toFixed(2)}
+                      </div>
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                        {hit.text}
+                      </p>
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        <Badge variant="outline">{hit.documentName}</Badge>
+                        <Badge variant="outline">chunk {hit.ordinal}</Badge>
+                      </div>
+                    </div>
+                  ))}
                 </div>
+              ) : retrievalHits ? (
+                <p className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-[10px] text-subtle-foreground">
+                  No matching chunks. Add a source or try different wording.
+                </p>
               ) : (
                 <p className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-[10px] text-subtle-foreground">
                   Results will appear here
@@ -296,62 +407,13 @@ export function KnowledgeBaseView({
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader className="pb-3">
-              <div>
-                <CardTitle>Retrieval settings</CardTitle>
-                <CardDescription>Applied to every agent turn.</CardDescription>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <Field label="Embedding model">
-                <Select defaultValue="bge-m3">
-                  <SelectTrigger className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="bge-m3">BAAI/bge-m3 · local</SelectItem>
-                    <SelectItem value="nomic">Nomic Embed v2 · local</SelectItem>
-                    <SelectItem value="openai">OpenAI text-embedding-3 · BYOK</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Chunk size">
-                  <Input defaultValue="800" className="h-8 text-xs" />
-                </Field>
-                <Field label="Overlap">
-                  <Input defaultValue="120" className="h-8 text-xs" />
-                </Field>
-              </div>
-              <Field label="Top-k results">
-                <Input defaultValue="6" className="h-8 text-xs" />
-              </Field>
-              <div className="flex items-center justify-between border-t border-border pt-3">
-                <div>
-                  <div className="text-[11px] font-medium">Reranking</div>
-                  <div className="text-[10px] text-muted-foreground">Cross-encoder rerank</div>
-                </div>
-                <Switch defaultChecked />
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                className="w-full"
-                onClick={() => toast.success("Retrieval settings saved")}
-              >
-                Save settings
-              </Button>
-            </CardContent>
-          </Card>
-
           <div className="rounded-xl border border-border bg-[linear-gradient(135deg,#fcfbf7,#f7f4ff)] p-4">
             <div className="flex items-center gap-2 text-xs font-medium">
               <Sparkles className="size-3.5 text-[#6d4aff]" /> Local RAG, no lock-in
             </div>
             <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-              Embeddings and reranking run locally by default. Point them at a hosted provider
-              with your own key when you need more throughput.
+              Sources are chunked and indexed by the OneOne knowledge service. Retrieval uses the
+              configured embedding provider, or lexical search when no provider is set.
             </p>
             <Button variant="ghost" size="xs" className="mt-2 px-0" asChild>
               <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
@@ -362,7 +424,7 @@ export function KnowledgeBaseView({
         </div>
       </div>
 
-      <AddSourceDialog open={addOpen} onOpenChange={setAddOpen} />
+      <AddSourceDialog open={addOpen} onOpenChange={setAddOpen} onSubmit={addSource} />
     </PageShell>
   );
 }
@@ -370,20 +432,41 @@ export function KnowledgeBaseView({
 function AddSourceDialog({
   open,
   onOpenChange,
+  onSubmit,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onSubmit: (input: {
+    name: string;
+    type: KnowledgeDocument["type"];
+    content: string;
+  }) => Promise<void>;
 }) {
-  const [url, setUrl] = React.useState("");
-  const [text, setText] = React.useState("");
+  const [name, setName] = React.useState("");
+  const [type, setType] = React.useState<KnowledgeDocument["type"]>("Text");
+  const [content, setContent] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
 
-  function add() {
-    onOpenChange(false);
-    setUrl("");
-    setText("");
-    toast.success("Source queued for indexing", {
-      description: "Mock ingestion · the FastAPI RAG worker will process it next.",
-    });
+  React.useEffect(() => {
+    if (!open) {
+      setName("");
+      setType("Text");
+      setContent("");
+      setSaving(false);
+    }
+  }, [open]);
+
+  async function submit() {
+    if (!name.trim() || !content.trim()) {
+      toast.error("Add a name and content for the source.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSubmit({ name: name.trim(), type, content: content.trim() });
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -392,68 +475,57 @@ function AddSourceDialog({
         <DialogHeader>
           <DialogTitle>Add a knowledge source</DialogTitle>
           <DialogDescription>
-            URLs, files, and raw text are chunked, embedded, and indexed for retrieval.
+            Content is chunked, embedded when a provider is configured, and indexed for retrieval.
           </DialogDescription>
         </DialogHeader>
-        <DialogBody>
-          <Tabs defaultValue="url">
-            <TabsList className="w-full">
-              <TabsTrigger value="url" className="flex-1">
-                <Link2 className="mr-1.5 size-3" /> URL
-              </TabsTrigger>
-              <TabsTrigger value="file" className="flex-1">
-                <UploadCloud className="mr-1.5 size-3" /> File
-              </TabsTrigger>
-              <TabsTrigger value="text" className="flex-1">
-                <FileText className="mr-1.5 size-3" /> Text
-              </TabsTrigger>
-            </TabsList>
-            <TabsContent value="url" className="mt-4 space-y-3">
-              <Field label="Website URL" hint="We crawl linked pages one level deep">
-                <Input
-                  value={url}
-                  onChange={(event) => setUrl(event.target.value)}
-                  placeholder="https://example.com/help"
-                />
-              </Field>
-              <Field label="Or sync a sitemap">
-                <Input placeholder="https://example.com/sitemap.xml" />
-              </Field>
-            </TabsContent>
-            <TabsContent value="file" className="mt-4">
-              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border-strong bg-surface-subtle/50 px-6 py-10 text-center">
-                <span className="grid size-10 place-items-center rounded-full border border-border bg-surface">
-                  <UploadCloud className="size-4 text-muted-foreground" />
-                </span>
-                <p className="mt-2 text-xs font-medium">Drop files here or browse</p>
-                <p className="mt-1 text-[10px] text-subtle-foreground">
-                  PDF, DOCX, CSV, TXT, Markdown, HTML · up to 50 MB
-                </p>
-                <Button variant="secondary" size="sm" className="mt-3">
-                  Browse files
-                </Button>
-              </div>
-            </TabsContent>
-            <TabsContent value="text" className="mt-4 space-y-3">
-              <Field label="Title">
-                <Input placeholder="Refund policy" />
-              </Field>
-              <Field label="Content">
-                <Textarea
-                  value={text}
-                  onChange={(event) => setText(event.target.value)}
-                  placeholder="Paste the content to index..."
-                  className="min-h-32"
-                />
-              </Field>
-            </TabsContent>
-          </Tabs>
+        <DialogBody className="space-y-3">
+          <Field label="Name">
+            <Input
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="Refund policy"
+            />
+          </Field>
+          <Field label="Type">
+            <Select
+              value={type}
+              onValueChange={(value) => setType(value as KnowledgeDocument["type"])}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {documentTypes.map((option) => (
+                  <SelectItem key={option} value={option}>
+                    {option}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field
+            label="Content"
+            description="Paste the text to index. For a URL source, paste the URL or the page content."
+          >
+            <Textarea
+              value={content}
+              onChange={(event) => setContent(event.target.value)}
+              placeholder="Paste the content to index..."
+              className="min-h-32"
+            />
+          </Field>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" onClick={add}>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => void submit()}
+            disabled={saving}
+          >
+            {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
             Add source
           </Button>
         </DialogFooter>

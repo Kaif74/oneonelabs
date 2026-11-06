@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ChevronDown, LogOut, Settings, User } from "lucide-react";
+import { ChevronDown, LogOut, Settings } from "lucide-react";
 import { toast } from "sonner";
 import type { AuthSession } from "@/lib/auth-types";
 import { roleLabel, userInitials } from "@/lib/auth-types";
@@ -106,16 +106,8 @@ export function UserMenu({
           <Badge variant="outline" className="text-[9px]">
             {roleLabel(session.role)}
           </Badge>
-          {session.authMode === "demo" ? (
-            <Badge variant="neutral" className="text-[9px]">
-              Demo session
-            </Badge>
-          ) : null}
         </div>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => toast("Profile settings are mocked")}>
-          <User className="size-3.5" /> Profile
-        </DropdownMenuItem>
         <DropdownMenuItem asChild>
           <Link href="/settings">
             <Settings className="size-3.5" /> Workspace settings

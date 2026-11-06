@@ -1,10 +1,10 @@
 # OneOne Labs API
 
-FastAPI service backing the OneOne Labs frontend. Agents, conversations, knowledge,
-tools, the text/audio runtime, telephony, tests/evals, channels, outbound campaigns,
-analytics, and signed webhooks are implemented. Authentication, workspace tenancy, and
-role-based access are enforced across every data route; SQLite and PostgreSQL/pgvector
-are both supported.
+FastAPI service backing the OneOne Labs frontend. Every module is API-backed: agents,
+conversations, knowledge, tools, runtime, telephony, tests/evals, channels, outbound
+campaigns, analytics, webhooks, guardrails, procedures, versions, workflow, end users,
+issues, integrations, and voices. Authentication, workspace tenancy, and role-based access
+are enforced on every data route. SQLite and PostgreSQL/pgvector are both supported.
 
 ## Run
 
@@ -18,17 +18,25 @@ uv run uvicorn app.main:app --reload --port 8000
 - OpenAPI: http://localhost:8000/docs
 - Health: http://localhost:8000/healthz
 
-SQLite is the default (`backend/oneone.db`) and demo agents, conversations, knowledge
-documents, tools, tool-call history, phone numbers, calls, tests, test-run evidence,
-channel deployments, outbound campaigns, do-not-call entries, analytics rollups, and
-webhook endpoints/deliveries are seeded on first start. Two workspaces, three users,
-and their memberships are seeded as well. Override with `ONEONE_DATABASE_URL`, and turn
-seeding off with `ONEONE_SEED_DEMO_DATA=false`.
+Create `backend/.env` (see the root [`.env.example`](../.env.example)):
 
-### PostgreSQL + pgvector
+```bash
+ONEONE_ENVIRONMENT=development
+ONEONE_DATABASE_URL=sqlite:///./oneone-dev.db
+ONEONE_SECRET_KEY=<at-least-32-random-characters>
+ONEONE_FRONTEND_URL=http://localhost:3000
+ONEONE_BOOTSTRAP_EMAIL=owner@example.com
+ONEONE_BOOTSTRAP_PASSWORD=<a-strong-password>
+ONEONE_BOOTSTRAP_WORKSPACE_NAME=Workspace
+```
 
-Point `ONEONE_DATABASE_URL` at a Postgres database with the `vector` extension available
-and run the migration:
+SQLite is the zero-config development default. No demo data is seeded at runtime; the
+first owner is created from the bootstrap variables when the users table is empty. The
+`app/seed.py` fixtures are used by tests only.
+
+## PostgreSQL + pgvector
+
+Point `ONEONE_DATABASE_URL` at a Postgres database and run the migration:
 
 ```bash
 docker run -d --name oneone-pg -e POSTGRES_PASSWORD=oneone -e POSTGRES_USER=oneone \
@@ -41,42 +49,51 @@ uv run uvicorn app.main:app --port 8000
 ```
 
 `alembic upgrade head` creates the schema, the `vector` extension, and the HNSW cosine
-index on `knowledge_chunks.embedding`. The app also bootstraps the extension and index on
-startup when the database user may create extensions. Embeddings default to a
-deterministic 768-dimension local hasher; set `ONEONE_EMBEDDING_BASE_URL`,
-`ONEONE_EMBEDDING_MODEL`, and `ONEONE_EMBEDDING_API_KEY` to use an OpenAI-compatible
-embedding provider instead.
+index on `knowledge_chunks.embedding`. In production set
+`ONEONE_AUTO_CREATE_TABLES=false` so migrations own the schema; the Docker entrypoint
+runs `alembic upgrade head` before starting Uvicorn.
 
-### Authentication
+Set `ONEONE_EMBEDDING_BASE_URL`, `ONEONE_EMBEDDING_MODEL`, and
+`ONEONE_EMBEDDING_API_KEY` to use an OpenAI-compatible embedding provider. Without one,
+retrieval is lexical-only.
 
-The API seeds three demo accounts, all with password `oneone-demo`:
+## Authentication
 
-| Account | Email | Access |
-| --- | --- | --- |
-| Demo owner | `inni@oneonelabs.dev` | Owner of Inni's workspace, admin of Acme Support |
-| Demo viewer | `viewer@oneonelabs.dev` | Read-only member of Inni's workspace |
-| Acme owner | `maya@acme.com` | Owner of the empty Acme Support workspace |
+There are no demo accounts. The first owner is bootstrapped from the environment:
 
-Sessions are stored as SHA-256 hashes in `auth_sessions` and delivered as the HttpOnly
-`oneone_session` cookie; bearer tokens and `oneone_sk_` API keys are also accepted.
-`ONEONE_AUTH_REQUIRED=false` keeps the anonymous demo principal for local UI work; set it
-to `true` to require auth. Data routes run through a tenant-scoped session that filters
-every table with a `workspace_id` and rejects cross-workspace writes. Roles are owner,
-admin, member, and viewer; viewer is read-only.
+```bash
+ONEONE_BOOTSTRAP_EMAIL=owner@example.com
+ONEONE_BOOTSTRAP_PASSWORD=<a-strong-password>
+ONEONE_BOOTSTRAP_WORKSPACE_NAME=Workspace
+```
 
-Webhook execution accepts private/loopback destinations by default so local endpoints
-work in development. Set `ONEONE_ALLOW_PRIVATE_WEBHOOKS=false` outside development.
-Auth secrets are stored in SQLite for this prototype; move them to a KMS or vault
-before production use.
+`POST /auth/register` returns `403` unless `ONEONE_REGISTRATION_ENABLED=true`. Everyone
+else joins through an invitation created by an owner or admin.
+
+- Passwords require 12+ characters and three of four character classes, and are checked
+  against a common-password blocklist.
+- Invitations use a single-use `oneone_inv_` token, hashed at rest, with a 72-hour TTL.
+- Sessions are stored as SHA-256 hashes in `auth_sessions` and delivered as the HttpOnly
+  `oneone_session` cookie; bearer tokens and `oneone_sk_` API keys are also accepted.
+- Roles are owner, admin, member, and viewer. Viewer is read-only; only owners can grant
+  ownership, and the last owner cannot be removed.
+- Login throttling uses an in-process sliding window. Run a single replica or move the
+  limiter to shared storage before scaling horizontally.
+- Integration credentials are encrypted with a Fernet key derived from
+  `ONEONE_SECRET_KEY`. Rotating the key invalidates sessions and makes stored credentials
+  unreadable.
+
+Webhook execution rejects private/loopback destinations unless
+`ONEONE_ALLOW_PRIVATE_WEBHOOKS=true`.
 
 ## Test
 
 ```bash
 uv run pytest
-uv run ruff check .
+uv run ruff check app tests
 ```
 
-Tests use an in-memory SQLite database and do not touch the development data.
+Tests use an in-memory SQLite database and never touch development data.
 
 ### Audio extra
 
@@ -93,43 +110,76 @@ curl -L -o models/ggml-tiny.en.bin \
 
 ffmpeg must be on `PATH`. Whisper runs with `use_gpu=false` because the Vulkan path
 produced corrupted transcripts on Windows during development. The `slt` Flite voice is
-the default; both providers are local, so no API key is required. Check readiness with
-`GET /api/v1/runtime/status` (`audio_available`, `audio_transport`, `stt_provider`,
-`tts_provider`).
+the default. Check readiness with `GET /api/v1/runtime/status`.
 
 ## Endpoints
 
+### Auth and workspace
+
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/v1/auth/register` | Create a user and an owned workspace |
+| POST | `/api/v1/auth/register` | Create a user and owned workspace; `403` unless registration is enabled |
 | POST | `/api/v1/auth/login` | Start a session and set the HttpOnly cookie |
+| POST | `/api/v1/auth/accept-invite` | Accept an invitation and start a session |
 | POST | `/api/v1/auth/logout` | Revoke the current session |
+| POST | `/api/v1/auth/password` | Change the current password |
 | GET | `/api/v1/auth/me` | Current user, workspace, role, and memberships |
 | GET | `/api/v1/auth/workspaces` | List the caller's workspaces |
 | POST | `/api/v1/auth/workspaces` | Create a workspace owned by the caller |
 | POST | `/api/v1/auth/workspace` | Switch the active workspace |
+| GET/PATCH | `/api/v1/auth/workspace` | Read or update workspace settings |
 | GET | `/api/v1/auth/members` | List workspace members |
-| POST | `/api/v1/auth/members` | Add a member by email |
+| POST | `/api/v1/auth/members` | Invite a member by email |
 | PATCH | `/api/v1/auth/members/{id}` | Change a member's role |
 | DELETE | `/api/v1/auth/members/{id}` | Remove a member |
+| GET | `/api/v1/auth/invitations` | List pending invitations |
+| DELETE | `/api/v1/auth/invitations/{id}` | Cancel an invitation |
 | GET | `/api/v1/auth/api-keys` | List workspace API keys |
 | POST | `/api/v1/auth/api-keys` | Create a key; the secret is returned once |
 | DELETE | `/api/v1/auth/api-keys/{id}` | Revoke an API key |
+
+### Agents, versions, workflow
+
+| Method | Path | Purpose |
+| --- | --- | --- |
 | GET | `/api/v1/agents` | List/filter agents (`status`, `q`, `limit`, `offset`) |
-| POST | `/api/v1/agents` | Create an agent (slug id optional) |
+| POST | `/api/v1/agents` | Create an agent; `voice_id` must exist in the catalog |
 | GET | `/api/v1/agents/{id}` | Agent detail |
-| PATCH | `/api/v1/agents/{id}` | Update config/setup |
-| DELETE | `/api/v1/agents/{id}` | Delete agent and its conversations |
+| PATCH | `/api/v1/agents/{id}` | Update config; records a version snapshot |
+| DELETE | `/api/v1/agents/{id}` | Delete the agent and its dependencies |
 | POST | `/api/v1/agents/{id}/duplicate` | Copy as a draft with metrics reset |
+| GET | `/api/v1/agents/{id}/versions` | Version history |
+| POST | `/api/v1/agents/{id}/versions` | Create a version snapshot |
+| POST | `/api/v1/agents/{id}/versions/{version_id}/restore` | Restore a version |
+| GET/PUT | `/api/v1/agents/{id}/workflow` | Read or replace the workflow graph |
+
+### Conversations, end users, issues
+
+| Method | Path | Purpose |
+| --- | --- | --- |
 | GET | `/api/v1/conversations` | List/filter (`agent_id`, `channel`, `sentiment`, `q`) |
 | POST | `/api/v1/conversations` | Ingest a completed or in-progress conversation |
 | GET | `/api/v1/conversations/{id}` | Transcript, evaluation, and metadata |
-| PATCH | `/api/v1/conversations/{id}` | Update outcome, tags, transcript, evaluation |
+| PATCH | `/api/v1/conversations/{id}` | Update outcome, tags, transcript, or evaluation |
 | DELETE | `/api/v1/conversations/{id}` | Remove a conversation |
+| GET | `/api/v1/end-users` | List/filter end users |
+| POST | `/api/v1/end-users` | Create an end user |
+| GET | `/api/v1/end-users/{id}` | End-user detail |
+| PATCH | `/api/v1/end-users/{id}` | Update an end user |
+| DELETE | `/api/v1/end-users/{id}` | Delete an end user |
+| GET | `/api/v1/issues` | List/filter issues |
+| GET | `/api/v1/issues/stats` | Issue totals by severity and status |
+| POST | `/api/v1/issues` | Create an issue |
+| GET/PATCH/DELETE | `/api/v1/issues/{id}` | Read, update, or delete an issue |
+
+### Knowledge and tools
+
+| Method | Path | Purpose |
+| --- | --- | --- |
 | GET | `/api/v1/knowledge/documents` | List/filter documents (`agent_id`, `status`, `q`) |
 | POST | `/api/v1/knowledge/documents` | Create a document and index its chunks |
 | GET | `/api/v1/knowledge/documents/{id}` | Document metadata plus full content |
-| PATCH | `/api/v1/knowledge/documents/{id}` | Update metadata/content (reindexes on content change) |
+| PATCH | `/api/v1/knowledge/documents/{id}` | Update metadata/content (reindexes on change) |
 | DELETE | `/api/v1/knowledge/documents/{id}` | Delete a document and its chunks |
 | POST | `/api/v1/knowledge/documents/{id}/reindex` | Rebuild chunks for a document |
 | GET | `/api/v1/knowledge/documents/{id}/chunks` | List indexed chunks in order |
@@ -137,14 +187,19 @@ the default; both providers are local, so no API key is required. Check readines
 | GET | `/api/v1/knowledge/stats` | Document/chunk/token totals by status |
 | GET | `/api/v1/tools` | List/filter tools (`kind`, `status`, `agent_id`, `q`) |
 | POST | `/api/v1/tools` | Create a webhook or built-in tool |
-| GET | `/api/v1/tools/{id}` | Tool definition (secrets and sensitive headers redacted) |
+| GET | `/api/v1/tools/{id}` | Tool definition (secrets redacted) |
 | PATCH | `/api/v1/tools/{id}` | Update endpoint, schema, auth, limits, or status |
 | DELETE | `/api/v1/tools/{id}` | Delete a tool and its call history |
 | PUT | `/api/v1/tools/{id}/agents` | Replace the tool's agent assignments |
 | POST | `/api/v1/tools/{id}/test` | Validate arguments and execute; records the call |
 | GET | `/api/v1/tools/{id}/calls` | Call history for one tool |
-| GET | `/api/v1/tools/calls` | Workspace call log (`tool_id`, `status`, `agent_id`, `conversation_id`) |
-| GET | `/api/v1/tools/stats` | Tool/call totals, success rate, latency, last 24 h |
+| GET | `/api/v1/tools/calls` | Workspace call log |
+| GET | `/api/v1/tools/stats` | Tool/call totals, success rate, latency |
+
+### Runtime
+
+| Method | Path | Purpose |
+| --- | --- | --- |
 | GET | `/api/v1/runtime/status` | Runtime engine, provider, transport, and session counts |
 | POST | `/api/v1/runtime/sessions` | Start a runtime session and mirroring conversation |
 | GET | `/api/v1/runtime/sessions` | List sessions (`agent_id`, `status`) |
@@ -153,92 +208,93 @@ the default; both providers are local, so no API key is required. Check readines
 | POST | `/api/v1/runtime/sessions/{id}/end` | End the session and finalize the conversation |
 | WS | `/api/v1/runtime/sessions/{id}/stream` | Streaming text protocol (`oneone.runtime.v1`) |
 | WS | `/api/v1/runtime/sessions/{id}/audio` | PCM16 audio protocol (Pipecat pipeline) |
+
+The runtime requires a configured OpenAI-compatible LLM. There is no deterministic
+canned-reply fallback: if the provider is unavailable, the request returns an error.
+Caller messages retrieve cited knowledge and execute matching tools through tool calling.
+
+### Telephony and campaigns
+
+| Method | Path | Purpose |
+| --- | --- | --- |
 | GET | `/api/v1/telephony/numbers` | List/filter numbers (`provider`, `status`, `agent_id`, `q`) |
-| POST | `/api/v1/telephony/numbers` | Provision a number record (demo or BYOK carrier) |
-| GET | `/api/v1/telephony/numbers/{id}` | Number detail (SIP secrets redacted) |
-| PATCH | `/api/v1/telephony/numbers/{id}` | Update label, status, carrier config, routing |
-| DELETE | `/api/v1/telephony/numbers/{id}` | Release a number and its call history |
+| POST | `/api/v1/telephony/numbers` | Register an owned E.164 number or SIP URI |
+| GET/PATCH/DELETE | `/api/v1/telephony/numbers/{id}` | Read, update, or release a number |
 | PUT | `/api/v1/telephony/numbers/{id}/agent` | Attach or detach an agent |
-| POST | `/api/v1/telephony/numbers/{id}/test-call` | Log a simulated outbound test call |
-| GET | `/api/v1/telephony/calls` | Call log (`phone_number_id`, `agent_id`, `direction`, `status`, `q`) |
+| POST | `/api/v1/telephony/numbers/{id}/test-call` | Place a real outbound call (`to_number` required) |
+| GET | `/api/v1/telephony/calls` | Call log |
 | POST | `/api/v1/telephony/calls` | Record an inbound/outbound call |
 | GET | `/api/v1/telephony/calls/{id}` | Call detail |
 | GET | `/api/v1/telephony/stats` | Number, call, connect-rate, duration, and cost totals |
 | GET | `/api/v1/telephony/carriers` | Twilio/Telnyx/SIP carrier mode and connection state |
-| GET | `/api/v1/tests` | List/filter tests (`agent_id`, `type`, `status`, `q`) |
-| POST | `/api/v1/tests` | Create a test with caller turns, criteria, guardrails, tools |
-| GET | `/api/v1/tests/stats` | Suite, status, 7-day run, pass-rate, and latency totals |
-| GET | `/api/v1/tests/runs` | Run history (`test_id`, `agent_id`, `status`) |
-| POST | `/api/v1/tests/run` | Batch run; failing and unrun tests by default (max 50) |
-| GET | `/api/v1/tests/{id}` | Test detail |
-| PATCH | `/api/v1/tests/{id}` | Update scenario, criteria, guardrails, tools, or enabled |
-| DELETE | `/api/v1/tests/{id}` | Delete a test and its runs |
-| POST | `/api/v1/tests/{id}/run` | Run one test and return checks plus transcript |
-| GET | `/api/v1/tests/{id}/runs` | Runs for one test |
-| GET | `/api/v1/channels` | List/filter deployments (`kind`, `status`, `agent_id`, `q`) |
-| POST | `/api/v1/channels` | Add a channel deployment and assign an agent |
-| GET | `/api/v1/channels/stats` | Channel status, 24-hour traffic, and weighted first response |
-| GET | `/api/v1/channels/{id}` | Channel deployment detail |
-| PATCH | `/api/v1/channels/{id}` | Update name, agent, status, greeting, domains, or config |
-| DELETE | `/api/v1/channels/{id}` | Remove a channel deployment |
+| POST | `/api/v1/telephony/twilio/status` | Signature-verified Twilio callback |
+| POST | `/api/v1/telephony/telnyx/events` | Signature-verified Telnyx callback |
 | GET | `/api/v1/campaigns` | List/filter campaigns (`status`, `agent_id`, `q`) |
 | POST | `/api/v1/campaigns` | Create a campaign with contacts, window, and retries |
 | GET | `/api/v1/campaigns/stats` | Campaign status, audience, connect-rate, and DNC totals |
-| GET | `/api/v1/campaigns/dnc` | List do-not-call entries |
-| POST | `/api/v1/campaigns/dnc` | Add a do-not-call entry |
+| GET/POST | `/api/v1/campaigns/dnc` | List or add do-not-call entries |
 | DELETE | `/api/v1/campaigns/dnc/{id}` | Remove a do-not-call entry |
-| GET | `/api/v1/campaigns/{id}` | Campaign detail |
-| PATCH | `/api/v1/campaigns/{id}` | Update audience, window, retries, or consent |
-| DELETE | `/api/v1/campaigns/{id}` | Delete a campaign |
+| GET/PATCH/DELETE | `/api/v1/campaigns/{id}` | Read, update, or delete a campaign |
 | POST | `/api/v1/campaigns/{id}/pause` | Pause a running campaign |
 | POST | `/api/v1/campaigns/{id}/resume` | Start or resume a campaign |
 | POST | `/api/v1/campaigns/{id}/duplicate` | Copy a campaign as a fresh draft |
-| POST | `/api/v1/campaigns/{id}/dial` | Simulate the next dial and log a telephony call |
+| POST | `/api/v1/campaigns/{id}/dial` | Place a real dial (`to_number` required) |
 | GET | `/api/v1/campaigns/{id}/calls` | Recent calls logged by the campaign |
+
+There is no simulated dialing. A dial requires carrier credentials, an active number, an
+explicit destination, recorded consent, and DNC clearance.
+
+### Tests, channels, analytics, webhooks
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/v1/tests` | List/filter tests (`agent_id`, `type`, `status`, `q`) |
+| POST | `/api/v1/tests` | Create a test with caller turns, criteria, guardrails, tools |
+| GET | `/api/v1/tests/stats` | Suite, status, run, pass-rate, and latency totals |
+| GET | `/api/v1/tests/runs` | Run history |
+| POST | `/api/v1/tests/run` | Batch run; failing and unrun tests by default (max 50) |
+| GET/PATCH/DELETE | `/api/v1/tests/{id}` | Read, update, or delete a test |
+| POST | `/api/v1/tests/{id}/run` | Run one test; returns checks plus transcript |
+| GET | `/api/v1/tests/{id}/runs` | Runs for one test |
+| GET | `/api/v1/channels` | List/filter deployments |
+| POST | `/api/v1/channels` | Add a channel deployment and assign an agent |
+| GET | `/api/v1/channels/stats` | Status, 24-hour traffic, and weighted first response |
+| GET/PATCH/DELETE | `/api/v1/channels/{id}` | Read, update, or remove a deployment |
 | GET | `/api/v1/analytics/overview` | Workspace analytics (`days`, 1–90) |
-| GET | `/api/v1/analytics/timeseries` | Series and stat cards (`days`, optional `agent_id`) |
-| GET | `/api/v1/analytics/agents` | Per-agent analytics for the workspace |
-| GET | `/api/v1/analytics/agents/{agent_id}` | Agent analytics, outcomes, cost, and latency |
+| GET | `/api/v1/analytics/timeseries` | Series and stat cards |
+| GET | `/api/v1/analytics/agents` | Per-agent analytics |
+| GET | `/api/v1/analytics/agents/{id}` | Agent analytics, outcomes, cost, and latency |
 | GET | `/api/v1/analytics/health` | Analytics module health |
 | GET | `/api/v1/webhooks/events` | Webhook event catalog |
 | GET | `/api/v1/webhooks/stats` | Endpoint, delivery, success, and failing totals |
 | GET | `/api/v1/webhooks/signing-secret` | Workspace signing secret |
 | POST | `/api/v1/webhooks/signing-secret/rotate` | Rotate the workspace signing secret |
-| GET | `/api/v1/webhooks` | List endpoints (`status`, `q`) |
-| POST | `/api/v1/webhooks` | Add an endpoint and subscribe it to events |
-| GET | `/api/v1/webhooks/{id}` | Endpoint detail with 7-day health |
-| PATCH | `/api/v1/webhooks/{id}` | Update URL, events, description, status, or retries |
-| DELETE | `/api/v1/webhooks/{id}` | Remove an endpoint and its delivery history |
+| GET/POST | `/api/v1/webhooks` | List or add endpoints |
+| GET/PATCH/DELETE | `/api/v1/webhooks/{id}` | Read, update, or remove an endpoint |
 | POST | `/api/v1/webhooks/{id}/test` | Send a signed `webhook.test` delivery |
-| GET | `/api/v1/webhooks/{id}/deliveries` | Delivery history (`limit`, `offset`) |
-| POST | `/api/v1/webhooks/{id}/deliveries` | Send a custom test payload |
+| GET/POST | `/api/v1/webhooks/{id}/deliveries` | Delivery history or custom test payload |
+
+### Guardrails, procedures, integrations, voices
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET/POST | `/api/v1/guardrails` | List or create guardrails |
+| PATCH/DELETE | `/api/v1/guardrails/{id}` | Update or delete a guardrail |
+| GET/POST | `/api/v1/procedures` | List or create procedures |
+| PATCH/DELETE | `/api/v1/procedures/{id}` | Update or delete a procedure |
+| GET/POST | `/api/v1/integrations` | List or connect integrations |
+| PATCH/DELETE | `/api/v1/integrations/{id}` | Update or remove an integration |
+| GET | `/api/v1/voices` | Read-only Flite voice catalog |
 
 Tool definitions carry a JSON Schema in `parameters`. Arguments are validated before
 execution, path placeholders like `{guest_id}` are URL-encoded, and `GET`/`DELETE`
 arguments become query parameters while `POST`/`PUT`/`PATCH` arguments become a JSON
-body. Failures are recorded with the HTTP status, attempt count, latency, and error, and
+body. Failures are recorded with the HTTP status, attempt count, latency, and error;
 `max_retries` retries 5xx responses and transport errors with exponential backoff.
-`transfer_to_human`, `end_call`, and `detect_voicemail` execute locally and return a
-structured action for the future Pipecat runtime.
 
-## Runtime
+## Runtime protocols
 
-The runtime is a text/WebSocket control plane for the live preview. Creating a session
-creates a mirroring conversation, seeds it with the agent's first message, and exposes
-the transcript through the normal conversations API. Caller messages retrieve knowledge
-with citations, run matching built-in tools, and return a reply.
-
-By default replies are deterministic and grounded only in retrieved knowledge, so no
-API key is needed. Set an OpenAI-compatible provider to use a hosted model; a provider
-failure is reported in `provider_error` and the reply falls back to the local path:
-
-```bash
-ONEONE_LLM_BASE_URL=https://api.openai.com/v1
-ONEONE_LLM_MODEL=gpt-4o-mini
-ONEONE_LLM_API_KEY=sk-...
-```
-
-The WebSocket sends JSON text frames:
+### Text WebSocket
 
 | Direction | Event | Payload |
 | --- | --- | --- |
@@ -264,169 +320,55 @@ frames and emits reply audio in the same format. The Pipecat pipeline is:
 caller PCM -> energy VAD -> Whisper STT -> runtime reply -> Flite TTS -> socket sink
 ```
 
-The runtime reply stage calls the same `process_message` used by the text transport, so
-audio sessions mirror conversations, retrieve cited knowledge, and execute tools. JSON
-events share the text contract and add audio-specific messages:
+If the audio extra, ffmpeg, or the model is missing, the route returns an `error` event
+and closes with code 4403; the text transport continues to work.
 
-| Direction | Event / frame | Payload |
-| --- | --- | --- |
-| client | binary | PCM16 mono 16 kHz microphone audio |
-| server | binary | PCM16 mono 16 kHz reply audio |
-| server | `audio.ready` | `format`, `sample_rate`, session, STT/TTS providers |
-| server | `transcript.user` | final Whisper transcript |
-| client | `user_message` | optional typed text, answered with speech |
-| server | `assistant.started` / `.delta` / `.completed` | same as the text protocol |
-| server | `audio.started` / `audio.completed` | playback boundaries |
-| client | `end`, `ping` | finalize session / keepalive |
+## Modules
 
-The first message is spoken automatically when a fresh session connects. If the optional
-audio extra, ffmpeg, or the model is missing, the route returns an `error` event and
-closes with code 4403; the text transport continues to work.
-
-Knowledge retrieval is hybrid: lexical TF-IDF-style scoring over paragraph chunks plus
-cosine similarity over 768-dimension chunk embeddings. SQLite stores embeddings as JSON;
-Postgres stores them in a pgvector column with an HNSW cosine index. The embedding
-provider defaults to a local deterministic hasher, so semantic search works without an
-API key.
-
-## Tests & evals
-
-Suites live in `/api/v1/tests`. A test stores ordered caller turns, success criteria
-(use `|` for alternatives), forbidden phrases, expected tools, and a scenario/tool/
-guardrail type. Running a test replays the turns through the same knowledge retrieval,
-deterministic reply path, built-in tool triggers, and optional LLM provider fallback as
-the runtime, then stores per-check results, latency, and the full transcript. A test
-passes only when every check passes (score 100); status is `passed`, `failed`, or
-`not_run`, and `pass_rate` is cumulative across runs.
-
-`POST /tests/run` runs up to 50 enabled tests. By default `only_failing=true`, which
-includes tests that have never run; pass `only_failing=false` to rerun the whole suite,
-and filter with `agent_id` or `type`. Eight seeded tests cover hotel, lead qualification,
-and support scenarios, with six stored run records for the latest evaluated tests. Checks
-are deterministic keyword, forbidden-phrase, and expected-tool assertions; LLM-as-judge
-scoring is a future module.
-
-## Telephony
-
-Numbers, agent assignment, carrier metadata, and the call log live in SQLite and are
-served by `/api/v1/telephony`. The module defaults to **demo mode**: buying a number
-creates a provisioning record and `POST /numbers/{id}/test-call` logs a completed
-outbound call without dialing a carrier.
-
-Carrier credentials are optional and read from the environment:
-
-```bash
-ONEONE_TWILIO_ACCOUNT_SID=AC...
-ONEONE_TWILIO_AUTH_TOKEN=...
-ONEONE_TELNYX_API_KEY=...
-```
-
-`GET /telephony/carriers` reports `Twilio`/`Telnyx` as `byok` when credentials are
-present and `demo` otherwise; a SIP trunk with `sip_uri` set reports `live`. No live
-dialing or carrier provisioning is performed yet. `sip_secret` and secret-like keys in
-`carrier_config` are never returned — responses expose `has_sip_secret` and `••••`
-placeholders instead. Releasing a number deletes its calls, and inbound call records
-increment the number's rolling `inbound` counter used by the 7-day stats.
-
-## Outbound campaigns
-
-Campaigns live in `/api/v1/campaigns`. Each record carries an agent, status (`draft`,
-`scheduled`, `running`, `paused`, `completed`), audience size, progress, connected count,
-connect rate, meetings booked, start date, calling window, retry delays, consent state,
-and last DNC sync. Status transitions are explicit endpoints: `pause` only accepts a
-running campaign, while `resume` starts a paused, scheduled, or draft campaign and
-rejects campaigns with no remaining contacts. `duplicate` creates a fresh draft with the
-same agent, audience, and calling rules.
-
-`POST /campaigns/{id}/dial` simulates one dial on a running campaign. It picks an active
-number, deterministically produces a connected, voicemail, or missed outcome from the
-campaign's connect rate, writes a telephony `Call` row, updates progress/connected/
-meetings, and marks the campaign complete when the audience is exhausted. Campaign calls
-are linked through the call summary prefix `Outbound campaign [id]`, so the existing call
-log and telephony stats stay in sync without a schema migration.
-
-The do-not-call list is stored in `do_not_call_entries` and served under
-`/campaigns/dnc`; entries are unique by phone and campaign stats expose the current count.
-Four campaigns and four DNC entries are seeded to mirror the frontend.
-
-## Channels
-
-Channel deployments live in `/api/v1/channels`. Each record carries a kind (`web`,
-`phone`, `whatsapp`, `sms`, `slack`, `email`, `telegram`, `teams`), status (`live`,
-`setup`, `paused`), assigned agent, greeting, allowed domains, free-form config, uptime,
-error rate, and 24-hour traffic. `GET /channels/stats` sums conversations and computes
-the traffic-weighted average first-response time across channels with traffic. Five
-seeded deployments mirror the frontend: web, inbound phone, WhatsApp (setup), SMS
-(paused), and Slack.
-
-## Analytics
-
-Analytics is computed from `AnalyticsDaily` rollups plus live conversations in the window.
-`GET /analytics/overview` returns summary deltas, a daily series, stat cards, per-agent
-rows, outcomes, sentiment, topics, and recent evaluations. `GET /analytics/agents/{id}`
-adds cost slices and a latency budget. Previous-window snapshots drive the deltas.
-
-Outcome counts are scaled to the rollup conversation total so the donut segments sum to
-the headline count. Telephony cost is added only for calls without a `conversation_id`,
-so a call linked to a conversation is not counted twice. Seven days of rollups are
-seeded for the four demo agents.
-
-## Webhooks
-
-Endpoints live in `/api/v1/webhooks` and share a workspace-level signing secret stored in
-`AppSetting`. Deliveries POST a JSON envelope (`id`, `type`, `created`, `data`) with
-`X-OneOne-Signature: t=<unix>,v1=<hex HMAC-SHA256>` over `<t>.<body>`, a 2-second
-timeout, and per-endpoint retries with exponential backoff. `GET /webhooks/{id}/deliveries`
-returns the stored status, HTTP code, attempts, latency, response body, and error.
-
-The event catalog covers conversation start/end, tool success/failure, channel creation,
-campaign completion, test failure, and contact creation. The runtime, tool executor,
-channel route, and campaign dialer emit events after the corresponding change. Health is
-`failing` when an endpoint's 7-day success rate is below 90%; `POST /webhooks/{id}/test`
-forces a delivery even when the endpoint is paused. Rotating the secret updates every
-endpoint because the secret is workspace-level, so update receivers before the next
-delivery.
+- **Knowledge** — paragraph chunking, lexical scoring, and optional pgvector cosine
+  similarity. SQLite stores embeddings as JSON; Postgres uses a `vector(768)` column with
+  an HNSW cosine index.
+- **Tests & evals** — replays caller turns through the same retrieval, reply, and tool
+  path as the runtime, stores per-check results and transcripts, and computes cumulative
+  pass rates.
+- **Telephony** — number inventory, agent assignment, carrier metadata, real dialing, and
+  signature-verified status webhooks. SIP secrets and secret-like config keys are redacted.
+- **Campaigns** — explicit status transitions (`draft`, `scheduled`, `running`, `paused`,
+  `completed`), calling windows, retries, consent, DNC enforcement, and campaign reports.
+- **Channels** — deployments across web, phone, SMS, Slack, email, Telegram, and Teams,
+  with agent assignment, greetings, allowed domains, health, and 24-hour traffic stats.
+- **Analytics** — daily rollups plus live conversations; previous-window deltas, outcome
+  scaling, sentiment, topics, evaluations, cost, and latency.
+- **Webhooks** — workspace signing secret, HMAC-SHA256 signatures, per-endpoint retries,
+  delivery history, test events, and health.
+- **Integrations** — connection records with credentials encrypted at rest.
+- **Voices** — the Flite catalog is the source of truth for `voice_id` and display names.
 
 ## Layout
 
 ```
 app/
-  main.py              App factory, CORS, lifespan
-  models.py            SQLModel tables (Agent, Conversation, KnowledgeDocument, KnowledgeChunk, Tool, ToolCall, RuntimeSession, PhoneNumber, Call, AgentTest, TestRun, ChannelDeployment, OutboundCampaign, DoNotCallEntry, AnalyticsDaily, WebhookEndpoint, WebhookDelivery, AppSetting, User, Workspace, WorkspaceMember, AuthSession, ApiKey)
+  main.py              App factory, middleware, lifespan, health check
+  models.py            SQLModel tables for every module
   schemas.py           Request/response contracts
   services.py          Slug/id generation, metric/setup defaults
-  auth.py              Password hashing, sessions, API keys, roles, auth seeding
-  embeddings.py        Local hashed embeddings + optional remote provider
-  knowledge.py         Chunking, tokenization, hybrid retrieval
+  auth.py              Bootstrap, invitations, sessions, API keys, roles
+  security.py          Password policy, rate limiting, Fernet encryption
+  embeddings.py        Optional embedding provider
+  knowledge.py         Chunking and cited retrieval
   tools.py             Schema validation, webhook execution, retries, built-ins
-  runtime.py           Session lifecycle, grounded replies, citations, streaming
+  runtime.py           Session lifecycle, LLM tool calling, streaming
   evals.py             Scenario replay, checks, run persistence, pass rates
   analytics.py         Daily rollups, window metrics, outcomes, cost, latency
   webhooks.py          Event catalog, HMAC signing, delivery, retries, emission
+  carrier.py           Twilio/Telnyx client and webhook verification
+  telephony.py         Numbers, calls, carrier dialing, DNC enforcement
   audio.py             ffmpeg Whisper STT and Flite TTS helpers
   audio_pipeline.py    Pipecat VAD/STT/reply/TTS processors and lifecycle
-  seed.py              Demo data mirroring the frontend
+  seed.py              Test fixtures only
   core/config.py       ONEONE_* settings
-  core/db.py           Engine, tenant-scoped session, seeding, Postgres bootstrap
-  api/routes/auth.py
-  api/routes/agents.py
-  api/routes/analytics.py
-  api/routes/campaigns.py
-  api/routes/channels.py
-  api/routes/conversations.py
-  api/routes/knowledge.py
-  api/routes/runtime.py
-  api/routes/telephony.py
-  api/routes/tests.py
-  api/routes/tools.py
-  api/routes/webhooks.py
-migrations/            Alembic environment and initial schema
-tests/
+  core/db.py           Engine, tenant-scoped session, bootstrap
+  api/routes/          One router per module
+migrations/            Alembic environment and production schema
+tests/                 In-memory SQLite API tests
 ```
-
-## Next
-
-1. Real Twilio/Telnyx provisioning and dialing behind the existing telephony contracts.
-2. LLM-as-judge scoring and publish-gate regression rules on top of test runs.
-3. Move tool auth secrets into a vault and add per-conversation tool budgets.
-4. Optional BYOK STT/TTS providers alongside the local audio pipeline.

@@ -1,13 +1,17 @@
+import logging
 from collections.abc import Generator
 from functools import lru_cache
 
-from sqlalchemy import event, inspect
+from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlalchemy.sql import Select
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.auth import DEMO_WORKSPACE_ID, seed_auth_data
+from app.auth import bootstrap_owner
 from app.core.config import get_settings
+from app.models import User
+
+logger = logging.getLogger("oneone.db")
 
 
 class TenantSession(Session):
@@ -15,7 +19,8 @@ class TenantSession(Session):
 
     Every table with a ``workspace_id`` column is filtered automatically on
     ``exec`` and ``get``, and new rows inherit the session workspace on flush.
-    Pass ``workspace_id=None`` for auth and seed work that must span workspaces.
+    Pass ``workspace_id=None`` for auth and bootstrap work that must span
+    workspaces.
     """
 
     def __init__(self, *args, workspace_id: str | None = None, **kwargs):
@@ -95,26 +100,6 @@ def get_session() -> Generator[Session, None, None]:
         yield session
 
 
-def _migrate_sqlite(engine: Engine) -> None:
-    """Add workspace columns to databases created before multi-tenancy."""
-
-    if engine.dialect.name != "sqlite":
-        return
-    inspector = inspect(engine)
-    existing = set(inspector.get_table_names())
-    for table in SQLModel.metadata.sorted_tables:
-        if table.name not in existing or "workspace_id" not in table.c:
-            continue
-        columns = {column["name"] for column in inspector.get_columns(table.name)}
-        if "workspace_id" in columns:
-            continue
-        with engine.begin() as connection:
-            connection.exec_driver_sql(
-                f'ALTER TABLE "{table.name}" ADD COLUMN workspace_id '
-                f"VARCHAR(64) NOT NULL DEFAULT '{DEMO_WORKSPACE_ID}'"
-            )
-
-
 def _prepare_postgres(engine: Engine) -> None:
     if engine.dialect.name != "postgresql":
         return
@@ -133,39 +118,17 @@ def _create_vector_index(engine: Engine) -> None:
 
 
 def init_db() -> None:
+    settings = get_settings()
     engine = get_engine()
     _prepare_postgres(engine)
-    _migrate_sqlite(engine)
-    SQLModel.metadata.create_all(engine)
-    _create_vector_index(engine)
-
-    if not get_settings().seed_demo_data:
-        return
-
-    from app.models import Agent
-    from app.seed import (
-        seed_analytics_data,
-        seed_campaigns_data,
-        seed_channels_data,
-        seed_demo_data,
-        seed_knowledge_data,
-        seed_telephony_data,
-        seed_tests_data,
-        seed_tools_data,
-        seed_webhooks_data,
-    )
+    if settings.auto_create_tables:
+        SQLModel.metadata.create_all(engine)
+        _create_vector_index(engine)
 
     with Session(engine) as session:
-        seed_auth_data(session)
-
-    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
-        if session.exec(select(Agent)).first() is None:
-            seed_demo_data(session)
-        seed_knowledge_data(session)
-        seed_tools_data(session)
-        seed_telephony_data(session)
-        seed_tests_data(session)
-        seed_channels_data(session)
-        seed_campaigns_data(session)
-        seed_analytics_data(session)
-        seed_webhooks_data(session)
+        bootstrap_owner(session)
+        if session.exec(select(User)).first() is None:
+            logger.warning(
+                "No users exist. Set ONEONE_BOOTSTRAP_EMAIL and "
+                "ONEONE_BOOTSTRAP_PASSWORD to create the first owner."
+            )

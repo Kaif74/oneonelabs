@@ -241,21 +241,126 @@ export async function listMembers(): Promise<AuthMember[]> {
   return members.map(mapMember);
 }
 
+export interface MemberInviteResult {
+  member: AuthMember | null;
+  invitation: { id: string; email: string; role: string; expiresAt: string; createdAt: string } | null;
+  inviteUrl: string | null;
+}
+
+export async function acceptInvite(input: { token: string; name: string; password: string }): Promise<AuthSession> {
+  return mapSession(
+    await authRequest<ApiSession>("/auth/accept-invite", {
+      method: "POST",
+      body: { token: input.token, name: input.name, password: input.password },
+    })
+  );
+}
+
 export async function inviteMember(input: {
   email: string;
   name?: string;
   role: string;
-}): Promise<AuthMember> {
-  return mapMember(
-    await authRequest<ApiMember>("/auth/members", {
-      method: "POST",
-      body: {
-        email: input.email,
-        name: input.name ?? "",
-        role: input.role,
-      },
-    })
+}): Promise<MemberInviteResult> {
+  const data = await authRequest<{
+    member: ApiMember | null;
+    invitation: {
+      id: string;
+      email: string;
+      role: string;
+      expires_at: string;
+      created_at: string;
+    } | null;
+    invite_url: string | null;
+  }>("/auth/members", {
+    method: "POST",
+    body: {
+      email: input.email,
+      name: input.name ?? "",
+      role: input.role,
+    },
+  });
+  return {
+    member: data.member ? mapMember(data.member) : null,
+    invitation: data.invitation
+      ? {
+          id: data.invitation.id,
+          email: data.invitation.email,
+          role: data.invitation.role,
+          expiresAt: data.invitation.expires_at,
+          createdAt: data.invitation.created_at,
+        }
+      : null,
+    inviteUrl: data.invite_url ?? null,
+  };
+}
+
+export interface WorkspaceSettings {
+  id: string;
+  name: string;
+  slug: string;
+  plan: string;
+  region: string;
+  timezone: string;
+  retentionDays: number;
+  logoUrl: string;
+  billingEmail: string;
+}
+
+interface ApiWorkspaceSettings {
+  id: string;
+  name: string;
+  slug: string;
+  plan: string;
+  region: string;
+  timezone: string;
+  retention_days: number;
+  logo_url: string;
+  billing_email: string;
+}
+
+function mapWorkspaceSettings(settings: ApiWorkspaceSettings): WorkspaceSettings {
+  return {
+    id: settings.id,
+    name: settings.name,
+    slug: settings.slug,
+    plan: settings.plan,
+    region: settings.region,
+    timezone: settings.timezone,
+    retentionDays: settings.retention_days,
+    logoUrl: settings.logo_url,
+    billingEmail: settings.billing_email,
+  };
+}
+
+export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
+  return mapWorkspaceSettings(await authRequest<ApiWorkspaceSettings>("/auth/workspace"));
+}
+
+export async function updateWorkspaceSettings(patch: {
+  name?: string;
+  region?: string;
+  timezone?: string;
+  retentionDays?: number;
+  logoUrl?: string;
+  billingEmail?: string;
+}): Promise<WorkspaceSettings> {
+  const body: Record<string, unknown> = {};
+  if (patch.name !== undefined) body.name = patch.name;
+  if (patch.region !== undefined) body.region = patch.region;
+  if (patch.timezone !== undefined) body.timezone = patch.timezone;
+  if (patch.retentionDays !== undefined) body.retention_days = patch.retentionDays;
+  if (patch.logoUrl !== undefined) body.logo_url = patch.logoUrl;
+  if (patch.billingEmail !== undefined) body.billing_email = patch.billingEmail;
+  return mapWorkspaceSettings(
+    await authRequest<ApiWorkspaceSettings>("/auth/workspace", { method: "PATCH", body })
   );
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  await authRequest<{ ok: boolean }>("/auth/password", {
+    method: "POST",
+    body: { current_password: currentPassword, new_password: newPassword },
+  });
 }
 
 export async function updateMemberRole(

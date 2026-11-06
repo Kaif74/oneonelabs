@@ -10,43 +10,78 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 
 
+def _tool_call(name: str, call_id: str) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": "{}"},
+    }
+
+
+class ProviderHandler(BaseHTTPRequestHandler):
+    requests: list[dict[str, Any]] = []
+    tool_sequence = 0
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else b""
+        type(self).requests.append(
+            {
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "body": body.decode("utf-8"),
+            }
+        )
+
+        if self.path.startswith("/fail"):
+            self._respond(500, {"error": "provider unavailable"})
+            return
+
+        payload = json.loads(body.decode("utf-8") or "{}")
+        messages = payload.get("messages", [])
+        last = messages[-1] if messages else {}
+        role = last.get("role")
+        text = str(last.get("content", ""))
+        lowered = text.lower()
+
+        if role == "user" and "human" in lowered:
+            type(self).tool_sequence += 1
+            message = {
+                "content": "",
+                "tool_calls": [
+                    _tool_call("transfer_to_human", f"call_{type(self).tool_sequence}")
+                ],
+            }
+        elif role == "user" and ("goodbye" in lowered or "that's all" in lowered):
+            type(self).tool_sequence += 1
+            message = {
+                "content": "",
+                "tool_calls": [_tool_call("end_call", f"call_{type(self).tool_sequence}")],
+            }
+        elif role == "tool" and "end_call" in text:
+            message = {"content": "Thanks for calling Innl's Boutique Hotel. Goodbye!"}
+        elif role == "tool" and "transfer" in text:
+            message = {"content": "I'm connecting you with a human teammate now."}
+        else:
+            message = {"content": "Provider reply: the pool is open until 10 PM."}
+
+        self._respond(200, {"choices": [{"message": message}]})
+
+    def _respond(self, status_code: int, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+
 @pytest.fixture()
 def provider_server() -> Generator[dict[str, Any], None, None]:
-    class Handler(BaseHTTPRequestHandler):
-        requests: list[dict[str, Any]] = []
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length) if length else b""
-            type(self).requests.append(
-                {
-                    "path": self.path,
-                    "authorization": self.headers.get("Authorization"),
-                    "body": body.decode("utf-8"),
-                }
-            )
-
-            if self.path.startswith("/fail"):
-                status_code = 500
-                payload: dict[str, Any] = {"error": "provider unavailable"}
-            else:
-                status_code = 200
-                payload = {
-                    "choices": [
-                        {"message": {"content": "Provider reply: the pool is open until 10 PM."}}
-                    ]
-                }
-
-            data = json.dumps(payload).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, *_: Any) -> None:
-            pass
-
+    Handler = type("Handler", (ProviderHandler,), {"requests": [], "tool_sequence": 0})
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -59,6 +94,20 @@ def provider_server() -> Generator[dict[str, Any], None, None]:
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+@pytest.fixture()
+def llm_settings(
+    provider_server: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> Settings:
+    settings = Settings(
+        llm_base_url=provider_server["url"],
+        llm_model="oneone-test-model",
+        llm_api_key="provider-key",
+    )
+    monkeypatch.setattr("app.runtime.get_settings", lambda: settings)
+    monkeypatch.setattr("app.api.routes.runtime.get_settings", lambda: settings)
+    return settings
 
 
 def create_session(
@@ -104,8 +153,8 @@ def test_start_session_and_status(client: TestClient) -> None:
     assert "transcript" not in listed["items"][0]
 
     runtime_status = client.get("/api/v1/runtime/status").json()
-    assert runtime_status["engine"] == "local-text"
-    assert runtime_status["llm_provider"] == "local"
+    assert runtime_status["engine"] == "text"
+    assert runtime_status["llm_provider"] == "none"
     assert runtime_status["llm_configured"] is False
     assert runtime_status["media_transport"] in {"text-websocket", "text+audio-websocket"}
     assert isinstance(runtime_status["audio_available"], bool)
@@ -117,7 +166,19 @@ def test_start_session_and_status(client: TestClient) -> None:
     assert runtime_status["total_sessions"] == 1
 
 
-def test_message_uses_knowledge_with_citations(client: TestClient) -> None:
+def test_message_without_provider_returns_503(client: TestClient) -> None:
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "Can I cancel my reservation inside 48 hours?"},
+    )
+    assert reply.status_code == 503
+    assert "No LLM provider is configured" in reply.json()["detail"]
+
+
+def test_message_uses_provider_and_knowledge(
+    client: TestClient, llm_settings: Settings
+) -> None:
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -125,12 +186,12 @@ def test_message_uses_knowledge_with_citations(client: TestClient) -> None:
     )
     assert reply.status_code == 200
     body = reply.json()
-    assert body["provider"] == "local"
+    assert body["provider"] == "openai-compatible"
     assert body["provider_error"] is None
     assert body["session_status"] == "active"
     assert body["citations"]
     assert body["citations"][0]["document_id"] == "doc_cancellation"
-    assert "48 hours" in body["message"]["text"]
+    assert body["message"]["text"].startswith("Provider reply:")
     assert body["message"]["role"] == "agent"
     assert body["took_ms"] >= 0
 
@@ -144,7 +205,9 @@ def test_message_uses_knowledge_with_citations(client: TestClient) -> None:
     assert "Agent:" in conversation["summary"]
 
 
-def test_transfer_tool_is_recorded(client: TestClient) -> None:
+def test_transfer_tool_is_recorded(
+    client: TestClient, llm_settings: Settings
+) -> None:
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -158,7 +221,7 @@ def test_transfer_tool_is_recorded(client: TestClient) -> None:
     assert tool_call["name"] == "transfer_to_human"
     assert tool_call["status"] == "success"
     assert tool_call["result"]["action"] == "transfer"
-    assert tool_call["result"]["target"] == "human teammate"
+    assert tool_call["result"]["target"] == "human"
 
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
     assert [item["role"] for item in detail["transcript"]] == [
@@ -174,7 +237,9 @@ def test_transfer_tool_is_recorded(client: TestClient) -> None:
     assert calls["items"][0]["conversation_id"] == session["conversation_id"]
 
 
-def test_end_call_finishes_session(client: TestClient) -> None:
+def test_end_call_finishes_session(
+    client: TestClient, llm_settings: Settings
+) -> None:
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -246,7 +311,9 @@ def test_manual_end_and_validation(client: TestClient) -> None:
     assert missing.status_code == 404
 
 
-def test_websocket_streaming_and_disconnect(client: TestClient) -> None:
+def test_websocket_streaming_and_disconnect(
+    client: TestClient, llm_settings: Settings
+) -> None:
     session = create_session(client)
     url = f"/api/v1/runtime/sessions/{session['id']}/stream"
     deltas: list[str] = []
@@ -257,7 +324,7 @@ def test_websocket_streaming_and_disconnect(client: TestClient) -> None:
         assert ready["protocol"] == "oneone.runtime.v1"
         assert ready["session"]["id"] == session["id"]
 
-        websocket.send_json({"type": "user_message", "text": "Can I cancel inside 48 hours?"})
+        websocket.send_json({"type": "user_message", "text": "When does the pool close?"})
         completed = None
         while completed is None:
             event = websocket.receive_json()
@@ -266,7 +333,7 @@ def test_websocket_streaming_and_disconnect(client: TestClient) -> None:
             elif event["type"] == "assistant.completed":
                 completed = event
 
-        assert completed["citations"][0]["document_id"] == "doc_cancellation"
+        assert completed["citations"]
         assert "".join(deltas) == completed["message"]["text"]
         assert completed["session_status"] == "active"
 
@@ -295,16 +362,8 @@ def test_websocket_disconnect_ends_session(client: TestClient) -> None:
 def test_provider_reply_when_configured(
     client: TestClient,
     provider_server: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
+    llm_settings: Settings,
 ) -> None:
-    settings = Settings(
-        llm_base_url=provider_server["url"],
-        llm_model="oneone-test-model",
-        llm_api_key="provider-key",
-    )
-    monkeypatch.setattr("app.runtime.get_settings", lambda: settings)
-    monkeypatch.setattr("app.api.routes.runtime.get_settings", lambda: settings)
-
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -324,7 +383,7 @@ def test_provider_reply_when_configured(
     assert request["authorization"] == "Bearer provider-key"
     payload = json.loads(request["body"])
     assert payload["model"] == "oneone-test-model"
-    assert payload["max_tokens"] == settings.llm_max_tokens
+    assert payload["max_tokens"] == llm_settings.llm_max_tokens
     assert payload["messages"][0]["role"] == "system"
     assert "Innl's Boutique Hotel" in payload["messages"][0]["content"]
     assert payload["messages"][-1] == {
@@ -333,13 +392,13 @@ def test_provider_reply_when_configured(
     }
 
     status = client.get("/api/v1/runtime/status").json()
-    assert status["engine"] == "local-text"
+    assert status["engine"] == "text"
     assert status["llm_provider"] == "openai-compatible"
     assert status["llm_model"] == "oneone-test-model"
     assert status["llm_configured"] is True
 
 
-def test_provider_failure_falls_back_to_local(
+def test_provider_failure_returns_503(
     client: TestClient,
     provider_server: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -356,17 +415,11 @@ def test_provider_failure_falls_back_to_local(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
         json={"text": "Can I cancel inside 48 hours?"},
     )
-    assert reply.status_code == 200
-    body = reply.json()
-    assert body["provider"] == "local"
-    assert body["provider_error"].startswith("LLM provider request failed")
-    assert "500" in body["provider_error"]
-    assert body["message"]["text"].startswith("Here's what I found in")
-    assert body["citations"][0]["document_id"] == "doc_cancellation"
-    assert body["session_status"] == "active"
+    assert reply.status_code == 503
+    assert "LLM provider request failed" in reply.json()["detail"]
+    assert "500" in reply.json()["detail"]
     assert len(provider_server["requests"]) == 1
 
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
     assert detail["status"] == "active"
-    assert detail["turn_count"] == 1
-    assert detail["transcript"][-1]["text"] == body["message"]["text"]
+    assert detail["turn_count"] == 0

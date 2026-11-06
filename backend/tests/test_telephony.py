@@ -42,8 +42,10 @@ def test_list_numbers_carriers_and_stats(client: TestClient) -> None:
     carriers = client.get("/api/v1/telephony/carriers")
     assert carriers.status_code == 200
     carrier_items = {item["provider"]: item for item in carriers.json()["items"]}
-    assert carrier_items["Twilio"]["mode"] == "demo"
+    assert carrier_items["Twilio"]["mode"] == "unconfigured"
+    assert carrier_items["Twilio"]["connected"] is False
     assert carrier_items["Twilio"]["numbers"] == 2
+    assert carrier_items["Telnyx"]["mode"] == "unconfigured"
     assert carrier_items["SIP trunk"]["mode"] == "live"
     assert carrier_items["SIP trunk"]["connected"] is True
 
@@ -192,17 +194,51 @@ def test_call_log_filters_and_inbound_counter(client: TestClient) -> None:
     assert search["total"] == 1
     assert search["items"][0]["outcome"] == "Failed"
 
-    test_call = client.post("/api/v1/telephony/numbers/pn_02/test-call", json={})
+def test_test_call_requires_a_configured_carrier(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/telephony/numbers/pn_02/test-call",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
+    assert response.status_code == 409
+    assert "Telnyx is not configured" in response.json()["detail"]
+
+
+def test_test_call_places_a_real_carrier_request(client: TestClient, monkeypatch) -> None:
+    from app.carrier import DialResult
+
+    monkeypatch.setattr(
+        "app.api.routes.telephony.place_outbound_call",
+        lambda number, to_number, agent_id=None: DialResult(
+            provider_call_id="CA_telephony_test",
+            from_number=number.number,
+            to_number=to_number,
+        ),
+    )
+    test_call = client.post(
+        "/api/v1/telephony/numbers/pn_02/test-call",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
     assert test_call.status_code == 201
-    assert test_call.json()["direction"] == "outbound"
-    assert test_call.json()["outcome"] == "Test call"
-    assert test_call.json()["agent_name"] == "Lead Qualification Agent"
+    body = test_call.json()
+    assert body["direction"] == "outbound"
+    assert body["status"] == "in_progress"
+    assert body["outcome"] == "Dialing"
+    assert body["to_number"] == "+1 (415) 555-0123"
+    assert body["provider_call_id"] == "CA_telephony_test"
+    assert body["agent_name"] == "Lead Qualification Agent"
 
     outbound = client.get(
         "/api/v1/telephony/calls",
         params={"phone_number_id": "pn_02", "direction": "outbound"},
     ).json()
     assert outbound["total"] == 2
+
+    dnc = client.post(
+        "/api/v1/telephony/numbers/pn_02/test-call",
+        json={"to_number": "+1 (646) 555-0121"},
+    )
+    assert dnc.status_code == 409
+    assert "do-not-call" in dnc.json()["detail"].lower()
 
     unknown_number = client.post(
         "/api/v1/telephony/calls",

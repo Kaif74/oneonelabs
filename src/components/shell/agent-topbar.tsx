@@ -2,19 +2,16 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
-  Archive,
   ChevronDown,
   Clipboard,
-  Compass,
   Copy,
   Download,
   MoreHorizontal,
   PhoneCall,
-  Plus,
-  Star,
+  Settings,
   Menu,
-  Variable,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { Agent } from "@/lib/types";
@@ -23,15 +20,6 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -39,27 +27,81 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
+import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 
-export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
+export function AgentTopbar({ agent, session, agents }: { agent: Agent; session: AuthSession; agents: Agent[] }) {
+  const router = useRouter();
   const [mobileOpen, setMobileOpen] = React.useState(false);
-  const [varsOpen, setVarsOpen] = React.useState(false);
-  const [starred, setStarred] = React.useState(agent.id === "hotel-reservation-agent");
-  const [variables, setVariables] = React.useState([
-    { key: "current_date", value: "2026-10-27", system: true },
-    { key: "guest_name", value: "Sarah", system: false },
-  ]);
+  const [busy, setBusy] = React.useState(false);
   const { openPreview } = useAgentPreview();
 
   function copyId() {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      navigator.clipboard.writeText(agent.id);
+    void navigator.clipboard
+      .writeText(agent.id)
+      .then(() => toast.success("Agent ID copied", { description: agent.id }))
+      .catch(() => toast.error("Could not copy the agent ID"));
+  }
+
+  function exportConfig() {
+    const payload = {
+      id: agent.id,
+      name: agent.name,
+      description: agent.description,
+      status: agent.status,
+      voice_id: agent.voiceId,
+      voice_name: agent.voiceName,
+      llm_provider: agent.llmProvider,
+      llm_model: agent.llmModel,
+      language: agent.language,
+      temperature: agent.temperature,
+      tags: agent.tags,
+      first_message: agent.firstMessage,
+      system_prompt: agent.systemPrompt,
+    };
+    const url = URL.createObjectURL(
+      new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" })
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${agent.id}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    toast.success("Agent configuration exported");
+  }
+
+  async function duplicate() {
+    setBusy(true);
+    try {
+      const copy = await duplicateAgent(agent.id);
+      toast.success(`${copy.name} created`);
+      router.push(`/agents/${copy.id}`);
+      router.refresh();
+    } catch (cause) {
+      toast.error("Could not duplicate the agent", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusy(false);
     }
-    toast.success("Agent ID copied", { description: agent.id });
+  }
+
+  async function setStatus(status: Agent["status"], label: string) {
+    setBusy(true);
+    try {
+      await updateAgent(agent.id, { status });
+      toast.success(label);
+      router.refresh();
+    } catch (cause) {
+      toast.error("Could not update the agent status", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -80,6 +122,8 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
               agentId={agent.id}
               onNavigate={() => setMobileOpen(false)}
               session={session}
+              agents={agents}
+              agent={agent}
             />
           </SheetContent>
         </Sheet>
@@ -106,33 +150,20 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             <DropdownMenuItem onSelect={copyId}>
               <Copy className="size-3.5" /> Copy agent ID
             </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={() => toast.success("Agent duplicated in mock mode")}
-            >
+            <DropdownMenuItem disabled={busy} onSelect={() => void duplicate()}>
               <Clipboard className="size-3.5" /> Duplicate agent
             </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={() => toast.success("Configuration export queued")}
-            >
+            <DropdownMenuItem onSelect={exportConfig}>
               <Download className="size-3.5" /> Export config
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              destructive
-              onSelect={() => toast("Archive is disabled in the prototype")}
-            >
-              <Archive className="size-3.5" /> Archive agent
+            <DropdownMenuItem asChild>
+              <Link href={`/agents/${agent.id}/settings`}>
+                <Settings className="size-3.5" /> Agent settings
+              </Link>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-        <button
-          type="button"
-          onClick={() => setStarred((value) => !value)}
-          className="hidden size-6 place-items-center rounded text-muted-foreground transition hover:bg-surface-strong hover:text-foreground sm:grid"
-          aria-label={starred ? "Remove from favorites" : "Add to favorites"}
-        >
-          <Star className={starred ? "size-3.5 fill-foreground text-foreground" : "size-3.5"} />
-        </button>
         <Badge
           variant={agent.status === "active" ? "success" : agent.status === "draft" ? "neutral" : "warning"}
           dot
@@ -143,38 +174,17 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="hidden xl:inline-flex"
-          onClick={() => setVarsOpen(true)}
-        >
-          <Variable className="size-3.5" /> Vars
-          <span className="ml-0.5 rounded bg-surface-strong px-1 font-mono text-[9px]">
-            {variables.length}
-          </span>
-        </Button>
         <Button variant="secondary" size="sm" onClick={openPreview}>
           <PhoneCall className="size-3.5" />
           <span className="hidden sm:inline">Preview</span>
-        </Button>
-        <Button variant="architect" size="sm" asChild className="hidden md:inline-flex">
-          <Link href={`/agents/${agent.id}/architect`}>
-            <Compass className="size-3.5 text-[#6d4aff]" />
-            <span className="hidden xl:inline">Build with Architect</span>
-            <span className="xl:hidden">Architect</span>
-          </Link>
         </Button>
         <div className="flex">
           <Button
             variant="primary"
             size="sm"
             className="rounded-r-none pr-2.5"
-            onClick={() =>
-              toast.success("Published to production", {
-                description: "Mock deploy · Pipecat workers will be versioned per release.",
-              })
-            }
+            disabled={busy || agent.status === "active"}
+            onClick={() => void setStatus("active", "Agent published")}
           >
             Publish
           </Button>
@@ -191,22 +201,22 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuLabel>Publish</DropdownMenuLabel>
               <DropdownMenuItem
-                onSelect={() =>
-                  toast.success("Published to production", {
-                    description: "Version v12 is now live.",
-                  })
-                }
+                disabled={busy || agent.status === "active"}
+                onSelect={() => void setStatus("active", "Agent published")}
               >
                 Publish to production
               </DropdownMenuItem>
               <DropdownMenuItem
-                onSelect={() =>
-                  toast.success("Draft saved", {
-                    description: "No changes were deployed.",
-                  })
-                }
+                disabled={busy || agent.status === "draft"}
+                onSelect={() => void setStatus("draft", "Agent moved to draft")}
               >
-                Save draft only
+                Save as draft
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={busy || agent.status === "paused"}
+                onSelect={() => void setStatus("paused", "Agent paused")}
+              >
+                Pause agent
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
@@ -220,90 +230,6 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
         </div>
         <UserMenu session={session} />
       </div>
-
-      <Dialog open={varsOpen} onOpenChange={setVarsOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Dynamic variables</DialogTitle>
-            <DialogDescription>
-              Reference these values in prompts and first messages with{" "}
-              <code className="rounded bg-surface-subtle px-1 py-0.5 font-mono text-[10px]">
-                {"{{variable}}"}
-              </code>
-              .
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-3">
-            {variables.map((variable, index) => (
-              <div
-                key={variable.key}
-                className="grid grid-cols-[1fr_1fr_auto] items-center gap-2"
-              >
-                <Input
-                  value={variable.key}
-                  onChange={(event) => {
-                    const next = [...variables];
-                    next[index] = { ...next[index], key: event.target.value };
-                    setVariables(next);
-                  }}
-                  className="font-mono text-xs"
-                />
-                <Input
-                  value={variable.value}
-                  onChange={(event) => {
-                    const next = [...variables];
-                    next[index] = { ...next[index], value: event.target.value };
-                    setVariables(next);
-                  }}
-                  className="text-xs"
-                />
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={variable.system}
-                  onClick={() =>
-                    setVariables((current) => current.filter((_, i) => i !== index))
-                  }
-                >
-                  ×
-                </Button>
-              </div>
-            ))}
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() =>
-                setVariables((current) => [
-                  ...current,
-                  { key: "new_variable", value: "", system: false },
-                ])
-              }
-            >
-              <Plus className="size-3.5" /> Add variable
-            </Button>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              <span className="font-medium text-foreground">current_date</span> is resolved by
-              the runtime at call time. Other variables can be passed through the web widget,
-              phone webhook, or API.
-            </p>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setVarsOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setVarsOpen(false);
-                toast.success("Variables saved");
-              }}
-            >
-              Save variables
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </header>
   );
 }

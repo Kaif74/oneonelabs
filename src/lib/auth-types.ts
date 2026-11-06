@@ -13,7 +13,7 @@ export interface AuthWorkspace {
   role: string;
 }
 
-export type AuthMode = "session" | "api_key" | "demo";
+export type AuthMode = "session" | "api_key";
 
 export interface AuthSession {
   user: AuthUser;
@@ -24,32 +24,17 @@ export interface AuthSession {
   token?: string | null;
 }
 
-export const fallbackAuthSession: AuthSession = {
-  user: {
-    id: "usr_inni",
-    email: "inni@oneonelabs.dev",
-    name: "Inni",
-    avatarColor: "blue",
-  },
-  workspace: {
-    id: "ws_demo",
-    name: "Inni's workspace",
-    slug: "inni",
-    plan: "builder",
-    role: "owner",
-  },
-  role: "owner",
-  workspaces: [
-    {
-      id: "ws_demo",
-      name: "Inni's workspace",
-      slug: "inni",
-      plan: "builder",
-      role: "owner",
-    },
-  ],
-  authMode: "demo",
-};
+export interface WorkspaceSettings {
+  id: string;
+  name: string;
+  slug: string;
+  plan: string;
+  region: string;
+  timezone: string;
+  retentionDays: number;
+  logoUrl: string;
+  billingEmail: string;
+}
 
 export function userInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);

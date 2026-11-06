@@ -20,9 +20,19 @@ import type {
   ChannelStats,
   Conversation,
   DncEntry,
+  EndUser,
+  Guardrail,
+  GuardrailAction,
+  GuardrailKind,
+  Integration,
+  Issue,
+  IssueSeverity,
+  IssueStats,
+  IssueStatus,
   KnowledgeDocument,
   PhoneCall,
   PhoneNumber,
+  Procedure,
   Sentiment,
   TelephonyCarrier,
   TelephonyStats,
@@ -32,46 +42,36 @@ import type {
   TestStats,
   Tool,
   TranscriptItem,
+  Version,
+  Voice,
   WebhookDelivery,
   WebhookEndpoint,
   WebhookEventInfo,
   WebhookStats,
   WebhookTestResult,
+  WorkflowEdge,
+  WorkflowNode,
+  WorkflowNodeKind,
   WorkspaceAnalytics,
 } from "./types";
-import {
-  agents as mockAgents,
-  agentTests as mockTests,
-  campaignCalls as mockCampaignCalls,
-  campaigns as mockCampaigns,
-  campaignStats as mockCampaignStats,
-  channelDeployments as mockChannelDeployments,
-  channelStats as mockChannelStats,
-  conversations as mockConversations,
-  dncEntries as mockDncEntries,
-  getAgentAnalyticsFallback,
-  knowledgeDocuments as mockKnowledgeDocuments,
-  phoneCalls as mockPhoneCalls,
-  phoneNumbers as mockPhoneNumbers,
-  telephonyCarriers as mockTelephonyCarriers,
-  telephonyStats as mockTelephonyStats,
-  testStats as mockTestStats,
-  tools as mockTools,
-  webhookDeliveries as mockWebhookDeliveries,
-  webhookEndpoints as mockWebhookEndpoints,
-  webhookEvents as mockWebhookEvents,
-  webhookSigningSecret as mockWebhookSigningSecret,
-  webhookStats as mockWebhookStats,
-  workspaceAnalytics as mockWorkspaceAnalytics,
-} from "./mock-data";
 
 export const API_BASE = (
-  process.env.NEXT_PUBLIC_ONEONE_API_URL ??
   process.env.ONEONE_API_URL ??
+  process.env.NEXT_PUBLIC_ONEONE_API_URL ??
   "http://localhost:8000/api/v1"
 ).replace(/\/$/, "");
 
-const REQUEST_TIMEOUT_MS = 1500;
+const REQUEST_TIMEOUT_MS = 15_000;
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
 
 interface ApiContext {
   baseUrl: string;
@@ -89,13 +89,81 @@ export function setApiContextProvider(provider: ApiContextProvider | null) {
 
 async function resolveApiContext(): Promise<ApiContext> {
   if (apiContextProvider) {
-    try {
-      return await apiContextProvider();
-    } catch {
-      // Fall through to the direct backend when no request context exists.
-    }
+    return await apiContextProvider();
   }
   return { baseUrl: API_BASE, headers: {}, credentials: "include" };
+}
+
+async function parseError(response: Response): Promise<string> {
+  try {
+    const payload = (await response.json()) as { detail?: unknown };
+    if (typeof payload.detail === "string" && payload.detail.trim()) {
+      return payload.detail;
+    }
+  } catch {
+    // Non-JSON error body.
+  }
+  return `Request failed (${response.status})`;
+}
+
+async function request<T>(
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+    body?: unknown;
+    timeoutMs?: number;
+  } = {}
+): Promise<T> {
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    options.timeoutMs ?? REQUEST_TIMEOUT_MS
+  );
+  try {
+    const context = await resolveApiContext();
+    let response: Response;
+    try {
+      response = await fetch(`${context.baseUrl}${path}`, {
+        method: options.method ?? "GET",
+        cache: "no-store",
+        headers:
+          options.body !== undefined
+            ? { ...context.headers, "Content-Type": "application/json" }
+            : context.headers,
+        credentials: context.credentials,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw new ApiError("The OneOne API request timed out", 0);
+      }
+      throw new ApiError(
+        `Cannot reach the OneOne API at ${context.baseUrl}`,
+        0
+      );
+    }
+    if (!response.ok) {
+      throw new ApiError(await parseError(response), response.status);
+    }
+    if (response.status === 204) return {} as T;
+    return (await response.json()) as T;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function apiGet<T>(path: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  return request<T>(path, { timeoutMs });
+}
+
+function apiSend<T>(
+  path: string,
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+  body?: unknown,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<T> {
+  return request<T>(path, { method, body, timeoutMs });
 }
 
 interface ApiAgentMetrics {
@@ -121,6 +189,7 @@ interface ApiAgent {
   llm_provider: string;
   llm_model: string;
   language: string;
+  temperature: number;
   tags: string[];
   first_message: string;
   system_prompt: string;
@@ -165,6 +234,7 @@ interface ApiConversation {
 
 interface ApiList<T> {
   items: T[];
+  total?: number;
 }
 
 interface ApiKnowledgeDocument {
@@ -591,6 +661,107 @@ interface ApiWebhookTestResult {
   delivery: ApiWebhookDelivery;
 }
 
+interface ApiGuardrail {
+  id: string;
+  agent_id: string;
+  name: string;
+  kind: string;
+  action: string;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiProcedure {
+  id: string;
+  agent_id: string;
+  name: string;
+  description: string;
+  trigger: string;
+  steps: string[];
+  position: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiVersion {
+  id: string;
+  agent_id: string;
+  version: number;
+  label: string;
+  snapshot: Record<string, unknown>;
+  created_by: string;
+  created_at: string;
+}
+
+interface ApiWorkflow {
+  id: string;
+  agent_id: string;
+  nodes: Array<Record<string, unknown>>;
+  edges: Array<Record<string, unknown>>;
+  updated_by: string;
+  updated_at: string;
+}
+
+interface ApiEndUser {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  first_seen_at: string;
+  last_seen_at: string;
+  created_at: string;
+}
+
+interface ApiIssue {
+  id: string;
+  title: string;
+  description: string;
+  agent_id: string | null;
+  conversation_id: string | null;
+  severity: string;
+  status: string;
+  assignee: string;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiIssueStats {
+  total: number;
+  open: number;
+  investigating: number;
+  resolved: number;
+  ignored: number;
+  critical: number;
+  high: number;
+}
+
+interface ApiIntegration {
+  id: string;
+  provider: string;
+  name: string;
+  status: string;
+  config: Record<string, unknown>;
+  has_credentials: boolean;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ApiVoice {
+  id: string;
+  name: string;
+  provider: string;
+  language: string;
+  gender: string;
+  description: string;
+}
+
 const AGENT_COLORS: AgentColor[] = ["amber", "violet", "emerald", "blue", "rose", "stone"];
 const AGENT_STATUSES: AgentStatus[] = ["active", "draft", "paused"];
 const CHANNELS: Channel[] = ["Web", "Phone", "WhatsApp", "SMS", "Slack"];
@@ -612,59 +783,21 @@ const CHANNEL_DEPLOYMENT_KINDS: ChannelDeploymentKind[] = [
   "teams",
 ];
 const SENTIMENTS: Sentiment[] = ["positive", "neutral", "negative"];
+const GUARDRAIL_KINDS: GuardrailKind[] = ["blocklist", "topic", "pii", "length", "custom"];
+const GUARDRAIL_ACTIONS: GuardrailAction[] = ["block", "warn", "redact"];
+const ISSUE_SEVERITIES: IssueSeverity[] = ["low", "medium", "high", "critical"];
+const ISSUE_STATUSES: IssueStatus[] = ["open", "investigating", "resolved", "ignored"];
+const WORKFLOW_NODE_KINDS: WorkflowNodeKind[] = [
+  "trigger",
+  "agent",
+  "tool",
+  "logic",
+  "transfer",
+  "end",
+];
 
 function oneOf<T extends string>(values: readonly T[], value: string, fallback: T): T {
   return values.includes(value as T) ? (value as T) : fallback;
-}
-
-async function apiGet<T>(path: string): Promise<T | null> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const context = await resolveApiContext();
-    const response = await fetch(`${context.baseUrl}${path}`, {
-      cache: "no-store",
-      headers: context.headers,
-      credentials: context.credentials,
-      signal: controller.signal,
-    });
-    if (!response.ok) return null;
-    return (await response.json()) as T;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function apiSend<T>(
-  path: string,
-  method: "POST" | "PATCH" | "PUT" | "DELETE",
-  body?: unknown,
-  timeoutMs = REQUEST_TIMEOUT_MS
-): Promise<T | null> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const context = await resolveApiContext();
-    const response = await fetch(`${context.baseUrl}${path}`, {
-      method,
-      cache: "no-store",
-      headers: body
-        ? { ...context.headers, "Content-Type": "application/json" }
-        : context.headers,
-      credentials: context.credentials,
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
-    if (!response.ok) return null;
-    if (response.status === 204) return {} as T;
-    return (await response.json()) as T;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
 }
 
 function relativeTime(iso: string): string {
@@ -846,25 +979,6 @@ function mapTest(test: ApiTest): AgentTest {
     successCriteria: test.success_criteria,
     forbiddenPhrases: test.forbidden_phrases,
     expectedTools: test.expected_tools,
-  };
-}
-
-function mockTestStatsFor(agentId?: string): TestStats {
-  if (!agentId) return mockTestStats;
-  const scope = mockTests.filter((test) => test.agentId === agentId);
-  const evaluated = scope.filter((test) => test.runs > 0);
-  return {
-    suite: scope.length,
-    passing: scope.filter((test) => test.status === "passed").length,
-    failing: scope.filter((test) => test.status === "failed").length,
-    notRun: scope.filter((test) => test.status === "not_run").length,
-    runs7d: 0,
-    avgPassRate: evaluated.length
-      ? Math.round(
-          (evaluated.reduce((sum, test) => sum + test.passRate, 0) / evaluated.length) * 10
-        ) / 10
-      : 0,
-    avgLatencyMs: 0,
   };
 }
 
@@ -1149,6 +1263,7 @@ function mapAgent(agent: ApiAgent): Agent {
     llmProvider: agent.llm_provider,
     llmModel: agent.llm_model,
     language: agent.language,
+    temperature: agent.temperature,
     tags: agent.tags,
     firstMessage: agent.first_message,
     systemPrompt: agent.system_prompt,
@@ -1204,29 +1319,279 @@ function mapConversation(conversation: ApiConversation): Conversation {
   };
 }
 
+function mapGuardrail(guardrail: ApiGuardrail): Guardrail {
+  return {
+    id: guardrail.id,
+    agentId: guardrail.agent_id,
+    name: guardrail.name,
+    kind: oneOf(GUARDRAIL_KINDS, guardrail.kind, "custom"),
+    action: oneOf(GUARDRAIL_ACTIONS, guardrail.action, "block"),
+    config: guardrail.config,
+    enabled: guardrail.enabled,
+    createdAt: ensureUtc(guardrail.created_at),
+    updatedAt: ensureUtc(guardrail.updated_at),
+  };
+}
+
+function mapProcedure(procedure: ApiProcedure): Procedure {
+  return {
+    id: procedure.id,
+    agentId: procedure.agent_id,
+    name: procedure.name,
+    description: procedure.description,
+    trigger: procedure.trigger,
+    steps: procedure.steps,
+    position: procedure.position,
+    enabled: procedure.enabled,
+    createdAt: ensureUtc(procedure.created_at),
+    updatedAt: ensureUtc(procedure.updated_at),
+  };
+}
+
+function mapVersion(version: ApiVersion): Version {
+  return {
+    id: version.id,
+    agentId: version.agent_id,
+    version: version.version,
+    label: version.label || `v${version.version}`,
+    snapshot: version.snapshot,
+    createdBy: version.created_by,
+    createdAt: ensureUtc(version.created_at),
+  };
+}
+
+function mapWorkflowNode(raw: Record<string, unknown>): WorkflowNode {
+  const config =
+    raw.config && typeof raw.config === "object" && !Array.isArray(raw.config)
+      ? Object.fromEntries(
+          Object.entries(raw.config as Record<string, unknown>).map(([key, value]) => [
+            key,
+            typeof value === "string" ? value : JSON.stringify(value),
+          ])
+        )
+      : {};
+  return {
+    id: typeof raw.id === "string" ? raw.id : `node_${Math.random().toString(36).slice(2, 10)}`,
+    kind: oneOf(WORKFLOW_NODE_KINDS, String(raw.kind ?? "agent"), "agent"),
+    title: typeof raw.title === "string" ? raw.title : "Untitled node",
+    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : "",
+    x: typeof raw.x === "number" ? raw.x : 0,
+    y: typeof raw.y === "number" ? raw.y : 0,
+    config,
+  };
+}
+
+function mapWorkflowEdge(raw: Record<string, unknown>): WorkflowEdge {
+  return {
+    id: typeof raw.id === "string" ? raw.id : `edge_${Math.random().toString(36).slice(2, 10)}`,
+    from: typeof raw.from === "string" ? raw.from : "",
+    to: typeof raw.to === "string" ? raw.to : "",
+    ...(typeof raw.label === "string" && raw.label ? { label: raw.label } : {}),
+  };
+}
+
+function mapEndUser(user: ApiEndUser): EndUser {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    tags: user.tags,
+    metadata: user.metadata,
+    firstSeenAt: ensureUtc(user.first_seen_at),
+    lastSeenAt: ensureUtc(user.last_seen_at),
+    createdAt: ensureUtc(user.created_at),
+  };
+}
+
+function mapIssue(issue: ApiIssue): Issue {
+  return {
+    id: issue.id,
+    title: issue.title,
+    description: issue.description,
+    agentId: issue.agent_id,
+    conversationId: issue.conversation_id,
+    severity: oneOf(ISSUE_SEVERITIES, issue.severity, "medium"),
+    status: oneOf(ISSUE_STATUSES, issue.status, "open"),
+    assignee: issue.assignee,
+    resolvedAt: issue.resolved_at ? ensureUtc(issue.resolved_at) : null,
+    createdAt: ensureUtc(issue.created_at),
+    updatedAt: ensureUtc(issue.updated_at),
+  };
+}
+
+function mapIssueStats(stats: ApiIssueStats): IssueStats {
+  return {
+    total: stats.total,
+    open: stats.open,
+    investigating: stats.investigating,
+    resolved: stats.resolved,
+    ignored: stats.ignored,
+    critical: stats.critical,
+    high: stats.high,
+  };
+}
+
+function mapIntegration(integration: ApiIntegration): Integration {
+  return {
+    id: integration.id,
+    provider: integration.provider,
+    name: integration.name,
+    status: oneOf(
+      ["connected", "disconnected", "error"] as const,
+      integration.status,
+      "disconnected"
+    ),
+    config: integration.config,
+    hasCredentials: integration.has_credentials,
+    lastSyncedAt: integration.last_synced_at
+      ? ensureUtc(integration.last_synced_at)
+      : null,
+    createdAt: ensureUtc(integration.created_at),
+    updatedAt: ensureUtc(integration.updated_at),
+  };
+}
+
+function mapVoice(voice: ApiVoice): Voice {
+  return {
+    id: voice.id,
+    name: voice.name,
+    provider: voice.provider,
+    language: voice.language,
+    gender: voice.gender,
+    description: voice.description,
+  };
+}
+
 export async function listAgents(): Promise<Agent[]> {
   const data = await apiGet<ApiList<ApiAgent>>("/agents?limit=100");
-  if (!data) return mockAgents;
   return data.items.map(mapAgent);
+}
+
+const AGENT_TEMPLATES: Record<
+  string,
+  { color: string; tags: string[]; first_message: string; system_prompt: string }
+> = {
+  support: {
+    color: "emerald",
+    tags: ["support", "inbound"],
+    first_message: "Hi, you've reached support. What can I help you with today?",
+    system_prompt:
+      "You are a support agent. Identify the customer's issue, search the knowledge base, attempt first-line resolution, and escalate with a concise summary when needed.",
+  },
+  booking: {
+    color: "amber",
+    tags: ["booking", "inbound"],
+    first_message: "Hi! I can help with availability, bookings, and changes. What do you need?",
+    system_prompt:
+      "You are a booking agent. Help callers check availability and make, change, or cancel reservations. Confirm every booking clearly.",
+  },
+  sales: {
+    color: "violet",
+    tags: ["sales", "outbound"],
+    first_message: "Hi, I'm calling about your recent request. Do you have two minutes to chat?",
+    system_prompt:
+      "You are an outbound sales agent. Qualify each lead against BANT, stay concise, and book a demo when the lead is a fit.",
+  },
+  reminders: {
+    color: "blue",
+    tags: ["reminders", "outbound"],
+    first_message: "Hi, this is a quick reminder about your upcoming appointment.",
+    system_prompt:
+      "You are an appointment reminder agent. Confirm the appointment, offer to reschedule, and avoid discussing confidential details.",
+  },
+};
+
+export interface NewAgent {
+  name: string;
+  description?: string;
+  voiceId: string;
+  template?: string;
+}
+
+export async function createAgent(input: NewAgent): Promise<Agent> {
+  const template = AGENT_TEMPLATES[input.template ?? "blank"] ?? {
+    color: "stone",
+    tags: [],
+    first_message: "",
+    system_prompt: "",
+  };
+  const data = await apiSend<ApiAgent>("/agents", "POST", {
+    name: input.name,
+    description: input.description ?? "",
+    voice_id: input.voiceId,
+    ...template,
+  });
+  return mapAgent(data);
 }
 
 export async function listConversations(agentId?: string): Promise<Conversation[]> {
   const query = new URLSearchParams({ limit: "100" });
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiConversation>>(`/conversations?${query}`);
-  if (!data) {
-    return agentId
-      ? mockConversations.filter((conversation) => conversation.agentId === agentId)
-      : mockConversations;
-  }
   return data.items
     .filter((conversation) => !conversation.tags.includes("preview"))
     .map(mapConversation);
 }
 
 export async function getAgentFromApi(agentId: string): Promise<Agent | null> {
-  const data = await apiGet<ApiAgent>(`/agents/${encodeURIComponent(agentId)}`);
-  if (!data) return null;
+  try {
+    const data = await apiGet<ApiAgent>(`/agents/${encodeURIComponent(agentId)}`);
+    return mapAgent(data);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+export interface AgentPatch {
+  name?: string;
+  description?: string;
+  status?: AgentStatus;
+  voiceId?: string;
+  llmProvider?: string;
+  llmModel?: string;
+  language?: string;
+  temperature?: number;
+  tags?: string[];
+  firstMessage?: string;
+  systemPrompt?: string;
+}
+
+export async function updateAgent(agentId: string, patch: AgentPatch): Promise<Agent> {
+  const body: Record<string, unknown> = {};
+  if (patch.name !== undefined) body.name = patch.name;
+  if (patch.description !== undefined) body.description = patch.description;
+  if (patch.status !== undefined) body.status = patch.status;
+  if (patch.voiceId !== undefined) body.voice_id = patch.voiceId;
+  if (patch.llmProvider !== undefined) body.llm_provider = patch.llmProvider;
+  if (patch.llmModel !== undefined) body.llm_model = patch.llmModel;
+  if (patch.language !== undefined) body.language = patch.language;
+  if (patch.temperature !== undefined) body.temperature = patch.temperature;
+  if (patch.tags !== undefined) body.tags = patch.tags;
+  if (patch.firstMessage !== undefined) body.first_message = patch.firstMessage;
+  if (patch.systemPrompt !== undefined) body.system_prompt = patch.systemPrompt;
+  const data = await apiSend<ApiAgent>(
+    `/agents/${encodeURIComponent(agentId)}`,
+    "PATCH",
+    body
+  );
+  return mapAgent(data);
+}
+
+export async function deleteAgent(agentId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/agents/${encodeURIComponent(agentId)}`,
+    "DELETE"
+  );
+}
+
+export async function duplicateAgent(agentId: string, name?: string): Promise<Agent> {
+  const data = await apiSend<ApiAgent>(
+    `/agents/${encodeURIComponent(agentId)}/duplicate`,
+    "POST",
+    name ? { name } : {}
+  );
   return mapAgent(data);
 }
 
@@ -1236,25 +1601,151 @@ export async function listKnowledgeDocuments(agentId?: string): Promise<Knowledg
   const data = await apiGet<ApiList<ApiKnowledgeDocument>>(
     `/knowledge/documents?${query}`
   );
-  if (!data) return mockKnowledgeDocuments;
   return data.items.map(mapKnowledgeDocument);
+}
+
+export interface NewKnowledgeDocument {
+  name: string;
+  type: KnowledgeDocument["type"];
+  content: string;
+  agentIds?: string[];
+}
+
+export async function createKnowledgeDocument(
+  input: NewKnowledgeDocument
+): Promise<KnowledgeDocument> {
+  const data = await apiSend<ApiKnowledgeDocument>("/knowledge/documents", "POST", {
+    name: input.name,
+    type: input.type,
+    content: input.content,
+    agent_ids: input.agentIds ?? [],
+  });
+  return mapKnowledgeDocument(data);
+}
+
+export async function deleteKnowledgeDocument(documentId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/knowledge/documents/${encodeURIComponent(documentId)}`,
+    "DELETE"
+  );
+}
+
+export async function reindexKnowledgeDocument(
+  documentId: string
+): Promise<KnowledgeDocument> {
+  const data = await apiSend<ApiKnowledgeDocument>(
+    `/knowledge/documents/${encodeURIComponent(documentId)}/reindex`,
+    "POST"
+  );
+  return mapKnowledgeDocument(data);
+}
+
+export interface KnowledgeSearchHit {
+  chunkId: number;
+  documentId: string;
+  documentName: string;
+  ordinal: number;
+  text: string;
+  score: number;
+}
+
+export async function searchKnowledge(
+  query: string,
+  agentId?: string,
+  topK = 5
+): Promise<KnowledgeSearchHit[]> {
+  const data = await apiSend<{
+    query: string;
+    results: Array<{
+      chunk_id: number;
+      document_id: string;
+      document_name: string;
+      ordinal: number;
+      text: string;
+      score: number;
+    }>;
+    took_ms: number;
+  }>("/knowledge/search", "POST", {
+    query,
+    agent_id: agentId ?? null,
+    top_k: topK,
+  });
+  return data.results.map((hit) => ({
+    chunkId: hit.chunk_id,
+    documentId: hit.document_id,
+    documentName: hit.document_name,
+    ordinal: hit.ordinal,
+    text: hit.text,
+    score: hit.score,
+  }));
 }
 
 export async function listTools(agentId?: string): Promise<Tool[]> {
   const query = new URLSearchParams({ limit: "100" });
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiTool>>(`/tools?${query}`);
-  if (!data) return mockTools;
   return data.items.map(mapTool);
+}
+
+export interface NewTool {
+  name: string;
+  description: string;
+  method: Tool["method"];
+  endpoint: string;
+  parameters: Record<string, unknown>;
+  agentIds?: string[];
+}
+
+export async function createTool(input: NewTool): Promise<Tool> {
+  const data = await apiSend<ApiTool>("/tools", "POST", {
+    name: input.name,
+    kind: "webhook",
+    method: input.method,
+    endpoint: input.endpoint,
+    description: input.description,
+    parameters: input.parameters,
+    agent_ids: input.agentIds ?? [],
+  });
+  return mapTool(data);
+}
+
+export async function deleteTool(toolId: string): Promise<void> {
+  await apiSend<Record<string, never>>(`/tools/${encodeURIComponent(toolId)}`, "DELETE");
+}
+
+export interface ToolTestResult {
+  status: "success" | "error";
+  statusCode: number | null;
+  latencyMs: number;
+  responseBody: string;
+}
+
+export async function testTool(
+  toolId: string,
+  args: Record<string, unknown>,
+  agentId?: string
+): Promise<ToolTestResult> {
+  const data = await apiSend<{
+    status: string;
+    status_code: number | null;
+    latency_ms: number;
+    response_body: string;
+  }>(`/tools/${encodeURIComponent(toolId)}/test`, "POST", {
+    arguments: args,
+    agent_id: agentId ?? null,
+  });
+  return {
+    status: data.status === "success" ? "success" : "error",
+    statusCode: data.status_code,
+    latencyMs: data.latency_ms,
+    responseBody: data.response_body,
+  };
 }
 
 export async function listTests(agentId?: string): Promise<AgentTest[]> {
   const query = new URLSearchParams({ limit: "100" });
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiTest>>(`/tests?${query}`);
-  if (!data) {
-    return agentId ? mockTests.filter((test) => test.agentId === agentId) : mockTests;
-  }
   return data.items.map(mapTest);
 }
 
@@ -1263,7 +1754,6 @@ export async function getTestStats(agentId?: string): Promise<TestStats> {
   if (agentId) query.set("agent_id", agentId);
   const suffix = query.toString() ? `?${query}` : "";
   const data = await apiGet<ApiTestStats>(`/tests/stats${suffix}`);
-  if (!data) return mockTestStatsFor(agentId);
   return {
     suite: data.suite,
     passing: data.passing,
@@ -1288,7 +1778,7 @@ export interface NewAgentTest {
   enabled?: boolean;
 }
 
-export async function createAgentTest(input: NewAgentTest): Promise<AgentTest | null> {
+export async function createAgentTest(input: NewAgentTest): Promise<AgentTest> {
   const data = await apiSend<ApiTest>("/tests", "POST", {
     ...(input.id ? { id: input.id } : {}),
     agent_id: input.agentId,
@@ -1301,17 +1791,17 @@ export async function createAgentTest(input: NewAgentTest): Promise<AgentTest | 
     expected_tools: input.expectedTools ?? [],
     enabled: input.enabled ?? true,
   });
-  return data ? mapTest(data) : null;
+  return mapTest(data);
 }
 
-export async function runAgentTest(testId: string): Promise<TestRun | null> {
+export async function runAgentTest(testId: string): Promise<TestRun> {
   const data = await apiSend<ApiTestRun>(
     `/tests/${encodeURIComponent(testId)}/run`,
     "POST",
     {},
-    30_000
+    60_000
   );
-  return data ? mapTestRun(data) : null;
+  return mapTestRun(data);
 }
 
 export interface RunTestBatchInput {
@@ -1322,19 +1812,23 @@ export interface RunTestBatchInput {
 
 export async function runAgentTestBatch(
   input: RunTestBatchInput = {}
-): Promise<TestBatchResult | null> {
+): Promise<TestBatchResult> {
   const data = await apiSend<{
     runs: ApiTestRun[];
     total: number;
     passed: number;
     failed: number;
     took_ms: number;
-  }>("/tests/run", "POST", {
-    agent_id: input.agentId ?? null,
-    type: input.type ? input.type.toLowerCase() : null,
-    only_failing: input.onlyFailing ?? true,
-  }, 60_000);
-  if (!data) return null;
+  }>(
+    "/tests/run",
+    "POST",
+    {
+      agent_id: input.agentId ?? null,
+      type: input.type ? input.type.toLowerCase() : null,
+      only_failing: input.onlyFailing ?? true,
+    },
+    120_000
+  );
   return {
     runs: data.runs.map(mapTestRun),
     total: data.total,
@@ -1347,18 +1841,13 @@ export async function runAgentTestBatch(
 export async function listTestRuns(testId: string, limit = 1): Promise<TestRun[]> {
   const query = new URLSearchParams({ test_id: testId, limit: String(limit) });
   const data = await apiGet<ApiList<ApiTestRun>>(`/tests/runs?${query}`);
-  return data ? data.items.map(mapTestRun) : [];
+  return data.items.map(mapTestRun);
 }
 
 export async function listPhoneNumbers(agentId?: string): Promise<PhoneNumber[]> {
   const query = new URLSearchParams({ limit: "100" });
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiPhoneNumber>>(`/telephony/numbers?${query}`);
-  if (!data) {
-    return agentId
-      ? mockPhoneNumbers.filter((number) => number.agentId === agentId)
-      : mockPhoneNumbers;
-  }
   return data.items.map(mapPhoneNumber);
 }
 
@@ -1369,18 +1858,11 @@ export async function listPhoneCalls(
   const query = new URLSearchParams({ limit: String(limit) });
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiCall>>(`/telephony/calls?${query}`);
-  if (!data) {
-    const calls = agentId
-      ? mockPhoneCalls.filter((call) => call.agentId === agentId)
-      : mockPhoneCalls;
-    return calls.slice(0, limit);
-  }
   return data.items.map(mapCall);
 }
 
 export async function getTelephonyStats(): Promise<TelephonyStats> {
   const data = await apiGet<ApiTelephonyStats>("/telephony/stats");
-  if (!data) return mockTelephonyStats;
   return {
     numbers: data.numbers,
     active: data.active,
@@ -1397,14 +1879,13 @@ export async function getTelephonyStats(): Promise<TelephonyStats> {
 
 export async function listTelephonyCarriers(): Promise<TelephonyCarrier[]> {
   const data = await apiGet<ApiList<ApiTelephonyCarrier>>("/telephony/carriers");
-  if (!data) return mockTelephonyCarriers;
   return data.items.map((carrier) => ({
     provider: oneOf(
       ["Twilio", "Telnyx", "SIP trunk"] as const,
       carrier.provider,
       "Twilio"
     ),
-    mode: oneOf(["live", "byok", "demo"] as const, carrier.mode, "demo"),
+    mode: oneOf(["live", "byok", "unconfigured"] as const, carrier.mode, "unconfigured"),
     connected: carrier.connected,
     numbers: carrier.numbers,
     detail: carrier.detail,
@@ -1425,9 +1906,7 @@ export interface NewPhoneNumber {
   carrierConfig?: Record<string, unknown>;
 }
 
-export async function createPhoneNumber(
-  input: NewPhoneNumber
-): Promise<PhoneNumber | null> {
+export async function createPhoneNumber(input: NewPhoneNumber): Promise<PhoneNumber> {
   const data = await apiSend<ApiPhoneNumber>("/telephony/numbers", "POST", {
     number: input.number,
     label: input.label,
@@ -1441,54 +1920,50 @@ export async function createPhoneNumber(
     sip_secret: input.sipSecret,
     carrier_config: input.carrierConfig,
   });
-  return data ? mapPhoneNumber(data) : null;
+  return mapPhoneNumber(data);
 }
 
 export async function assignPhoneNumberAgent(
   numberId: string,
   agentId: string | null
-): Promise<PhoneNumber | null> {
+): Promise<PhoneNumber> {
   const data = await apiSend<ApiPhoneNumber>(
     `/telephony/numbers/${encodeURIComponent(numberId)}/agent`,
     "PUT",
     { agent_id: agentId }
   );
-  return data ? mapPhoneNumber(data) : null;
+  return mapPhoneNumber(data);
 }
 
-export async function deletePhoneNumber(numberId: string): Promise<boolean> {
-  const data = await apiSend<Record<string, never>>(
+export async function deletePhoneNumber(numberId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
     `/telephony/numbers/${encodeURIComponent(numberId)}`,
     "DELETE"
   );
-  return data !== null;
 }
 
-export async function placeTestCall(numberId: string): Promise<PhoneCall | null> {
+export async function placeTestCall(
+  numberId: string,
+  toNumber: string
+): Promise<PhoneCall> {
   const data = await apiSend<ApiCall>(
     `/telephony/numbers/${encodeURIComponent(numberId)}/test-call`,
     "POST",
-    {}
+    { to_number: toNumber },
+    30_000
   );
-  return data ? mapCall(data) : null;
-}
-
-function mockChannelsFor(agentId?: string): ChannelDeployment[] {
-  if (!agentId) return mockChannelDeployments;
-  return mockChannelDeployments.filter((channel) => channel.agentId === agentId);
+  return mapCall(data);
 }
 
 export async function listChannels(agentId?: string): Promise<ChannelDeployment[]> {
   const query = new URLSearchParams({ limit: "100" });
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiChannel>>(`/channels?${query}`);
-  if (!data) return mockChannelsFor(agentId);
   return data.items.map(mapChannel);
 }
 
 export async function getChannelStats(): Promise<ChannelStats> {
   const data = await apiGet<ApiChannelStats>("/channels/stats");
-  if (!data) return mockChannelStats;
   return {
     total: data.total,
     live: data.live,
@@ -1513,7 +1988,7 @@ export interface NewChannelDeployment {
 
 export async function createChannel(
   input: NewChannelDeployment
-): Promise<ChannelDeployment | null> {
+): Promise<ChannelDeployment> {
   const data = await apiSend<ApiChannel>("/channels", "POST", {
     ...(input.id ? { id: input.id } : {}),
     kind: input.kind,
@@ -1525,7 +2000,7 @@ export async function createChannel(
     allowed_domains: input.allowedDomains ?? [],
     config: input.config ?? {},
   });
-  return data ? mapChannel(data) : null;
+  return mapChannel(data);
 }
 
 export interface ChannelPatch {
@@ -1543,7 +2018,7 @@ export interface ChannelPatch {
 export async function updateChannel(
   channelId: string,
   patch: ChannelPatch
-): Promise<ChannelDeployment | null> {
+): Promise<ChannelDeployment> {
   const body: Record<string, unknown> = {};
   if (patch.name !== undefined) body.name = patch.name;
   if (patch.description !== undefined) body.description = patch.description;
@@ -1559,26 +2034,23 @@ export async function updateChannel(
     "PATCH",
     body
   );
-  return data ? mapChannel(data) : null;
+  return mapChannel(data);
 }
 
-export async function deleteChannel(channelId: string): Promise<boolean> {
-  const data = await apiSend<Record<string, never>>(
+export async function deleteChannel(channelId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
     `/channels/${encodeURIComponent(channelId)}`,
     "DELETE"
   );
-  return data !== null;
 }
 
 export async function listCampaigns(): Promise<Campaign[]> {
   const data = await apiGet<ApiList<ApiCampaign>>("/campaigns?limit=100");
-  if (!data) return mockCampaigns;
   return data.items.map(mapCampaign);
 }
 
 export async function getCampaignStats(): Promise<CampaignStats> {
   const data = await apiGet<ApiCampaignStats>("/campaigns/stats");
-  if (!data) return mockCampaignStats;
   return {
     total: data.total,
     active: data.active,
@@ -1608,9 +2080,7 @@ export interface NewCampaign {
   consentConfirmed?: boolean;
 }
 
-export async function createCampaign(
-  input: NewCampaign
-): Promise<Campaign | null> {
+export async function createCampaign(input: NewCampaign): Promise<Campaign> {
   const data = await apiSend<ApiCampaign>("/campaigns", "POST", {
     ...(input.id ? { id: input.id } : {}),
     name: input.name,
@@ -1624,9 +2094,9 @@ export async function createCampaign(
     ...(input.retryDelaysMinutes
       ? { retry_delays_minutes: input.retryDelaysMinutes }
       : {}),
-    consent_confirmed: input.consentConfirmed ?? true,
+    consent_confirmed: input.consentConfirmed ?? false,
   });
-  return data ? mapCampaign(data) : null;
+  return mapCampaign(data);
 }
 
 export interface CampaignPatch {
@@ -1645,7 +2115,7 @@ export interface CampaignPatch {
 export async function updateCampaign(
   campaignId: string,
   patch: CampaignPatch
-): Promise<Campaign | null> {
+): Promise<Campaign> {
   const body: Record<string, unknown> = {};
   if (patch.name !== undefined) body.name = patch.name;
   if (patch.agentId !== undefined) body.agent_id = patch.agentId;
@@ -1666,44 +2136,41 @@ export async function updateCampaign(
     "PATCH",
     body
   );
-  return data ? mapCampaign(data) : null;
+  return mapCampaign(data);
 }
 
-export async function deleteCampaign(campaignId: string): Promise<boolean> {
-  const data = await apiSend<Record<string, never>>(
+export async function deleteCampaign(campaignId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
     `/campaigns/${encodeURIComponent(campaignId)}`,
     "DELETE"
   );
-  return data !== null;
 }
 
-export async function pauseCampaign(campaignId: string): Promise<Campaign | null> {
+export async function pauseCampaign(campaignId: string): Promise<Campaign> {
   const data = await apiSend<ApiCampaign>(
     `/campaigns/${encodeURIComponent(campaignId)}/pause`,
     "POST",
     {}
   );
-  return data ? mapCampaign(data) : null;
+  return mapCampaign(data);
 }
 
-export async function resumeCampaign(campaignId: string): Promise<Campaign | null> {
+export async function resumeCampaign(campaignId: string): Promise<Campaign> {
   const data = await apiSend<ApiCampaign>(
     `/campaigns/${encodeURIComponent(campaignId)}/resume`,
     "POST",
     {}
   );
-  return data ? mapCampaign(data) : null;
+  return mapCampaign(data);
 }
 
-export async function duplicateCampaign(
-  campaignId: string
-): Promise<Campaign | null> {
+export async function duplicateCampaign(campaignId: string): Promise<Campaign> {
   const data = await apiSend<ApiCampaign>(
     `/campaigns/${encodeURIComponent(campaignId)}/duplicate`,
     "POST",
     {}
   );
-  return data ? mapCampaign(data) : null;
+  return mapCampaign(data);
 }
 
 export interface CampaignDialResult {
@@ -1712,13 +2179,18 @@ export interface CampaignDialResult {
 }
 
 export async function dialCampaign(
-  campaignId: string
-): Promise<CampaignDialResult | null> {
+  campaignId: string,
+  toNumber: string
+): Promise<CampaignDialResult> {
   const data = await apiSend<{
     campaign: ApiCampaign;
     call: ApiCampaignCall;
-  }>(`/campaigns/${encodeURIComponent(campaignId)}/dial`, "POST", {});
-  if (!data) return null;
+  }>(
+    `/campaigns/${encodeURIComponent(campaignId)}/dial`,
+    "POST",
+    { to_number: toNumber },
+    30_000
+  );
   return {
     campaign: mapCampaign(data.campaign),
     call: mapCampaignCall(data.call),
@@ -1732,13 +2204,11 @@ export async function listCampaignCalls(
   const data = await apiGet<ApiList<ApiCampaignCall>>(
     `/campaigns/${encodeURIComponent(campaignId)}/calls?limit=${limit}`
   );
-  if (!data) return mockCampaignCalls;
   return data.items.map(mapCampaignCall);
 }
 
 export async function listDncEntries(): Promise<DncEntry[]> {
   const data = await apiGet<ApiList<ApiDncEntry>>("/campaigns/dnc?limit=100");
-  if (!data) return mockDncEntries;
   return data.items.map(mapDncEntry);
 }
 
@@ -1748,23 +2218,17 @@ export interface NewDncEntry {
   source?: string;
 }
 
-export async function createDncEntry(
-  input: NewDncEntry
-): Promise<DncEntry | null> {
+export async function createDncEntry(input: NewDncEntry): Promise<DncEntry> {
   const data = await apiSend<ApiDncEntry>("/campaigns/dnc", "POST", {
     phone: input.phone,
     reason: input.reason ?? "Requested removal",
     source: input.source ?? "Manual",
   });
-  return data ? mapDncEntry(data) : null;
+  return mapDncEntry(data);
 }
 
-export async function deleteDncEntry(entryId: number): Promise<boolean> {
-  const data = await apiSend<Record<string, never>>(
-    `/campaigns/dnc/${entryId}`,
-    "DELETE"
-  );
-  return data !== null;
+export async function deleteDncEntry(entryId: number): Promise<void> {
+  await apiSend<Record<string, never>>(`/campaigns/dnc/${entryId}`, "DELETE");
 }
 
 export async function getWorkspaceAnalytics(
@@ -1773,17 +2237,16 @@ export async function getWorkspaceAnalytics(
   const data = await apiGet<ApiWorkspaceAnalytics>(
     `/analytics/overview?days=${days}`
   );
-  return data ? mapWorkspaceAnalytics(data) : mockWorkspaceAnalytics;
+  return mapWorkspaceAnalytics(data);
 }
 
 export async function getAgentAnalytics(
   agentId: string,
   days = 7
-): Promise<AgentAnalytics | null> {
+): Promise<AgentAnalytics> {
   const data = await apiGet<ApiAgentAnalytics>(
     `/analytics/agents/${encodeURIComponent(agentId)}?days=${days}`
   );
-  if (!data) return getAgentAnalyticsFallback(agentId);
   return mapAgentAnalytics(data);
 }
 
@@ -1791,7 +2254,6 @@ export async function listAnalyticsAgents(days = 7): Promise<AnalyticsAgent[]> {
   const data = await apiGet<ApiAnalyticsAgent[]>(
     `/analytics/agents?days=${days}`
   );
-  if (!data) return mockWorkspaceAnalytics.byAgent;
   return data.map(mapAnalyticsAgent);
 }
 
@@ -1799,13 +2261,11 @@ export async function listWebhookEndpoints(): Promise<WebhookEndpoint[]> {
   const data = await apiGet<{ items: ApiWebhookEndpoint[]; total: number }>(
     "/webhooks"
   );
-  if (!data) return mockWebhookEndpoints;
   return data.items.map(mapWebhookEndpoint);
 }
 
 export async function getWebhookStats(): Promise<WebhookStats> {
   const data = await apiGet<ApiWebhookStats>("/webhooks/stats");
-  if (!data) return mockWebhookStats;
   return {
     endpoints: data.endpoints,
     active: data.active,
@@ -1821,7 +2281,6 @@ export async function getWebhookStats(): Promise<WebhookStats> {
 
 export async function listWebhookEvents(): Promise<WebhookEventInfo[]> {
   const data = await apiGet<ApiWebhookEvent[]>("/webhooks/events");
-  if (!data) return mockWebhookEvents;
   return data.map((event) => ({
     id: event.id,
     label: event.label,
@@ -1831,7 +2290,7 @@ export async function listWebhookEvents(): Promise<WebhookEventInfo[]> {
 
 export async function getWebhookSigningSecret(): Promise<string | null> {
   const data = await apiGet<{ secret: string }>("/webhooks/signing-secret");
-  return data?.secret ?? mockWebhookSigningSecret;
+  return data.secret || null;
 }
 
 export async function rotateWebhookSigningSecret(): Promise<string | null> {
@@ -1840,7 +2299,7 @@ export async function rotateWebhookSigningSecret(): Promise<string | null> {
     "POST",
     {}
   );
-  return data?.secret ?? null;
+  return data.secret || null;
 }
 
 export interface NewWebhookEndpoint {
@@ -1852,20 +2311,20 @@ export interface NewWebhookEndpoint {
 
 export async function createWebhookEndpoint(
   input: NewWebhookEndpoint
-): Promise<WebhookEndpoint | null> {
+): Promise<WebhookEndpoint> {
   const data = await apiSend<ApiWebhookEndpoint>("/webhooks", "POST", {
     url: input.url,
     description: input.description ?? "",
     events: input.events,
     max_retries: input.maxRetries ?? 2,
   });
-  return data ? mapWebhookEndpoint(data) : null;
+  return mapWebhookEndpoint(data);
 }
 
 export async function updateWebhookEndpoint(
   endpointId: string,
   patch: Partial<Pick<WebhookEndpoint, "url" | "description" | "events" | "status" | "maxRetries">>
-): Promise<WebhookEndpoint | null> {
+): Promise<WebhookEndpoint> {
   const body: Record<string, unknown> = {};
   if (patch.url !== undefined) body.url = patch.url;
   if (patch.description !== undefined) body.description = patch.description;
@@ -1877,29 +2336,25 @@ export async function updateWebhookEndpoint(
     "PATCH",
     body
   );
-  return data ? mapWebhookEndpoint(data) : null;
+  return mapWebhookEndpoint(data);
 }
 
-export async function deleteWebhookEndpoint(
-  endpointId: string
-): Promise<boolean> {
-  const data = await apiSend<Record<string, never>>(
+export async function deleteWebhookEndpoint(endpointId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
     `/webhooks/${encodeURIComponent(endpointId)}`,
     "DELETE"
   );
-  return data !== null;
 }
 
 export async function testWebhookEndpoint(
   endpointId: string
-): Promise<WebhookTestResult | null> {
+): Promise<WebhookTestResult> {
   const data = await apiSend<ApiWebhookTestResult>(
     `/webhooks/${encodeURIComponent(endpointId)}/test`,
     "POST",
     {},
-    10000
+    15_000
   );
-  if (!data) return null;
   return {
     endpointId: data.endpoint_id,
     delivery: mapWebhookDelivery(data.delivery),
@@ -1913,10 +2368,366 @@ export async function listWebhookDeliveries(
   const data = await apiGet<{ items: ApiWebhookDelivery[]; total: number }>(
     `/webhooks/${encodeURIComponent(endpointId)}/deliveries?limit=${limit}`
   );
-  if (!data) {
-    return mockWebhookDeliveries.filter(
-      (delivery) => delivery.endpointId === endpointId
-    );
-  }
   return data.items.map(mapWebhookDelivery);
+}
+
+export async function listVoices(): Promise<Voice[]> {
+  const data = await apiGet<ApiList<ApiVoice>>("/voices");
+  return data.items.map(mapVoice);
+}
+
+export interface NewGuardrail {
+  agentId: string;
+  name: string;
+  kind: GuardrailKind;
+  action: GuardrailAction;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export async function listGuardrails(agentId?: string): Promise<Guardrail[]> {
+  const query = new URLSearchParams();
+  if (agentId) query.set("agent_id", agentId);
+  const suffix = query.toString() ? `?${query}` : "";
+  const data = await apiGet<ApiList<ApiGuardrail>>(`/guardrails${suffix}`);
+  return data.items.map(mapGuardrail);
+}
+
+export async function createGuardrail(input: NewGuardrail): Promise<Guardrail> {
+  const data = await apiSend<ApiGuardrail>("/guardrails", "POST", {
+    agent_id: input.agentId,
+    name: input.name,
+    kind: input.kind,
+    action: input.action,
+    config: input.config ?? {},
+    enabled: input.enabled ?? true,
+  });
+  return mapGuardrail(data);
+}
+
+export interface GuardrailPatch {
+  name?: string;
+  kind?: GuardrailKind;
+  action?: GuardrailAction;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export async function updateGuardrail(
+  guardrailId: string,
+  patch: GuardrailPatch
+): Promise<Guardrail> {
+  const data = await apiSend<ApiGuardrail>(
+    `/guardrails/${encodeURIComponent(guardrailId)}`,
+    "PATCH",
+    patch
+  );
+  return mapGuardrail(data);
+}
+
+export async function deleteGuardrail(guardrailId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/guardrails/${encodeURIComponent(guardrailId)}`,
+    "DELETE"
+  );
+}
+
+export interface NewProcedure {
+  agentId: string;
+  name: string;
+  description?: string;
+  trigger?: string;
+  steps?: string[];
+  position?: number;
+  enabled?: boolean;
+}
+
+export async function listProcedures(agentId?: string): Promise<Procedure[]> {
+  const query = new URLSearchParams();
+  if (agentId) query.set("agent_id", agentId);
+  const suffix = query.toString() ? `?${query}` : "";
+  const data = await apiGet<ApiList<ApiProcedure>>(`/procedures${suffix}`);
+  return data.items.map(mapProcedure);
+}
+
+export async function createProcedure(input: NewProcedure): Promise<Procedure> {
+  const data = await apiSend<ApiProcedure>("/procedures", "POST", {
+    agent_id: input.agentId,
+    name: input.name,
+    description: input.description ?? "",
+    trigger: input.trigger ?? "",
+    steps: input.steps ?? [],
+    position: input.position ?? 0,
+    enabled: input.enabled ?? true,
+  });
+  return mapProcedure(data);
+}
+
+export interface ProcedurePatch {
+  name?: string;
+  description?: string;
+  trigger?: string;
+  steps?: string[];
+  position?: number;
+  enabled?: boolean;
+}
+
+export async function updateProcedure(
+  procedureId: string,
+  patch: ProcedurePatch
+): Promise<Procedure> {
+  const data = await apiSend<ApiProcedure>(
+    `/procedures/${encodeURIComponent(procedureId)}`,
+    "PATCH",
+    patch
+  );
+  return mapProcedure(data);
+}
+
+export async function deleteProcedure(procedureId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/procedures/${encodeURIComponent(procedureId)}`,
+    "DELETE"
+  );
+}
+
+export async function listAgentVersions(agentId: string): Promise<Version[]> {
+  const data = await apiGet<ApiList<ApiVersion>>(
+    `/agents/${encodeURIComponent(agentId)}/versions`
+  );
+  return data.items.map(mapVersion);
+}
+
+export async function createAgentVersion(
+  agentId: string,
+  label: string
+): Promise<Version> {
+  const data = await apiSend<ApiVersion>(
+    `/agents/${encodeURIComponent(agentId)}/versions`,
+    "POST",
+    { label }
+  );
+  return mapVersion(data);
+}
+
+export async function restoreAgentVersion(
+  agentId: string,
+  versionId: string
+): Promise<Version> {
+  const data = await apiSend<ApiVersion>(
+    `/agents/${encodeURIComponent(agentId)}/versions/${encodeURIComponent(versionId)}/restore`,
+    "POST",
+    {}
+  );
+  return mapVersion(data);
+}
+
+export interface Workflow {
+  id: string;
+  agentId: string;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  updatedBy: string;
+  updatedAt: string;
+}
+
+function mapWorkflow(workflow: ApiWorkflow): Workflow {
+  return {
+    id: workflow.id,
+    agentId: workflow.agent_id,
+    nodes: workflow.nodes.map(mapWorkflowNode),
+    edges: workflow.edges.map(mapWorkflowEdge),
+    updatedBy: workflow.updated_by,
+    updatedAt: ensureUtc(workflow.updated_at),
+  };
+}
+
+export async function getAgentWorkflow(agentId: string): Promise<Workflow> {
+  const data = await apiGet<ApiWorkflow>(
+    `/agents/${encodeURIComponent(agentId)}/workflow`
+  );
+  return mapWorkflow(data);
+}
+
+export async function updateAgentWorkflow(
+  agentId: string,
+  nodes: WorkflowNode[],
+  edges: WorkflowEdge[]
+): Promise<Workflow> {
+  const data = await apiSend<ApiWorkflow>(
+    `/agents/${encodeURIComponent(agentId)}/workflow`,
+    "PUT",
+    { nodes, edges }
+  );
+  return mapWorkflow(data);
+}
+
+export interface NewEndUser {
+  name?: string;
+  email?: string;
+  phone?: string;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export async function listEndUsers(query?: string): Promise<EndUser[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (query?.trim()) params.set("q", query.trim());
+  const data = await apiGet<ApiList<ApiEndUser>>(`/end-users?${params}`);
+  return data.items.map(mapEndUser);
+}
+
+export async function createEndUser(input: NewEndUser): Promise<EndUser> {
+  const data = await apiSend<ApiEndUser>("/end-users", "POST", {
+    name: input.name ?? "Anonymous",
+    email: input.email ?? "",
+    phone: input.phone ?? "",
+    tags: input.tags ?? [],
+    metadata: input.metadata ?? {},
+  });
+  return mapEndUser(data);
+}
+
+export interface EndUserPatch {
+  name?: string;
+  email?: string;
+  phone?: string;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export async function updateEndUser(
+  userId: string,
+  patch: EndUserPatch
+): Promise<EndUser> {
+  const data = await apiSend<ApiEndUser>(
+    `/end-users/${encodeURIComponent(userId)}`,
+    "PATCH",
+    patch
+  );
+  return mapEndUser(data);
+}
+
+export async function deleteEndUser(userId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/end-users/${encodeURIComponent(userId)}`,
+    "DELETE"
+  );
+}
+
+export interface IssueFilters {
+  status?: IssueStatus;
+  severity?: IssueSeverity;
+  agentId?: string;
+}
+
+export async function listIssues(filters: IssueFilters = {}): Promise<Issue[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.severity) params.set("severity", filters.severity);
+  if (filters.agentId) params.set("agent_id", filters.agentId);
+  const data = await apiGet<ApiList<ApiIssue>>(`/issues?${params}`);
+  return data.items.map(mapIssue);
+}
+
+export async function getIssueStats(): Promise<IssueStats> {
+  return mapIssueStats(await apiGet<ApiIssueStats>("/issues/stats"));
+}
+
+export interface NewIssue {
+  title: string;
+  description?: string;
+  agentId?: string | null;
+  conversationId?: string | null;
+  severity?: IssueSeverity;
+  assignee?: string;
+}
+
+export async function createIssue(input: NewIssue): Promise<Issue> {
+  const data = await apiSend<ApiIssue>("/issues", "POST", {
+    title: input.title,
+    description: input.description ?? "",
+    agent_id: input.agentId ?? null,
+    conversation_id: input.conversationId ?? null,
+    severity: input.severity ?? "medium",
+    assignee: input.assignee ?? "",
+  });
+  return mapIssue(data);
+}
+
+export interface IssuePatch {
+  title?: string;
+  description?: string;
+  severity?: IssueSeverity;
+  status?: IssueStatus;
+  assignee?: string;
+}
+
+export async function updateIssue(
+  issueId: string,
+  patch: IssuePatch
+): Promise<Issue> {
+  const data = await apiSend<ApiIssue>(
+    `/issues/${encodeURIComponent(issueId)}`,
+    "PATCH",
+    patch
+  );
+  return mapIssue(data);
+}
+
+export async function deleteIssue(issueId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/issues/${encodeURIComponent(issueId)}`,
+    "DELETE"
+  );
+}
+
+export interface NewIntegration {
+  provider: string;
+  name: string;
+  config?: Record<string, unknown>;
+  credentials?: Record<string, string>;
+}
+
+export async function listIntegrations(): Promise<Integration[]> {
+  const data = await apiGet<ApiList<ApiIntegration>>("/integrations");
+  return data.items.map(mapIntegration);
+}
+
+export async function createIntegration(
+  input: NewIntegration
+): Promise<Integration> {
+  const data = await apiSend<ApiIntegration>("/integrations", "POST", {
+    provider: input.provider,
+    name: input.name,
+    config: input.config ?? {},
+    credentials: input.credentials ?? {},
+  });
+  return mapIntegration(data);
+}
+
+export interface IntegrationPatch {
+  name?: string;
+  config?: Record<string, unknown>;
+  credentials?: Record<string, string>;
+  status?: Integration["status"];
+}
+
+export async function updateIntegration(
+  integrationId: string,
+  patch: IntegrationPatch
+): Promise<Integration> {
+  const data = await apiSend<ApiIntegration>(
+    `/integrations/${encodeURIComponent(integrationId)}`,
+    "PATCH",
+    patch
+  );
+  return mapIntegration(data);
+}
+
+export async function deleteIntegration(integrationId: string): Promise<void> {
+  await apiSend<Record<string, never>>(
+    `/integrations/${encodeURIComponent(integrationId)}`,
+    "DELETE"
+  );
 }

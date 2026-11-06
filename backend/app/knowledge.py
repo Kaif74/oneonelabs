@@ -146,7 +146,12 @@ def reindex_document(session: Session, document: KnowledgeDocument) -> Knowledge
     session.flush()
 
     pieces = chunk_text(document.content)
-    vectors = embed_texts(pieces)
+    settings = get_settings()
+    vectors: list[list[float] | None] = (
+        list(embed_texts(pieces))
+        if settings.embedding_configured and pieces
+        else [None] * len(pieces)
+    )
     total_tokens = 0
     for ordinal, piece in enumerate(pieces):
         tokens = estimate_tokens(piece)
@@ -218,9 +223,11 @@ def search_knowledge(
                 document_frequency[term] += 1
 
     settings = get_settings()
-    query_embedding = embed_text(query)
+    query_embedding: list[float] | None = None
     semantic: dict[int, float] = {}
-    if session.get_bind().dialect.name == "postgresql":
+    if settings.embedding_configured:
+        query_embedding = embed_text(query)
+    if query_embedding is not None and session.get_bind().dialect.name == "postgresql":
         try:
             rows = session.exec(
                 select(
@@ -236,7 +243,7 @@ def search_knowledge(
                     semantic[chunk_id] = max(0.0, 1.0 - float(distance))
         except Exception:  # pragma: no cover - falls back to in-process scoring
             semantic = {}
-    else:
+    elif query_embedding is not None:
         for chunk in chunks:
             semantic[chunk.id or 0] = max(
                 0.0, cosine_similarity(query_embedding, chunk.embedding or [])

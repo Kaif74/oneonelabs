@@ -10,7 +10,14 @@ from sqlmodel import Session, select
 
 from app.core.config import get_settings
 from app.knowledge import search_knowledge
-from app.models import Agent, Conversation, RuntimeSession, Tool, utcnow
+from app.models import (
+    Agent,
+    Conversation,
+    EndUser,
+    RuntimeSession,
+    Tool,
+    utcnow,
+)
 from app.schemas import (
     KnowledgeSearchHit,
     RuntimeProvider,
@@ -23,27 +30,8 @@ from app.schemas import (
 from app.services import unique_conversation_id
 from app.tools import execute_tool
 
-TRANSFER_KEYWORDS = (
-    "human",
-    "representative",
-    "real person",
-    "speak to someone",
-    "speak with someone",
-    "transfer me",
-    "front desk manager",
-)
-END_KEYWORDS = (
-    "goodbye",
-    "good bye",
-    "bye",
-    "that's all",
-    "thats all",
-    "end the call",
-    "hang up",
-)
-GREETINGS = {"hi", "hello", "hey", "good morning", "good afternoon", "good evening"}
-THANKS = {"thanks", "thank you", "thank you so much", "appreciate it"}
 _WHITESPACE = re.compile(r"\s+")
+_MAX_TOOL_ROUNDS = 4
 
 
 class RuntimeSessionError(ValueError):
@@ -51,7 +39,7 @@ class RuntimeSessionError(ValueError):
 
 
 class RuntimeProviderError(RuntimeError):
-    """The configured LLM provider failed."""
+    """The configured LLM provider failed or is missing."""
 
 
 def as_utc(value: datetime) -> datetime:
@@ -111,6 +99,35 @@ def _transcript_item(
     ).model_dump()
 
 
+def _upsert_end_user(
+    session: Session, payload: RuntimeSessionCreate
+) -> EndUser | None:
+    if payload.preview:
+        return None
+    email = payload.user_email.strip().lower()
+    name = payload.user_name.strip() or "Anonymous"
+    if not email and name == "Anonymous":
+        return None
+    user = session.exec(select(EndUser).where(EndUser.email == email)).first() if email else None
+    now = utcnow()
+    if user is None:
+        user = EndUser(
+            id=f"eu_{uuid4().hex[:12]}",
+            name=name,
+            email=email,
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+        session.add(user)
+    else:
+        user.name = name or user.name
+        user.last_seen_at = now
+        user.updated_at = now
+        session.add(user)
+    session.flush()
+    return user
+
+
 def start_session(
     session: Session, agent: Agent, payload: RuntimeSessionCreate
 ) -> tuple[RuntimeSession, Conversation]:
@@ -120,6 +137,7 @@ def start_session(
         )
 
     now = utcnow()
+    end_user = _upsert_end_user(session, payload)
     conversation_id = unique_conversation_id()
     transcript: list[dict[str, Any]] = []
     if agent.first_message.strip():
@@ -131,6 +149,7 @@ def start_session(
         agent_name=agent.name,
         user_name=payload.user_name,
         user_email=payload.user_email,
+        end_user_id=end_user.id if end_user is not None else None,
         channel=payload.channel,
         outcome="In progress",
         sentiment="neutral",
@@ -186,20 +205,36 @@ def session_payload(session: Session, runtime: RuntimeSession, agent: Agent) -> 
     )
 
 
-def _find_tool(session: Session, agent_id: str, name: str) -> Tool | None:
-    tool = session.exec(select(Tool).where(Tool.name == name)).first()
-    if tool is None or tool.status == "disabled":
-        return None
-    if tool.agent_ids and agent_id not in tool.agent_ids:
-        return None
-    return tool
+def _available_tools(session: Session, agent_id: str) -> list[Tool]:
+    tools = session.exec(select(Tool).where(Tool.status != "disabled")).all()
+    return [
+        tool
+        for tool in tools
+        if not tool.agent_ids or agent_id in tool.agent_ids
+    ]
+
+
+def _tool_definitions(tools: list[Tool]) -> list[dict[str, Any]]:
+    definitions = []
+    for tool in tools:
+        definitions.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description or tool.name,
+                    "parameters": tool.parameters or {"type": "object", "properties": {}},
+                },
+            }
+        )
+    return definitions
 
 
 def _run_tool(
     session: Session,
     tool: Tool,
     agent: Agent,
-    conversation: Conversation,
+    conversation_id: str,
     arguments: dict[str, Any],
     elapsed: float,
 ) -> tuple[RuntimeToolEvent, dict[str, Any]]:
@@ -208,7 +243,7 @@ def _run_tool(
         tool,
         arguments,
         agent_id=agent.id,
-        conversation_id=conversation.id,
+        conversation_id=conversation_id,
     )
     event = RuntimeToolEvent(
         call_id=call.id or 0,
@@ -234,91 +269,9 @@ def _run_tool(
     return event, item
 
 
-def _citation_reply(citations: list[KnowledgeSearchHit]) -> str:
-    top = citations[0]
-    snippet = truncate(top.text, 420)
-    reply = f"Here's what I found in {top.document_name}: {snippet}"
-    if len(citations) > 1:
-        others = ", ".join(hit.document_name for hit in citations[1:2])
-        reply += f" I also found related details in {others}."
-    return reply
-
-
-def _local_reply(
-    session: Session,
-    agent: Agent,
-    conversation: Conversation,
-    text: str,
-    citations: list[KnowledgeSearchHit],
-    elapsed: float,
-) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
-    lowered = text.lower().strip().rstrip("!.")
-    events: list[RuntimeToolEvent] = []
-    tool_items: list[dict[str, Any]] = []
-
-    if lowered in GREETINGS or lowered.split(" ")[0] in {"hi", "hello", "hey"}:
-        return f"Hello! I'm {agent.name}. How can I help you today?", events, tool_items
-
-    if lowered in THANKS:
-        return "You're very welcome. Is there anything else I can help with?", events, tool_items
-
-    if any(keyword in lowered for keyword in TRANSFER_KEYWORDS):
-        tool = _find_tool(session, agent.id, "transfer_to_human")
-        if tool is not None:
-            event, item = _run_tool(
-                session,
-                tool,
-                agent,
-                conversation,
-                {"department": "human teammate"},
-                elapsed,
-            )
-            events.append(event)
-            tool_items.append(item)
-            return (
-                "Of course — I'm connecting you with a human teammate now. One moment, please.",
-                events,
-                tool_items,
-            )
-        return (
-            "I can ask a teammate to follow up with you. Would you like me to arrange that?",
-            events,
-            tool_items,
-        )
-
-    if any(keyword in lowered for keyword in END_KEYWORDS):
-        tool = _find_tool(session, agent.id, "end_call")
-        if tool is not None:
-            event, item = _run_tool(
-                session,
-                tool,
-                agent,
-                conversation,
-                {"reason": "caller finished"},
-                elapsed,
-            )
-            events.append(event)
-            tool_items.append(item)
-            return "Thanks for calling. Have a great day — goodbye!", events, tool_items
-        return "Thanks for calling. Goodbye!", events, tool_items
-
-    if citations:
-        return _citation_reply(citations), events, tool_items
-
-    return (
-        "I couldn't find that in the knowledge base yet. I can connect you with a "
-        "teammate who can help, or you can ask me something else.",
-        events,
-        tool_items,
-    )
-
-
-def _provider_reply(
-    agent: Agent,
-    transcript: list[dict[str, Any]],
-    citations: list[KnowledgeSearchHit],
-) -> str:
-    settings = get_settings()
+def _provider_messages(
+    agent: Agent, transcript: list[dict[str, Any]], citations: list[KnowledgeSearchHit]
+) -> list[dict[str, Any]]:
     system_prompt = agent.system_prompt.strip() or (
         f"You are {agent.name}, a helpful voice assistant. Keep replies concise and spoken."
     )
@@ -331,37 +284,118 @@ def _provider_reply(
             "\n\nKnowledge base context. Use it when relevant and cite sources as [1], "
             f"[2], and so on:\n{context}"
         )
-
-    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for item in transcript[-12:]:
         if item.get("role") == "user":
             messages.append({"role": "user", "content": item["text"]})
         elif item.get("role") == "agent":
             messages.append({"role": "assistant", "content": item["text"]})
+    return messages
 
-    payload = {
-        "model": settings.llm_model,
-        "messages": messages,
-        "temperature": agent.temperature,
-        "max_tokens": settings.llm_max_tokens,
-    }
+
+def _post_completion(payload: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
-
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     try:
         with httpx.Client(timeout=settings.llm_timeout_seconds) as client:
             response = client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
-        content = data["choices"][0]["message"]["content"]
+        return data["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise RuntimeProviderError(f"LLM provider request failed: {exc}") from exc
 
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeProviderError("LLM provider returned an empty reply")
-    return content.strip()
+
+def generate_reply(
+    session: Session,
+    agent: Agent,
+    conversation_id: str,
+    transcript: list[dict[str, Any]],
+    citations: list[KnowledgeSearchHit],
+    elapsed: float,
+) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
+    settings = get_settings()
+    if not settings.llm_configured:
+        raise RuntimeProviderError(
+            "No LLM provider is configured. Set ONEONE_LLM_BASE_URL and ONEONE_LLM_MODEL."
+        )
+
+    tools = _available_tools(session, agent.id)
+    tool_lookup = {tool.name: tool for tool in tools}
+    messages = _provider_messages(agent, transcript, citations)
+    events: list[RuntimeToolEvent] = []
+    tool_items: list[dict[str, Any]] = []
+
+    for _ in range(_MAX_TOOL_ROUNDS):
+        payload: dict[str, Any] = {
+            "model": settings.llm_model,
+            "messages": messages,
+            "temperature": agent.temperature,
+            "max_tokens": settings.llm_max_tokens,
+        }
+        if tools:
+            payload["tools"] = _tool_definitions(tools)
+            payload["tool_choice"] = "auto"
+
+        message = _post_completion(payload)
+        tool_calls = message.get("tool_calls") or []
+        if not tool_calls:
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeProviderError("LLM provider returned an empty reply")
+            return content.strip(), events, tool_items
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": message.get("content") or "",
+                "tool_calls": tool_calls,
+            }
+        )
+        for call in tool_calls:
+            function = call.get("function") or {}
+            name = str(function.get("name", ""))
+            tool = tool_lookup.get(name)
+            call_id = str(call.get("id", ""))
+            if tool is None:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps({"error": f"Unknown tool '{name}'"}),
+                    }
+                )
+                continue
+            try:
+                arguments = json.loads(function.get("arguments") or "{}")
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments must be an object")
+            except ValueError as exc:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps({"error": f"Invalid arguments: {exc}"}),
+                    }
+                )
+                continue
+            event, item = _run_tool(
+                session, tool, agent, conversation_id, arguments, elapsed
+            )
+            events.append(event)
+            tool_items.append(item)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": item["text"],
+                }
+            )
+
+    raise RuntimeProviderError("LLM provider exceeded the tool-call limit")
 
 
 def process_message(
@@ -385,31 +419,10 @@ def process_message(
     transcript.append(user_item)
 
     citations = search_knowledge(session, text, agent_id=agent.id, top_k=3).results
-
-    settings = get_settings()
-    provider: RuntimeProvider = "local"
-    provider_error: str | None = None
-    reply_text: str | None = None
-    tool_events: list[RuntimeToolEvent] = []
-    tool_items: list[dict[str, Any]] = []
-
-    if settings.llm_configured:
-        provider = "openai-compatible"
-        try:
-            reply_text = _provider_reply(agent, transcript, citations)
-        except RuntimeProviderError as exc:
-            provider = "local"
-            provider_error = str(exc)
-
-    if reply_text is None:
-        reply_text, tool_events, tool_items = _local_reply(
-            session,
-            agent,
-            conversation,
-            text,
-            citations,
-            elapsed,
-        )
+    provider: RuntimeProvider = "openai-compatible"
+    reply_text, tool_events, tool_items = generate_reply(
+        session, agent, conversation.id, transcript, citations, elapsed
+    )
 
     transcript.extend(tool_items)
     assistant_item = _transcript_item("agent", reply_text, elapsed)
@@ -441,7 +454,7 @@ def process_message(
         citations=citations,
         tool_calls=tool_events,
         provider=provider,
-        provider_error=provider_error,
+        provider_error=None,
         took_ms=round((time.perf_counter() - started) * 1000, 2),
         session_status=runtime.status,
     )

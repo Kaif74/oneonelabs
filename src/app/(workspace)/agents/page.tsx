@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowUpRight, Clock3, MoreHorizontal, Plus, Sparkles } from "lucide-react";
+import { ArrowUpRight, Clock3 } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -7,10 +7,35 @@ import { AgentStatusBadge } from "@/components/common/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
+import {
+  CreateAgentButton,
+  CreateAgentTemplateButton,
+} from "@/components/agents/create-agent-dialog";
 import { listAgents } from "@/lib/oneone-api";
 
-const templateCount = 6;
+const templates = [
+  {
+    template: "booking",
+    name: "Booking & reservations",
+    description: "Check availability, collect details, and confirm bookings.",
+    icon: "🏨",
+    tone: "bg-[#fdf6e9]",
+  },
+  {
+    template: "support",
+    name: "Customer support",
+    description: "Resolve common issues with knowledge-grounded answers.",
+    icon: "🎧",
+    tone: "bg-[#eef3ff]",
+  },
+  {
+    template: "sales",
+    name: "Lead qualification",
+    description: "Qualify inbound leads and book demos on outbound calls.",
+    icon: "📈",
+    tone: "bg-[#f4eeff]",
+  },
+];
 
 export default async function AgentsPage() {
   const agents = await listAgents();
@@ -76,13 +101,6 @@ export default async function AgentsPage() {
                       ))}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong hover:text-foreground"
-                    aria-label="Agent actions"
-                  >
-                    <MoreHorizontal className="size-4" />
-                  </button>
                 </div>
                 <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
                   {agent.description}
@@ -142,59 +160,20 @@ export default async function AgentsPage() {
               Pre-built prompts, tools, and test cases for common jobs.
             </p>
           </div>
-          <span className="text-[11px] text-subtle-foreground">{templateCount} templates</span>
+          <span className="text-[11px] text-subtle-foreground">{templates.length} templates</span>
         </div>
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          {[
-            {
-              name: "Booking & reservations",
-              description: "Check availability, collect details, and confirm bookings.",
-              icon: "🏨",
-              tone: "bg-[#fdf6e9]",
-            },
-            {
-              name: "Customer support",
-              description: "Resolve common issues with knowledge-grounded answers.",
-              icon: "🎧",
-              tone: "bg-[#eef3ff]",
-            },
-            {
-              name: "Lead qualification",
-              description: "Qualify inbound leads and book demos on outbound calls.",
-              icon: "📈",
-              tone: "bg-[#f4eeff]",
-            },
-          ].map((template) => (
-            <button
+          {templates.map((template) => (
+            <CreateAgentTemplateButton
               key={template.name}
-              type="button"
-              className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-4 text-left transition hover:border-border-strong hover:shadow-[0_8px_24px_-18px_rgba(20,20,19,0.3)]"
-            >
-              <span className={`grid size-9 shrink-0 place-items-center rounded-lg text-base ${template.tone}`}>
-                {template.icon}
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold">{template.name}</span>
-                  <Plus className="size-3.5 text-subtle-foreground transition group-hover:text-foreground" />
-                </span>
-                <span className="mt-1 block text-[11px] leading-relaxed text-muted-foreground">
-                  {template.description}
-                </span>
-              </span>
-            </button>
+              template={template.template}
+              name={template.name}
+              description={template.description}
+              icon={template.icon}
+              tone={template.tone}
+            />
           ))}
         </div>
-      </div>
-
-      <div className="mt-6 flex items-center justify-between rounded-xl border border-dashed border-border-strong bg-surface-subtle/50 px-4 py-3">
-        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-          <Sparkles className="size-3.5 text-[#6d4aff]" />
-          Want a custom agent? Describe it to Architect and review the generated config.
-        </div>
-        <Button variant="architect" size="sm" asChild>
-          <Link href="/architect">Open Architect</Link>
-        </Button>
       </div>
     </PageShell>
   );

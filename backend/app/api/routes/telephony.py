@@ -1,14 +1,29 @@
+import base64
+import hashlib
+import hmac
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
+from app.carrier import (
+    CarrierRequestError,
+    CarrierUnavailableError,
+    place_outbound_call,
+)
+from app.compliance import DncViolationError, ensure_not_dnc
 from app.core.config import get_settings
-from app.models import Agent, Call, Conversation, PhoneNumber, utcnow
+from app.models import (
+    Agent,
+    Call,
+    Conversation,
+    PhoneNumber,
+    utcnow,
+)
 from app.schemas import (
     CallCreate,
     CallDirection,
@@ -36,7 +51,6 @@ DEFAULT_MONTHLY_COST: dict[PhoneProvider, float] = {
     "Telnyx": 1.00,
     "SIP trunk": 0.0,
 }
-DEFAULT_CALLER = "+1 (415) 555-0100"
 SENSITIVE_CONFIG_MARKERS = (
     "secret",
     "token",
@@ -127,7 +141,7 @@ def call_payload(
     return {
         "id": call.id,
         "phone_number_id": call.phone_number_id,
-        "phone_number": number.number if number else call.to_number,
+        "phone_number": number.number if number else call.from_number,
         "agent_id": call.agent_id,
         "agent_name": agent.name if agent else None,
         "direction": call.direction,
@@ -141,6 +155,7 @@ def call_payload(
         "summary": call.summary,
         "recording_url": call.recording_url,
         "conversation_id": call.conversation_id,
+        "provider_call_id": call.provider_call_id,
         "started_at": call.started_at,
         "ended_at": call.ended_at,
         "created_at": call.created_at,
@@ -292,9 +307,7 @@ def assign_number(
 @router.delete("/numbers/{number_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_number(number_id: str, session: WorkspaceSessionDep) -> Response:
     number = get_number_or_404(session, number_id)
-    calls = session.exec(
-        select(Call).where(Call.phone_number_id == number_id)
-    ).all()
+    calls = session.exec(select(Call).where(Call.phone_number_id == number_id)).all()
     for call in calls:
         session.delete(call)
     session.delete(number)
@@ -315,11 +328,12 @@ def record_call(session: Session, payload: CallCreate) -> Call:
     from_number = payload.from_number.strip()
     to_number = payload.to_number.strip()
     if direction == "inbound":
-        from_number = from_number or DEFAULT_CALLER
+        from_number = from_number or "Unknown"
         to_number = to_number or number.number
     else:
         from_number = from_number or number.number
-        to_number = to_number or DEFAULT_CALLER
+        if not to_number:
+            raise HTTPException(status_code=422, detail="Outbound calls require to_number")
 
     started_at = payload.started_at or utcnow()
     ended_at = payload.ended_at
@@ -341,6 +355,7 @@ def record_call(session: Session, payload: CallCreate) -> Call:
         summary=payload.summary,
         recording_url=payload.recording_url,
         conversation_id=payload.conversation_id,
+        provider_call_id=payload.provider_call_id,
         started_at=started_at,
         ended_at=ended_at,
     )
@@ -348,6 +363,42 @@ def record_call(session: Session, payload: CallCreate) -> Call:
         number.inbound += 1
         number.updated_at = utcnow()
         session.add(number)
+    session.add(call)
+    session.commit()
+    session.refresh(call)
+    return call
+
+
+def _dial(
+    session: Session, number: PhoneNumber, to_number: str
+) -> Call:
+    try:
+        ensure_not_dnc(session, to_number)
+    except DncViolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        result = place_outbound_call(number, to_number, agent_id=number.agent_id)
+    except CarrierUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CarrierRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    call = Call(
+        id=f"call_{uuid4().hex[:10]}",
+        phone_number_id=number.id,
+        agent_id=number.agent_id,
+        direction="outbound",
+        from_number=result.from_number,
+        to_number=result.to_number,
+        status="in_progress",
+        outcome="Dialing",
+        sentiment="neutral",
+        duration_sec=0,
+        cost=0,
+        summary=f"Outbound call placed via {number.provider}.",
+        provider_call_id=result.provider_call_id,
+        started_at=utcnow(),
+    )
     session.add(call)
     session.commit()
     session.refresh(call)
@@ -425,29 +476,12 @@ def get_call(call_id: str, session: WorkspaceSessionDep) -> CallRead:
 )
 def test_number(
     number_id: str,
+    payload: TestCallRequest,
     session: WorkspaceSessionDep,
-    payload: TestCallRequest | None = None,
 ) -> CallRead:
     number = get_number_or_404(session, number_id)
-    call = record_call(
-        session,
-        CallCreate(
-            phone_number_id=number.id,
-            direction="outbound",
-            to_number=payload.to_number if payload else DEFAULT_CALLER,
-            status="completed",
-            outcome="Test call",
-            duration_sec=0,
-            cost=0,
-            summary=(
-                "Simulated outbound test call from the phone numbers console. "
-                "Carrier dialing is not connected in the prototype."
-            ),
-        ),
-    )
-    return CallRead(
-        **call_payload(call, {number.id: number}, agent_lookup(session))
-    )
+    call = _dial(session, number, payload.to_number)
+    return CallRead(**call_payload(call, {number.id: number}, agent_lookup(session)))
 
 
 @router.get("/stats", response_model=TelephonyStats)
@@ -485,8 +519,8 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
         if number.provider in counts:
             counts[number.provider] += 1  # type: ignore[index]
 
-    twilio_live = bool(settings.twilio_account_sid and settings.twilio_auth_token)
-    telnyx_live = bool(settings.telnyx_api_key)
+    twilio_live = settings.twilio_configured
+    telnyx_live = settings.telnyx_configured
     sip_configured = any(
         number.provider == "SIP trunk" and number.sip_uri for number in numbers
     )
@@ -494,29 +528,29 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
     items = [
         TelephonyCarrier(
             provider="Twilio",
-            mode="byok" if twilio_live else "demo",
+            mode="byok" if twilio_live else "unconfigured",
             connected=twilio_live,
             numbers=counts["Twilio"],
             detail=(
                 "Account credentials detected in the environment."
                 if twilio_live
-                else "Demo mode — set ONEONE_TWILIO_ACCOUNT_SID and ONEONE_TWILIO_AUTH_TOKEN."
+                else "Set ONEONE_TWILIO_ACCOUNT_SID and ONEONE_TWILIO_AUTH_TOKEN."
             ),
         ),
         TelephonyCarrier(
             provider="Telnyx",
-            mode="byok" if telnyx_live else "demo",
+            mode="byok" if telnyx_live else "unconfigured",
             connected=telnyx_live,
             numbers=counts["Telnyx"],
             detail=(
                 "API key detected in the environment."
                 if telnyx_live
-                else "Demo mode — set ONEONE_TELNYX_API_KEY to connect."
+                else "Set ONEONE_TELNYX_API_KEY to connect."
             ),
         ),
         TelephonyCarrier(
             provider="SIP trunk",
-            mode="live" if sip_configured else "demo",
+            mode="live" if sip_configured else "unconfigured",
             connected=sip_configured,
             numbers=counts["SIP trunk"],
             detail=(
@@ -527,3 +561,133 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
         ),
     ]
     return TelephonyCarrierList(items=items)
+
+
+def _twilio_signature_valid(request: Request, params: dict[str, str]) -> bool:
+    settings = get_settings()
+    if not settings.twilio_configured:
+        return False
+    signature = request.headers.get("x-twilio-signature", "")
+    base = settings.telephony_webhook_base_url.strip().rstrip("/")
+    url = f"{base}{request.url.path}"
+    payload = url + "".join(f"{key}{params[key]}" for key in sorted(params))
+    digest = hmac.new(
+        settings.twilio_auth_token.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha1,
+    ).digest()
+    expected = base64.b64encode(digest).decode("ascii")
+    return hmac.compare_digest(signature, expected)
+
+
+TWILIO_STATUS_MAP: dict[str, tuple[str, str]] = {
+    "queued": ("in_progress", "Dialing"),
+    "initiated": ("in_progress", "Dialing"),
+    "ringing": ("in_progress", "Ringing"),
+    "in-progress": ("in_progress", "Connected"),
+    "completed": ("completed", "Completed"),
+    "busy": ("missed", "Busy"),
+    "no-answer": ("missed", "No answer"),
+    "canceled": ("missed", "Canceled"),
+    "failed": ("failed", "Failed"),
+}
+
+
+@router.post("/twilio/status", include_in_schema=False)
+async def twilio_status(request: Request) -> Response:
+    form = await request.form()
+    params = {key: str(value) for key, value in form.items()}
+    if not _twilio_signature_valid(request, params):
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+    call_sid = params.get("CallSid", "")
+    call_status = params.get("CallStatus", "")
+    if not call_sid:
+        raise HTTPException(status_code=400, detail="CallSid is required")
+    mapped = TWILIO_STATUS_MAP.get(call_status)
+    if mapped is None:
+        return Response(status_code=204)
+    status_value, outcome = mapped
+    engine = request.app.state.engine
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.provider_call_id == call_sid)).first()
+        if call is None:
+            raise HTTPException(status_code=404, detail="Call not found")
+        call.status = status_value
+        call.outcome = outcome
+        duration = params.get("CallDuration", "")
+        if duration.isdigit():
+            call.duration_sec = int(duration)
+        if status_value in {"completed", "missed", "failed"}:
+            call.ended_at = utcnow()
+        session.add(call)
+        session.commit()
+    return Response(status_code=204)
+
+
+def _telnyx_signature_valid(request: Request, body: bytes) -> bool:
+    settings = get_settings()
+    if not settings.telnyx_public_key:
+        return False
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    signature = request.headers.get("telnyx-signature-ed25519", "")
+    timestamp = request.headers.get("telnyx-timestamp", "")
+    if not signature or not timestamp:
+        return False
+    try:
+        key = Ed25519PublicKey.from_public_bytes(
+            base64.b64decode(settings.telnyx_public_key)
+        )
+        key.verify(base64.b64decode(signature), f"{timestamp}|".encode() + body)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+TELNYX_STATUS_MAP: dict[str, tuple[str, str]] = {
+    "call.initiated": ("in_progress", "Dialing"),
+    "call.answered": ("in_progress", "Connected"),
+    "call.bridged": ("in_progress", "Connected"),
+    "call.hangup": ("completed", "Completed"),
+}
+
+
+@router.post("/telnyx/events", include_in_schema=False)
+async def telnyx_events(request: Request) -> Response:
+    body = await request.body()
+    if not _telnyx_signature_valid(request, body):
+        raise HTTPException(status_code=403, detail="Invalid Telnyx signature")
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    data = payload.get("data", {})
+    event_type = str(data.get("event_type", ""))
+    event_payload = data.get("payload", {})
+    call_control_id = str(event_payload.get("call_control_id", ""))
+    mapped = TELNYX_STATUS_MAP.get(event_type)
+    if mapped is None or not call_control_id:
+        return Response(status_code=204)
+    status_value, outcome = mapped
+    if event_type == "call.hangup":
+        cause = str(event_payload.get("hangup_cause", ""))
+        if cause in {"busy", "no_answer", "call_rejected", "timeout"}:
+            status_value, outcome = "missed", cause.replace("_", " ").title()
+    engine = request.app.state.engine
+    with Session(engine) as session:
+        call = session.exec(
+            select(Call).where(Call.provider_call_id == call_control_id)
+        ).first()
+        if call is None:
+            raise HTTPException(status_code=404, detail="Call not found")
+        call.status = status_value
+        call.outcome = outcome
+        duration_ms = event_payload.get("duration_millis")
+        if isinstance(duration_ms, (int, float)):
+            call.duration_sec = int(duration_ms / 1000)
+        if status_value in {"completed", "missed", "failed"}:
+            call.ended_at = utcnow()
+        session.add(call)
+        session.commit()
+    return Response(status_code=204)

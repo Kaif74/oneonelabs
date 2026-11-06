@@ -8,7 +8,9 @@ def test_root_and_health(client: TestClient) -> None:
 
     health = client.get("/healthz")
     assert health.status_code == 200
-    assert health.json() == {"status": "ok"}
+    body = health.json()
+    assert body["status"] == "ok"
+    assert body["database"] == "ok"
 
 
 def test_list_agents(client: TestClient) -> None:
@@ -70,11 +72,17 @@ def test_create_update_and_delete_agent(client: TestClient) -> None:
 
     updated = client.patch(
         "/api/v1/agents/billing-support-agent",
-        json={"status": "active", "voice_name": "Nova"},
+        json={"status": "active", "voice_id": "rms"},
     )
     assert updated.status_code == 200
     assert updated.json()["status"] == "active"
-    assert updated.json()["voice_name"] == "Nova"
+    assert updated.json()["voice_name"] == "RMS"
+
+    invalid_voice = client.patch(
+        "/api/v1/agents/billing-support-agent",
+        json={"voice_id": "not-a-voice"},
+    )
+    assert invalid_voice.status_code == 400
 
     deleted = client.delete("/api/v1/agents/billing-support-agent")
     assert deleted.status_code == 204
@@ -111,6 +119,11 @@ def test_duplicate_agent_resets_metrics(client: TestClient) -> None:
 
 
 def test_delete_agent_cascades_conversations(client: TestClient) -> None:
+    blocked = client.delete("/api/v1/agents/appointment-reminder-agent")
+    assert blocked.status_code == 409
+    assert "campaign" in blocked.json()["detail"].lower()
+
+    assert client.delete("/api/v1/campaigns/camp_04").status_code == 204
     deleted = client.delete("/api/v1/agents/appointment-reminder-agent")
     assert deleted.status_code == 204
     assert client.get("/api/v1/conversations/conv_4c5d6").status_code == 404

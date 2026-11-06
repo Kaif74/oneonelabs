@@ -38,7 +38,12 @@ class Workspace(SQLModel, table=True):
     id: str = Field(primary_key=True, max_length=64)
     name: str = Field(max_length=120)
     slug: str = Field(max_length=120, unique=True, index=True)
-    plan: str = Field(default="builder", max_length=32)
+    plan: str = Field(default="pro", max_length=32)
+    region: str = Field(default="us-east", max_length=32)
+    timezone: str = Field(default="UTC", max_length=64)
+    retention_days: int = Field(default=90, ge=1, le=3650)
+    logo_url: str = Field(default="", sa_column=Column(Text, nullable=False))
+    billing_email: str = Field(default="", max_length=200)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
     )
@@ -101,6 +106,26 @@ class ApiKey(SQLModel, table=True):
     )
 
 
+class Invitation(SQLModel, table=True):
+    __tablename__ = "invitations"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    email: str = Field(max_length=200, index=True)
+    role: str = Field(default="member", max_length=16)
+    token_hash: str = Field(max_length=64, unique=True, index=True)
+    invited_by: str = Field(default="", max_length=64)
+    accepted_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class Agent(SQLModel, table=True):
     __tablename__ = "agents"
 
@@ -111,8 +136,8 @@ class Agent(SQLModel, table=True):
     initials: str = Field(default="", max_length=4)
     color: str = Field(default="stone", max_length=16)
     status: str = Field(default="draft", max_length=16, index=True)
-    voice_id: str = Field(default="aria", max_length=64)
-    voice_name: str = Field(default="Aria", max_length=64)
+    voice_id: str = Field(default="slt", max_length=64)
+    voice_name: str = Field(default="SLT", max_length=64)
     llm_provider: str = Field(default="Local / vLLM", max_length=80)
     llm_model: str = Field(default="Qwen 3 8B", max_length=80)
     language: str = Field(default="English (US)", max_length=40)
@@ -140,6 +165,7 @@ class Conversation(SQLModel, table=True):
     agent_name: str = Field(max_length=80)
     user_name: str = Field(default="Anonymous", max_length=120)
     user_email: str = Field(default="", max_length=200)
+    end_user_id: str | None = Field(default=None, max_length=64, index=True)
     channel: str = Field(default="Web", max_length=16, index=True)
     outcome: str = Field(default="In progress", max_length=40)
     sentiment: str = Field(default="neutral", max_length=16, index=True)
@@ -324,6 +350,7 @@ class Call(SQLModel, table=True):
     summary: str = Field(default="", sa_column=Column(Text, nullable=False))
     recording_url: str = Field(default="", sa_column=Column(Text, nullable=False))
     conversation_id: str | None = Field(default=None, max_length=64, index=True)
+    provider_call_id: str = Field(default="", max_length=120, index=True)
     started_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
@@ -596,4 +623,165 @@ class RuntimeSession(SQLModel, table=True):
     )
     ended_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class Guardrail(SQLModel, table=True):
+    __tablename__ = "guardrails"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
+    name: str = Field(max_length=120)
+    kind: str = Field(default="blocklist", max_length=24, index=True)
+    action: str = Field(default="block", max_length=16)
+    config: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    enabled: bool = Field(default=True)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class Procedure(SQLModel, table=True):
+    __tablename__ = "procedures"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
+    name: str = Field(max_length=120)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    trigger: str = Field(default="", max_length=240)
+    steps: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    position: int = Field(default=0, ge=0)
+    enabled: bool = Field(default=True)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class AgentVersion(SQLModel, table=True):
+    __tablename__ = "agent_versions"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "version", name="uq_agent_versions_agent_version"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
+    version: int = Field(ge=1)
+    label: str = Field(default="", max_length=120)
+    snapshot: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    created_by: str = Field(default="", max_length=64)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class AgentWorkflow(SQLModel, table=True):
+    __tablename__ = "agent_workflows"
+    __table_args__ = (UniqueConstraint("agent_id", name="uq_agent_workflows_agent"),)
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
+    nodes: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    edges: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    updated_by: str = Field(default="", max_length=64)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class EndUser(SQLModel, table=True):
+    __tablename__ = "end_users"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    name: str = Field(default="Anonymous", max_length=120, index=True)
+    email: str = Field(default="", max_length=200, index=True)
+    phone: str = Field(default="", max_length=40, index=True)
+    tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    metadata_json: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    first_seen_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    last_seen_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class Issue(SQLModel, table=True):
+    __tablename__ = "issues"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    agent_id: str | None = Field(default=None, max_length=64, index=True)
+    conversation_id: str | None = Field(default=None, max_length=64, index=True)
+    title: str = Field(max_length=200)
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    severity: str = Field(default="medium", max_length=16, index=True)
+    status: str = Field(default="open", max_length=16, index=True)
+    assignee: str = Field(default="", max_length=120)
+    resolved_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class Integration(SQLModel, table=True):
+    __tablename__ = "integrations"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    provider: str = Field(max_length=64, index=True)
+    name: str = Field(max_length=120)
+    status: str = Field(default="disconnected", max_length=16, index=True)
+    config: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    credentials_encrypted: str = Field(default="", sa_column=Column(Text, nullable=False))
+    last_synced_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
     )

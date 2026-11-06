@@ -4,19 +4,16 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  Bell,
   BookOpen,
   Command,
-  Compass,
   ExternalLink,
   Home,
   Menu,
-  MessageSquare,
-  Sparkles,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import type { AuthSession } from "@/lib/auth-types";
+import type { Agent } from "@/lib/types";
 import { GlobalSidebarContent } from "./sidebars";
 import { useCommandMenu } from "./command-menu";
 import { UserMenu } from "./user-menu";
@@ -24,7 +21,6 @@ import { UserMenu } from "./user-menu";
 const titles: Record<string, string> = {
   "/": "Home",
   "/agents": "Agents",
-  "/architect": "Architect",
   "/issues": "Issues",
   "/conversations": "Conversations",
   "/users": "Users",
@@ -35,12 +31,11 @@ const titles: Record<string, string> = {
   "/voices": "Voices",
   "/channels": "Channels",
   "/phone-numbers": "Phone Numbers",
-  "/whatsapp": "WhatsApp",
   "/outbound": "Outbound",
   "/settings": "Settings",
 };
 
-export function GlobalTopbar({ session }: { session: AuthSession }) {
+export function GlobalTopbar({ session, agents }: { session: AuthSession; agents: Agent[] }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const { setOpen } = useCommandMenu();
@@ -63,6 +58,7 @@ export function GlobalTopbar({ session }: { session: AuthSession }) {
             <GlobalSidebarContent
               onNavigate={() => setMobileOpen(false)}
               session={session}
+              agents={agents}
             />
           </SheetContent>
         </Sheet>
@@ -84,27 +80,11 @@ export function GlobalTopbar({ session }: { session: AuthSession }) {
             ⌘K
           </kbd>
         </button>
-        <Button variant="ghost" size="sm" className="hidden xl:inline-flex">
-          <Sparkles className="size-3.5" /> What&apos;s new
-        </Button>
-        <Button variant="ghost" size="sm" className="hidden lg:inline-flex">
-          <MessageSquare className="size-3.5" /> Feedback
-        </Button>
         <Button variant="ghost" size="sm" className="hidden lg:inline-flex" asChild>
           <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
             <BookOpen className="size-3.5" /> Docs
             <ExternalLink className="size-2.5 opacity-50" />
           </a>
-        </Button>
-        <Button variant="architect" size="sm" asChild className="hidden md:inline-flex">
-          <Link href="/architect">
-            <Compass className="size-3.5 text-[#6d4aff]" />
-            Build with Architect
-          </Link>
-        </Button>
-        <Button variant="ghost" size="icon-sm" className="relative" aria-label="Notifications">
-          <Bell className="size-4" />
-          <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-[#6d4aff]" />
         </Button>
         <UserMenu session={session} />
       </div>

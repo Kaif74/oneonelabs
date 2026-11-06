@@ -1,14 +1,24 @@
-import hashlib
+"""Embedding client for semantic retrieval.
+
+There is deliberately no offline/hashed fallback: retrieval is lexical-only
+until ``ONEONE_EMBEDDING_BASE_URL`` and ``ONEONE_EMBEDDING_MODEL`` are set.
+"""
+
+from __future__ import annotations
+
 import math
-import re
-from collections import Counter
 
 import httpx
 
 from app.core.config import get_settings
-from app.models import EMBEDDING_DIMENSIONS
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9'-]*")
+
+class EmbeddingUnavailableError(RuntimeError):
+    """No embedding provider is configured."""
+
+
+class EmbeddingProviderError(RuntimeError):
+    """The configured embedding provider failed."""
 
 
 def _normalize(vector: list[float]) -> list[float]:
@@ -26,35 +36,15 @@ def _fit(vector: list[float], dimensions: int) -> list[float]:
     return vector + [0.0] * (dimensions - len(vector))
 
 
-def hashed_embedding(text: str, dimensions: int = EMBEDDING_DIMENSIONS) -> list[float]:
-    """Deterministic offline embedding using signed feature hashing.
-
-    This keeps semantic search usable without a model download. Configure
-    ``ONEONE_EMBEDDING_BASE_URL`` and ``ONEONE_EMBEDDING_MODEL`` for real
-    embeddings; the vector column and pgvector index stay the same.
-    """
-
-    vector = [0.0] * dimensions
-    tokens = _TOKEN_RE.findall(text.lower())
-    features: Counter[str] = Counter(tokens)
-    for first, second in zip(tokens, tokens[1:], strict=False):
-        features[f"{first} {second}"] += 0.5
-
-    for feature, weight in features.items():
-        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=16).digest()
-        first_index = int.from_bytes(digest[:4], "little") % dimensions
-        second_index = int.from_bytes(digest[4:8], "little") % dimensions
-        sign = 1.0 if digest[8] % 2 == 0 else -1.0
-        scaled = weight * (1.0 + math.log1p(weight))
-        vector[first_index] += sign * scaled
-        vector[second_index] += (sign * 0.5) * scaled
-    return _normalize(vector)
-
-
-def _remote_embeddings(texts: list[str]) -> list[list[float]] | None:
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    if not texts:
+        return []
     settings = get_settings()
     if not settings.embedding_configured:
-        return None
+        raise EmbeddingUnavailableError(
+            "No embedding provider is configured. Set ONEONE_EMBEDDING_BASE_URL "
+            "and ONEONE_EMBEDDING_MODEL."
+        )
     url = f"{settings.embedding_base_url.rstrip('/')}/embeddings"
     headers = {"Content-Type": "application/json"}
     if settings.embedding_api_key:
@@ -74,21 +64,11 @@ def _remote_embeddings(texts: list[str]) -> list[list[float]] | None:
             _normalize(_fit(list(row["embedding"]), settings.embedding_dimensions))
             for row in rows
         ]
-        if len(vectors) != len(texts):
-            return None
-        return vectors
-    except (httpx.HTTPError, KeyError, TypeError, ValueError):
-        return None
-
-
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    if not texts:
-        return []
-    remote = _remote_embeddings(texts)
-    if remote is not None:
-        return remote
-    settings = get_settings()
-    return [hashed_embedding(text, settings.embedding_dimensions) for text in texts]
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        raise EmbeddingProviderError(f"Embedding provider request failed: {exc}") from exc
+    if len(vectors) != len(texts):
+        raise EmbeddingProviderError("Embedding provider returned an unexpected vector count")
+    return vectors
 
 
 def embed_text(text: str) -> list[float]:

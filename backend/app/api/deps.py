@@ -1,17 +1,14 @@
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Query, Request, status
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app.auth import (
     SESSION_COOKIE,
     Principal,
-    ensure_demo_identity,
     resolve_token,
 )
-from app.core.config import get_settings
 from app.core.db import TenantSession, get_session
-from app.models import WorkspaceMember
 
 SessionDep = Annotated[Session, Depends(get_session)]
 
@@ -24,32 +21,21 @@ def get_principal(request: Request, session: SessionDep) -> Principal:
     if not token:
         token = request.cookies.get(SESSION_COOKIE, "")
 
-    if token:
-        principal = resolve_token(session, token)
-        if principal is not None:
-            return principal
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired session",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    if get_settings().auth_required:
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user, workspace = ensure_demo_identity(session)
-    membership = session.exec(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace.id,
-            WorkspaceMember.user_id == user.id,
+    principal = resolve_token(session, token)
+    if principal is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired session",
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    ).first()
-    role = membership.role if membership is not None else "owner"
-    return Principal(user=user, workspace=workspace, role=role)
+    return principal
 
 
 PrincipalDep = Annotated[Principal, Depends(get_principal)]

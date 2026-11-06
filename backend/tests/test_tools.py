@@ -7,6 +7,14 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def allow_private_webhooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(allow_private_webhooks=True)
+    monkeypatch.setattr("app.tools.get_settings", lambda: settings)
+
 
 @pytest.fixture()
 def webhook_server() -> Generator[dict[str, Any], None, None]:

@@ -5,13 +5,11 @@ import {
   BookOpen,
   Bot,
   ClipboardList,
-  Compass,
   FlaskConical,
   GitBranch,
   Home,
   LayoutDashboard,
   ListChecks,
-  MessageCircle,
   MessageSquare,
   MoreHorizontal,
   Phone,
@@ -27,7 +25,7 @@ import {
   CircleAlert,
   type LucideIcon,
 } from "lucide-react";
-import { agents } from "./mock-data";
+import type { Agent } from "./types";
 
 export interface NavItem {
   label: string;
@@ -43,26 +41,17 @@ export interface NavSection {
   items: NavItem[];
 }
 
-export const workspaceNav: NavSection[] = [
+const workspaceBaseNav: NavSection[] = [
   {
     items: [
       { label: "Home", href: "/", icon: Home, exact: true },
-      { label: "Architect", href: "/architect", icon: Compass, badge: "Alpha" },
       { label: "Issues", href: "/issues", icon: CircleAlert },
     ],
   },
   {
     label: "Agents",
     action: "add-agent",
-    items: [
-      ...agents.slice(0, 2).map((agent) => ({
-        label: agent.name,
-        href: `/agents/${agent.id}`,
-        icon: Bot,
-        exact: true,
-      })),
-      { label: "All agents", href: "/agents", icon: MoreHorizontal, exact: true },
-    ],
+    items: [{ label: "All agents", href: "/agents", icon: MoreHorizontal, exact: true }],
   },
   {
     label: "Configure",
@@ -86,11 +75,28 @@ export const workspaceNav: NavSection[] = [
     items: [
       { label: "Channels", href: "/channels", icon: Radio },
       { label: "Phone Numbers", href: "/phone-numbers", icon: Phone },
-      { label: "WhatsApp", href: "/whatsapp", icon: MessageCircle },
       { label: "Outbound", href: "/outbound", icon: PhoneOutgoing },
     ],
   },
 ];
+
+export function workspaceNavWithAgents(agents: Agent[]): NavSection[] {
+  return workspaceBaseNav.map((section) => {
+    if (section.action !== "add-agent") return section;
+    return {
+      ...section,
+      items: [
+        ...agents.slice(0, 2).map((agent) => ({
+          label: agent.name,
+          href: `/agents/${agent.id}`,
+          icon: Bot,
+          exact: true,
+        })),
+        ...section.items,
+      ],
+    };
+  });
+}
 
 export const workspaceFooterNav: NavItem[] = [
   { label: "Settings", href: "/settings", icon: Settings },
@@ -104,7 +110,6 @@ export function agentNav(agentId: string): NavSection[] {
       items: [
         { label: "Spotlight", href: base, icon: Sparkles, exact: true },
         { label: "Dashboards", href: `${base}/dashboards`, icon: LayoutDashboard },
-        { label: "Architect", href: `${base}/architect`, icon: Compass, badge: "Alpha" },
         { label: "Issues", href: `${base}/issues`, icon: CircleAlert },
       ],
     },

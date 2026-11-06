@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,11 +11,29 @@ class Settings(BaseSettings):
     environment: str = "development"
     api_prefix: str = "/api/v1"
     database_url: str = "sqlite:///./oneone.db"
-    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
-    seed_demo_data: bool = True
-    allow_private_webhooks: bool = True
-    auth_required: bool = False
-    session_ttl_days: int = 30
+    frontend_url: str = "http://localhost:3000"
+    cors_origins: list[str] = []
+    allowed_hosts: list[str] = ["*"]
+    log_level: str = "INFO"
+
+    # Bootstrap: creates the first owner when the users table is empty.
+    bootstrap_email: str = ""
+    bootstrap_password: str = ""
+    bootstrap_workspace_name: str = "Workspace"
+    registration_enabled: bool = False
+    session_ttl_days: int = 14
+    cookie_secure: bool | None = None
+    cookie_domain: str = ""
+    invite_ttl_hours: int = 72
+
+    # Integration credentials are encrypted at rest with a key derived from this.
+    secret_key: str = ""
+
+    auto_create_tables: bool = True
+    allow_private_webhooks: bool = False
+
+    login_max_attempts: int = 8
+    login_window_seconds: int = 300
 
     llm_base_url: str = ""
     llm_api_key: str = ""
@@ -31,7 +50,9 @@ class Settings(BaseSettings):
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
     telnyx_api_key: str = ""
+    telnyx_public_key: str = ""
     telephony_webhook_base_url: str = ""
+    telephony_voice_url: str = ""
 
     audio_enabled: bool = True
     audio_sample_rate: int = 16000
@@ -43,6 +64,29 @@ class Settings(BaseSettings):
     vad_min_speech_ms: int = 250
     vad_max_utterance_ms: int = 20000
 
+    @field_validator("environment")
+    @classmethod
+    def _normalize_environment(cls, value: str) -> str:
+        return value.strip().lower()
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment == "production"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        if self.cors_origins:
+            return [origin.rstrip("/") for origin in self.cors_origins]
+        return [self.frontend_url.rstrip("/")]
+
+    @property
+    def secure_cookies(self) -> bool:
+        return self.cookie_secure if self.cookie_secure is not None else self.is_production
+
+    @property
+    def bootstrap_configured(self) -> bool:
+        return bool(self.bootstrap_email.strip() and self.bootstrap_password)
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_base_url and self.llm_model)
@@ -50,6 +94,14 @@ class Settings(BaseSettings):
     @property
     def embedding_configured(self) -> bool:
         return bool(self.embedding_base_url and self.embedding_model)
+
+    @property
+    def twilio_configured(self) -> bool:
+        return bool(self.twilio_account_sid and self.twilio_auth_token)
+
+    @property
+    def telnyx_configured(self) -> bool:
+        return bool(self.telnyx_api_key)
 
 
 @lru_cache

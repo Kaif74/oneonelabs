@@ -1,13 +1,10 @@
 import { notFound } from "next/navigation";
-import { ArrowUpRight, ChevronRight, Download, LayoutDashboard } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
-import { DashboardToolbar } from "@/components/dashboard/dashboard-toolbar";
 import { AreaChart, Sparkline } from "@/components/common/charts";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getAgent } from "@/lib/mock-data";
 import {
   getAgentAnalytics,
   getAgentFromApi,
@@ -26,8 +23,7 @@ export default async function DashboardsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const apiAgent = await getAgentFromApi(agentId);
-  const agent = apiAgent ?? getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   const [analytics, agentConversations] = await Promise.all([
     getAgentAnalytics(agent.id),
@@ -41,18 +37,8 @@ export default async function DashboardsPage({
       <PageHeader
         title="Dashboards"
         description="A flexible view of volume, cost, quality, and latency for this agent."
-        actions={
-          <>
-            <Button variant="secondary" size="sm">
-              <Download className="size-3.5" /> Export
-            </Button>
-            <Button variant="primary" size="sm">
-              <LayoutDashboard className="size-3.5" /> Save view
-            </Button>
-          </>
-        }
+        actions={<Badge variant="outline">Last {analytics.days} days</Badge>}
       />
-      <DashboardToolbar />
 
       <div className="grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         {analytics.stats.map((stat) => (
@@ -151,18 +137,6 @@ export default async function DashboardsPage({
               ))}
             </CardContent>
           </Card>
-
-          <div className="rounded-xl border border-border bg-surface p-4">
-            <div className="flex items-center gap-2 text-xs font-medium">
-              <ArrowUpRight className="size-3.5 text-[#6d4aff]" /> Build a custom view
-            </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              Combine metrics, group by channel or model, and save the view for your team.
-            </p>
-            <Button variant="secondary" size="sm" className="mt-3">
-              Create view
-            </Button>
-          </div>
         </div>
       </div>
 

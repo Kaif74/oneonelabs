@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import {
+  AlertTriangle,
   ArrowUpRight,
   Bell,
   Building2,
@@ -15,6 +16,7 @@ import {
   Gauge,
   Globe2,
   KeyRound,
+  Loader2,
   Lock,
   Mail,
   MoreHorizontal,
@@ -57,7 +59,6 @@ import {
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import { workspace } from "@/lib/mock-data";
 import {
   createWebhookEndpoint,
   deleteWebhookEndpoint,
@@ -72,15 +73,17 @@ import {
 } from "@/lib/oneone-api";
 import {
   createApiKey as createAuthApiKey,
+  getWorkspaceSettings,
   inviteMember,
   listApiKeys as listAuthApiKeys,
   listMembers as listAuthMembers,
   removeMember,
   revokeApiKey,
   updateMemberRole,
-  AuthApiError,
+  updateWorkspaceSettings,
   type AuthApiKey,
   type AuthMember,
+  type WorkspaceSettings,
 } from "@/lib/oneone-auth";
 import type {
   WebhookDelivery,
@@ -95,9 +98,7 @@ type SectionId =
   | "members"
   | "billing"
   | "api-keys"
-  | "webhooks"
-  | "compliance"
-  | "limits";
+  | "webhooks";
 
 const sections: {
   id: SectionId;
@@ -110,8 +111,6 @@ const sections: {
   { id: "billing", label: "Billing & usage", icon: CreditCard, group: "Workspace" },
   { id: "api-keys", label: "API keys", icon: KeyRound, group: "Developers" },
   { id: "webhooks", label: "Webhooks", icon: Webhook, group: "Developers" },
-  { id: "compliance", label: "Data & compliance", icon: ShieldCheck, group: "Security" },
-  { id: "limits", label: "Limits & alerts", icon: Gauge, group: "Security" },
 ];
 
 export function SettingsView() {
@@ -164,8 +163,6 @@ export function SettingsView() {
           {active === "billing" ? <BillingSettings /> : null}
           {active === "api-keys" ? <ApiKeysSettings /> : null}
           {active === "webhooks" ? <WebhooksSettings /> : null}
-          {active === "compliance" ? <ComplianceSettings /> : null}
-          {active === "limits" ? <LimitsSettings /> : null}
         </div>
       </div>
     </PageShell>
@@ -202,10 +199,94 @@ function Panel({
 }
 
 function GeneralSettings() {
-  const [name, setName] = React.useState(workspace.name);
-  const [slug, setSlug] = React.useState("inni-workspace");
-  const [timezone, setTimezone] = React.useState("asia-kolkata");
-  const [language, setLanguage] = React.useState("en");
+  const [settings, setSettings] = React.useState<WorkspaceSettings | null>(null);
+  const [name, setName] = React.useState("");
+  const [timezone, setTimezone] = React.useState("UTC");
+  const [region, setRegion] = React.useState("us");
+  const [retentionDays, setRetentionDays] = React.useState("90");
+  const [billingEmail, setBillingEmail] = React.useState("");
+  const [logoUrl, setLogoUrl] = React.useState("");
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState(false);
+
+  const apply = React.useCallback((next: WorkspaceSettings) => {
+    setSettings(next);
+    setName(next.name);
+    setTimezone(next.timezone || "UTC");
+    setRegion(next.region || "us");
+    setRetentionDays(String(next.retentionDays));
+    setBillingEmail(next.billingEmail);
+    setLogoUrl(next.logoUrl);
+  }, []);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      apply(await getWorkspaceSettings());
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load workspace settings.");
+    } finally {
+      setLoading(false);
+    }
+  }, [apply]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function save() {
+    if (!name.trim()) {
+      toast.error("The workspace needs a name.");
+      return;
+    }
+    const parsedRetention = Number(retentionDays);
+    if (!Number.isFinite(parsedRetention) || parsedRetention < 1) {
+      toast.error("Retention must be at least one day.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const next = await updateWorkspaceSettings({
+        name: name.trim(),
+        timezone,
+        region,
+        retentionDays: Math.round(parsedRetention),
+        billingEmail: billingEmail.trim(),
+        logoUrl: logoUrl.trim(),
+      });
+      apply(next);
+      toast.success("Workspace updated");
+    } catch (cause) {
+      toast.error("Could not save workspace settings", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 py-10 text-[11px] text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" /> Loading workspace settings...
+      </div>
+    );
+  }
+
+  if (error || !settings) {
+    return (
+      <div className="flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+        <span className="flex items-center gap-2">
+          <AlertTriangle className="size-3.5" /> {error ?? "Workspace settings unavailable."}
+        </span>
+        <Button variant="secondary" size="xs" onClick={() => void load()}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -213,20 +294,34 @@ function GeneralSettings() {
         title="Workspace profile"
         description="Shown to teammates, in billing, and on shared conversation links."
         footer={
-          <Button variant="primary" size="sm" onClick={() => toast.success("Workspace updated")}>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => void save()}
+            disabled={saving}
+          >
+            {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
             Save changes
           </Button>
         }
       >
         <div className="flex items-center gap-4">
-          <span className="grid size-14 place-items-center rounded-xl bg-[linear-gradient(145deg,#f4eeff,#e5d9ff)] text-lg font-semibold text-[#6d3fc0]">
-            OO
+          <span className="grid size-14 place-items-center overflow-hidden rounded-xl bg-[linear-gradient(145deg,#f4eeff,#e5d9ff)] text-lg font-semibold text-[#6d3fc0]">
+            {logoUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={logoUrl} alt="" className="size-full object-cover" />
+            ) : (
+              name.slice(0, 2).toUpperCase() || "OO"
+            )}
           </span>
-          <div>
-            <Button variant="secondary" size="sm" onClick={() => toast("Logo upload is mocked")}>
-              Upload logo
-            </Button>
-            <p className="mt-1 text-[10px] text-subtle-foreground">PNG or SVG · up to 2 MB</p>
+          <div className="min-w-0 flex-1">
+            <Field label="Logo URL" description="Public HTTPS URL to a PNG or SVG.">
+              <Input
+                value={logoUrl}
+                onChange={(event) => setLogoUrl(event.target.value)}
+                placeholder="https://cdn.example.com/logo.png"
+              />
+            </Field>
           </div>
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -234,13 +329,11 @@ function GeneralSettings() {
             <Input value={name} onChange={(event) => setName(event.target.value)} />
           </Field>
           <Field label="Workspace URL">
-            <div className="flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5">
+            <div className="flex items-center gap-1 rounded-lg border border-border bg-surface-subtle px-2.5">
               <span className="shrink-0 text-[11px] text-subtle-foreground">oneone.dev/</span>
-              <input
-                value={slug}
-                onChange={(event) => setSlug(event.target.value)}
-                className="h-8 w-full bg-transparent text-xs outline-none"
-              />
+              <span className="h-8 w-full truncate text-xs leading-8 text-muted-foreground">
+                {settings.slug}
+              </span>
             </div>
           </Field>
           <Field label="Default timezone">
@@ -249,26 +342,30 @@ function GeneralSettings() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="asia-kolkata">Asia/Kolkata · UTC+5:30</SelectItem>
-                <SelectItem value="utc">UTC</SelectItem>
-                <SelectItem value="america-new-york">America/New_York</SelectItem>
-                <SelectItem value="europe-london">Europe/London</SelectItem>
+                <SelectItem value="UTC">UTC</SelectItem>
+                <SelectItem value="America/New_York">America/New_York</SelectItem>
+                <SelectItem value="America/Los_Angeles">America/Los_Angeles</SelectItem>
+                <SelectItem value="Europe/London">Europe/London</SelectItem>
+                <SelectItem value="Asia/Kolkata">Asia/Kolkata</SelectItem>
+                <SelectItem value="Australia/Sydney">Australia/Sydney</SelectItem>
               </SelectContent>
             </Select>
           </Field>
-          <Field label="Default agent language">
-            <Select value={language} onValueChange={setLanguage}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="en">English</SelectItem>
-                <SelectItem value="es">Spanish</SelectItem>
-                <SelectItem value="fr">French</SelectItem>
-                <SelectItem value="hi">Hindi</SelectItem>
-                <SelectItem value="multi">Multilingual</SelectItem>
-              </SelectContent>
-            </Select>
+          <Field label="Billing email">
+            <Input
+              type="email"
+              value={billingEmail}
+              onChange={(event) => setBillingEmail(event.target.value)}
+              placeholder="billing@example.com"
+            />
+          </Field>
+          <Field label="Conversation retention" description="Days before transcripts are purged.">
+            <Input
+              type="number"
+              min={1}
+              value={retentionDays}
+              onChange={(event) => setRetentionDays(event.target.value)}
+            />
           </Field>
         </div>
       </Panel>
@@ -277,57 +374,51 @@ function GeneralSettings() {
         title="Data residency"
         description="Where conversation data and embeddings are stored at rest."
         footer={
-          <Button variant="secondary" size="sm" onClick={() => toast("Live migration is not available in the prototype")}>
-            Request migration
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void save()}
+            disabled={saving}
+          >
+            {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Save region
           </Button>
         }
       >
         <div className="grid gap-2 sm:grid-cols-2">
           {[
-            { id: "us", label: "United States", detail: "us-east-1 · default", active: true },
-            { id: "eu", label: "European Union", detail: "eu-west-1 · GDPR", active: false },
-          ].map((region) => (
-            <button
-              key={region.id}
-              type="button"
-              onClick={() => toast(region.active ? "Current region" : "Region migration requested (mock)")}
-              className={cn(
-                "flex items-start gap-2.5 rounded-lg border p-3 text-left transition",
-                region.active ? "border-foreground/30 bg-surface-subtle" : "border-border hover:border-border-strong"
-              )}
-            >
-              <Globe2 className="mt-0.5 size-4 text-muted-foreground" />
-              <div className="flex-1">
-                <div className="flex items-center gap-2 text-[11px] font-medium">
-                  {region.label}
-                  {region.active ? <Check className="size-3 text-success" /> : null}
+            { id: "us", label: "United States", detail: "us-east-1" },
+            { id: "eu", label: "European Union", detail: "eu-west-1 · GDPR" },
+          ].map((option) => {
+            const active = region === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                onClick={() => setRegion(option.id)}
+                className={cn(
+                  "flex items-start gap-2.5 rounded-lg border p-3 text-left transition",
+                  active
+                    ? "border-foreground/30 bg-surface-subtle"
+                    : "border-border hover:border-border-strong"
+                )}
+              >
+                <Globe2 className="mt-0.5 size-4 text-muted-foreground" />
+                <div className="flex-1">
+                  <div className="flex items-center gap-2 text-[11px] font-medium">
+                    {option.label}
+                    {active ? <Check className="size-3 text-success" /> : null}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">{option.detail}</div>
                 </div>
-                <div className="text-[10px] text-muted-foreground">{region.detail}</div>
-              </div>
-            </button>
-          ))}
+              </button>
+            );
+          })}
         </div>
-      </Panel>
-
-      <Panel
-        title="Danger zone"
-        description="Irreversible actions for this workspace."
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/25 bg-danger-soft/40 px-3 py-3">
-          <div>
-            <div className="text-[11px] font-medium">Delete workspace</div>
-            <div className="text-[10px] text-muted-foreground">
-              Permanently removes agents, conversations, and credentials.
-            </div>
-          </div>
-          <Button
-            variant="danger"
-            size="sm"
-            onClick={() => toast.error("Deletion is disabled in the prototype")}
-          >
-            Delete workspace
-          </Button>
-        </div>
+        <p className="text-[10px] text-muted-foreground">
+          Changing the region records the preference for new data. Moving existing data is
+          performed by the platform operator during a maintenance window.
+        </p>
       </Panel>
     </div>
   );
@@ -342,14 +433,6 @@ interface Member {
   status: "active" | "invited";
   lastActive: string;
 }
-
-const initialMembers: Member[] = [
-  { id: "m1", name: "Inni", email: "inni@oneone.dev", initials: "IN", role: "Owner", status: "active", lastActive: "Just now" },
-  { id: "m2", name: "Maya Chen", email: "maya@oneone.dev", initials: "MC", role: "Admin", status: "active", lastActive: "12 min ago" },
-  { id: "m3", name: "Theo Martin", email: "theo@oneone.dev", initials: "TM", role: "Editor", status: "active", lastActive: "2 hours ago" },
-  { id: "m4", name: "Sara Okafor", email: "sara@oneone.dev", initials: "SO", role: "Viewer", status: "active", lastActive: "Yesterday" },
-  { id: "m5", name: "dev@acme.com", email: "dev@acme.com", initials: "AC", role: "Editor", status: "invited", lastActive: "Invite sent Oct 24" },
-];
 
 const roleStyles: Record<Member["role"], string> = {
   Owner: "bg-[#f4eeff] text-[#6d3fc0]",
@@ -425,25 +508,28 @@ function apiKeyFromApi(key: AuthApiKey): ApiKey {
 }
 
 function MembersSettings() {
-  const [members, setMembers] = React.useState(initialMembers);
+  const [members, setMembers] = React.useState<Member[]>([]);
   const [query, setQuery] = React.useState("");
   const [inviteOpen, setInviteOpen] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      setMembers((await listAuthMembers()).map(memberFromApi));
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load members.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   React.useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const remote = await listAuthMembers();
-        if (!cancelled) setMembers(remote.map(memberFromApi));
-      } catch {
-        // Keep the demo roster when the API is unreachable.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    void load();
+  }, [load]);
 
   async function handleRoleChange(member: Member, role: Member["role"]) {
     if (busyId) return;
@@ -455,14 +541,7 @@ function MembersSettings() {
       );
       toast.success(`${member.name} is now ${role}`);
     } catch (error) {
-      if (error instanceof AuthApiError) {
-        toast.error(error.message);
-      } else {
-        setMembers((current) =>
-          current.map((item) => (item.id === member.id ? { ...item, role } : item))
-        );
-        toast.success(`${member.name} is now ${role}`);
-      }
+      toast.error(error instanceof Error ? error.message : "Could not change the role");
     } finally {
       setBusyId(null);
     }
@@ -476,46 +555,48 @@ function MembersSettings() {
       setMembers((current) => current.filter((item) => item.id !== member.id));
       toast.success(`${member.name} removed`);
     } catch (error) {
-      if (error instanceof AuthApiError) {
-        toast.error(error.message);
-      } else {
-        setMembers((current) => current.filter((item) => item.id !== member.id));
-        toast.success(`${member.name} removed`);
-      }
+      toast.error(error instanceof Error ? error.message : "Could not remove the member");
     } finally {
       setBusyId(null);
     }
   }
 
   async function handleInvite(input: { email: string; role: Member["role"] }) {
+    if (busyId) return false;
+    setBusyId("invite");
     try {
-      const created = await inviteMember({
+      const result = await inviteMember({
         email: input.email,
         role: uiRoleToApi[input.role],
       });
-      setMembers((current) => [...current, memberFromApi(created)]);
-      toast.success("Invite sent");
-    } catch (error) {
-      if (error instanceof AuthApiError) {
-        toast.error(error.message);
-        return false;
+      if (result.member) {
+        setMembers((current) => [...current, memberFromApi(result.member!)]);
+        toast.success("Member added");
+      } else if (result.inviteUrl) {
+        toast.success("Invite sent", {
+          description: result.inviteUrl,
+        });
+        setMembers((current) => [
+          ...current,
+          {
+            id: result.invitation?.id ?? `inv_${Date.now()}`,
+            name: input.email.split("@")[0],
+            email: input.email,
+            initials: initialsFor(input.email),
+            role: input.role,
+            status: "invited",
+            lastActive: "Invite sent just now",
+          },
+        ]);
       }
-      setMembers((current) => [
-        ...current,
-        {
-          id: `m_${Date.now()}`,
-          name: input.email.split("@")[0],
-          email: input.email,
-          initials: initialsFor(input.email),
-          role: input.role,
-          status: "invited",
-          lastActive: "Invite sent just now",
-        },
-      ]);
-      toast.success("Invite sent");
+      setInviteOpen(false);
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not send invite");
+      return false;
+    } finally {
+      setBusyId(null);
     }
-    setInviteOpen(false);
-    return true;
   }
 
   const filtered = members.filter((member) =>
@@ -554,6 +635,30 @@ function MembersSettings() {
               </tr>
             </thead>
             <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={5} className="px-3 py-8 text-center text-[11px] text-muted-foreground">
+                    <Loader2 className="mx-auto mb-1 size-3.5 animate-spin" /> Loading members...
+                  </td>
+                </tr>
+              ) : error ? (
+                <tr>
+                  <td colSpan={5} className="px-3 py-8 text-center text-[11px] text-danger">
+                    <AlertTriangle className="mx-auto mb-1 size-3.5" /> {error}
+                    <div className="mt-2">
+                      <Button variant="secondary" size="xs" onClick={() => void load()}>
+                        Retry
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              ) : filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-3 py-8 text-center text-[11px] text-muted-foreground">
+                    No members match that search.
+                  </td>
+                </tr>
+              ) : null}
               {filtered.map((member) => (
                 <tr key={member.id} className="group border-b border-border last:border-0 hover:bg-surface-subtle/50">
                   <td className="px-3 py-2.5">
@@ -607,10 +712,14 @@ function MembersSettings() {
                         </button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem onSelect={() => toast("Invite resent")}>
-                          <Mail className="size-3.5" /> Resend invite
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onSelect={() => toast(`Copied ${member.email}`)}>
+                        <DropdownMenuItem
+                          onSelect={() => {
+                            void navigator.clipboard
+                              .writeText(member.email)
+                              .then(() => toast.success("Email copied"))
+                              .catch(() => toast.error("Could not copy the email"));
+                          }}
+                        >
                           <Copy className="size-3.5" /> Copy email
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
@@ -637,11 +746,6 @@ function MembersSettings() {
       <Panel
         title="Single sign-on"
         description="Enforce SAML SSO and automatic provisioning through your identity provider."
-        footer={
-          <Button variant="secondary" size="sm" onClick={() => toast("SSO setup wizard is mocked")}>
-            Configure SSO
-          </Button>
-        }
       >
         <div className="flex items-start gap-3 rounded-lg border border-border px-3 py-3">
           <Fingerprint className="mt-0.5 size-4 text-muted-foreground" />
@@ -651,6 +755,7 @@ function MembersSettings() {
             </div>
             <p className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">
               Works with Okta, Entra ID, and Google Workspace. Requires a verified domain.
+              Contact your platform operator to enable SSO for this deployment.
             </p>
           </div>
         </div>
@@ -736,12 +841,46 @@ function InviteDialog({
 }
 
 function BillingSettings() {
-  const usage = [
-    { label: "Voice minutes", used: "18,420", limit: "25,000", percent: 74 },
-    { label: "LLM tokens", used: "41.2M", limit: "75M", percent: 55 },
-    { label: "Knowledge storage", used: "3.4 GB", limit: "10 GB", percent: 34 },
-    { label: "Phone numbers", used: "4", limit: "10", percent: 40 },
-  ];
+  const [settings, setSettings] = React.useState<WorkspaceSettings | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      setSettings(await getWorkspaceSettings());
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load billing details.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 py-10 text-[11px] text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" /> Loading billing details...
+      </div>
+    );
+  }
+
+  if (error || !settings) {
+    return (
+      <div className="flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+        <span className="flex items-center gap-2">
+          <AlertTriangle className="size-3.5" /> {error ?? "Billing details unavailable."}
+        </span>
+        <Button variant="secondary" size="xs" onClick={() => void load()}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -749,115 +888,41 @@ function BillingSettings() {
         <CardContent className="flex flex-wrap items-start justify-between gap-4 p-5">
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-[15px] font-semibold tracking-[-0.02em]">Scale</h3>
+              <h3 className="text-[15px] font-semibold tracking-[-0.02em]">
+                {settings.plan || "Standard"}
+              </h3>
               <Badge variant="purple">Current plan</Badge>
             </div>
             <div className="mt-1 text-[11px] text-muted-foreground">
-              $499 / month · renews Nov 12, 2026
+              Billing is managed by your platform operator for this deployment.
             </div>
             <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
-              {["Unlimited agents", "25k voice minutes", "SSO + audit log", "Priority support"].map(
-                (item) => (
-                  <span key={item} className="flex items-center gap-1.5">
-                    <Check className="size-3 text-success" /> {item}
-                  </span>
-                )
-              )}
+              {[
+                `Region · ${settings.region || "us"}`,
+                `Retention · ${settings.retentionDays} days`,
+                `Billing email · ${settings.billingEmail || "not set"}`,
+              ].map((item) => (
+                <span key={item} className="flex items-center gap-1.5">
+                  <Check className="size-3 text-success" /> {item}
+                </span>
+              ))}
             </div>
-          </div>
-          <div className="flex gap-2">
-            <Button variant="secondary" size="sm" onClick={() => toast("Plan comparison is mocked")}>
-              Compare plans
-            </Button>
-            <Button variant="primary" size="sm" onClick={() => toast("Upgrade flow is mocked")}>
-              Upgrade
-            </Button>
           </div>
         </CardContent>
       </Card>
 
       <Panel
-        title="Usage this cycle"
-        description="Resets on Nov 12, 2026. Overage is billed at the end of the cycle."
-        footer={
-          <Button variant="secondary" size="sm" onClick={() => toast("Usage export queued")}>
-            <Download className="size-3.5" /> Export usage
-          </Button>
-        }
+        title="Plan changes and invoices"
+        description="Usage metering and payment are handled outside this workspace."
       >
-        <div className="space-y-4">
-          {usage.map((item) => (
-            <div key={item.label}>
-              <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                <span className="font-medium">{item.label}</span>
-                <span className="font-mono text-[10px] text-muted-foreground">
-                  {item.used} / {item.limit}
-                </span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-surface-strong">
-                <div
-                  className={cn(
-                    "h-full rounded-full",
-                    item.percent > 85 ? "bg-warning" : "bg-foreground/40"
-                  )}
-                  style={{ width: `${item.percent}%` }}
-                />
-              </div>
-            </div>
-          ))}
-        </div>
-      </Panel>
-
-      <Panel
-        title="Payment method"
-        description="Charged automatically on the renewal date."
-        footer={
-          <Button variant="secondary" size="sm" onClick={() => toast("Payment portal is mocked")}>
-            Update card
-          </Button>
-        }
-      >
-        <div className="flex items-center gap-3 rounded-lg border border-border px-3 py-3">
-          <span className="grid h-7 w-11 place-items-center rounded bg-[#1a1f71] text-[9px] font-bold tracking-wider text-white">
-            VISA
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          Contact your platform operator to change the plan, update the payment method, or
+          download invoices. Workspace billing contact:{" "}
+          <span className="font-medium text-foreground">
+            {settings.billingEmail || "not configured"}
           </span>
-          <div className="flex-1">
-            <div className="text-[11px] font-medium">Visa ending in 4242</div>
-            <div className="text-[10px] text-muted-foreground">Expires 08 / 2029 · Inni</div>
-          </div>
-          <Badge variant="success" dot>
-            Default
-          </Badge>
-        </div>
-        <div className="rounded-lg border border-border">
-          <div className="flex items-center justify-between border-b border-border px-3 py-2 text-[10px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">
-            <span>Invoices</span>
-            <span>Amount</span>
-          </div>
-          {[
-            { date: "Oct 12, 2026", amount: "$499.00" },
-            { date: "Sep 12, 2026", amount: "$499.00" },
-            { date: "Aug 12, 2026", amount: "$499.00" },
-          ].map((invoice) => (
-            <div
-              key={invoice.date}
-              className="flex items-center justify-between border-b border-border px-3 py-2.5 text-[11px] last:border-0"
-            >
-              <span className="text-muted-foreground">{invoice.date}</span>
-              <div className="flex items-center gap-4">
-                <span className="font-mono">{invoice.amount}</span>
-                <button
-                  type="button"
-                  onClick={() => toast("Invoice download (mock)")}
-                  className="text-muted-foreground hover:text-foreground"
-                  aria-label="Download invoice"
-                >
-                  <Download className="size-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+          . You can update it from General settings.
+        </p>
       </Panel>
     </div>
   );
@@ -872,54 +937,32 @@ interface ApiKey {
   scopes: string[];
 }
 
-const initialKeys: ApiKey[] = [
-  {
-    id: "key_1",
-    name: "Production server",
-    prefix: "oo_live_9f2c",
-    created: "Oct 12, 2026",
-    lastUsed: "2 minutes ago",
-    scopes: ["agents:read", "conversations:write", "tools:invoke"],
-  },
-  {
-    id: "key_2",
-    name: "Staging",
-    prefix: "oo_test_4a81",
-    created: "Sep 28, 2026",
-    lastUsed: "Yesterday",
-    scopes: ["agents:read", "agents:write"],
-  },
-];
+const initialKeys: ApiKey[] = [];
 
 function ApiKeysSettings() {
-  const [keys, setKeys] = React.useState(initialKeys);
+  const [keys, setKeys] = React.useState<ApiKey[]>(initialKeys);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [revealed, setRevealed] = React.useState<{ name: string; secret: string } | null>(null);
   const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const remote = await listAuthApiKeys();
+      setKeys(remote.filter((key) => !key.revokedAt).map(apiKeyFromApi));
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load API keys.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   React.useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const remote = await listAuthApiKeys();
-        if (!cancelled) {
-          setKeys(remote.filter((key) => !key.revokedAt).map(apiKeyFromApi));
-        }
-      } catch (error) {
-        if (
-          !cancelled &&
-          error instanceof AuthApiError &&
-          (error.status === 401 || error.status === 403)
-        ) {
-          setKeys([]);
-        }
-        // Otherwise keep the demo keys when the API is unreachable.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    void load();
+  }, [load]);
 
   async function handleRevoke(key: ApiKey) {
     if (busyId) return;
@@ -928,13 +971,10 @@ function ApiKeysSettings() {
       await revokeApiKey(key.id);
       setKeys((current) => current.filter((item) => item.id !== key.id));
       toast.success(`${key.name} revoked`);
-    } catch (error) {
-      if (error instanceof AuthApiError) {
-        toast.error(error.message);
-      } else {
-        setKeys((current) => current.filter((item) => item.id !== key.id));
-        toast.success(`${key.name} revoked`);
-      }
+    } catch (cause) {
+      toast.error("Could not revoke the key", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
     } finally {
       setBusyId(null);
     }
@@ -950,33 +990,14 @@ function ApiKeysSettings() {
       toast.success("API key created", {
         description: "Copy it now — it is only shown once.",
       });
-    } catch (error) {
-      if (error instanceof AuthApiError) {
-        toast.error(error.message);
-        return false;
-      }
-      setKeys((current) => [
-        {
-          id: `key_${Date.now()}`,
-          name: input.name,
-          prefix: `oo_live_${Math.random().toString(16).slice(2, 6)}`,
-          created: "Just now",
-          lastUsed: "Never",
-          scopes:
-            input.scope === "all"
-              ? ["agents:read", "agents:write", "conversations:write"]
-              : input.scope === "read"
-                ? ["agents:read", "conversations:read"]
-                : input.scope === "calls"
-                  ? ["calls:write", "conversations:write"]
-                  : ["agents:write"],
-        },
-        ...current,
-      ]);
-      toast.success("API key created", { description: "Demo key created locally." });
+      setCreateOpen(false);
+      return true;
+    } catch (cause) {
+      toast.error("Could not create the key", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+      return false;
     }
-    setCreateOpen(false);
-    return true;
   }
 
   return (
@@ -992,8 +1013,10 @@ function ApiKeysSettings() {
                 variant="ghost"
                 size="xs"
                 onClick={() => {
-                  if (navigator.clipboard) navigator.clipboard.writeText(revealed.secret);
-                  toast.success("API key copied");
+                  void navigator.clipboard
+                    .writeText(revealed.secret)
+                    .then(() => toast.success("API key copied"))
+                    .catch(() => toast.error("Could not copy the API key"));
                 }}
               >
                 <Copy className="size-3" /> Copy key
@@ -1018,6 +1041,24 @@ function ApiKeysSettings() {
         }
       >
         <div className="space-y-2">
+          {loading ? (
+            <div className="flex items-center gap-2 py-6 text-[11px] text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" /> Loading API keys...
+            </div>
+          ) : error ? (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[11px] text-danger">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="size-3.5" /> {error}
+              </span>
+              <Button variant="secondary" size="xs" onClick={() => void load()}>
+                Retry
+              </Button>
+            </div>
+          ) : keys.length === 0 ? (
+            <p className="py-6 text-center text-[11px] text-muted-foreground">
+              No API keys yet. Create one for server-side SDK access.
+            </p>
+          ) : null}
           {keys.map((key) => (
             <div key={key.id} className="rounded-lg border border-border px-3 py-3">
               <div className="flex flex-wrap items-start gap-2">
@@ -1200,14 +1241,23 @@ function WebhooksSettings() {
       getWebhookStats(),
       listWebhookEvents(),
       getWebhookSigningSecret(),
-    ]).then(([nextEndpoints, nextStats, nextEvents, nextSecret]) => {
-      if (!active) return;
-      setEndpoints(nextEndpoints);
-      setStats(nextStats);
-      setEvents(nextEvents);
-      setSecret(nextSecret ?? "");
-      setLoading(false);
-    });
+    ])
+      .then(([nextEndpoints, nextStats, nextEvents, nextSecret]) => {
+        if (!active) return;
+        setEndpoints(nextEndpoints);
+        setStats(nextStats);
+        setEvents(nextEvents);
+        setSecret(nextSecret ?? "");
+      })
+      .catch((cause) => {
+        if (!active) return;
+        toast.error("Could not load webhooks", {
+          description: cause instanceof Error ? cause.message : "Check the API connection.",
+        });
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -1215,38 +1265,42 @@ function WebhooksSettings() {
 
   async function handleTest(endpoint: WebhookEndpoint) {
     setBusyId(endpoint.id);
-    const result = await testWebhookEndpoint(endpoint.id);
-    setBusyId(null);
-    if (!result) {
+    try {
+      const result = await testWebhookEndpoint(endpoint.id);
+      if (result.delivery.status === "success") {
+        toast.success("Test event delivered", {
+          description: `HTTP ${result.delivery.statusCode} · ${result.delivery.latencyMs} ms`,
+        });
+      } else {
+        toast.error("Test event failed", {
+          description: result.delivery.error || "No response from the endpoint.",
+        });
+      }
+      await refresh();
+    } catch (cause) {
       toast.error("Could not test the endpoint", {
-        description: "The API did not return a delivery result.",
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
-      return;
+    } finally {
+      setBusyId(null);
     }
-    if (result.delivery.status === "success") {
-      toast.success("Test event delivered", {
-        description: `HTTP ${result.delivery.statusCode} · ${result.delivery.latencyMs} ms`,
-      });
-    } else {
-      toast.error("Test event failed", {
-        description: result.delivery.error || "No response from the endpoint.",
-      });
-    }
-    await refresh();
   }
 
   async function handleToggle(endpoint: WebhookEndpoint) {
     setBusyId(endpoint.id);
-    const next = await updateWebhookEndpoint(endpoint.id, {
-      status: endpoint.status === "active" ? "paused" : "active",
-    });
-    setBusyId(null);
-    if (!next) {
-      toast.error("Could not update the endpoint");
-      return;
+    try {
+      const next = await updateWebhookEndpoint(endpoint.id, {
+        status: endpoint.status === "active" ? "paused" : "active",
+      });
+      await refresh();
+      toast.success(next.status === "paused" ? "Endpoint paused" : "Endpoint resumed");
+    } catch (cause) {
+      toast.error("Could not update the endpoint", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
     }
-    await refresh();
-    toast.success(next.status === "paused" ? "Endpoint paused" : "Endpoint resumed");
   }
 
   async function handleRemove(endpoint: WebhookEndpoint) {
@@ -1254,53 +1308,69 @@ function WebhooksSettings() {
       return;
     }
     setBusyId(endpoint.id);
-    const deleted = await deleteWebhookEndpoint(endpoint.id);
-    setBusyId(null);
-    if (!deleted) {
-      toast.error("Could not remove the endpoint");
-      return;
+    try {
+      await deleteWebhookEndpoint(endpoint.id);
+      await refresh();
+      toast.success("Endpoint removed");
+    } catch (cause) {
+      toast.error("Could not remove the endpoint", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
     }
-    await refresh();
-    toast.success("Endpoint removed");
   }
 
   async function handleRotate() {
     setBusyId("secret");
-    const rotated = await rotateWebhookSigningSecret();
-    setBusyId(null);
-    if (!rotated) {
-      toast.error("Could not rotate the signing secret");
-      return;
+    try {
+      const rotated = await rotateWebhookSigningSecret();
+      if (!rotated) {
+        throw new Error("The API did not return a signing secret.");
+      }
+      setSecret(rotated);
+      toast.success("Signing secret rotated", {
+        description: "Update every endpoint before the next delivery.",
+      });
+    } catch (cause) {
+      toast.error("Could not rotate the signing secret", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
     }
-    setSecret(rotated);
-    toast.success("Signing secret rotated", {
-      description: "Update every endpoint before the next delivery.",
-    });
   }
 
   async function handleHistory(endpoint: WebhookEndpoint) {
     setHistoryFor(endpoint);
     setHistoryLoading(true);
     setDeliveries([]);
-    const items = await listWebhookDeliveries(endpoint.id, 20);
-    setDeliveries(items);
-    setHistoryLoading(false);
+    try {
+      setDeliveries(await listWebhookDeliveries(endpoint.id, 20));
+    } catch (cause) {
+      toast.error("Could not load delivery history", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setHistoryLoading(false);
+    }
   }
 
   async function handleCreate(input: { url: string; events: string[] }) {
-    const created = await createWebhookEndpoint({ ...input, maxRetries: 2 });
-    if (!created) {
+    try {
+      const created = await createWebhookEndpoint({ ...input, maxRetries: 2 });
+      setEndpoints((current) => [...current, created]);
+      await refresh();
+      toast.success("Endpoint added", {
+        description: "Send a test event to verify delivery.",
+      });
+      return true;
+    } catch (cause) {
       toast.error("Could not add the endpoint", {
-        description: "Check the URL and selected event.",
+        description: cause instanceof Error ? cause.message : "Check the URL and selected event.",
       });
       return false;
     }
-    setEndpoints((current) => [...current, created]);
-    await refresh();
-    toast.success("Endpoint added", {
-      description: "Send a test event to verify delivery.",
-    });
-    return true;
   }
 
   return (
@@ -1604,204 +1674,6 @@ function AddWebhookDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  );
-}
-
-function ComplianceSettings() {
-  const [retention, setRetention] = React.useState("90");
-  const [piiRedaction, setPiiRedaction] = React.useState(true);
-  const [recordingConsent, setRecordingConsent] = React.useState(true);
-  const [zeroRetention, setZeroRetention] = React.useState(false);
-
-  return (
-    <div className="space-y-4">
-      <Panel
-        title="Data retention"
-        description="How long transcripts, recordings, and events are stored."
-        footer={
-          <Button variant="primary" size="sm" onClick={() => toast.success("Retention policy saved")}>
-            Save policy
-          </Button>
-        }
-      >
-        <Field label="Transcript retention">
-          <Select value={retention} onValueChange={setRetention}>
-            <SelectTrigger className="max-w-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="7">7 days</SelectItem>
-              <SelectItem value="30">30 days</SelectItem>
-              <SelectItem value="90">90 days</SelectItem>
-              <SelectItem value="365">1 year</SelectItem>
-              <SelectItem value="forever">Keep forever</SelectItem>
-            </SelectContent>
-          </Select>
-        </Field>
-        <div className="space-y-3 border-t border-border pt-3">
-          <SettingRow
-            icon={Lock}
-            title="PII redaction"
-            detail="Mask emails, phone numbers, and card numbers before storage."
-            checked={piiRedaction}
-            onChange={setPiiRedaction}
-          />
-          <SettingRow
-            icon={ShieldCheck}
-            title="Recording consent announcement"
-            detail="Play a disclosure at the start of every recorded call."
-            checked={recordingConsent}
-            onChange={setRecordingConsent}
-          />
-          <SettingRow
-            icon={Database}
-            title="Zero data retention"
-            detail="Discard transcripts immediately after the conversation ends. Disables analysis."
-            checked={zeroRetention}
-            onChange={setZeroRetention}
-          />
-        </div>
-      </Panel>
-
-      <Panel
-        title="Certifications"
-        description="Evidence for your security review."
-        footer={
-          <Button variant="secondary" size="sm" onClick={() => toast("Compliance pack download (mock)")}>
-            <Download className="size-3.5" /> Download pack
-          </Button>
-        }
-      >
-        <div className="grid gap-2 sm:grid-cols-3">
-          {["SOC 2 Type II", "GDPR", "HIPAA ready"].map((item) => (
-            <div key={item} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2.5">
-              <ShieldCheck className="size-3.5 text-success" />
-              <div>
-                <div className="text-[11px] font-medium">{item}</div>
-                <div className="text-[9px] text-subtle-foreground">Current</div>
-              </div>
-            </div>
-          ))}
-        </div>
-        <div className="flex items-center justify-between rounded-lg border border-border bg-surface-subtle px-3 py-2.5">
-          <div className="flex items-center gap-2 text-[11px]">
-            <Bell className="size-3.5 text-muted-foreground" /> Audit log streaming
-          </div>
-          <Button variant="ghost" size="xs" onClick={() => toast("Audit log export queued")}>
-            Export log <ArrowUpRight className="size-3" />
-          </Button>
-        </div>
-      </Panel>
-    </div>
-  );
-}
-
-function LimitsSettings() {
-  const [minutes, setMinutes] = React.useState(30000);
-  const [budget, setBudget] = React.useState(750);
-  const [pauseAtLimit, setPauseAtLimit] = React.useState(true);
-  const [emailAlerts, setEmailAlerts] = React.useState(true);
-  const [rateLimit, setRateLimit] = React.useState(120);
-
-  return (
-    <div className="space-y-4">
-      <Panel
-        title="Spend controls"
-        description="Stop runaway usage before it becomes a surprise invoice."
-        footer={
-          <Button variant="primary" size="sm" onClick={() => toast.success("Limits updated")}>
-            Save limits
-          </Button>
-        }
-      >
-        <div>
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="font-medium">Monthly voice minutes</span>
-            <span className="font-mono text-muted-foreground">{minutes.toLocaleString()}</span>
-          </div>
-          <Slider
-            value={[minutes]}
-            min={1000}
-            max={60000}
-            step={1000}
-            onValueChange={(value) => setMinutes(value[0])}
-            className="mt-2.5"
-          />
-          <div className="mt-1 flex justify-between text-[9px] text-subtle-foreground">
-            <span>1,000</span>
-            <span>60,000</span>
-          </div>
-        </div>
-        <div>
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="font-medium">Monthly spend cap</span>
-            <span className="font-mono text-muted-foreground">${budget.toLocaleString()}</span>
-          </div>
-          <Slider
-            value={[budget]}
-            min={100}
-            max={3000}
-            step={50}
-            onValueChange={(value) => setBudget(value[0])}
-            className="mt-2.5"
-          />
-          <div className="mt-1 flex justify-between text-[9px] text-subtle-foreground">
-            <span>$100</span>
-            <span>$3,000</span>
-          </div>
-        </div>
-        <div>
-          <Field label="Concurrent calls per agent">
-            <Input
-              value={rateLimit}
-              onChange={(event) => setRateLimit(Number(event.target.value.replace(/\D/g, "")) || 0)}
-              inputMode="numeric"
-              className="max-w-[120px]"
-            />
-          </Field>
-        </div>
-        <div className="space-y-3 border-t border-border pt-3">
-          <SettingRow
-            icon={Gauge}
-            title="Pause agents at limit"
-            detail="Gracefully stop new calls instead of incurring overage."
-            checked={pauseAtLimit}
-            onChange={setPauseAtLimit}
-          />
-          <SettingRow
-            icon={Mail}
-            title="Email alerts at 80%"
-            detail="Notify workspace admins before the limit is reached."
-            checked={emailAlerts}
-            onChange={setEmailAlerts}
-          />
-        </div>
-      </Panel>
-
-      <Panel
-        title="Rate limits"
-        description="Applied per API key and per conversation."
-        footer={
-          <Button variant="secondary" size="sm" onClick={() => toast("Limit increase requested (mock)")}>
-            Request increase
-          </Button>
-        }
-      >
-        <div className="divide-y divide-border text-[11px]">
-          {[
-            { label: "API requests", value: "600 / min" },
-            { label: "Concurrent calls", value: "80 per workspace" },
-            { label: "Tool invocations", value: "30 per conversation" },
-            { label: "Knowledge ingestion", value: "2 GB / hour" },
-          ].map((row) => (
-            <div key={row.label} className="flex items-center justify-between py-2.5 first:pt-0 last:pb-0">
-              <span className="text-muted-foreground">{row.label}</span>
-              <span className="font-mono text-[10px]">{row.value}</span>
-            </div>
-          ))}
-        </div>
-      </Panel>
-    </div>
   );
 }
 

@@ -3,14 +3,10 @@ import { notFound } from "next/navigation";
 import { ArrowDownRight, ArrowUpRight, ChevronRight, Clock3, Minus, ThumbsDown, ThumbsUp } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
-import { AnalysisToolbar } from "@/components/analysis/analysis-toolbar";
 import { AreaChart, DonutChart } from "@/components/common/charts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  getAgent,
-} from "@/lib/mock-data";
 import { getAgentAnalytics, getAgentFromApi } from "@/lib/oneone-api";
 import { formatCurrency, formatDuration } from "@/lib/utils";
 
@@ -20,8 +16,7 @@ export default async function AnalysisPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const apiAgent = await getAgentFromApi(agentId);
-  const agent = apiAgent ?? getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   const analytics = await getAgentAnalytics(agent.id);
   if (!analytics) notFound();
@@ -48,7 +43,7 @@ export default async function AnalysisPage({
       <PageHeader
         title="Analysis"
         description="Understand outcomes, quality, cost, and the topics driving your calls."
-        actions={<AnalysisToolbar />}
+        actions={<Badge variant="outline">Last {analytics.days} days</Badge>}
       />
 
       <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 xl:grid-cols-4">

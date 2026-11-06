@@ -2,7 +2,6 @@ from datetime import timedelta
 
 from sqlmodel import Session, select
 
-from app.auth import DEMO_WORKSPACE_ID
 from app.knowledge import reindex_document
 from app.models import (
     Agent,
@@ -23,6 +22,9 @@ from app.models import (
     utcnow,
 )
 from app.webhooks import get_signing_secret
+
+# Test-only fixture workspace. Never used by the application at runtime.
+DEMO_WORKSPACE_ID = "ws_demo"
 
 TRANSCRIPT_CANCELLATION = [
     {

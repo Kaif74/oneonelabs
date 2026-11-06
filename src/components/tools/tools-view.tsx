@@ -4,6 +4,7 @@ import * as React from "react";
 import {
   Code2,
   Copy,
+  Loader2,
   MoreHorizontal,
   Play,
   Plus,
@@ -46,7 +47,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { tools as allTools } from "@/lib/mock-data";
+import { createTool, deleteTool, listTools, testTool } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
 
 const methodStyles: Record<string, string> = {
@@ -60,15 +61,34 @@ const methodStyles: Record<string, string> = {
 
 export function ToolsView({
   agentId,
-  items = allTools,
+  items = [],
 }: {
   agentId?: string;
   items?: Tool[];
 }) {
-  const [tools, setTools] = React.useState(items);
+  const [tools, setTools] = React.useState<Tool[]>(items);
+  const [loading, setLoading] = React.useState(items.length === 0);
+  const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
   const [tab, setTab] = React.useState("all");
   const [addOpen, setAddOpen] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+
+  const refresh = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      setTools(await listTools(agentId));
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load tools.");
+    } finally {
+      setLoading(false);
+    }
+  }, [agentId]);
+
+  React.useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
   const filtered = tools.filter((tool) => {
     const matchesTab =
@@ -81,10 +101,87 @@ export function ToolsView({
 
   const webhookCount = tools.filter((tool) => tool.kind === "webhook").length;
   const callCount = tools.reduce((sum, tool) => sum + tool.usage, 0);
+  const readyCount = tools.filter((tool) => tool.status === "ready").length;
 
-  function addTool(tool: Tool) {
-    setTools((current) => [tool, ...current]);
-    toast.success(`${tool.name} created`);
+  async function addTool(input: {
+    name: string;
+    description: string;
+    method: Tool["method"];
+    endpoint: string;
+    parameters: Record<string, unknown>;
+  }) {
+    try {
+      const created = await createTool({
+        ...input,
+        agentIds: agentId ? [agentId] : [],
+      });
+      setTools((current) => [created, ...current]);
+      setAddOpen(false);
+      toast.success(`${created.name} created`);
+    } catch (cause) {
+      toast.error("Could not create the tool", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    }
+  }
+
+  async function runTool(tool: Tool) {
+    const raw = window.prompt(
+      `Arguments for ${tool.name} (JSON object)`,
+      tool.schema ?? "{}"
+    );
+    if (raw === null) return;
+    let args: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(raw || "{}") as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Arguments must be a JSON object.");
+      }
+      args = parsed as Record<string, unknown>;
+    } catch (cause) {
+      toast.error("Invalid arguments", {
+        description: cause instanceof Error ? cause.message : undefined,
+      });
+      return;
+    }
+
+    setBusyId(tool.id);
+    try {
+      const result = await testTool(tool.id, args, agentId);
+      if (result.status === "success") {
+        toast.success(`Tool call succeeded`, {
+          description: `${result.statusCode ?? "200"} · ${result.latencyMs.toFixed(0)} ms`,
+        });
+      } else {
+        toast.error("Tool call failed", {
+          description:
+            result.responseBody || `${result.statusCode ?? "no status"} · ${result.latencyMs.toFixed(0)} ms`,
+        });
+      }
+      await refresh();
+    } catch (cause) {
+      toast.error("Could not run the tool", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function removeTool(tool: Tool) {
+    if (!window.confirm(`Delete “${tool.name}”? This cannot be undone.`)) return;
+    setBusyId(tool.id);
+    try {
+      await deleteTool(tool.id);
+      setTools((current) => current.filter((item) => item.id !== tool.id));
+      toast.success("Tool deleted");
+    } catch (cause) {
+      toast.error("Could not delete the tool", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
   }
 
   return (
@@ -106,12 +203,21 @@ export function ToolsView({
         }
       />
 
+      {error ? (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+          <span>{error}</span>
+          <Button variant="secondary" size="xs" onClick={() => void refresh()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
+
       <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
         {[
           { label: "Total tools", value: tools.length, detail: "webhooks + built-ins" },
           { label: "Webhooks", value: webhookCount, detail: "connected endpoints" },
-          { label: "Tool calls", value: callCount, detail: "last 7 days" },
-          { label: "Error rate", value: "0.8%", detail: "1 failure in 128 calls" },
+          { label: "Tool calls", value: callCount, detail: "all time" },
+          { label: "Ready", value: readyCount, detail: "available to the runtime" },
         ].map((stat) => (
           <div key={stat.label} className="bg-surface px-4 py-3.5">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
@@ -178,17 +284,26 @@ export function ToolsView({
                     className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-surface-strong hover:text-foreground"
                     aria-label="Tool actions"
                   >
-                    <MoreHorizontal className="size-4" />
+                    {busyId === tool.id ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <MoreHorizontal className="size-4" />
+                    )}
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => toast.success("Test run passed (mock)")}>
+                  <DropdownMenuItem
+                    disabled={busyId === tool.id}
+                    onSelect={() => void runTool(tool)}
+                  >
                     <Play className="size-3.5" /> Test tool
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => {
-                      if (navigator.clipboard) navigator.clipboard.writeText(tool.endpoint);
-                      toast.success("Endpoint copied");
+                      void navigator.clipboard
+                        .writeText(tool.endpoint)
+                        .then(() => toast.success("Endpoint copied"))
+                        .catch(() => toast.error("Could not copy the endpoint"));
                     }}
                   >
                     <Copy className="size-3.5" /> Copy endpoint
@@ -196,10 +311,8 @@ export function ToolsView({
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     destructive
-                    onSelect={() => {
-                      setTools((current) => current.filter((item) => item.id !== tool.id));
-                      toast("Tool removed");
-                    }}
+                    disabled={busyId === tool.id}
+                    onSelect={() => void removeTool(tool)}
                   >
                     <Trash2 className="size-3.5" /> Remove
                   </DropdownMenuItem>
@@ -219,7 +332,7 @@ export function ToolsView({
             </div>
             <div className="mt-auto flex items-center justify-between border-t border-border px-5 py-2.5">
               <span className="text-[10px] text-subtle-foreground">
-                <span className="font-medium text-foreground">{tool.usage}</span> calls · 7d
+                <span className="font-medium text-foreground">{tool.usage}</span> calls
               </span>
               <div className="flex items-center gap-1">
                 <Badge variant={tool.status === "ready" ? "success" : "danger"} dot>
@@ -229,7 +342,12 @@ export function ToolsView({
             </div>
           </Card>
         ))}
-        {filtered.length === 0 ? (
+        {loading ? (
+          <div className="col-span-full flex items-center justify-center gap-2 rounded-xl border border-dashed border-border-strong px-6 py-14 text-[11px] text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin" /> Loading tools...
+          </div>
+        ) : null}
+        {!loading && filtered.length === 0 ? (
           <div className="col-span-full rounded-xl border border-dashed border-border-strong px-6 py-14 text-center">
             <Wrench className="mx-auto size-5 text-border-strong" />
             <p className="mt-2 text-xs font-medium">No tools found</p>
@@ -263,29 +381,64 @@ function AddToolDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (tool: Tool) => void;
+  onCreate: (input: {
+    name: string;
+    description: string;
+    method: Tool["method"];
+    endpoint: string;
+    parameters: Record<string, unknown>;
+  }) => Promise<void>;
 }) {
   const [name, setName] = React.useState("get_order_status");
   const [description, setDescription] = React.useState("Look up the status of an order.");
   const [method, setMethod] = React.useState<Tool["method"]>("GET");
-  const [url, setUrl] = React.useState("https://api.example.com/orders/status");
+  const [url, setUrl] = React.useState("");
   const [schema, setSchema] = React.useState(
     '{\n  "type": "object",\n  "properties": {\n    "order_id": { "type": "string" }\n  },\n  "required": ["order_id"]\n}'
   );
+  const [saving, setSaving] = React.useState(false);
 
-  function create() {
-    onCreate({
-      id: `tool_${Date.now()}`,
-      name,
-      kind: "webhook",
-      method,
-      endpoint: url,
-      description,
-      usage: 0,
-      status: "ready",
-      schema,
-    });
-    onOpenChange(false);
+  React.useEffect(() => {
+    if (!open) {
+      setName("get_order_status");
+      setDescription("Look up the status of an order.");
+      setMethod("GET");
+      setUrl("");
+      setSaving(false);
+    }
+  }, [open]);
+
+  async function create() {
+    if (!name.trim() || !url.trim()) {
+      toast.error("Add a tool name and endpoint URL.");
+      return;
+    }
+    let parameters: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(schema || "{}") as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Parameters must be a JSON object.");
+      }
+      parameters = parsed as Record<string, unknown>;
+    } catch (cause) {
+      toast.error("Parameters must be valid JSON", {
+        description: cause instanceof Error ? cause.message : undefined,
+      });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await onCreate({
+        name: name.trim(),
+        description: description.trim(),
+        method,
+        endpoint: url.trim(),
+        parameters,
+      });
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -330,6 +483,7 @@ function AddToolDialog({
             <Input
               value={url}
               onChange={(event) => setUrl(event.target.value)}
+              placeholder="https://api.example.com/orders/status"
               className="font-mono text-xs"
             />
           </Field>
@@ -359,7 +513,13 @@ function AddToolDialog({
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" onClick={create} disabled={!name.trim()}>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => void create()}
+            disabled={!name.trim() || !url.trim() || saving}
+          >
+            {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
             Create tool
           </Button>
         </DialogFooter>

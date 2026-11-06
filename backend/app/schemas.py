@@ -36,8 +36,8 @@ class AgentCore(BaseModel):
     description: str = Field(default="", max_length=1000)
     color: AgentColor = "stone"
     status: AgentStatus = "draft"
-    voice_id: str = Field(default="aria", max_length=64)
-    voice_name: str = Field(default="Aria", max_length=64)
+    voice_id: str = Field(default="slt", max_length=64)
+    voice_name: str = Field(default="SLT", max_length=64)
     llm_provider: str = Field(default="Local / vLLM", max_length=80)
     llm_model: str = Field(default="Qwen 3 8B", max_length=80)
     language: str = Field(default="English (US)", max_length=40)
@@ -380,7 +380,7 @@ class ToolStats(BaseModel):
 
 
 RuntimeSessionStatus = Literal["active", "ended"]
-RuntimeProvider = Literal["local", "openai-compatible"]
+RuntimeProvider = Literal["openai-compatible"]
 
 
 class RuntimeSessionCreate(BaseModel):
@@ -466,7 +466,7 @@ PhoneProvider = Literal["Twilio", "Telnyx", "SIP trunk"]
 PhoneNumberStatus = Literal["active", "paused", "provisioning"]
 CallDirection = Literal["inbound", "outbound"]
 CallStatus = Literal["in_progress", "completed", "missed", "voicemail", "failed"]
-CarrierMode = Literal["live", "byok", "demo"]
+CarrierMode = Literal["live", "byok", "unconfigured"]
 
 PHONE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 DEFAULT_CONSENT_MESSAGE = (
@@ -553,6 +553,7 @@ class CallCreate(BaseModel):
     summary: str = Field(default="", max_length=4000)
     recording_url: str = Field(default="", max_length=2000)
     conversation_id: str | None = Field(default=None, max_length=64)
+    provider_call_id: str = Field(default="", max_length=120)
     started_at: datetime | None = None
     ended_at: datetime | None = None
 
@@ -574,6 +575,7 @@ class CallRead(BaseModel):
     summary: str
     recording_url: str
     conversation_id: str | None
+    provider_call_id: str = ""
     started_at: datetime
     ended_at: datetime | None
     created_at: datetime
@@ -587,7 +589,11 @@ class CallList(BaseModel):
 
 
 class TestCallRequest(BaseModel):
-    to_number: str = Field(default="+1 (415) 555-0100", max_length=40)
+    to_number: str = Field(min_length=3, max_length=40)
+
+
+class CampaignDialRequest(BaseModel):
+    to_number: str = Field(min_length=3, max_length=40)
 
 
 class TelephonyStats(BaseModel):
@@ -902,6 +908,7 @@ class CampaignCallRead(BaseModel):
     sentiment: Sentiment
     duration_sec: int
     cost: float
+    provider_call_id: str = ""
     started_at: datetime
 
 
@@ -1192,7 +1199,7 @@ class AuthSessionRead(BaseModel):
     workspace: AuthWorkspaceRead
     role: str
     workspaces: list[AuthWorkspaceRead]
-    auth_mode: Literal["session", "api_key", "demo"] = "session"
+    auth_mode: Literal["session", "api_key"] = "session"
     token: str | None = None
 
 
@@ -1203,9 +1210,41 @@ class LoginRequest(BaseModel):
 
 class RegisterRequest(BaseModel):
     email: str = Field(min_length=3, max_length=200)
-    password: str = Field(min_length=8, max_length=200)
+    password: str = Field(min_length=12, max_length=200)
     name: str = Field(min_length=1, max_length=120)
     workspace_name: str = Field(min_length=1, max_length=120)
+
+
+class InviteAcceptRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=12, max_length=200)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=12, max_length=200)
+
+
+class WorkspaceSettingsRead(BaseModel):
+    id: str
+    name: str
+    slug: str
+    plan: str
+    region: str
+    timezone: str
+    retention_days: int
+    logo_url: str
+    billing_email: str
+
+
+class WorkspaceSettingsUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    region: str | None = Field(default=None, max_length=32)
+    timezone: str | None = Field(default=None, max_length=64)
+    retention_days: int | None = Field(default=None, ge=1, le=3650)
+    logo_url: str | None = Field(default=None, max_length=2000)
+    billing_email: str | None = Field(default=None, max_length=200)
 
 
 class SwitchWorkspaceRequest(BaseModel):
@@ -1253,3 +1292,256 @@ class ApiKeyCreated(ApiKeyRead):
 class ApiKeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     role: Literal["admin", "member", "viewer"] = "admin"
+
+
+class InvitationRead(BaseModel):
+    id: str
+    email: str
+    role: str
+    expires_at: datetime
+    accepted_at: datetime | None
+    created_at: datetime
+
+
+class MemberInviteResult(BaseModel):
+    member: WorkspaceMemberRead | None = None
+    invitation: InvitationRead | None = None
+    invite_url: str | None = None
+
+
+GuardrailKind = Literal["blocklist", "topic", "pii", "length", "custom"]
+GuardrailAction = Literal["block", "warn", "redact"]
+
+
+class GuardrailCreate(BaseModel):
+    agent_id: str = Field(max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    kind: GuardrailKind = "blocklist"
+    action: GuardrailAction = "block"
+    config: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class GuardrailUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    kind: GuardrailKind | None = None
+    action: GuardrailAction | None = None
+    config: dict[str, Any] | None = None
+    enabled: bool | None = None
+
+
+class GuardrailRead(BaseModel):
+    id: str
+    agent_id: str
+    name: str
+    kind: str
+    action: str
+    config: dict[str, Any]
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class GuardrailList(BaseModel):
+    items: list[GuardrailRead]
+    total: int
+
+
+class ProcedureCreate(BaseModel):
+    agent_id: str = Field(max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=4000)
+    trigger: str = Field(default="", max_length=240)
+    steps: list[str] = Field(default_factory=list, max_length=50)
+    position: int = Field(default=0, ge=0)
+    enabled: bool = True
+
+
+class ProcedureUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=4000)
+    trigger: str | None = Field(default=None, max_length=240)
+    steps: list[str] | None = Field(default=None, max_length=50)
+    position: int | None = Field(default=None, ge=0)
+    enabled: bool | None = None
+
+
+class ProcedureRead(BaseModel):
+    id: str
+    agent_id: str
+    name: str
+    description: str
+    trigger: str
+    steps: list[str]
+    position: int
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProcedureList(BaseModel):
+    items: list[ProcedureRead]
+    total: int
+
+
+class AgentVersionRead(BaseModel):
+    id: str
+    agent_id: str
+    version: int
+    label: str
+    snapshot: dict[str, Any]
+    created_by: str
+    created_at: datetime
+
+
+class AgentVersionCreate(BaseModel):
+    label: str = Field(default="", max_length=120)
+
+
+class AgentVersionList(BaseModel):
+    items: list[AgentVersionRead]
+    total: int
+
+
+class AgentWorkflowRead(BaseModel):
+    id: str
+    agent_id: str
+    nodes: list[dict[str, Any]]
+    edges: list[dict[str, Any]]
+    updated_by: str
+    updated_at: datetime
+
+
+class AgentWorkflowUpdate(BaseModel):
+    nodes: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
+    edges: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
+
+
+class EndUserCreate(BaseModel):
+    name: str = Field(default="Anonymous", max_length=120)
+    email: str = Field(default="", max_length=200)
+    phone: str = Field(default="", max_length=40)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class EndUserUpdate(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    email: str | None = Field(default=None, max_length=200)
+    phone: str | None = Field(default=None, max_length=40)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    metadata: dict[str, Any] | None = None
+
+
+class EndUserRead(BaseModel):
+    id: str
+    name: str
+    email: str
+    phone: str
+    tags: list[str]
+    metadata: dict[str, Any]
+    first_seen_at: datetime
+    last_seen_at: datetime
+    created_at: datetime
+
+
+class EndUserList(BaseModel):
+    items: list[EndUserRead]
+    total: int
+
+
+IssueSeverity = Literal["low", "medium", "high", "critical"]
+IssueStatus = Literal["open", "investigating", "resolved", "ignored"]
+
+
+class IssueCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=8000)
+    agent_id: str | None = Field(default=None, max_length=64)
+    conversation_id: str | None = Field(default=None, max_length=64)
+    severity: IssueSeverity = "medium"
+    assignee: str = Field(default="", max_length=120)
+
+
+class IssueUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=8000)
+    severity: IssueSeverity | None = None
+    status: IssueStatus | None = None
+    assignee: str | None = Field(default=None, max_length=120)
+
+
+class IssueRead(BaseModel):
+    id: str
+    title: str
+    description: str
+    agent_id: str | None
+    conversation_id: str | None
+    severity: str
+    status: str
+    assignee: str
+    resolved_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class IssueList(BaseModel):
+    items: list[IssueRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class IssueStats(BaseModel):
+    total: int
+    open: int
+    investigating: int
+    resolved: int
+    ignored: int
+    critical: int
+    high: int
+
+
+class VoiceRead(BaseModel):
+    id: str
+    name: str
+    provider: str
+    language: str
+    gender: str
+    description: str
+
+
+class VoiceList(BaseModel):
+    items: list[VoiceRead]
+    total: int
+
+
+class IntegrationCreate(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    config: dict[str, Any] = Field(default_factory=dict)
+    credentials: dict[str, str] = Field(default_factory=dict)
+
+
+class IntegrationUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    config: dict[str, Any] | None = None
+    credentials: dict[str, str] | None = None
+    status: Literal["connected", "disconnected", "error"] | None = None
+
+
+class IntegrationRead(BaseModel):
+    id: str
+    provider: str
+    name: str
+    status: str
+    config: dict[str, Any]
+    has_credentials: bool
+    last_synced_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class IntegrationList(BaseModel):
+    items: list[IntegrationRead]
+    total: int

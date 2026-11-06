@@ -1,0 +1,8 @@
+* text=auto
+
+# Container scripts must keep LF endings so the shebang works on Linux.
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.dockerignore text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

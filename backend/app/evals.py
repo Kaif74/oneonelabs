@@ -4,63 +4,9 @@ from uuid import uuid4
 
 from sqlmodel import Session
 
-from app.core.config import get_settings
 from app.knowledge import search_knowledge
 from app.models import Agent, AgentTest, TestRun, utcnow
-from app.runtime import (
-    END_KEYWORDS,
-    GREETINGS,
-    THANKS,
-    TRANSFER_KEYWORDS,
-    _citation_reply,
-    _find_tool,
-    _provider_reply,
-    truncate,
-)
-
-
-def _triggered_tool(session: Session, agent: Agent, text: str) -> str | None:
-    lowered = text.lower().strip().rstrip("!.")
-    if any(keyword in lowered for keyword in TRANSFER_KEYWORDS):
-        if _find_tool(session, agent.id, "transfer_to_human") is not None:
-            return "transfer_to_human"
-    if any(keyword in lowered for keyword in END_KEYWORDS):
-        if _find_tool(session, agent.id, "end_call") is not None:
-            return "end_call"
-    return None
-
-
-def _local_reply(
-    session: Session,
-    agent: Agent,
-    text: str,
-    citations: list[Any],
-    triggered: list[str],
-) -> str:
-    lowered = text.lower().strip().rstrip("!.")
-
-    if lowered in GREETINGS or lowered.split(" ")[0] in {"hi", "hello", "hey"}:
-        return f"Hello! I'm {agent.name}. How can I help you today?"
-    if lowered in THANKS:
-        return "You're very welcome. Is there anything else I can help with?"
-
-    tool = _triggered_tool(session, agent, text)
-    if tool is not None:
-        triggered.append(tool)
-        if tool == "transfer_to_human":
-            return (
-                "Of course — I'm connecting you with a human teammate now. "
-                "One moment, please."
-            )
-        return "Thanks for calling. Have a great day — goodbye!"
-
-    if citations:
-        return _citation_reply(citations)
-
-    return (
-        "I couldn't find that in the knowledge base yet. I can connect you with a "
-        "teammate who can help, or you can ask me something else."
-    )
+from app.runtime import RuntimeProviderError, generate_reply, truncate
 
 
 def _criterion_passes(criterion: str, text: str) -> tuple[bool, str]:
@@ -96,16 +42,20 @@ def evaluate_test(session: Session, test: AgentTest, agent: Agent) -> TestRun:
             ).results
             transcript.append({"role": "user", "text": turn})
 
-            reply: str | None = None
-            if get_settings().llm_configured:
-                try:
-                    reply = _provider_reply(agent, transcript, citations)
-                except RuntimeError as exc:
-                    provider_error = str(exc)
+            try:
+                reply, events, _items = generate_reply(
+                    session,
+                    agent,
+                    f"eval_{uuid4().hex[:10]}",
+                    transcript,
+                    citations,
+                    time.perf_counter() - started,
+                )
+            except RuntimeProviderError as exc:
+                provider_error = str(exc)
+                break
 
-            if reply is None:
-                reply = _local_reply(session, agent, turn, citations, triggered)
-
+            triggered.extend(event.name for event in events)
             reply = reply.strip()
             replies.append(reply)
             transcript.append({"role": "agent", "text": reply})
@@ -173,7 +123,7 @@ def evaluate_test(session: Session, test: AgentTest, agent: Agent) -> TestRun:
                 {
                     "label": "LLM provider",
                     "passed": False,
-                    "detail": f"Fell back to the local reply path: {truncate(provider_error, 240)}",
+                    "detail": truncate(provider_error, 240),
                 }
             )
             score = round(passed_checks / len(checks) * 100, 1)

@@ -4,8 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ChevronDown, Star } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { agentNav, workspaceFooterNav, workspaceNav } from "@/lib/nav";
-import { agents } from "@/lib/mock-data";
+import { agentNav, workspaceFooterNav, workspaceNavWithAgents } from "@/lib/nav";
+import type { Agent } from "@/lib/types";
 import type { AuthSession } from "@/lib/auth-types";
 import { AgentAvatar, BrandMark } from "@/components/common/agent-avatar";
 import { Badge } from "@/components/ui/badge";
@@ -29,9 +29,11 @@ function isActivePath(pathname: string, href: string, exact?: boolean) {
 export function GlobalSidebarContent({
   onNavigate,
   session,
+  agents,
 }: {
   onNavigate?: () => void;
   session: AuthSession;
+  agents: Agent[];
 }) {
   const pathname = usePathname();
 
@@ -49,7 +51,7 @@ export function GlobalSidebarContent({
         <CommandMenuButton />
       </div>
       <nav className="no-scrollbar flex-1 overflow-y-auto px-3 pb-4">
-        {workspaceNav.map((section, sectionIndex) => (
+        {workspaceNavWithAgents(agents).map((section, sectionIndex) => (
           <div key={section.label ?? `section-${sectionIndex}`} className="mb-4">
             {section.label ? (
               <div className="mb-1 flex h-6 items-center justify-between px-2">
@@ -142,10 +144,10 @@ export function GlobalSidebarContent({
   );
 }
 
-export function GlobalSidebar({ session }: { session: AuthSession }) {
+export function GlobalSidebar({ session, agents }: { session: AuthSession; agents: Agent[] }) {
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <GlobalSidebarContent session={session} />
+      <GlobalSidebarContent session={session} agents={agents} />
     </aside>
   );
 }
@@ -154,13 +156,16 @@ export function AgentSidebarContent({
   agentId,
   onNavigate,
   session,
+  agents,
+  agent,
 }: {
   agentId: string;
   onNavigate?: () => void;
   session: AuthSession;
+  agents: Agent[];
+  agent: Agent;
 }) {
   const pathname = usePathname();
-  const agent = agents.find((entry) => entry.id === agentId) ?? agents[0];
   const sections = agentNav(agent.id);
 
   return (
@@ -297,13 +302,17 @@ export function AgentSidebarContent({
 export function AgentSidebar({
   agentId,
   session,
+  agents,
+  agent,
 }: {
   agentId: string;
   session: AuthSession;
+  agents: Agent[];
+  agent: Agent;
 }) {
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <AgentSidebarContent agentId={agentId} session={session} />
+      <AgentSidebarContent agentId={agentId} session={session} agents={agents} agent={agent} />
     </aside>
   );
 }

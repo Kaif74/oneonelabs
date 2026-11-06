@@ -4,9 +4,18 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import Settings
+
 CAPTURED: list[dict] = []
+
+
+@pytest.fixture(autouse=True)
+def allow_private_webhooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(allow_private_webhooks=True)
+    monkeypatch.setattr("app.webhooks.get_settings", lambda: settings)
 
 
 class Receiver(BaseHTTPRequestHandler):

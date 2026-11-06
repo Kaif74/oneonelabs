@@ -35,6 +35,7 @@ export interface Agent {
   llmProvider: string;
   llmModel: string;
   language: string;
+  temperature: number;
   tags: string[];
   firstMessage: string;
   systemPrompt: string;
@@ -84,12 +85,8 @@ export interface Voice {
   name: string;
   provider: string;
   language: string;
-  locale: string;
+  gender: string;
   description: string;
-  tags: string[];
-  color: AgentColor;
-  sampleRate: string;
-  cloned?: boolean;
 }
 
 export type DocumentStatus = "indexed" | "processing" | "failed";
@@ -169,7 +166,7 @@ export interface TelephonyStats {
 
 export interface TelephonyCarrier {
   provider: "Twilio" | "Telnyx" | "SIP trunk";
-  mode: "live" | "byok" | "demo";
+  mode: "live" | "byok" | "unconfigured";
   connected: boolean;
   numbers: number;
   detail: string;
@@ -283,56 +280,93 @@ export interface ChannelStats {
   avgFirstResponseMs: number;
 }
 
+export type IssueSeverity = "low" | "medium" | "high" | "critical";
+export type IssueStatus = "open" | "investigating" | "resolved" | "ignored";
+
 export interface Issue {
   id: string;
   title: string;
   description: string;
-  severity: "low" | "medium" | "high";
-  status: "open" | "investigating" | "resolved";
-  owner: string;
+  agentId: string | null;
+  conversationId: string | null;
+  severity: IssueSeverity;
+  status: IssueStatus;
+  assignee: string;
+  resolvedAt: string | null;
   createdAt: string;
-  conversationId?: string;
+  updatedAt: string;
+}
+
+export interface IssueStats {
+  total: number;
+  open: number;
+  investigating: number;
+  resolved: number;
+  ignored: number;
+  critical: number;
+  high: number;
 }
 
 export interface EndUser {
   id: string;
   name: string;
   email: string;
-  channel: Channel;
-  conversations: number;
-  lastSeen: string;
+  phone: string;
   tags: string[];
-  sentiment: Sentiment;
+  metadata: Record<string, unknown>;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  createdAt: string;
 }
 
 export interface Version {
   id: string;
+  agentId: string;
+  version: number;
   label: string;
-  branch: string;
-  author: string;
+  snapshot: Record<string, unknown>;
+  createdBy: string;
   createdAt: string;
-  status: "published" | "draft" | "archived";
-  changes: string[];
 }
 
 export interface Procedure {
   id: string;
+  agentId: string;
   name: string;
   description: string;
   trigger: string;
-  steps: number;
+  steps: string[];
+  position: number;
+  enabled: boolean;
+  createdAt: string;
   updatedAt: string;
-  status: "active" | "draft";
+}
+
+export type GuardrailKind = "blocklist" | "topic" | "pii" | "length" | "custom";
+export type GuardrailAction = "block" | "warn" | "redact";
+
+export interface Guardrail {
+  id: string;
+  agentId: string;
+  name: string;
+  kind: GuardrailKind;
+  action: GuardrailAction;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface Integration {
   id: string;
+  provider: string;
   name: string;
-  description: string;
-  category: string;
-  connected: boolean;
-  color: string;
-  initials: string;
+  status: "connected" | "disconnected" | "error";
+  config: Record<string, unknown>;
+  hasCredentials: boolean;
+  lastSyncedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type CampaignStatus = "draft" | "scheduled" | "running" | "paused" | "completed";

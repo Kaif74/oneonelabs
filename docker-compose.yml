@@ -1,0 +1,77 @@
+name: oneone
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-oneone}
+      POSTGRES_USER: ${POSTGRES_USER:-oneone}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-oneone}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-oneone} -d ${POSTGRES_DB:-oneone}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ONEONE_ENVIRONMENT: production
+      ONEONE_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-oneone}:${POSTGRES_PASSWORD:-oneone}@db:5432/${POSTGRES_DB:-oneone}
+      ONEONE_FRONTEND_URL: ${ONEONE_FRONTEND_URL:-http://localhost:3000}
+      ONEONE_CORS_ORIGINS: '["${ONEONE_FRONTEND_URL:-http://localhost:3000}"]'
+      ONEONE_ALLOWED_HOSTS: '["localhost","127.0.0.1","backend"]'
+      ONEONE_LOG_LEVEL: ${ONEONE_LOG_LEVEL:-INFO}
+      ONEONE_AUTO_CREATE_TABLES: "false"
+      ONEONE_SECRET_KEY: ${ONEONE_SECRET_KEY:?Set ONEONE_SECRET_KEY in .env}
+      ONEONE_COOKIE_SECURE: ${ONEONE_COOKIE_SECURE:-false}
+      ONEONE_SESSION_TTL_DAYS: ${ONEONE_SESSION_TTL_DAYS:-14}
+      ONEONE_BOOTSTRAP_EMAIL: ${ONEONE_BOOTSTRAP_EMAIL:-}
+      ONEONE_BOOTSTRAP_PASSWORD: ${ONEONE_BOOTSTRAP_PASSWORD:-}
+      ONEONE_BOOTSTRAP_WORKSPACE_NAME: ${ONEONE_BOOTSTRAP_WORKSPACE_NAME:-Workspace}
+      ONEONE_REGISTRATION_ENABLED: "false"
+      ONEONE_LLM_BASE_URL: ${ONEONE_LLM_BASE_URL:-}
+      ONEONE_LLM_API_KEY: ${ONEONE_LLM_API_KEY:-}
+      ONEONE_LLM_MODEL: ${ONEONE_LLM_MODEL:-}
+      ONEONE_EMBEDDING_BASE_URL: ${ONEONE_EMBEDDING_BASE_URL:-}
+      ONEONE_EMBEDDING_API_KEY: ${ONEONE_EMBEDDING_API_KEY:-}
+      ONEONE_EMBEDDING_MODEL: ${ONEONE_EMBEDDING_MODEL:-}
+      ONEONE_TWILIO_ACCOUNT_SID: ${ONEONE_TWILIO_ACCOUNT_SID:-}
+      ONEONE_TWILIO_AUTH_TOKEN: ${ONEONE_TWILIO_AUTH_TOKEN:-}
+      ONEONE_TELNYX_API_KEY: ${ONEONE_TELNYX_API_KEY:-}
+      ONEONE_TELNYX_PUBLIC_KEY: ${ONEONE_TELNYX_PUBLIC_KEY:-}
+      ONEONE_TELEPHONY_WEBHOOK_BASE_URL: ${ONEONE_TELEPHONY_WEBHOOK_BASE_URL:-}
+      ONEONE_TELEPHONY_VOICE_URL: ${ONEONE_TELEPHONY_VOICE_URL:-}
+      ONEONE_AUDIO_ENABLED: ${ONEONE_AUDIO_ENABLED:-true}
+    ports:
+      - "${ONEONE_BACKEND_PORT:-8000}:8000"
+
+  frontend:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_ONEONE_API_URL: ${NEXT_PUBLIC_ONEONE_API_URL:-http://localhost:8000/api/v1}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      ONEONE_API_URL: http://backend:8000/api/v1
+      NODE_ENV: production
+    ports:
+      - "${ONEONE_FRONTEND_PORT:-3000}:3000"
+
+volumes:
+  pgdata:

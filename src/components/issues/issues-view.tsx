@@ -3,17 +3,25 @@
 import * as React from "react";
 import {
   AlertTriangle,
-  ArrowUpRight,
   Check,
   ChevronRight,
   CircleAlert,
   Filter,
+  Loader2,
   MessageSquare,
   Plus,
   Search,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { Issue } from "@/lib/types";
+import type { Issue, IssueStats } from "@/lib/types";
+import {
+  createIssue,
+  deleteIssue,
+  getIssueStats,
+  listIssues,
+  updateIssue,
+} from "@/lib/oneone-api";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -37,40 +45,111 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { issues as initialIssues } from "@/lib/mock-data";
 import { cn } from "@/lib/utils";
 
-const severityStyles = {
+const severityStyles: Record<Issue["severity"], string> = {
+  critical: "bg-danger-soft text-danger",
   high: "bg-danger-soft text-danger",
   medium: "bg-warning-soft text-warning",
   low: "bg-surface-strong text-muted-foreground",
 };
 
+const emptyStats: IssueStats = {
+  total: 0,
+  open: 0,
+  investigating: 0,
+  resolved: 0,
+  ignored: 0,
+  critical: 0,
+  high: 0,
+};
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export function IssuesView({ agentId }: { agentId?: string }) {
-  const [issues, setIssues] = React.useState(initialIssues);
+  const [issues, setIssues] = React.useState<Issue[]>([]);
+  const [stats, setStats] = React.useState<IssueStats>(emptyStats);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
   const [tab, setTab] = React.useState("open");
   const [query, setQuery] = React.useState("");
   const [dialogOpen, setDialogOpen] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+
+  const refresh = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const [nextIssues, nextStats] = await Promise.all([
+        listIssues({ agentId }),
+        getIssueStats(),
+      ]);
+      setIssues(nextIssues);
+      setStats(nextStats);
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load issues.");
+    } finally {
+      setLoading(false);
+    }
+  }, [agentId]);
+
+  React.useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
   const filtered = issues.filter((issue) => {
     const matchesTab =
       tab === "all" ||
       (tab === "open" && (issue.status === "open" || issue.status === "investigating")) ||
       issue.status === tab;
-    const matchesQuery = `${issue.title} ${issue.description}`
+    const matchesQuery = `${issue.title} ${issue.description} ${issue.assignee}`
       .toLowerCase()
       .includes(query.toLowerCase());
     return matchesTab && matchesQuery;
   });
 
-  function advance(issue: Issue) {
+  async function advance(issue: Issue) {
     const nextStatus = issue.status === "open" ? "investigating" : "resolved";
-    setIssues((current) =>
-      current.map((item) => (item.id === issue.id ? { ...item, status: nextStatus } : item))
-    );
-    toast.success(
-      nextStatus === "investigating" ? "Issue marked investigating" : "Issue marked resolved"
-    );
+    setBusyId(issue.id);
+    try {
+      const updated = await updateIssue(issue.id, { status: nextStatus });
+      setIssues((current) => current.map((item) => (item.id === issue.id ? updated : item)));
+      setStats(await getIssueStats());
+      toast.success(
+        nextStatus === "investigating" ? "Issue marked investigating" : "Issue marked resolved"
+      );
+    } catch (cause) {
+      toast.error("Could not update issue", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function remove(issue: Issue) {
+    setBusyId(issue.id);
+    try {
+      await deleteIssue(issue.id);
+      setIssues((current) => current.filter((item) => item.id !== issue.id));
+      setStats(await getIssueStats());
+      toast.success("Issue deleted");
+    } catch (cause) {
+      toast.error("Could not delete issue", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
   }
 
   return (
@@ -87,16 +166,10 @@ export function IssuesView({ agentId }: { agentId?: string }) {
 
       <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
         {[
-          { label: "Open", value: issues.filter((issue) => issue.status === "open").length },
-          {
-            label: "Investigating",
-            value: issues.filter((issue) => issue.status === "investigating").length,
-          },
-          {
-            label: "High severity",
-            value: issues.filter((issue) => issue.severity === "high" && issue.status !== "resolved").length,
-          },
-          { label: "Resolved", value: issues.filter((issue) => issue.status === "resolved").length },
+          { label: "Open", value: stats.open },
+          { label: "Investigating", value: stats.investigating },
+          { label: "Critical + high", value: stats.critical + stats.high },
+          { label: "Resolved", value: stats.resolved },
         ].map((stat) => (
           <div key={stat.label} className="bg-surface px-4 py-3.5">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
@@ -106,6 +179,17 @@ export function IssuesView({ agentId }: { agentId?: string }) {
           </div>
         ))}
       </div>
+
+      {error ? (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="size-3.5" /> {error}
+          </span>
+          <Button variant="secondary" size="xs" onClick={() => void refresh()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
 
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_320px]">
         <div>
@@ -130,81 +214,103 @@ export function IssuesView({ agentId }: { agentId?: string }) {
           </div>
 
           <div className="space-y-2.5">
-            {filtered.map((issue) => (
-              <Card key={issue.id} className="group p-4 transition hover:border-border-strong">
-                <div className="flex items-start gap-3">
-                  <span
-                    className={cn(
-                      "mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg",
-                      severityStyles[issue.severity]
-                    )}
-                  >
-                    <AlertTriangle className="size-4" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-xs font-semibold">{issue.title}</h3>
-                      <span
-                        className={cn(
-                          "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide",
-                          severityStyles[issue.severity]
-                        )}
-                      >
-                        {issue.severity}
-                      </span>
-                      <Badge
-                        variant={
-                          issue.status === "resolved"
-                            ? "success"
-                            : issue.status === "investigating"
-                              ? "warning"
-                              : "neutral"
-                        }
-                        dot
-                      >
-                        {issue.status}
-                      </Badge>
-                    </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      {issue.description}
-                    </p>
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[9px] text-subtle-foreground">
-                      <span>Owner · {issue.owner}</span>
-                      <span>Opened {issue.createdAt}</span>
-                      {issue.conversationId ? (
-                        <a
-                          href={`/agents/${agentId ?? "hotel-reservation-agent"}/conversations`}
-                          className="flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline"
+            {loading ? (
+              <div className="flex items-center gap-2 py-10 text-[11px] text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" /> Loading issues...
+              </div>
+            ) : (
+              filtered.map((issue) => (
+                <Card key={issue.id} className="group p-4 transition hover:border-border-strong">
+                  <div className="flex items-start gap-3">
+                    <span
+                      className={cn(
+                        "mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg",
+                        severityStyles[issue.severity]
+                      )}
+                    >
+                      <AlertTriangle className="size-4" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xs font-semibold">{issue.title}</h3>
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide",
+                            severityStyles[issue.severity]
+                          )}
                         >
-                          <MessageSquare className="size-2.5" /> {issue.conversationId}
-                        </a>
-                      ) : null}
+                          {issue.severity}
+                        </span>
+                        <Badge
+                          variant={
+                            issue.status === "resolved"
+                              ? "success"
+                              : issue.status === "investigating"
+                                ? "warning"
+                                : issue.status === "ignored"
+                                  ? "neutral"
+                                  : "neutral"
+                          }
+                          dot
+                        >
+                          {issue.status}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                        {issue.description || "No description"}
+                      </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[9px] text-subtle-foreground">
+                        <span>Assignee · {issue.assignee || "Unassigned"}</span>
+                        <span>Opened {formatDate(issue.createdAt)}</span>
+                        {issue.conversationId ? (
+                          <a
+                            href={`/agents/${issue.agentId ?? agentId ?? ""}/conversations`}
+                            className="flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline"
+                          >
+                            <MessageSquare className="size-2.5" /> {issue.conversationId}
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {issue.status !== "resolved" && issue.status !== "ignored" ? (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={busyId === issue.id}
+                          onClick={() => void advance(issue)}
+                        >
+                          {issue.status === "open" ? (
+                            <>
+                              <CircleAlert className="size-3" /> Investigate
+                            </>
+                          ) : (
+                            <>
+                              <Check className="size-3" /> Resolve
+                            </>
+                          )}
+                        </Button>
+                      ) : (
+                        <Badge variant="success">
+                          <Check className="mr-0.5 size-2.5" /> Done
+                        </Badge>
+                      )}
+                      <button
+                        type="button"
+                        className="grid size-7 place-items-center rounded-md text-muted-foreground transition hover:bg-surface-strong hover:text-danger"
+                        aria-label={`Delete ${issue.title}`}
+                        disabled={busyId === issue.id}
+                        onClick={() => void remove(issue)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                      <ChevronRight className="size-3.5 text-subtle-foreground" />
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {issue.status !== "resolved" ? (
-                      <Button variant="secondary" size="xs" onClick={() => advance(issue)}>
-                        {issue.status === "open" ? (
-                          <>
-                            <CircleAlert className="size-3" /> Investigate
-                          </>
-                        ) : (
-                          <>
-                            <Check className="size-3" /> Resolve
-                          </>
-                        )}
-                      </Button>
-                    ) : (
-                      <Badge variant="success">
-                        <Check className="mr-0.5 size-2.5" /> Done
-                      </Badge>
-                    )}
-                    <ChevronRight className="size-3.5 text-subtle-foreground" />
-                  </div>
-                </div>
-              </Card>
-            ))}
-            {filtered.length === 0 ? (
+                </Card>
+              ))
+            )}
+            {!loading && filtered.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border-strong px-6 py-14 text-center">
                 <Check className="mx-auto size-5 text-success" />
                 <p className="mt-2 text-xs font-medium">Nothing here</p>
@@ -249,12 +355,9 @@ export function IssuesView({ agentId }: { agentId?: string }) {
                 <Filter className="size-3.5 text-[#6d4aff]" /> Triage workflow
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                Convert an issue into a regression test with one click. The test runs on every
-                draft publish and keeps the fix from slipping.
+                Move an issue from open to investigating to resolved. Every change is recorded
+                against the workspace so the team can audit what was fixed.
               </p>
-              <Button variant="secondary" size="sm" className="mt-3">
-                Create test from issue
-              </Button>
             </CardContent>
           </Card>
         </div>
@@ -263,10 +366,19 @@ export function IssuesView({ agentId }: { agentId?: string }) {
       <ReportIssueDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
-        onCreate={(issue) => {
-          setIssues((current) => [issue, ...current]);
-          setTab("open");
-          toast.success("Issue reported");
+        agentId={agentId}
+        onCreate={async (input) => {
+          try {
+            const issue = await createIssue(input);
+            setIssues((current) => [issue, ...current]);
+            setStats(await getIssueStats());
+            setTab("open");
+            toast.success("Issue reported");
+          } catch (cause) {
+            toast.error("Could not report issue", {
+              description: cause instanceof Error ? cause.message : "Check the API connection.",
+            });
+          }
         }}
       />
     </PageShell>
@@ -276,15 +388,42 @@ export function IssuesView({ agentId }: { agentId?: string }) {
 function ReportIssueDialog({
   open,
   onOpenChange,
+  agentId,
   onCreate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (issue: Issue) => void;
+  agentId?: string;
+  onCreate: (input: {
+    title: string;
+    description: string;
+    severity: Issue["severity"];
+    agentId: string | null;
+  }) => Promise<void>;
 }) {
   const [title, setTitle] = React.useState("");
   const [description, setDescription] = React.useState("");
   const [severity, setSeverity] = React.useState<Issue["severity"]>("medium");
+  const [submitting, setSubmitting] = React.useState(false);
+
+  async function submit() {
+    if (!title.trim()) return;
+    setSubmitting(true);
+    try {
+      await onCreate({
+        title: title.trim(),
+        description: description.trim(),
+        severity,
+        agentId: agentId ?? null,
+      });
+      onOpenChange(false);
+      setTitle("");
+      setDescription("");
+      setSeverity("medium");
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -304,11 +443,15 @@ function ReportIssueDialog({
             />
           </Field>
           <Field label="Severity">
-            <Select value={severity} onValueChange={(value) => setSeverity(value as Issue["severity"])}>
+            <Select
+              value={severity}
+              onValueChange={(value) => setSeverity(value as Issue["severity"])}
+            >
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value="critical">Critical</SelectItem>
                 <SelectItem value="high">High</SelectItem>
                 <SelectItem value="medium">Medium</SelectItem>
                 <SelectItem value="low">Low</SelectItem>
@@ -331,22 +474,10 @@ function ReportIssueDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={!title.trim()}
-            onClick={() => {
-              onCreate({
-                id: `iss_${Date.now()}`,
-                title,
-                description,
-                severity,
-                status: "open",
-                owner: "Inni",
-                createdAt: "Just now",
-              });
-              onOpenChange(false);
-              setTitle("");
-              setDescription("");
-            }}
+            disabled={!title.trim() || submitting}
+            onClick={() => void submit()}
           >
+            {submitting ? <Loader2 className="size-3.5 animate-spin" /> : null}
             Create issue
           </Button>
         </DialogFooter>

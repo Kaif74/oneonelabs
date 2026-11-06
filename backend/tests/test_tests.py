@@ -114,7 +114,9 @@ def test_create_update_and_delete_test(client: TestClient) -> None:
     assert client.get("/api/v1/tests/test_cancel_fee").status_code == 404
 
 
-def test_run_failing_transfer_scenario(client: TestClient) -> None:
+def test_run_failing_transfer_scenario(
+    client: TestClient, llm_server: dict
+) -> None:
     run = client.post("/api/v1/tests/test_03/run")
     assert run.status_code == 200
     body = run.json()
@@ -149,7 +151,9 @@ def test_run_failing_transfer_scenario(client: TestClient) -> None:
     assert stats["avg_latency_ms"] >= 0
 
 
-def test_run_passing_scenario_and_batch(client: TestClient) -> None:
+def test_run_passing_scenario_and_batch(
+    client: TestClient, llm_server: dict
+) -> None:
     created = client.post(
         "/api/v1/tests",
         json={
@@ -197,7 +201,7 @@ def test_run_passing_scenario_and_batch(client: TestClient) -> None:
     assert full_batch.json()["took_ms"] >= 0
 
 
-def test_delete_test_removes_runs(client: TestClient) -> None:
+def test_delete_test_removes_runs(client: TestClient, llm_server: dict) -> None:
     created = client.post(
         "/api/v1/tests",
         json={

@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { UsersView } from "@/components/users/users-view";
-import { getAgent } from "@/lib/mock-data";
+import { getAgentFromApi } from "@/lib/oneone-api";
 
 export default async function AgentUsersPage({
   params,
@@ -8,7 +8,7 @@ export default async function AgentUsersPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   return <UsersView />;
 }

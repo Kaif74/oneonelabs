@@ -15,6 +15,7 @@ from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.models import Agent, RuntimeSession
 from app.runtime import (
+    RuntimeProviderError,
     RuntimeSessionError,
     end_session,
     process_message,
@@ -80,8 +81,8 @@ def runtime_status(session: WorkspaceSessionDep) -> RuntimeStatus:
     ).one()
     audio = audio_status(settings)
     return RuntimeStatus(
-        engine="local-text",
-        llm_provider="openai-compatible" if settings.llm_configured else "local",
+        engine="text",
+        llm_provider="openai-compatible" if settings.llm_configured else "none",
         llm_model=settings.llm_model or None,
         llm_configured=settings.llm_configured,
         pipecat_available=importlib.util.find_spec("pipecat") is not None,
@@ -160,6 +161,8 @@ def send_message(
         return process_message(session, runtime, agent, text)
     except RuntimeSessionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/sessions/{session_id}/end", response_model=RuntimeSessionRead)
@@ -240,6 +243,9 @@ async def stream_session(websocket: WebSocket, session_id: str) -> None:
                         _process_for_websocket, engine, session_id, text
                     )
                 except RuntimeSessionError as exc:
+                    await websocket.send_json({"type": "error", "detail": str(exc)})
+                    continue
+                except RuntimeProviderError as exc:
                     await websocket.send_json({"type": "error", "detail": str(exc)})
                     continue
                 except LookupError as exc:

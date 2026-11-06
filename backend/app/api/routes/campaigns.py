@@ -1,4 +1,3 @@
-from datetime import timedelta
 from typing import Annotated
 from uuid import uuid4
 
@@ -7,12 +6,14 @@ from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
+from app.carrier import CarrierRequestError, CarrierUnavailableError, place_outbound_call
+from app.compliance import DncViolationError, ensure_not_dnc
 from app.models import Agent, Call, DoNotCallEntry, OutboundCampaign, PhoneNumber, utcnow
 from app.schemas import (
-    CallStatus,
     CampaignCallList,
     CampaignCallRead,
     CampaignCreate,
+    CampaignDialRequest,
     CampaignDialResult,
     CampaignList,
     CampaignRead,
@@ -22,7 +23,6 @@ from app.schemas import (
     DncEntryCreate,
     DncEntryList,
     DncEntryRead,
-    Sentiment,
 )
 
 router = APIRouter(tags=["campaigns"], prefix="/campaigns")
@@ -107,6 +107,7 @@ def call_payload(
         "sentiment": call.sentiment,
         "duration_sec": call.duration_sec,
         "cost": call.cost,
+        "provider_call_id": call.provider_call_id,
         "started_at": call.started_at,
     }
 
@@ -382,7 +383,11 @@ def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Campai
 
 
 @router.post("/{campaign_id}/dial", response_model=CampaignDialResult)
-def dial_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignDialResult:
+def dial_campaign(
+    campaign_id: str,
+    payload: CampaignDialRequest,
+    session: WorkspaceSessionDep,
+) -> CampaignDialResult:
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status != "running":
         raise HTTPException(status_code=409, detail="Campaign must be running to dial")
@@ -392,42 +397,37 @@ def dial_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignDia
         session.add(campaign)
         session.commit()
         raise HTTPException(status_code=409, detail="Campaign has no remaining contacts")
+    if not campaign.consent_confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail="Confirm calling consent before dialing this campaign",
+        )
 
     number = session.exec(
         select(PhoneNumber)
-        .where(PhoneNumber.status == "active")
+        .where(PhoneNumber.status == "active", PhoneNumber.agent_id == campaign.agent_id)
         .order_by(PhoneNumber.id)
     ).first()
     if number is None:
-        number = session.exec(select(PhoneNumber).order_by(PhoneNumber.id)).first()
+        number = session.exec(
+            select(PhoneNumber).where(PhoneNumber.status == "active").order_by(PhoneNumber.id)
+        ).first()
     if number is None:
         raise HTTPException(
-            status_code=409, detail="Add a phone number before dialing a campaign"
+            status_code=409,
+            detail="Assign an active phone number before dialing a campaign",
         )
 
-    call_index = campaign.completed + 1
-    target_rate = campaign.connect_rate if campaign.connect_rate > 0 else 35.0
-    connected = (call_index * 37) % 100 < target_rate
-    meeting = connected and call_index % 8 == 0
-
-    if connected:
-        duration = 75 + (call_index * 17) % 130
-        call_status: CallStatus = "completed"
-        outcome = "Meeting booked" if meeting else "Connected"
-        sentiment: Sentiment = "positive" if meeting else "neutral"
-        cost = round(duration * 0.00018, 4)
-    elif call_index % 3 == 0:
-        duration = 18 + call_index % 12
-        call_status = "voicemail"
-        outcome = "Voicemail"
-        sentiment = "neutral"
-        cost = 0.0
-    else:
-        duration = 0
-        call_status = "missed"
-        outcome = "No answer"
-        sentiment = "neutral"
-        cost = 0.0
+    try:
+        ensure_not_dnc(session, payload.to_number)
+    except DncViolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        result = place_outbound_call(number, payload.to_number, agent_id=campaign.agent_id)
+    except CarrierUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CarrierRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     now = utcnow()
     call = Call(
@@ -435,28 +435,23 @@ def dial_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignDia
         phone_number_id=number.id,
         agent_id=campaign.agent_id,
         direction="outbound",
-        from_number=number.number,
-        to_number=f"+1 (415) 555-{1000 + call_index % 9000:04d}",
-        status=call_status,
-        outcome=outcome,
-        sentiment=sentiment,
-        duration_sec=duration,
-        cost=cost,
+        from_number=result.from_number,
+        to_number=result.to_number,
+        status="in_progress",
+        outcome="Dialing",
+        sentiment="neutral",
+        duration_sec=0,
+        cost=0,
         summary=(
             f"Outbound campaign [{campaign.id}] {campaign.name}. "
-            f"Attempt {call_index} of {campaign.contacts}."
+            f"Attempt {campaign.completed + 1} of {campaign.contacts}."
         ),
-        started_at=now - timedelta(seconds=duration),
-        ended_at=now,
+        provider_call_id=result.provider_call_id,
+        started_at=now,
     )
     session.add(call)
 
-    campaign.completed = call_index
-    if connected:
-        campaign.connected += 1
-    if meeting:
-        campaign.meetings_booked += 1
-    campaign.connect_rate = round(campaign.connected / campaign.completed * 100, 1)
+    campaign.completed += 1
     if campaign.completed >= campaign.contacts:
         campaign.status = "completed"
     campaign.updated_at = now

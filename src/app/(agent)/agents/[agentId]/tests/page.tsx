@@ -1,6 +1,5 @@
 import { notFound } from "next/navigation";
 import { TestsView } from "@/components/tests/tests-view";
-import { getAgent } from "@/lib/mock-data";
 import {
   getAgentFromApi,
   getTestStats,
@@ -14,7 +13,7 @@ export default async function AgentTestsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = (await getAgentFromApi(agentId)) ?? getAgent(agentId);
+  const agent = await getAgentFromApi(agentId);
   if (!agent) notFound();
   const [tests, stats, agents] = await Promise.all([
     listTests(agent.id),

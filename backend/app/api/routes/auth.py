@@ -1,5 +1,3 @@
-import re
-import secrets
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
@@ -9,15 +7,28 @@ from app.api.deps import AdminDep, PrincipalDep, SessionDep
 from app.auth import (
     SESSION_COOKIE,
     Principal,
+    accept_invitation,
+    change_password,
     create_api_key,
     create_auth_session,
+    create_invitation,
+    create_workspace,
     hash_password,
     memberships_for_user,
     normalize_email,
+    token_hash,
     verify_password,
 )
 from app.core.config import get_settings
-from app.models import ApiKey, AuthSession, User, Workspace, WorkspaceMember, utcnow
+from app.models import (
+    ApiKey,
+    AuthSession,
+    Invitation,
+    User,
+    Workspace,
+    WorkspaceMember,
+    utcnow,
+)
 from app.schemas import (
     ApiKeyCreate,
     ApiKeyCreated,
@@ -25,30 +36,23 @@ from app.schemas import (
     AuthSessionRead,
     AuthUserRead,
     AuthWorkspaceRead,
+    InvitationRead,
+    InviteAcceptRequest,
     LoginRequest,
+    MemberInviteResult,
+    PasswordChangeRequest,
     RegisterRequest,
     SwitchWorkspaceRequest,
     WorkspaceCreate,
     WorkspaceMemberCreate,
     WorkspaceMemberRead,
     WorkspaceMemberUpdate,
+    WorkspaceSettingsRead,
+    WorkspaceSettingsUpdate,
 )
+from app.security import limiter_key, login_limiter, validate_password
 
 router = APIRouter(tags=["auth"], prefix="/auth")
-
-
-def _slugify(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    return slug[:100] or f"workspace-{uuid4().hex[:6]}"
-
-
-def _unique_slug(session: Session, base: str) -> str:
-    slug = base
-    index = 2
-    while session.exec(select(Workspace).where(Workspace.slug == slug)).first():
-        slug = f"{base}-{index}"
-        index += 1
-    return slug
 
 
 def _set_session_cookie(response: Response, token: str) -> None:
@@ -59,13 +63,18 @@ def _set_session_cookie(response: Response, token: str) -> None:
         max_age=settings.session_ttl_days * 24 * 60 * 60,
         httponly=True,
         samesite="lax",
-        secure=settings.environment == "production",
+        secure=settings.secure_cookies,
+        domain=settings.cookie_domain or None,
         path="/",
     )
 
 
 def _clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(
+        SESSION_COOKIE,
+        path="/",
+        domain=get_settings().cookie_domain or None,
+    )
 
 
 def _read(session: Session, principal: Principal, token: str | None = None) -> AuthSessionRead:
@@ -85,12 +94,7 @@ def _read(session: Session, principal: Principal, token: str | None = None) -> A
         if workspace.id == principal.workspace.id:
             current_role = role
             break
-    if principal.session_id is not None:
-        mode = "session"
-    elif principal.api_key_id is not None:
-        mode = "api_key"
-    else:
-        mode = "demo"
+    mode = "api_key" if principal.api_key_id is not None else "session"
     return AuthSessionRead(
         user=AuthUserRead(
             id=principal.user.id,
@@ -136,10 +140,34 @@ def _member_read(session: Session, membership: WorkspaceMember) -> WorkspaceMemb
     )
 
 
+def _invitation_read(invitation: Invitation) -> InvitationRead:
+    return InvitationRead(
+        id=invitation.id,
+        email=invitation.email,
+        role=invitation.role,
+        expires_at=invitation.expires_at,
+        accepted_at=invitation.accepted_at,
+        created_at=invitation.created_at,
+    )
+
+
 @router.post("/register", response_model=AuthSessionRead, status_code=status.HTTP_201_CREATED)
 def register(
-    payload: RegisterRequest, response: Response, session: SessionDep
+    payload: RegisterRequest, request: Request, response: Response, session: SessionDep
 ) -> AuthSessionRead:
+    settings = get_settings()
+    if not settings.registration_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Registration is disabled. Ask an administrator for an invitation.",
+        )
+    key = limiter_key(request)
+    login_limiter.check(key)
+    try:
+        validate_password(payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     email = normalize_email(payload.email)
     if session.exec(select(User).where(User.email == email)).first() is not None:
         raise HTTPException(status_code=409, detail="An account with that email already exists")
@@ -151,33 +179,13 @@ def register(
         password_hash=hash_password(payload.password),
         avatar_color="blue",
     )
-    workspace = Workspace(
-        id=f"ws_{uuid4().hex[:12]}",
-        name=payload.workspace_name.strip(),
-        slug=_unique_slug(session, _slugify(payload.workspace_name)),
-        plan="builder",
-    )
     session.add(user)
-    session.add(workspace)
     session.commit()
     session.refresh(user)
-    session.refresh(workspace)
-    session.add(
-        WorkspaceMember(
-            id=f"wsm_{uuid4().hex[:12]}",
-            workspace_id=workspace.id,
-            user_id=user.id,
-            role="owner",
-        )
-    )
-    session.commit()
+    workspace, _ = create_workspace(session, payload.workspace_name, user)
 
-    token, record = create_auth_session(
-        session,
-        user,
-        workspace,
-        ttl_days=get_settings().session_ttl_days,
-    )
+    token, record = create_auth_session(session, user, workspace)
+    login_limiter.reset(key)
     _set_session_cookie(response, token)
     principal = Principal(
         user=user, workspace=workspace, role="owner", session_id=record.id
@@ -187,11 +195,14 @@ def register(
 
 @router.post("/login", response_model=AuthSessionRead)
 def login(
-    payload: LoginRequest, response: Response, session: SessionDep
+    payload: LoginRequest, request: Request, response: Response, session: SessionDep
 ) -> AuthSessionRead:
     email = normalize_email(payload.email)
+    key = limiter_key(request, email)
+    login_limiter.check(key)
     user = session.exec(select(User).where(User.email == email)).first()
     if user is None or not verify_password(payload.password, user.password_hash):
+        login_limiter.record_failure(key)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -203,15 +214,39 @@ def login(
     user.last_login_at = utcnow()
     session.add(user)
     session.commit()
-    token, record = create_auth_session(
-        session,
-        user,
-        workspace,
-        ttl_days=get_settings().session_ttl_days,
-    )
+    token, record = create_auth_session(session, user, workspace)
+    login_limiter.reset(key)
     _set_session_cookie(response, token)
     principal = Principal(
         user=user, workspace=workspace, role=role, session_id=record.id
+    )
+    return _read(session, principal, token)
+
+
+@router.post("/accept-invite", response_model=AuthSessionRead)
+def accept_invite(
+    payload: InviteAcceptRequest,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+) -> AuthSessionRead:
+    key = limiter_key(request)
+    login_limiter.check(key)
+    try:
+        user, workspace, membership = accept_invitation(
+            session, payload.token, payload.name, payload.password
+        )
+    except ValueError as exc:
+        login_limiter.record_failure(key)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    login_limiter.reset(key)
+    token, record = create_auth_session(session, user, workspace)
+    _set_session_cookie(response, token)
+    principal = Principal(
+        user=user,
+        workspace=workspace,
+        role=membership.role,
+        session_id=record.id,
     )
     return _read(session, principal, token)
 
@@ -223,14 +258,29 @@ def logout(request: Request, response: Response, session: SessionDep) -> dict[st
     if authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
     if token:
-        from app.auth import token_hash
-
         record = session.exec(
             select(AuthSession).where(AuthSession.token_hash == token_hash(token))
         ).first()
         if record is not None:
             session.delete(record)
             session.commit()
+    _clear_session_cookie(response)
+    return {"ok": True}
+
+
+@router.post("/password")
+def update_password(
+    payload: PasswordChangeRequest,
+    response: Response,
+    principal: PrincipalDep,
+    session: SessionDep,
+) -> dict[str, bool]:
+    try:
+        change_password(
+            session, principal.user, payload.current_password, payload.new_password
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     _clear_session_cookie(response)
     return {"ok": True}
 
@@ -250,27 +300,10 @@ def list_workspaces(principal: PrincipalDep, session: SessionDep) -> list[AuthWo
     response_model=AuthWorkspaceRead,
     status_code=status.HTTP_201_CREATED,
 )
-def create_workspace(
+def create_workspace_route(
     payload: WorkspaceCreate, principal: PrincipalDep, session: SessionDep
 ) -> AuthWorkspaceRead:
-    workspace = Workspace(
-        id=f"ws_{uuid4().hex[:12]}",
-        name=payload.name.strip(),
-        slug=_unique_slug(session, _slugify(payload.name)),
-        plan="builder",
-    )
-    session.add(workspace)
-    session.commit()
-    session.refresh(workspace)
-    session.add(
-        WorkspaceMember(
-            id=f"wsm_{uuid4().hex[:12]}",
-            workspace_id=workspace.id,
-            user_id=principal.user.id,
-            role="owner",
-        )
-    )
-    session.commit()
+    workspace, _ = create_workspace(session, payload.name, principal.user)
     return AuthWorkspaceRead(
         id=workspace.id,
         name=workspace.name,
@@ -304,12 +337,7 @@ def switch_workspace(
             session.add(record)
             session.commit()
     else:
-        token, record = create_auth_session(
-            session,
-            principal.user,
-            workspace,
-            ttl_days=get_settings().session_ttl_days,
-        )
+        token, record = create_auth_session(session, principal.user, workspace)
         session_id = record.id
         _set_session_cookie(response, token)
 
@@ -321,6 +349,51 @@ def switch_workspace(
         api_key_id=principal.api_key_id,
     )
     return _read(session, updated, token)
+
+
+@router.get("/workspace", response_model=WorkspaceSettingsRead)
+def get_workspace_settings(
+    principal: PrincipalDep, session: SessionDep
+) -> WorkspaceSettingsRead:
+    workspace = principal.workspace
+    return WorkspaceSettingsRead(
+        id=workspace.id,
+        name=workspace.name,
+        slug=workspace.slug,
+        plan=workspace.plan,
+        region=workspace.region,
+        timezone=workspace.timezone,
+        retention_days=workspace.retention_days,
+        logo_url=workspace.logo_url,
+        billing_email=workspace.billing_email,
+    )
+
+
+@router.patch("/workspace", response_model=WorkspaceSettingsRead)
+def update_workspace_settings(
+    payload: WorkspaceSettingsUpdate,
+    principal: AdminDep,
+    session: SessionDep,
+) -> WorkspaceSettingsRead:
+    workspace = principal.workspace
+    data = payload.model_dump(exclude_unset=True)
+    for field, value in data.items():
+        setattr(workspace, field, value)
+    workspace.updated_at = utcnow()
+    session.add(workspace)
+    session.commit()
+    session.refresh(workspace)
+    return WorkspaceSettingsRead(
+        id=workspace.id,
+        name=workspace.name,
+        slug=workspace.slug,
+        plan=workspace.plan,
+        region=workspace.region,
+        timezone=workspace.timezone,
+        retention_days=workspace.retention_days,
+        logo_url=workspace.logo_url,
+        billing_email=workspace.billing_email,
+    )
 
 
 @router.get("/members", response_model=list[WorkspaceMemberRead])
@@ -335,42 +408,85 @@ def list_members(
     return [_member_read(session, membership) for membership in memberships]
 
 
+@router.get("/invitations", response_model=list[InvitationRead])
+def list_invitations(
+    principal: AdminDep, session: SessionDep
+) -> list[InvitationRead]:
+    invitations = session.exec(
+        select(Invitation)
+        .where(
+            Invitation.workspace_id == principal.workspace.id,
+            Invitation.accepted_at.is_(None),
+        )
+        .order_by(Invitation.created_at.desc())
+    ).all()
+    return [_invitation_read(invitation) for invitation in invitations]
+
+
 @router.post(
     "/members",
-    response_model=WorkspaceMemberRead,
+    response_model=MemberInviteResult,
     status_code=status.HTTP_201_CREATED,
 )
 def add_member(
     payload: WorkspaceMemberCreate,
     principal: AdminDep,
     session: SessionDep,
-) -> WorkspaceMemberRead:
+) -> MemberInviteResult:
     email = normalize_email(payload.email)
     user = session.exec(select(User).where(User.email == email)).first()
-    if user is None:
-        user = User(
-            id=f"usr_{uuid4().hex[:12]}",
-            email=email,
-            name=payload.name.strip() or email.split("@")[0].title(),
-            password_hash=hash_password(secrets.token_urlsafe(16)),
-            avatar_color="violet",
+    if user is not None:
+        existing = _membership(session, principal.workspace.id, user.id)
+        if existing is not None:
+            raise HTTPException(status_code=409, detail="That user is already a member")
+        membership = WorkspaceMember(
+            id=f"wsm_{uuid4().hex[:12]}",
+            workspace_id=principal.workspace.id,
+            user_id=user.id,
+            role=payload.role,
         )
-        session.add(user)
+        session.add(membership)
         session.commit()
-        session.refresh(user)
-    existing = _membership(session, principal.workspace.id, user.id)
-    if existing is not None:
-        raise HTTPException(status_code=409, detail="That user is already a member")
-    membership = WorkspaceMember(
-        id=f"wsm_{uuid4().hex[:12]}",
-        workspace_id=principal.workspace.id,
-        user_id=user.id,
-        role=payload.role,
+        session.refresh(membership)
+        return MemberInviteResult(member=_member_read(session, membership))
+
+    pending = session.exec(
+        select(Invitation).where(
+            Invitation.workspace_id == principal.workspace.id,
+            Invitation.email == email,
+            Invitation.accepted_at.is_(None),
+        )
+    ).first()
+    if pending is not None:
+        raise HTTPException(status_code=409, detail="An invitation is already pending")
+    token, invitation = create_invitation(
+        session,
+        principal.workspace.id,
+        email,
+        payload.role,
+        principal.user.id,
     )
-    session.add(membership)
+    settings = get_settings()
+    invite_url = (
+        f"{settings.frontend_url.rstrip('/')}/accept-invite?token={token}"
+        if settings.frontend_url
+        else f"/accept-invite?token={token}"
+    )
+    return MemberInviteResult(
+        invitation=_invitation_read(invitation),
+        invite_url=invite_url,
+    )
+
+
+@router.delete("/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_invitation(
+    invitation_id: str, principal: AdminDep, session: SessionDep
+) -> None:
+    invitation = session.get(Invitation, invitation_id)
+    if invitation is None or invitation.workspace_id != principal.workspace.id:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+    session.delete(invitation)
     session.commit()
-    session.refresh(membership)
-    return _member_read(session, membership)
 
 
 @router.patch("/members/{member_id}", response_model=WorkspaceMemberRead)
@@ -448,17 +564,20 @@ def list_api_keys(principal: AdminDep, session: SessionDep) -> list[ApiKeyRead]:
 def create_key(
     payload: ApiKeyCreate, principal: AdminDep, session: SessionDep
 ) -> ApiKeyCreated:
-    secret, key = create_api_key(
-        session, principal.workspace.id, payload.name, payload.role
-    )
+    try:
+        secret, record = create_api_key(
+            session, principal.workspace.id, payload.name, payload.role
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ApiKeyCreated(
-        id=key.id,
-        name=key.name,
-        prefix=key.prefix,
-        role=key.role,
-        last_used_at=key.last_used_at,
-        revoked_at=key.revoked_at,
-        created_at=key.created_at,
+        id=record.id,
+        name=record.name,
+        prefix=record.prefix,
+        role=record.role,
+        last_used_at=record.last_used_at,
+        revoked_at=record.revoked_at,
+        created_at=record.created_at,
         secret=secret,
     )
 

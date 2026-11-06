@@ -205,6 +205,7 @@ interface ApiTranscriptItem {
   time: string;
   tool_name: string | null;
   tool_status: "success" | "error" | "pending" | null;
+  guardrail_action: "block" | "warn" | "redact" | null;
   latency_ms: number | null;
 }
 
@@ -1289,6 +1290,7 @@ function mapTranscriptItem(item: ApiTranscriptItem): TranscriptItem {
     time: item.time,
     ...(item.tool_name ? { toolName: item.tool_name } : {}),
     ...(item.tool_status ? { toolStatus: item.tool_status } : {}),
+    ...(item.guardrail_action ? { guardrailAction: item.guardrail_action } : {}),
     ...(item.latency_ms != null ? { latencyMs: item.latency_ms } : {}),
   };
 }

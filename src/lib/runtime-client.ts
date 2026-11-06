@@ -48,11 +48,21 @@ export interface RuntimeToolCall {
   error: string;
 }
 
+export interface RuntimeGuardrailEvent {
+  guardrail_id: string;
+  name: string;
+  kind: string;
+  action: string;
+  direction: "input" | "output";
+  detail: string;
+}
+
 export interface RuntimeReply {
   session_id: string;
   message: RuntimeTranscriptItem;
   citations: RuntimeCitation[];
   tool_calls: RuntimeToolCall[];
+  guardrails: RuntimeGuardrailEvent[];
   provider: RuntimeProvider;
   provider_error: string | null;
   took_ms: number;

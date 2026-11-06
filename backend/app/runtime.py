@@ -9,11 +9,14 @@ import httpx
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
+from app.guardrails import evaluate_guardrails
 from app.knowledge import search_knowledge
 from app.models import (
     Agent,
     Conversation,
     EndUser,
+    Guardrail,
+    Procedure,
     RuntimeSession,
     Tool,
     utcnow,
@@ -29,6 +32,13 @@ from app.schemas import (
 )
 from app.services import unique_conversation_id
 from app.tools import execute_tool
+from app.workflow_engine import (
+    advance_state,
+    initial_state,
+    load_workflow,
+    prepare_turn,
+    workflow_prompt,
+)
 
 _WHITESPACE = re.compile(r"\s+")
 _MAX_TOOL_ROUNDS = 4
@@ -86,6 +96,7 @@ def _transcript_item(
     *,
     tool_name: str | None = None,
     tool_status: str | None = None,
+    guardrail_action: str | None = None,
     latency_ms: int | None = None,
 ) -> dict[str, Any]:
     return TranscriptItem(
@@ -95,8 +106,85 @@ def _transcript_item(
         time=format_elapsed(elapsed),
         tool_name=tool_name,
         tool_status=tool_status,
+        guardrail_action=guardrail_action,
         latency_ms=latency_ms,
     ).model_dump()
+
+
+def _agent_guardrails(session: Session, agent_id: str) -> list[Guardrail]:
+    return list(
+        session.exec(
+            select(Guardrail)
+            .where(Guardrail.agent_id == agent_id, Guardrail.enabled.is_(True))
+            .order_by(Guardrail.created_at, Guardrail.id)
+        ).all()
+    )
+
+
+def _agent_procedures(session: Session, agent_id: str) -> list[Procedure]:
+    return list(
+        session.exec(
+            select(Procedure)
+            .where(Procedure.agent_id == agent_id, Procedure.enabled.is_(True))
+            .order_by(Procedure.position, Procedure.created_at, Procedure.id)
+        ).all()
+    )
+
+
+def _procedures_prompt(procedures: list[Procedure]) -> str:
+    if not procedures:
+        return ""
+    lines = ["Follow these procedures when they apply, in order:"]
+    for index, procedure in enumerate(procedures[:8], start=1):
+        parts = [f"{index}. {procedure.name}"]
+        if procedure.trigger.strip():
+            parts.append(f"Trigger: {truncate(procedure.trigger, 160)}")
+        if procedure.description.strip():
+            parts.append(truncate(procedure.description, 400))
+        if procedure.steps:
+            steps = "; ".join(truncate(step, 240) for step in procedure.steps[:12])
+            parts.append(f"Steps: {steps}")
+        lines.append(" - ".join(parts))
+    return "\n".join(lines)[:4000]
+
+
+def _guardrail_item(event: dict[str, Any], elapsed: float) -> dict[str, Any]:
+    return _transcript_item(
+        "tool",
+        event["detail"],
+        elapsed,
+        tool_name=f"guardrail:{event['name']}",
+        guardrail_action=event["action"],
+    )
+
+
+def _finalize_turn(
+    session: Session,
+    runtime: RuntimeSession,
+    conversation: Conversation,
+    transcript: list[dict[str, Any]],
+    finished: datetime,
+    *,
+    terminal: bool,
+) -> None:
+    conversation.transcript = transcript
+    conversation.duration_sec = int(
+        (finished - as_utc(runtime.created_at)).total_seconds()
+    )
+    conversation.summary = _running_summary(transcript)
+    runtime.turn_count += 1
+    runtime.updated_at = finished
+    if terminal:
+        conversation.outcome = "Resolved"
+        runtime.status = "ended"
+        runtime.ended_at = finished
+    else:
+        conversation.outcome = "In progress"
+    session.add(conversation)
+    session.add(runtime)
+    session.commit()
+    session.refresh(conversation)
+    session.refresh(runtime)
 
 
 def _upsert_end_user(
@@ -139,6 +227,8 @@ def start_session(
     now = utcnow()
     end_user = _upsert_end_user(session, payload)
     conversation_id = unique_conversation_id()
+    workflow = load_workflow(session, agent.id)
+    workflow_state = initial_state(workflow) if workflow is not None else {}
     transcript: list[dict[str, Any]] = []
     if agent.first_message.strip():
         transcript.append(_transcript_item("agent", agent.first_message, 0))
@@ -173,6 +263,7 @@ def start_session(
         user_name=payload.user_name,
         user_email=payload.user_email,
         turn_count=0,
+        workflow_state=workflow_state,
         created_at=now,
         updated_at=now,
     )
@@ -270,11 +361,17 @@ def _run_tool(
 
 
 def _provider_messages(
-    agent: Agent, transcript: list[dict[str, Any]], citations: list[KnowledgeSearchHit]
+    agent: Agent,
+    transcript: list[dict[str, Any]],
+    citations: list[KnowledgeSearchHit],
+    instructions: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     system_prompt = agent.system_prompt.strip() or (
         f"You are {agent.name}, a helpful voice assistant. Keep replies concise and spoken."
     )
+    for instruction in instructions or []:
+        if instruction.strip():
+            system_prompt += f"\n\n{instruction.strip()}"
     if citations:
         context = "\n\n".join(
             f"[{index}] {hit.document_name}: {truncate(hit.text, 600)}"
@@ -316,6 +413,7 @@ def generate_reply(
     transcript: list[dict[str, Any]],
     citations: list[KnowledgeSearchHit],
     elapsed: float,
+    instructions: list[str] | None = None,
 ) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
     settings = get_settings()
     if not settings.llm_configured:
@@ -325,7 +423,7 @@ def generate_reply(
 
     tools = _available_tools(session, agent.id)
     tool_lookup = {tool.name: tool for tool in tools}
-    messages = _provider_messages(agent, transcript, citations)
+    messages = _provider_messages(agent, transcript, citations, instructions)
     events: list[RuntimeToolEvent] = []
     tool_items: list[dict[str, Any]] = []
 
@@ -415,44 +513,91 @@ def process_message(
     now = utcnow()
     elapsed = (now - as_utc(runtime.created_at)).total_seconds()
     transcript = [dict(item) for item in conversation.transcript]
-    user_item = _transcript_item("user", text, elapsed)
-    transcript.append(user_item)
 
-    citations = search_knowledge(session, text, agent_id=agent.id, top_k=3).results
-    provider: RuntimeProvider = "openai-compatible"
-    reply_text, tool_events, tool_items = generate_reply(
-        session, agent, conversation.id, transcript, citations, elapsed
+    rules = _agent_guardrails(session, agent.id)
+    input_outcome = evaluate_guardrails(rules, text, direction="input")
+    guardrail_events = [event.as_dict() for event in input_outcome.events]
+
+    stored_text = text if input_outcome.blocked else input_outcome.text
+    transcript.append(_transcript_item("user", stored_text, elapsed))
+    for event in input_outcome.events:
+        transcript.append(_guardrail_item(event.as_dict(), elapsed))
+
+    workflow = load_workflow(session, agent.id)
+    turn = (
+        prepare_turn(workflow, runtime.workflow_state or {}, input_outcome.text)
+        if workflow is not None
+        else None
     )
+    terminal = turn.terminal if turn is not None else False
 
-    transcript.extend(tool_items)
+    if input_outcome.blocked:
+        reply_text = input_outcome.text
+        citations: list[KnowledgeSearchHit] = []
+        tool_events: list[RuntimeToolEvent] = []
+        tool_items: list[dict[str, Any]] = []
+    else:
+        instructions: list[str] = []
+        procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
+        if procedures_prompt:
+            instructions.append(procedures_prompt)
+        if turn is not None:
+            prompt = workflow_prompt(turn)
+            if prompt:
+                instructions.append(prompt)
+
+        citations = search_knowledge(
+            session, input_outcome.text, agent_id=agent.id, top_k=3
+        ).results
+        reply_text, tool_events, tool_items = generate_reply(
+            session,
+            agent,
+            conversation.id,
+            transcript,
+            citations,
+            elapsed,
+            instructions,
+        )
+
+        transcript.extend(tool_items)
+        output_outcome = evaluate_guardrails(rules, reply_text, direction="output")
+        guardrail_events.extend(event.as_dict() for event in output_outcome.events)
+        for event in output_outcome.events:
+            transcript.append(_guardrail_item(event.as_dict(), elapsed))
+        reply_text = output_outcome.text
+        if output_outcome.blocked:
+            citations = []
+
+        if turn is not None:
+            runtime.workflow_state = advance_state(workflow, turn.state, input_outcome.text)
+            terminal = terminal or bool(runtime.workflow_state.get("ended"))
+
+    if any(event.name == "end_call" and event.status == "success" for event in tool_events):
+        terminal = True
+
     assistant_item = _transcript_item("agent", reply_text, elapsed)
     transcript.append(assistant_item)
 
     finished = utcnow()
-    conversation.transcript = transcript
-    conversation.duration_sec = int((finished - as_utc(runtime.created_at)).total_seconds())
-    conversation.summary = _running_summary(transcript)
-    runtime.turn_count += 1
-    runtime.updated_at = finished
+    _finalize_turn(
+        session,
+        runtime,
+        conversation,
+        transcript,
+        finished,
+        terminal=terminal,
+    )
 
-    if any(event.name == "end_call" and event.status == "success" for event in tool_events):
-        conversation.outcome = "Resolved"
-        runtime.status = "ended"
-        runtime.ended_at = finished
-    else:
-        conversation.outcome = "In progress"
-
-    session.add(conversation)
-    session.add(runtime)
-    session.commit()
-    session.refresh(conversation)
-    session.refresh(runtime)
-
+    settings = get_settings()
+    provider: RuntimeProvider = (
+        "openai-compatible" if settings.llm_configured else "local"
+    )
     return RuntimeReply(
         session_id=runtime.id,
         message=TranscriptItem(**assistant_item),
         citations=citations,
         tool_calls=tool_events,
+        guardrails=guardrail_events,
         provider=provider,
         provider_error=None,
         took_ms=round((time.perf_counter() - started) * 1000, 2),

@@ -614,6 +614,9 @@ class RuntimeSession(SQLModel, table=True):
     user_name: str = Field(default="Anonymous", max_length=120)
     user_email: str = Field(default="", max_length=200)
     turn_count: int = Field(default=0, ge=0)
+    workflow_state: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
     )

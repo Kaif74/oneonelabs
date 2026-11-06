@@ -97,6 +97,7 @@ class TranscriptItem(BaseModel):
     time: str = Field(default="0:00", max_length=16)
     tool_name: str | None = Field(default=None, max_length=80)
     tool_status: Literal["success", "error", "pending"] | None = None
+    guardrail_action: Literal["block", "warn", "redact"] | None = None
     latency_ms: int | None = Field(default=None, ge=0)
 
 
@@ -436,11 +437,21 @@ class RuntimeToolEvent(BaseModel):
     error: str = ""
 
 
+class RuntimeGuardrailEvent(BaseModel):
+    guardrail_id: str
+    name: str
+    kind: str
+    action: str
+    direction: Literal["input", "output"]
+    detail: str
+
+
 class RuntimeReply(BaseModel):
     session_id: str
     message: TranscriptItem
     citations: list[KnowledgeSearchHit]
     tool_calls: list[RuntimeToolEvent]
+    guardrails: list[RuntimeGuardrailEvent] = Field(default_factory=list)
     provider: RuntimeProvider
     provider_error: str | None
     took_ms: float

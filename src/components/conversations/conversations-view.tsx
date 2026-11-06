@@ -66,9 +66,41 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
           <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
             {item.toolName ?? "tool"}
           </span>
-          <Badge variant={item.toolStatus === "success" ? "success" : "warning"} dot>
-            {item.toolStatus === "success" ? "Success" : "Pending"}
-          </Badge>
+          {item.guardrailAction ? (
+            <Badge
+              variant={
+                item.guardrailAction === "block"
+                  ? "danger"
+                  : item.guardrailAction === "redact"
+                    ? "info"
+                    : "warning"
+              }
+              dot
+            >
+              {item.guardrailAction === "block"
+                ? "Blocked"
+                : item.guardrailAction === "redact"
+                  ? "Redacted"
+                  : "Warning"}
+            </Badge>
+          ) : (
+            <Badge
+              variant={
+                item.toolStatus === "success"
+                  ? "success"
+                  : item.toolStatus === "error"
+                    ? "danger"
+                    : "warning"
+              }
+              dot
+            >
+              {item.toolStatus === "success"
+                ? "Success"
+                : item.toolStatus === "error"
+                  ? "Error"
+                  : "Pending"}
+            </Badge>
+          )}
           {item.latencyMs ? (
             <span className="font-mono text-[9px] text-subtle-foreground">
               {item.latencyMs} ms

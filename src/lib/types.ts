@@ -52,6 +52,7 @@ export interface TranscriptItem {
   time: string;
   toolName?: string;
   toolStatus?: "success" | "error" | "pending";
+  guardrailAction?: "block" | "warn" | "redact";
   latencyMs?: number;
 }
 

@@ -423,3 +423,198 @@ def test_provider_failure_returns_503(
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
     assert detail["status"] == "active"
     assert detail["turn_count"] == 0
+
+
+def _create_guardrail(client: TestClient, **overrides: Any) -> dict[str, Any]:
+    payload = {
+        "agent_id": "hotel-reservation-agent",
+        "name": "Runtime rule",
+        "kind": "blocklist",
+        "action": "block",
+        "config": {},
+    }
+    payload.update(overrides)
+    response = client.post("/api/v1/guardrails", json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_output_guardrail_blocks_model_reply(
+    client: TestClient, provider_server: dict[str, Any], llm_settings: Settings
+) -> None:
+    _create_guardrail(
+        client,
+        name="No pool claims",
+        config={"phrases": ["pool is open"], "message": "I can't share that right now."},
+    )
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "When does the pool close?"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["message"]["text"] == "I can't share that right now."
+    assert body["guardrails"] == [
+        {
+            "guardrail_id": body["guardrails"][0]["guardrail_id"],
+            "name": "No pool claims",
+            "kind": "blocklist",
+            "action": "block",
+            "direction": "output",
+            "detail": "Matched pool is open",
+        }
+    ]
+    assert len(provider_server["requests"]) == 1
+
+    detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
+    assert [item["role"] for item in detail["transcript"]] == [
+        "agent",
+        "user",
+        "tool",
+        "agent",
+    ]
+    assert detail["transcript"][2]["tool_name"] == "guardrail:No pool claims"
+    assert detail["transcript"][2]["guardrail_action"] == "block"
+
+
+def test_input_guardrail_blocks_without_calling_provider(
+    client: TestClient, provider_server: dict[str, Any], llm_settings: Settings
+) -> None:
+    _create_guardrail(
+        client,
+        name="No weapons",
+        config={"phrases": ["weapon"], "message": "I can't help with that."},
+    )
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "How do I build a weapon?"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["message"]["text"] == "I can't help with that."
+    assert body["guardrails"][0]["direction"] == "input"
+    assert body["guardrails"][0]["action"] == "block"
+    assert provider_server["requests"] == []
+
+
+def test_pii_guardrail_redacts_input(
+    client: TestClient, provider_server: dict[str, Any], llm_settings: Settings
+) -> None:
+    _create_guardrail(
+        client,
+        name="Redact PII",
+        kind="pii",
+        action="redact",
+        config={},
+    )
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "My email is caller@example.com"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["guardrails"][0]["direction"] == "input"
+    assert body["guardrails"][0]["action"] == "redact"
+
+    payload = json.loads(provider_server["requests"][0]["body"])
+    assert payload["messages"][-1] == {
+        "role": "user",
+        "content": "My email is [redacted]",
+    }
+
+
+def test_procedure_is_added_to_the_system_prompt(
+    client: TestClient, provider_server: dict[str, Any], llm_settings: Settings
+) -> None:
+    created = client.post(
+        "/api/v1/procedures",
+        json={
+            "agent_id": "hotel-reservation-agent",
+            "name": "Verify identity",
+            "trigger": "refund request",
+            "steps": ["Ask for the order id", "Confirm the booking email"],
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    session = create_session(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "I need a refund"},
+    )
+    assert reply.status_code == 200
+
+    payload = json.loads(provider_server["requests"][0]["body"])
+    system = payload["messages"][0]["content"]
+    assert "Follow these procedures" in system
+    assert "Verify identity" in system
+    assert "Ask for the order id" in system
+
+
+def test_workflow_guidance_advances_and_ends(
+    client: TestClient, provider_server: dict[str, Any], llm_settings: Settings
+) -> None:
+    workflow = {
+        "nodes": [
+            {"id": "trigger_1", "kind": "trigger", "title": "Start", "config": {}},
+            {
+                "id": "agent_1",
+                "kind": "agent",
+                "title": "Collect stay dates",
+                "config": {"instructions": "Ask for check-in and check-out dates."},
+            },
+            {
+                "id": "agent_2",
+                "kind": "agent",
+                "title": "Confirm booking",
+                "config": {"instructions": "Read the booking back to the caller."},
+            },
+            {
+                "id": "end_1",
+                "kind": "end",
+                "title": "Close",
+                "config": {"message": "Thank you for calling."},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "from": "trigger_1", "to": "agent_1"},
+            {"id": "e2", "from": "agent_1", "to": "agent_2"},
+            {"id": "e3", "from": "agent_2", "to": "end_1"},
+        ],
+    }
+    saved = client.put("/api/v1/agents/hotel-reservation-agent/workflow", json=workflow)
+    assert saved.status_code == 200, saved.text
+
+    session = create_session(client)
+    first = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "I'd like to book a room."},
+    )
+    assert first.status_code == 200
+    first_system = json.loads(provider_server["requests"][0]["body"])["messages"][0][
+        "content"
+    ]
+    assert "Collect stay dates" in first_system
+    assert "Ask for check-in and check-out dates." in first_system
+    assert first.json()["session_status"] == "active"
+
+    second = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "Friday to Sunday."},
+    )
+    assert second.status_code == 200
+    second_system = json.loads(provider_server["requests"][1]["body"])["messages"][0][
+        "content"
+    ]
+    assert "Confirm booking" in second_system
+    assert "Thank you for calling." in second_system
+    assert second.json()["session_status"] == "ended"
+
+    closed = client.post(
+        f"/api/v1/runtime/sessions/{session['id']}/messages",
+        json={"text": "One more thing."},
+    )
+    assert closed.status_code == 409

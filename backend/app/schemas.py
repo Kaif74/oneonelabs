@@ -765,15 +765,9 @@ class ChannelCreate(BaseModel):
     description: str = Field(default="", max_length=500)
     status: ChannelDeploymentStatus = "setup"
     agent_id: str | None = Field(default=None, max_length=64)
-    conversations_24h: int = Field(default=0, ge=0)
-    first_response_ms: int = Field(default=0, ge=0)
-    live_since: datetime | None = None
-    uptime: float = Field(default=0, ge=0, le=100)
-    error_rate: float = Field(default=0, ge=0, le=100)
     greeting: str = Field(default="", max_length=2000)
     allowed_domains: list[str] = Field(default_factory=list, max_length=32)
     config: dict[str, Any] = Field(default_factory=dict)
-    last_event_at: datetime | None = None
 
 
 class ChannelUpdate(BaseModel):
@@ -782,15 +776,9 @@ class ChannelUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     status: ChannelDeploymentStatus | None = None
     agent_id: str | None = Field(default=None, max_length=64)
-    conversations_24h: int | None = Field(default=None, ge=0)
-    first_response_ms: int | None = Field(default=None, ge=0)
-    live_since: datetime | None = None
-    uptime: float | None = Field(default=None, ge=0, le=100)
-    error_rate: float | None = Field(default=None, ge=0, le=100)
     greeting: str | None = Field(default=None, max_length=2000)
     allowed_domains: list[str] | None = Field(default=None, max_length=32)
     config: dict[str, Any] | None = None
-    last_event_at: datetime | None = None
 
 
 class ChannelRead(BaseModel):
@@ -819,6 +807,27 @@ class ChannelList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class PublicChannelRead(BaseModel):
+    id: str
+    name: str
+    greeting: str
+    status: ChannelDeploymentStatus
+    agent_id: str
+    agent_name: str
+
+
+class PublicSessionCreate(BaseModel):
+    user_name: str = Field(default="Website visitor", max_length=120)
+    user_email: str = Field(default="", max_length=200)
+
+
+class PublicSessionRead(BaseModel):
+    session_id: str
+    greeting: str
+    status: RuntimeSessionStatus
+    transcript: list[TranscriptItem]
 
 
 class ChannelStats(BaseModel):

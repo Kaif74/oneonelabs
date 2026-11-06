@@ -217,7 +217,11 @@ def _upsert_end_user(
 
 
 def start_session(
-    session: Session, agent: Agent, payload: RuntimeSessionCreate
+    session: Session,
+    agent: Agent,
+    payload: RuntimeSessionCreate,
+    *,
+    channel_id: str | None = None,
 ) -> tuple[RuntimeSession, Conversation]:
     if agent.status == "paused" and not payload.preview:
         raise RuntimeSessionError(
@@ -257,6 +261,7 @@ def start_session(
         id=f"rt_{uuid4().hex[:10]}",
         agent_id=agent.id,
         conversation_id=conversation_id,
+        channel_id=channel_id,
         channel=payload.channel,
         status="active",
         preview=payload.preview,

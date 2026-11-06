@@ -25,12 +25,12 @@ unavailable rather than simulated.
 | Tests & evals | Suites, deterministic checks, stored runs, batch runner, pass rates |
 | Telephony | Real Twilio/Telnyx dialing, DNC enforcement, signature-verified webhooks |
 | Outbound campaigns | Lifecycle, consent, calling windows, real dialing, reports, DNC |
-| Channels | Deployments, agent assignment, greetings, domains, health, stats |
+| Channels | Real web widget, deployments, agent assignment, greetings, domains, health, stats |
 | Analytics | Daily rollups, workspace/agent dashboards, outcomes, cost, latency |
 | Webhooks | HMAC-signed delivery, retries, history, test events, secret rotation |
 | Runtime | Text + WebSocket and optional Pipecat audio transport |
 | Architect / WhatsApp | Disabled until their external services are configured |
-| Backend test suite | 85 passing; ruff clean |
+| Backend test suite | 116 passing; ruff clean |
 | Type check / production build | Passing |
 
 ## Quick start (local development)
@@ -174,6 +174,33 @@ The runner dials only eligible contacts: pending contacts, or previously dialed 
 whose retry delay has elapsed and that still have attempts remaining. It re-checks the
 do-not-call list before every call and refuses to dial outside the campaign calling window
 or without recorded consent. Imported contacts are deduplicated by normalized phone number.
+
+## Web channel widget
+
+A web channel marked `live` is a real, working chat surface. The API serves:
+
+- `GET /widget.js` - a dependency-free launcher script.
+- `GET /embed/channels/{channel_id}` - the self-contained chat page.
+- `GET /api/v1/public/channels/{channel_id}` - public channel config.
+- `POST /api/v1/public/channels/{channel_id}/sessions` - create a runtime session.
+- `POST /api/v1/public/channels/{channel_id}/sessions/{session_id}/messages` - send a turn.
+- `POST /api/v1/public/channels/{channel_id}/sessions/{session_id}/end` - end the session.
+
+Embed it with:
+
+```html
+<script src="https://api.example.com/widget.js" data-oneone-channel="web" defer></script>
+```
+
+Public traffic uses the same runtime, guardrails, procedures, workflow, tools, and
+knowledge retrieval as authenticated sessions. `allowed_domains` restricts both the
+public API and the iframe `frame-ancestors` policy, and a web channel cannot be
+marked live until at least one domain is configured.
+
+Only `web` and `phone` channels can be marked `live`; the other channel kinds stay in
+setup until a real connector exists. The web widget requires an assigned, active
+agent. Public session creation and messages are rate-limited in-process, so the
+supported deployment is a single API instance until the limiter moves to Redis.
 
 ## Voices
 

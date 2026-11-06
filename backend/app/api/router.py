@@ -14,6 +14,7 @@ from app.api.routes import (
     knowledge,
     meta,
     procedures,
+    public,
     runtime,
     telephony,
     tests,
@@ -37,6 +38,7 @@ api_router.include_router(integrations.router)
 api_router.include_router(issues.router)
 api_router.include_router(knowledge.router)
 api_router.include_router(procedures.router)
+api_router.include_router(public.router)
 api_router.include_router(runtime.router)
 api_router.include_router(telephony.router)
 api_router.include_router(tests.router)
@@ -47,3 +49,4 @@ api_router.include_router(webhooks.router)
 api_router.include_router(workflow.router)
 
 meta_router = meta.router
+embed_router = public.embed_router

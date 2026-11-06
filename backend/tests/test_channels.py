@@ -29,7 +29,7 @@ def test_list_channels_stats_and_filters(client: TestClient) -> None:
     assert whatsapp["live_since"] is None
 
     live = client.get("/api/v1/channels", params={"status": "live"}).json()
-    assert live["total"] == 3
+    assert live["total"] == 2
 
     sms = client.get("/api/v1/channels", params={"kind": "sms"}).json()
     assert sms["total"] == 1
@@ -52,11 +52,11 @@ def test_list_channels_stats_and_filters(client: TestClient) -> None:
     assert stats.status_code == 200
     stats_body = stats.json()
     assert stats_body["total"] == 5
-    assert stats_body["live"] == 3
-    assert stats_body["setup"] == 1
+    assert stats_body["live"] == 2
+    assert stats_body["setup"] == 2
     assert stats_body["paused"] == 1
-    assert stats_body["conversations_24h"] == 1284
-    assert stats_body["avg_first_response_ms"] == 1056.7
+    assert stats_body["conversations_24h"] == 1212
+    assert stats_body["avg_first_response_ms"] == 1083.8
 
 
 def test_create_update_and_delete_channel(client: TestClient) -> None:
@@ -89,18 +89,15 @@ def test_create_update_and_delete_channel(client: TestClient) -> None:
     updated = client.patch(
         "/api/v1/channels/email_inbox",
         json={
-            "status": "live",
             "name": "Email support",
             "greeting": "Hi, thanks for reaching out.",
-            "uptime": 99.5,
         },
     )
     assert updated.status_code == 200
     updated_body = updated.json()
-    assert updated_body["status"] == "live"
+    assert updated_body["status"] == "setup"
     assert updated_body["name"] == "Email support"
     assert updated_body["greeting"] == "Hi, thanks for reaching out."
-    assert updated_body["uptime"] == 99.5
 
     unassigned = client.patch(
         "/api/v1/channels/email_inbox", json={"agent_id": None}
@@ -111,11 +108,74 @@ def test_create_update_and_delete_channel(client: TestClient) -> None:
 
     stats = client.get("/api/v1/channels/stats").json()
     assert stats["total"] == 6
-    assert stats["live"] == 4
+    assert stats["live"] == 2
 
     deleted = client.delete("/api/v1/channels/email_inbox")
     assert deleted.status_code == 204
     assert client.get("/api/v1/channels/email_inbox").status_code == 404
+
+
+def test_only_transport_backed_channels_can_go_live(client: TestClient) -> None:
+    email = client.post(
+        "/api/v1/channels",
+        json={
+            "id": "email_live",
+            "kind": "email",
+            "name": "Email live",
+            "status": "live",
+            "agent_id": "support-triage-agent",
+        },
+    )
+    assert email.status_code == 409
+    assert "connector" in email.json()["detail"]
+
+    web_without_agent = client.post(
+        "/api/v1/channels",
+        json={
+            "id": "web_no_agent",
+            "kind": "web",
+            "name": "Web without agent",
+            "status": "live",
+        },
+    )
+    assert web_without_agent.status_code == 422
+    assert "agent" in web_without_agent.json()["detail"].lower()
+
+    web = client.post(
+        "/api/v1/channels",
+        json={
+            "id": "web_embed",
+            "kind": "web",
+            "name": "Docs widget",
+            "status": "setup",
+            "agent_id": "support-triage-agent",
+        },
+    )
+    assert web.status_code == 201
+    assert web.json()["live_since"] is None
+
+    no_domains = client.patch(
+        "/api/v1/channels/web_embed", json={"status": "live"}
+    )
+    assert no_domains.status_code == 422
+    assert "allowed domain" in no_domains.json()["detail"].lower()
+
+    live = client.patch(
+        "/api/v1/channels/web_embed",
+        json={"status": "live", "allowed_domains": ["docs.example.com"]},
+    )
+    assert live.status_code == 200
+    assert live.json()["status"] == "live"
+    assert live.json()["live_since"] is not None
+
+    blocked = client.patch("/api/v1/channels/sms", json={"status": "live"})
+    assert blocked.status_code == 409
+    assert "connector" in blocked.json()["detail"]
+
+    web_to_email = client.patch(
+        "/api/v1/channels/web_embed", json={"kind": "email"}
+    )
+    assert web_to_email.status_code == 409
 
 
 def test_channel_validation(client: TestClient) -> None:

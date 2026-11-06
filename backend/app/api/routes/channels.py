@@ -30,6 +30,40 @@ CHANNEL_KINDS: tuple[ChannelKind, ...] = (
     "teams",
 )
 
+# Only channels with a real transport adapter may accept live traffic.
+LIVE_KINDS = {"web", "phone"}
+
+
+def validate_live_state(
+    kind: str,
+    channel_status: str,
+    agent_id: str | None,
+    allowed_domains: list[str],
+) -> None:
+    if channel_status != "live":
+        return
+    if kind not in LIVE_KINDS:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"'{kind}' channels cannot be marked live until a connector is "
+                "configured. Keep the channel in setup."
+            ),
+        )
+    if not agent_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Assign an agent before marking this channel live",
+        )
+    if kind == "web" and not [domain for domain in allowed_domains if domain.strip()]:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Add at least one allowed domain before marking this web channel "
+                "live, so the public widget cannot be embedded anywhere."
+            ),
+        )
+
 
 def get_channel_or_404(session: Session, channel_id: str) -> ChannelDeployment:
     channel = session.get(ChannelDeployment, channel_id)
@@ -157,6 +191,9 @@ def channel_stats(session: WorkspaceSessionDep) -> ChannelStats:
 @router.post("", response_model=ChannelRead, status_code=status.HTTP_201_CREATED)
 def create_channel(payload: ChannelCreate, session: WorkspaceSessionDep) -> ChannelRead:
     validate_agent(session, payload.agent_id)
+    validate_live_state(
+        payload.kind, payload.status, payload.agent_id, payload.allowed_domains
+    )
 
     channel_id = payload.id or f"ch_{uuid4().hex[:10]}"
     if session.get(ChannelDeployment, channel_id) is not None:
@@ -169,15 +206,10 @@ def create_channel(payload: ChannelCreate, session: WorkspaceSessionDep) -> Chan
         description=payload.description.strip(),
         status=payload.status,
         agent_id=payload.agent_id,
-        conversations_24h=payload.conversations_24h,
-        first_response_ms=payload.first_response_ms,
-        live_since=payload.live_since,
-        uptime=payload.uptime,
-        error_rate=payload.error_rate,
+        live_since=utcnow() if payload.status == "live" else None,
         greeting=payload.greeting,
         allowed_domains=payload.allowed_domains,
         config=payload.config,
-        last_event_at=payload.last_event_at,
     )
     session.add(channel)
     session.commit()
@@ -212,6 +244,15 @@ def update_channel(
 
     if "agent_id" in data:
         validate_agent(session, data["agent_id"])
+
+    next_kind = data.get("kind", channel.kind)
+    next_status = data.get("status", channel.status)
+    next_agent = data.get("agent_id", channel.agent_id)
+    next_domains = data.get("allowed_domains", channel.allowed_domains)
+    validate_live_state(next_kind, next_status, next_agent, next_domains)
+
+    if next_status == "live" and channel.status != "live" and channel.live_since is None:
+        data["live_since"] = utcnow()
 
     for field, value in data.items():
         setattr(channel, field, value.strip() if isinstance(value, str) else value)

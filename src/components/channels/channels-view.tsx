@@ -28,6 +28,7 @@ import type {
   ChannelStats,
 } from "@/lib/types";
 import {
+  API_BASE,
   createChannel,
   getChannelStats,
   listChannels,
@@ -118,37 +119,33 @@ export function ChannelsView({
   const [summary, setSummary] = React.useState(stats);
   const [selected, setSelected] = React.useState<ChannelDeployment | null>(null);
   const [addOpen, setAddOpen] = React.useState(false);
-  const [snippet, setSnippet] = React.useState<"widget" | "sdk" | "webhook">("widget");
+  const [snippet, setSnippet] = React.useState<"widget" | "embed" | "rest">("widget");
   const [copied, setCopied] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
 
-  const primaryChannel = channels.find((channel) => channel.kind === "web") ?? channels[0];
-  const snippetAgent = primaryChannel?.agentId ?? agentItems[0]?.id ?? "support-triage-agent";
+  const webChannel = channels.find((channel) => channel.kind === "web") ?? null;
+  const apiOrigin = API_BASE.replace(/\/api\/v1\/?$/, "");
+  const embedUrl = webChannel
+    ? `${apiOrigin}/embed/channels/${encodeURIComponent(webChannel.id)}`
+    : "";
 
   const snippets = {
-    widget: `<script src="https://cdn.oneone.dev/widget.js" defer></script>
-<script>
-  OneOne.init({
-    agentId: "${snippetAgent}",
-    position: "bottom-right",
-    theme: "light",
-  });
-</script>`,
-    sdk: `import { OneOne } from "@oneone/server";
-
-const oneone = new OneOne({ apiKey: process.env.ONEONE_KEY });
-
-const call = await oneone.calls.create({
-  agentId: "${snippetAgent}",
-  channel: "web",
-  metadata: { plan: "enterprise" },
-});`,
-    webhook: `curl https://api.oneone.dev/v1/webhooks \\
-  -H "Authorization: Bearer $ONEONE_KEY" \\
-  -d '{
-    "url": "https://acme.com/hooks/oneone",
-    "events": ["conversation.ended", "tool.failed"]
-  }'`,
+    widget: webChannel
+      ? `<script src="${apiOrigin}/widget.js" data-oneone-channel="${webChannel.id}" defer></script>`
+      : "Add a web channel to generate your embed snippet.",
+    embed: webChannel
+      ? `<iframe
+  src="${embedUrl}"
+  title="${webChannel.name}"
+  style="width:380px;height:600px;border:0"
+></iframe>`
+      : "Add a web channel to generate your embed URL.",
+    rest: webChannel
+      ? `curl -X POST "${API_BASE}/public/channels/${webChannel.id}/sessions" \\
+  -H "Content-Type: application/json" \\
+  -H "Origin: https://your-domain.com" \\
+  -d '{"user_name":"Website visitor"}'`
+      : "Add a web channel to generate an API example.",
   };
 
   const needsAttention = summary.setup + summary.paused;
@@ -175,11 +172,22 @@ const call = await oneone.calls.create({
     }
   }
 
-  function copySnippet() {
-    if (navigator.clipboard) navigator.clipboard.writeText(snippets[snippet]);
-    setCopied(true);
-    toast.success("Snippet copied");
-    window.setTimeout(() => setCopied(false), 1600);
+  async function copySnippet() {
+    const text = snippets[snippet];
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard is unavailable in this browser");
+      }
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      toast.success("Snippet copied");
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch (cause) {
+      toast.error("Could not copy the snippet", {
+        description:
+          cause instanceof Error ? cause.message : "Select the text and copy it manually.",
+      });
+    }
   }
 
   async function saveChannel(
@@ -350,10 +358,10 @@ const call = await oneone.calls.create({
             <span className="grid size-9 place-items-center rounded-lg bg-surface-strong text-muted-foreground">
               <Sparkles className="size-4" />
             </span>
-            <h3 className="mt-3 text-xs font-semibold">Email, Teams, and more</h3>
+            <h3 className="mt-3 text-xs font-semibold">Email, Teams, and Telegram</h3>
             <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-              New channels ship as adapters over the same Pipecat transport. Request one or
-              build it with the channel SDK.
+              These adapters are not available yet. They stay in setup until a connector is
+              configured, so no channel is shown as live without a working transport.
             </p>
             <Button variant="ghost" size="xs" className="mt-2 self-start px-0" asChild>
               <a href="/integrations">
@@ -374,13 +382,13 @@ const call = await oneone.calls.create({
             <Tabs
               value={snippet}
               onValueChange={(value) =>
-                setSnippet(value as "widget" | "sdk" | "webhook")
+                setSnippet(value as "widget" | "embed" | "rest")
               }
             >
               <TabsList>
                 <TabsTrigger value="widget">Widget</TabsTrigger>
-                <TabsTrigger value="sdk">Server SDK</TabsTrigger>
-                <TabsTrigger value="webhook">Webhooks</TabsTrigger>
+                <TabsTrigger value="embed">Iframe</TabsTrigger>
+                <TabsTrigger value="rest">REST API</TabsTrigger>
               </TabsList>
             </Tabs>
           </CardHeader>
@@ -408,15 +416,30 @@ const call = await oneone.calls.create({
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-4 text-[10px] text-muted-foreground">
               <span className="flex items-center gap-1.5">
-                <Check className="size-3 text-success" /> WebRTC + WebSocket transport
+                <Check className="size-3 text-success" /> Real runtime sessions
               </span>
               <span className="flex items-center gap-1.5">
-                <Check className="size-3 text-success" /> Server-side tools
+                <Check className="size-3 text-success" /> Guardrails and procedures
               </span>
               <span className="flex items-center gap-1.5">
-                <Check className="size-3 text-success" /> Signed event webhooks
+                <Check className="size-3 text-success" /> Per-domain allowlist
               </span>
             </div>
+            {webChannel ? (
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-[10px] text-muted-foreground">
+                <span>
+                  Channel ID <code className="font-mono">{webChannel.id}</code>
+                </span>
+                <a
+                  className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"
+                  href={embedUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open embed preview <ArrowUpRight className="size-3" />
+                </a>
+              </div>
+            ) : null}
           </CardContent>
         </Card>
 
@@ -480,8 +503,8 @@ const call = await oneone.calls.create({
                 );
               })}
               <div className="border-t border-border pt-3 text-[10px] leading-relaxed text-muted-foreground">
-                Uptime is measured per channel edge. Failures fall back to the next channel in
-                your routing rules.
+                Traffic is counted from real runtime sessions. Web and phone are the only
+                live-capable transports today; other kinds remain in setup.
               </div>
             </CardContent>
           </Card>
@@ -521,6 +544,12 @@ const addable: Array<{
   description: string;
   greeting: string;
 }> = [
+  {
+    kind: "web",
+    name: "Web widget",
+    description: "Embed a real chat widget on your site.",
+    greeting: "Hi! How can I help?",
+  },
   {
     kind: "email",
     name: "Email",
@@ -581,7 +610,10 @@ function AddChannelDialog({
     if (!created) return;
     onOpenChange(false);
     toast.success(`${created.name} added`, {
-      description: "Finish setup, then route traffic to it.",
+      description:
+        created.kind === "web"
+          ? "Assign an agent, set allowed domains, then mark it live."
+          : "It stays in setup until a connector is configured.",
     });
   }
 
@@ -780,7 +812,14 @@ function ConfigureChannelDialog({
                   })}
                 </div>
               ) : null}
-              <Field label="Status">
+              <Field
+                label="Status"
+                description={
+                  channel.kind === "web" || channel.kind === "phone"
+                    ? "Live channels accept real traffic. Assign an agent first."
+                    : "This channel type has no connector yet, so it must stay in setup or paused."
+                }
+              >
                 <Select
                   value={status}
                   onValueChange={(value) => setStatus(value as ChannelDeploymentStatus)}
@@ -789,7 +828,12 @@ function ConfigureChannelDialog({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="live">Live</SelectItem>
+                    <SelectItem
+                      value="live"
+                      disabled={channel.kind !== "web" && channel.kind !== "phone"}
+                    >
+                      Live
+                    </SelectItem>
                     <SelectItem value="paused">Paused</SelectItem>
                     <SelectItem value="setup">Setup needed</SelectItem>
                   </SelectContent>

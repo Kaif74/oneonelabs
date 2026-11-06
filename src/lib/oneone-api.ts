@@ -2105,8 +2105,6 @@ export interface ChannelPatch {
   greeting?: string;
   allowedDomains?: string[];
   config?: Record<string, unknown>;
-  uptime?: number;
-  errorRate?: number;
 }
 
 export async function updateChannel(
@@ -2121,8 +2119,6 @@ export async function updateChannel(
   if (patch.greeting !== undefined) body.greeting = patch.greeting;
   if (patch.allowedDomains !== undefined) body.allowed_domains = patch.allowedDomains;
   if (patch.config !== undefined) body.config = patch.config;
-  if (patch.uptime !== undefined) body.uptime = patch.uptime;
-  if (patch.errorRate !== undefined) body.error_rate = patch.errorRate;
   const data = await apiSend<ApiChannel>(
     `/channels/${encodeURIComponent(channelId)}`,
     "PATCH",

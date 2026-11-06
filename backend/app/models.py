@@ -653,6 +653,9 @@ class RuntimeSession(SQLModel, table=True):
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
     conversation_id: str = Field(foreign_key="conversations.id", index=True, max_length=64)
+    channel_id: str | None = Field(
+        default=None, foreign_key="channel_deployments.id", max_length=64, index=True
+    )
     channel: str = Field(default="Web", max_length=16, index=True)
     status: str = Field(default="active", max_length=16, index=True)
     preview: bool = Field(default=False)

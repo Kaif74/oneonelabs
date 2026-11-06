@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.router import api_router, meta_router
+from app.api.router import api_router, embed_router, meta_router
 from app.core.config import get_settings
 from app.core.db import get_engine, init_db
 from app.embeddings import EmbeddingProviderError, EmbeddingUnavailableError
@@ -37,7 +37,10 @@ class ProductionMiddleware(BaseHTTPMiddleware):
         request.state.request_id = request_id
         started = time.perf_counter()
 
-        if request.method in _UNSAFE_METHODS:
+        public_path = request.url.path.startswith(
+            f"{settings.api_prefix}/public/"
+        ) or request.url.path.startswith("/embed/")
+        if request.method in _UNSAFE_METHODS and not public_path:
             origin = request.headers.get("origin")
             if origin and origin.rstrip("/") not in settings.cors_origin_list:
                 return JSONResponse(
@@ -66,7 +69,9 @@ class ProductionMiddleware(BaseHTTPMiddleware):
 
         response.headers[_REQUEST_ID] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        if not request.url.path.startswith("/embed/"):
+            # Embed pages use CSP frame-ancestors to allow the configured sites.
+            response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(self)"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
@@ -134,6 +139,7 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
         )
 
     app.include_router(meta_router)
+    app.include_router(embed_router)
     app.include_router(api_router, prefix=settings.api_prefix)
 
     @app.exception_handler(EmbeddingUnavailableError)

@@ -212,12 +212,10 @@ export function IntegrationsView() {
         description="Connect the tools your business already runs on. Credentials are encrypted at rest."
         actions={
           <>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => toast("API keys live in Settings → API keys")}
-            >
-              <Code2 className="size-3.5" /> API access
+            <Button variant="secondary" size="sm" asChild>
+              <a href="/settings">
+                <Code2 className="size-3.5" /> API access
+              </a>
             </Button>
             <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
               <Plus className="size-3.5" /> New integration

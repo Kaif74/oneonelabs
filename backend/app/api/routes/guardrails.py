@@ -1,4 +1,5 @@
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlmodel import select
@@ -43,7 +44,7 @@ def create_guardrail(
     payload: GuardrailCreate, session: WorkspaceSessionDep
 ) -> GuardrailRead:
     _agent_or_404(session, payload.agent_id)
-    guardrail = Guardrail(**payload.model_dump())
+    guardrail = Guardrail(id=f"grd_{uuid4().hex[:12]}", **payload.model_dump())
     session.add(guardrail)
     session.commit()
     session.refresh(guardrail)

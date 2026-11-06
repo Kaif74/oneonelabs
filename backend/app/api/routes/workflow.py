@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from fastapi import APIRouter, HTTPException
 from sqlmodel import select
 
@@ -20,7 +22,9 @@ def _workflow_for(session: WorkspaceSessionDep, agent_id: str) -> AgentWorkflow:
         select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)
     ).first()
     if workflow is None:
-        workflow = AgentWorkflow(agent_id=agent_id, nodes=[], edges=[])
+        workflow = AgentWorkflow(
+            id=f"wf_{uuid4().hex[:12]}", agent_id=agent_id, nodes=[], edges=[]
+        )
         session.add(workflow)
         session.commit()
         session.refresh(workflow)

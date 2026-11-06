@@ -117,6 +117,27 @@ def test_duplicate_agent_resets_metrics(client: TestClient) -> None:
     assert body["setup"]["test"] is False
     assert body["name"] == "Hotel Reservation Agent Copy"
 
+    deleted = client.delete(f"/api/v1/agents/{body['id']}")
+    assert deleted.status_code == 204
+    assert client.get(f"/api/v1/agents/{body['id']}").status_code == 404
+
+
+def test_agent_workflow_is_created_on_first_read(client: TestClient) -> None:
+    response = client.get("/api/v1/agents/hotel-reservation-agent/workflow")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"].startswith("wf_")
+    assert body["agent_id"] == "hotel-reservation-agent"
+    assert body["nodes"] == []
+    assert body["edges"] == []
+
+    updated = client.put(
+        "/api/v1/agents/hotel-reservation-agent/workflow",
+        json={"nodes": [{"id": "start"}], "edges": []},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["nodes"] == [{"id": "start"}]
+
 
 def test_delete_agent_cascades_conversations(client: TestClient) -> None:
     blocked = client.delete("/api/v1/agents/appointment-reminder-agent")

@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -314,3 +316,81 @@ def test_bootstrap_owner_from_environment(monkeypatch) -> None:
     with Session(bootstrap_engine) as session:
         assert bootstrap_owner(session) is not None
         assert len(session.exec(select(User)).all()) == 1
+
+def test_password_reset_requires_email_configuration(
+    client: TestClient, monkeypatch
+) -> None:
+    settings = get_settings().model_copy(update={"smtp_host": "", "smtp_from": ""})
+    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
+    response = client.post(
+        "/api/v1/auth/password/forgot",
+        json={"email": "inni@oneonelabs.dev"},
+    )
+    assert response.status_code == 503
+    assert "not configured" in response.json()["detail"].lower()
+
+
+def test_password_reset_flow_is_single_use(client: TestClient, monkeypatch) -> None:
+    settings = get_settings().model_copy(
+        update={
+            "smtp_host": "smtp.example.com",
+            "smtp_from": "no-reply@example.com",
+        }
+    )
+    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
+    sent: dict[str, str] = {}
+
+    def fake_send_email(*, to: str, subject: str, text: str) -> None:
+        sent.update({"to": to, "subject": subject, "text": text})
+
+    monkeypatch.setattr("app.api.routes.auth.send_email", fake_send_email)
+
+    response = client.post(
+        "/api/v1/auth/password/forgot",
+        json={"email": "inni@oneonelabs.dev"},
+    )
+    assert response.status_code == 202
+    assert sent["to"] == "inni@oneonelabs.dev"
+    assert "Reset your OneOne password" in sent["subject"]
+    match = re.search(r"token=(oneone_rst_[A-Za-z0-9_-]+)", sent["text"])
+    assert match is not None
+    token = match.group(1)
+
+    reset = client.post(
+        "/api/v1/auth/password/reset",
+        json={"token": token, "new_password": "New-Password-456"},
+    )
+    assert reset.status_code == 200
+
+    client.post("/api/v1/auth/logout")
+    assert login(client, "inni@oneonelabs.dev", TEST_PASSWORD).status_code == 401
+    assert login(client, "inni@oneonelabs.dev", "New-Password-456").status_code == 200
+
+    reuse = client.post(
+        "/api/v1/auth/password/reset",
+        json={"token": token, "new_password": "Another-Password-789"},
+    )
+    assert reuse.status_code == 400
+
+
+def test_password_forgot_does_not_reveal_unknown_accounts(
+    client: TestClient, monkeypatch
+) -> None:
+    settings = get_settings().model_copy(
+        update={
+            "smtp_host": "smtp.example.com",
+            "smtp_from": "no-reply@example.com",
+        }
+    )
+    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        "app.api.routes.auth.send_email",
+        lambda **kwargs: sent.append(kwargs["to"]),
+    )
+    response = client.post(
+        "/api/v1/auth/password/forgot",
+        json={"email": "missing@example.com"},
+    )
+    assert response.status_code == 202
+    assert sent == []

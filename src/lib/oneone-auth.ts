@@ -210,6 +210,20 @@ export async function register(input: {
   );
 }
 
+export async function requestPasswordReset(email: string): Promise<void> {
+  await authRequest<{ ok: boolean }>("/auth/password/forgot", {
+    method: "POST",
+    body: { email },
+  });
+}
+
+export async function resetPassword(token: string, newPassword: string): Promise<void> {
+  await authRequest<{ ok: boolean }>("/auth/password/reset", {
+    method: "POST",
+    body: { token, new_password: newPassword },
+  });
+}
+
 export async function logout(): Promise<void> {
   try {
     await authRequest<{ ok: boolean }>("/auth/logout", { method: "POST" });

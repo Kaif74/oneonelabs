@@ -14,6 +14,7 @@ from app.models import (
     ApiKey,
     AuthSession,
     Invitation,
+    PasswordReset,
     User,
     Workspace,
     WorkspaceMember,
@@ -25,6 +26,7 @@ SESSION_COOKIE = "oneone_session"
 SESSION_PREFIX = "oneone_sess_"
 API_KEY_PREFIX = "oneone_sk_"
 INVITE_PREFIX = "oneone_inv_"
+RESET_PREFIX = "oneone_rst_"
 
 ROLE_RANK = {"viewer": 1, "member": 2, "admin": 3, "owner": 4}
 ROLES = tuple(ROLE_RANK)
@@ -341,6 +343,61 @@ def accept_invitation(
     session.refresh(user)
     session.refresh(membership)
     return user, workspace, membership
+
+
+def create_password_reset(session: Session, user: User) -> tuple[str, PasswordReset]:
+    settings = get_settings()
+    token = f"{RESET_PREFIX}{secrets.token_urlsafe(32)}"
+    # Only one reset link may be live per account.
+    existing = session.exec(
+        select(PasswordReset).where(
+            PasswordReset.user_id == user.id,
+            PasswordReset.used_at.is_(None),
+        )
+    ).all()
+    for record in existing:
+        session.delete(record)
+    reset = PasswordReset(
+        id=f"rst_{uuid4().hex[:12]}",
+        user_id=user.id,
+        token_hash=token_hash(token),
+        expires_at=utcnow()
+        + timedelta(minutes=settings.password_reset_ttl_minutes),
+    )
+    session.add(reset)
+    session.commit()
+    session.refresh(reset)
+    return token, reset
+
+
+def reset_password(session: Session, token: str, new_password: str) -> User:
+    record = session.exec(
+        select(PasswordReset).where(PasswordReset.token_hash == token_hash(token))
+    ).first()
+    if (
+        record is None
+        or record.used_at is not None
+        or as_utc(record.expires_at) <= utcnow()
+    ):
+        raise ValueError("This password reset link is invalid or has expired")
+    user = session.get(User, record.user_id)
+    if user is None:
+        raise ValueError("This password reset link is no longer valid")
+    validate_password(new_password)
+    user.password_hash = hash_password(new_password)
+    user.updated_at = utcnow()
+    record.used_at = utcnow()
+    session.add(user)
+    session.add(record)
+    # A password reset signs out every existing session for the account.
+    sessions = session.exec(
+        select(AuthSession).where(AuthSession.user_id == user.id)
+    ).all()
+    for auth_session in sessions:
+        session.delete(auth_session)
+    session.commit()
+    session.refresh(user)
+    return user
 
 
 def change_password(session: Session, user: User, current: str, new: str) -> None:

@@ -25,6 +25,16 @@ class Settings(BaseSettings):
     cookie_secure: bool | None = None
     cookie_domain: str = ""
     invite_ttl_hours: int = 72
+    password_reset_ttl_minutes: int = 60
+
+    # Transactional email for invitations and password resets.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_starttls: bool = True
+    smtp_ssl: bool = False
 
     # Integration credentials are encrypted at rest with a key derived from this.
     secret_key: str = ""
@@ -97,6 +107,10 @@ class Settings(BaseSettings):
     @property
     def embedding_configured(self) -> bool:
         return bool(self.embedding_base_url and self.embedding_model)
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self.smtp_host and self.smtp_from)
 
     @property
     def twilio_configured(self) -> bool:

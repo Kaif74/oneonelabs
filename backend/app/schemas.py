@@ -1237,6 +1237,15 @@ class PasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=12, max_length=200)
 
 
+class PasswordForgotRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+
+
+class PasswordResetRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    new_password: str = Field(min_length=12, max_length=200)
+
+
 class WorkspaceSettingsRead(BaseModel):
     id: str
     name: str

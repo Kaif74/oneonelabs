@@ -126,6 +126,23 @@ class Invitation(SQLModel, table=True):
     )
 
 
+class PasswordReset(SQLModel, table=True):
+    __tablename__ = "password_resets"
+
+    id: str = Field(primary_key=True, max_length=64)
+    user_id: str = Field(foreign_key="users.id", max_length=64, index=True)
+    token_hash: str = Field(max_length=64, unique=True, index=True)
+    used_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class Agent(SQLModel, table=True):
     __tablename__ = "agents"
 

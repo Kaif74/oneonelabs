@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowRight,
@@ -162,6 +163,15 @@ export function AuthForm() {
                 />
               </div>
             </Field>
+
+            <div className="flex justify-end">
+              <Link
+                href="/forgot-password"
+                className="text-[11px] text-muted-foreground transition hover:text-foreground"
+              >
+                Forgot password?
+              </Link>
+            </div>
 
             {error ? (
               <div className="rounded-lg border border-danger/20 bg-danger-soft px-3 py-2 text-[11px] leading-relaxed text-danger">

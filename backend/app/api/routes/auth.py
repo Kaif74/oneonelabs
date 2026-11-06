@@ -12,14 +12,17 @@ from app.auth import (
     create_api_key,
     create_auth_session,
     create_invitation,
+    create_password_reset,
     create_workspace,
     hash_password,
     memberships_for_user,
     normalize_email,
+    reset_password,
     token_hash,
     verify_password,
 )
 from app.core.config import get_settings
+from app.email import EmailDeliveryError, send_email
 from app.models import (
     ApiKey,
     AuthSession,
@@ -41,6 +44,8 @@ from app.schemas import (
     LoginRequest,
     MemberInviteResult,
     PasswordChangeRequest,
+    PasswordForgotRequest,
+    PasswordResetRequest,
     RegisterRequest,
     SwitchWorkspaceRequest,
     WorkspaceCreate,
@@ -281,6 +286,69 @@ def update_password(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _clear_session_cookie(response)
+    return {"ok": True}
+
+
+@router.post("/password/forgot", status_code=status.HTTP_202_ACCEPTED)
+def forgot_password(
+    payload: PasswordForgotRequest,
+    request: Request,
+    session: SessionDep,
+) -> dict[str, bool]:
+    settings = get_settings()
+    if not settings.email_configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password reset email is not configured. Contact your administrator.",
+        )
+    email = normalize_email(payload.email)
+    key = limiter_key(request, f"reset:{email}")
+    login_limiter.check(key)
+    user = session.exec(select(User).where(User.email == email)).first()
+    if user is None:
+        # Do not reveal whether an account exists.
+        login_limiter.reset(key)
+        return {"ok": True}
+
+    token, _reset = create_password_reset(session, user)
+    reset_url = (
+        f"{settings.frontend_url.rstrip('/')}/reset-password?token={token}"
+        if settings.frontend_url
+        else f"/reset-password?token={token}"
+    )
+    try:
+        send_email(
+            to=user.email,
+            subject="Reset your OneOne password",
+            text=(
+                "We received a request to reset your OneOne password.\n\n"
+                f"Open this link to choose a new password:\n{reset_url}\n\n"
+                f"This link expires in {settings.password_reset_ttl_minutes} minutes. "
+                "If you did not request a reset, you can ignore this email."
+            ),
+        )
+    except EmailDeliveryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    login_limiter.reset(key)
+    return {"ok": True}
+
+
+@router.post("/password/reset")
+def complete_password_reset(
+    payload: PasswordResetRequest,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+) -> dict[str, bool]:
+    key = limiter_key(request, f"reset:{payload.token[:24]}")
+    login_limiter.check(key)
+    try:
+        reset_password(session, payload.token, payload.new_password)
+    except ValueError as exc:
+        login_limiter.record_failure(key)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    login_limiter.reset(key)
     _clear_session_cookie(response)
     return {"ok": True}
 

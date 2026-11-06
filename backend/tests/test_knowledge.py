@@ -136,3 +136,70 @@ def test_stats(client: TestClient) -> None:
     assert body["indexed"] == 4
     assert body["processing"] == 1
     assert body["chunks"] > 0
+
+def test_upload_markdown_document(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/knowledge/documents/upload",
+        files={
+            "file": (
+                "refund-playbook.md",
+                b"# Refund playbook\n\nRefunds are issued within five business days.",
+                "text/markdown",
+            )
+        },
+        data={"name": "Refund playbook", "agent_ids": "support-triage-agent"},
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["name"] == "Refund playbook"
+    assert body["type"] == "Markdown"
+    assert body["status"] == "indexed"
+    assert "five business days" in body["content"]
+    assert body["agent_names"] == ["Support Triage Agent"]
+
+
+def test_upload_rejects_unsupported_file_type(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/knowledge/documents/upload",
+        files={"file": ("image.png", b"\x89PNG\r\n", "image/png")},
+    )
+    assert response.status_code == 422
+    assert "Unsupported file type" in response.json()["detail"]
+
+
+def test_url_source_is_fetched_and_indexed(
+    client: TestClient, monkeypatch
+) -> None:
+    from app.api.routes import knowledge as knowledge_routes
+
+    monkeypatch.setattr(
+        knowledge_routes,
+        "fetch_url_text",
+        lambda url: "Fetched page about the zephyr onboarding flow.",
+    )
+    created = client.post(
+        "/api/v1/knowledge/documents",
+        json={
+            "name": "Zephyr page",
+            "type": "URL",
+            "content": "https://example.com/zephyr",
+            "agent_ids": ["support-triage-agent"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["content"] == "Fetched page about the zephyr onboarding flow."
+    assert body["status"] == "indexed"
+
+
+def test_url_source_rejects_private_hosts(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/knowledge/documents",
+        json={
+            "name": "Internal page",
+            "type": "URL",
+            "content": "http://localhost:8000/secret",
+        },
+    )
+    assert response.status_code == 422
+    assert "Private and loopback" in response.json()["detail"]

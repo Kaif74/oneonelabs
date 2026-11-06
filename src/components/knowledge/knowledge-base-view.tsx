@@ -51,6 +51,7 @@ import {
   listKnowledgeDocuments,
   reindexKnowledgeDocument,
   searchKnowledge,
+  uploadKnowledgeDocument,
   type KnowledgeSearchHit,
 } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
@@ -172,14 +173,20 @@ export function KnowledgeBaseView({
     name: string;
     type: KnowledgeDocument["type"];
     content: string;
+    file?: File | null;
   }) {
     try {
-      const created = await createKnowledgeDocument({
-        name: input.name,
-        type: input.type,
-        content: input.content,
-        agentIds: agentId ? [agentId] : [],
-      });
+      const created = input.file
+        ? await uploadKnowledgeDocument(input.file, {
+            name: input.name,
+            agentIds: agentId ? [agentId] : [],
+          })
+        : await createKnowledgeDocument({
+            name: input.name,
+            type: input.type,
+            content: input.content,
+            agentIds: agentId ? [agentId] : [],
+          });
       setItems((current) => [created, ...current]);
       toast.success("Source indexed");
       setAddOpen(false);
@@ -440,11 +447,13 @@ function AddSourceDialog({
     name: string;
     type: KnowledgeDocument["type"];
     content: string;
+    file?: File | null;
   }) => Promise<void>;
 }) {
   const [name, setName] = React.useState("");
   const [type, setType] = React.useState<KnowledgeDocument["type"]>("Text");
   const [content, setContent] = React.useState("");
+  const [file, setFile] = React.useState<File | null>(null);
   const [saving, setSaving] = React.useState(false);
 
   React.useEffect(() => {
@@ -452,18 +461,28 @@ function AddSourceDialog({
       setName("");
       setType("Text");
       setContent("");
+      setFile(null);
       setSaving(false);
     }
   }, [open]);
 
   async function submit() {
-    if (!name.trim() || !content.trim()) {
+    if (!file && (!name.trim() || !content.trim())) {
       toast.error("Add a name and content for the source.");
+      return;
+    }
+    if (file && !name.trim()) {
+      toast.error("Add a name for the uploaded source.");
       return;
     }
     setSaving(true);
     try {
-      await onSubmit({ name: name.trim(), type, content: content.trim() });
+      await onSubmit({
+        name: name.trim(),
+        type,
+        content: content.trim(),
+        file,
+      });
     } finally {
       setSaving(false);
     }
@@ -486,34 +505,54 @@ function AddSourceDialog({
               placeholder="Refund policy"
             />
           </Field>
-          <Field label="Type">
-            <Select
-              value={type}
-              onValueChange={(value) => setType(value as KnowledgeDocument["type"])}
-            >
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {documentTypes.map((option) => (
-                  <SelectItem key={option} value={option}>
-                    {option}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </Field>
           <Field
-            label="Content"
-            description="Paste the text to index. For a URL source, paste the URL or the page content."
+            label="Upload a file"
+            description="PDF, Markdown, text, CSV, JSON, or HTML. The file type is detected automatically."
           >
-            <Textarea
-              value={content}
-              onChange={(event) => setContent(event.target.value)}
-              placeholder="Paste the content to index..."
-              className="min-h-32"
+            <Input
+              type="file"
+              accept=".pdf,.md,.markdown,.txt,.text,.log,.csv,.json,.html,.htm"
+              onChange={(event) => {
+                const selected = event.target.files?.[0] ?? null;
+                setFile(selected);
+                if (selected && !name.trim()) {
+                  setName(selected.name.replace(/\.[^.]+$/, ""));
+                }
+              }}
             />
           </Field>
+          {file ? null : (
+            <>
+              <Field label="Type">
+                <Select
+                  value={type}
+                  onValueChange={(value) => setType(value as KnowledgeDocument["type"])}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {documentTypes.map((option) => (
+                      <SelectItem key={option} value={option}>
+                        {option}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field
+                label="Content"
+                description="Paste the text to index. For a URL source, paste a public URL to fetch or the page content."
+              >
+                <Textarea
+                  value={content}
+                  onChange={(event) => setContent(event.target.value)}
+                  placeholder="Paste the content to index..."
+                  className="min-h-32"
+                />
+              </Field>
+            </>
+          )}
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
@@ -526,7 +565,7 @@ function AddSourceDialog({
             disabled={saving}
           >
             {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
-            Add source
+            {file ? "Upload & index" : "Add source"}
           </Button>
         </DialogFooter>
       </DialogContent>

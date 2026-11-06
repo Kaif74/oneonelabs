@@ -1,7 +1,5 @@
-import ipaddress
 import json
 import re
-import socket
 import time
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -13,6 +11,7 @@ from sqlmodel import Session
 
 from app.core.config import get_settings
 from app.models import Tool, ToolCall, utcnow
+from app.net import UrlPolicyError, ensure_allowed_url
 from app.schemas import BUILTIN_TOOL_NAMES
 
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
@@ -75,33 +74,16 @@ def validate_arguments(tool: Tool, arguments: dict[str, Any]) -> None:
         ) from exc
 
 
-def _is_private_host(hostname: str) -> bool:
-    lowered = hostname.lower()
-    if lowered in {"localhost", "localhost.localdomain"} or lowered.endswith(".local"):
-        return True
-    try:
-        addresses = socket.getaddrinfo(hostname, None)
-    except socket.gaierror:
-        return False
-    for address in addresses:
-        try:
-            ip = ipaddress.ip_address(address[4][0])
-        except ValueError:
-            continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return True
-    return False
-
-
 def _ensure_allowed_url(url: str) -> None:
     settings = get_settings()
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ToolConfigError("Webhook URLs must be absolute http(s) URLs")
-    if not settings.allow_private_webhooks and _is_private_host(parsed.hostname):
-        raise ToolConfigError(
-            "Private and loopback webhook destinations are disabled in this environment"
+    try:
+        ensure_allowed_url(
+            url,
+            allow_private=settings.allow_private_webhooks,
+            label="Webhook URL",
         )
+    except UrlPolicyError as exc:
+        raise ToolConfigError(str(exc)) from exc
 
 
 def _prepare_request(

@@ -111,6 +111,7 @@ async function request<T>(
   options: {
     method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     body?: unknown;
+    formData?: FormData;
     timeoutMs?: number;
   } = {}
 ): Promise<T> {
@@ -127,11 +128,13 @@ async function request<T>(
         method: options.method ?? "GET",
         cache: "no-store",
         headers:
-          options.body !== undefined
+          options.formData === undefined && options.body !== undefined
             ? { ...context.headers, "Content-Type": "application/json" }
             : context.headers,
         credentials: context.credentials,
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        body:
+          options.formData ??
+          (options.body !== undefined ? JSON.stringify(options.body) : undefined),
         signal: controller.signal,
       });
     } catch (error) {
@@ -164,6 +167,14 @@ function apiSend<T>(
   timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<T> {
   return request<T>(path, { method, body, timeoutMs });
+}
+
+function apiUpload<T>(
+  path: string,
+  formData: FormData,
+  timeoutMs = 60_000
+): Promise<T> {
+  return request<T>(path, { method: "POST", formData, timeoutMs });
 }
 
 interface ApiAgentMetrics {
@@ -1622,6 +1633,18 @@ export async function createKnowledgeDocument(
     content: input.content,
     agent_ids: input.agentIds ?? [],
   });
+  return mapKnowledgeDocument(data);
+}
+
+export async function uploadKnowledgeDocument(
+  file: File,
+  input: { name?: string; agentIds?: string[] } = {}
+): Promise<KnowledgeDocument> {
+  const form = new FormData();
+  form.append("file", file);
+  if (input.name?.trim()) form.append("name", input.name.trim());
+  if (input.agentIds?.length) form.append("agent_ids", input.agentIds.join(","));
+  const data = await apiUpload<ApiKnowledgeDocument>("/knowledge/documents/upload", form);
   return mapKnowledgeDocument(data);
 }
 

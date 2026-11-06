@@ -1,11 +1,12 @@
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
+from app.ingestion import IngestionError, UrlFetchError, extract_upload, fetch_url_text
 from app.knowledge import reindex_document, search_knowledge
 from app.models import Agent, KnowledgeChunk, KnowledgeDocument, utcnow
 from app.schemas import (
@@ -113,6 +114,79 @@ def list_documents(
     )
 
 
+def _resolve_content(document_type: str, content: str) -> str:
+    """Fetch URL sources; keep pasted text as-is."""
+    stripped = content.strip()
+    if document_type != "URL" or not stripped.lower().startswith(("http://", "https://")):
+        return content
+    if any(char.isspace() for char in stripped):
+        return content
+    try:
+        return fetch_url_text(stripped)
+    except UrlFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except IngestionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _create_document(
+    session: Session,
+    *,
+    document_id: str,
+    name: str,
+    document_type: str,
+    content: str,
+    agent_ids: list[str],
+) -> KnowledgeDocument:
+    validate_agent_ids(session, agent_ids)
+    if session.get(KnowledgeDocument, document_id) is not None:
+        raise HTTPException(status_code=409, detail=f"Document '{document_id}' already exists")
+
+    document = KnowledgeDocument(
+        id=document_id,
+        name=name,
+        type=document_type,
+        content=_resolve_content(document_type, content),
+        agent_ids=agent_ids,
+    )
+    session.add(document)
+    session.flush()
+    reindex_document(session, document)
+    session.commit()
+    session.refresh(document)
+    return document
+
+
+@router.post(
+    "/documents/upload",
+    response_model=KnowledgeDocumentDetail,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_document(
+    session: WorkspaceSessionDep,
+    file: Annotated[UploadFile, File()],
+    name: Annotated[str | None, Form(max_length=240)] = None,
+    agent_ids: Annotated[str, Form()] = "",
+) -> KnowledgeDocumentDetail:
+    data = await file.read()
+    try:
+        content, document_type = extract_upload(file.filename or "", data)
+    except IngestionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    ids = [part.strip() for part in agent_ids.split(",") if part.strip()]
+    document = _create_document(
+        session,
+        document_id=f"doc_{uuid4().hex[:12]}",
+        name=(name or file.filename or "Uploaded document").strip()[:240],
+        document_type=document_type,
+        content=content,
+        agent_ids=ids,
+    )
+    agents = agent_lookup(session)
+    return KnowledgeDocumentDetail(**document_payload(document, agents, include_content=True))
+
+
 @router.post(
     "/documents",
     response_model=KnowledgeDocumentDetail,
@@ -121,25 +195,14 @@ def list_documents(
 def create_document(
     payload: KnowledgeDocumentCreate, session: WorkspaceSessionDep
 ) -> KnowledgeDocumentDetail:
-    validate_agent_ids(session, payload.agent_ids)
-
-    document_id = payload.id or f"doc_{uuid4().hex[:12]}"
-    if session.get(KnowledgeDocument, document_id) is not None:
-        raise HTTPException(status_code=409, detail=f"Document '{document_id}' already exists")
-
-    document = KnowledgeDocument(
-        id=document_id,
+    document = _create_document(
+        session,
+        document_id=payload.id or f"doc_{uuid4().hex[:12]}",
         name=payload.name,
-        type=payload.type,
+        document_type=payload.type,
         content=payload.content,
         agent_ids=payload.agent_ids,
     )
-    session.add(document)
-    session.flush()
-    reindex_document(session, document)
-    session.commit()
-    session.refresh(document)
-
     agents = agent_lookup(session)
     return KnowledgeDocumentDetail(**document_payload(document, agents, include_content=True))
 

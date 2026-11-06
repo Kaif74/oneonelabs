@@ -31,6 +31,9 @@ class Settings(BaseSettings):
 
     auto_create_tables: bool = True
     allow_private_webhooks: bool = False
+    knowledge_max_upload_bytes: int = 10_000_000
+    knowledge_fetch_max_bytes: int = 5_000_000
+    knowledge_fetch_timeout_seconds: float = 15
 
     login_max_attempts: int = 8
     login_window_seconds: int = 300

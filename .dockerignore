@@ -1,13 +1,55 @@
+# Version control and local tooling
+.git
+.gitignore
+.gitattributes
+.github
+.vscode
+.idea
+
+# Node / Next.js
 node_modules
 .next
-.git
+out
+build
+coverage
+.turbo
+.vercel
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Python (the frontend image does not need the backend; backend has its own
+# .dockerignore and Dockerfile context)
 backend
 .venv
+venv
 __pycache__
-*.db
-*.sqlite3
+*.py[cod]
 .pytest_cache
 .ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Local databases and dumps
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.dump
+backups
+
+# Secrets and local environment files
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+secrets
+
+# Operations files not needed in the frontend image
+docs
+scripts

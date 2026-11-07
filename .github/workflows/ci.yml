@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "22"
+  UV_VERSION: "0.9.5"
+
+jobs:
+  backend:
+    name: Backend lint and tests (SQLite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: uv run ruff check app tests
+
+      - name: Pytest
+        env:
+          ONEONE_ENVIRONMENT: test
+          ONEONE_SECRET_KEY: ci-only-secret-key-not-for-production-0000
+          # tests/conftest.py builds its own in-memory SQLite engine; this keeps
+          # any settings-driven code path away from a real database file.
+          ONEONE_DATABASE_URL: sqlite://
+        run: uv run pytest -q
+
+  postgres-migrations:
+    name: Postgres migrations (pgvector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: oneone_ci
+          POSTGRES_USER: oneone
+          POSTGRES_PASSWORD: oneone_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oneone -d oneone_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      ONEONE_ENVIRONMENT: test
+      ONEONE_SECRET_KEY: ci-only-secret-key-not-for-production-0000
+      ONEONE_DATABASE_URL: postgresql+psycopg://oneone:oneone_ci_password@127.0.0.1:5432/oneone_ci
+      ONEONE_AUTO_CREATE_TABLES: "false"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Apply Alembic migrations
+        run: uv run alembic upgrade head
+
+      - name: Show current Alembic revision
+        run: uv run alembic current
+
+      # The application test suite always creates an in-memory SQLite engine in
+      # tests/conftest.py, so it cannot be pointed at this Postgres service.
+      # This job therefore verifies the production migration path and resulting
+      # schema instead of pretending the tests ran against Postgres.
+      - name: Verify migrated Postgres schema
+        run: |
+          uv run python - <<'PY'
+          import os
+
+          from sqlalchemy import create_engine, inspect, text
+
+          engine = create_engine(os.environ["ONEONE_DATABASE_URL"])
+          with engine.connect() as connection:
+              revision = connection.execute(
+                  text("SELECT version_num FROM alembic_version")
+              ).scalar_one()
+              extension = connection.execute(
+                  text("SELECT extname FROM pg_extension WHERE extname = 'vector'")
+              ).scalar_one_or_none()
+              tables = set(inspect(connection).get_table_names())
+              hnsw_index = connection.execute(
+                  text(
+                      "SELECT indexname FROM pg_indexes "
+                      "WHERE indexname = 'ix_knowledge_chunks_embedding_hnsw'"
+                  )
+              ).scalar_one_or_none()
+
+          required_tables = {
+              "users",
+              "workspaces",
+              "agents",
+              "auth_sessions",
+              "knowledge_chunks",
+          }
+          missing = required_tables - tables
+          assert not missing, f"missing tables after migration: {sorted(missing)}"
+          assert extension == "vector", "pgvector extension was not installed"
+          assert hnsw_index == "ix_knowledge_chunks_embedding_hnsw", (
+              "knowledge_chunks HNSW index was not created"
+          )
+
+          print(
+              "migration ok: "
+              f"revision={revision} tables={len(tables)} vector=ok hnsw=ok"
+          )
+          PY
+
+  frontend:
+    name: Frontend typecheck and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        env:
+          # Public build-time URL only; no secrets are baked into the bundle.
+          NEXT_PUBLIC_ONEONE_API_URL: http://localhost:8000/api/v1
+        run: npm run build

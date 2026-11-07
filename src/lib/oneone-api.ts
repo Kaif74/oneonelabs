@@ -2918,6 +2918,83 @@ export async function testIntegration(
   };
 }
 
+export interface IntegrationSyncSummary {
+  provider: string;
+  ok: boolean;
+  summary: string;
+  counts: Record<string, number>;
+  durationMs: number;
+  error: string | null;
+  finishedAt: string;
+}
+
+export interface IntegrationSyncResult {
+  integration: Integration;
+  sync: IntegrationSyncSummary;
+}
+
+interface ApiIntegrationSyncSummary {
+  provider: string;
+  ok: boolean;
+  summary: string;
+  counts: Record<string, number>;
+  duration_ms: number;
+  error: string | null;
+  finished_at: string;
+}
+
+interface ApiIntegrationSyncResult {
+  integration: ApiIntegration;
+  sync: ApiIntegrationSyncSummary;
+}
+
+function mapIntegrationSync(
+  summary: ApiIntegrationSyncSummary
+): IntegrationSyncSummary {
+  return {
+    provider: summary.provider,
+    ok: summary.ok,
+    summary: summary.summary,
+    counts: summary.counts ?? {},
+    durationMs: summary.duration_ms,
+    error: summary.error,
+    finishedAt: ensureUtc(summary.finished_at),
+  };
+}
+
+export async function syncIntegration(
+  integrationId: string
+): Promise<IntegrationSyncResult> {
+  const data = await apiSend<ApiIntegrationSyncResult>(
+    `/integrations/${encodeURIComponent(integrationId)}/sync`,
+    "POST",
+    {},
+    60_000
+  );
+  return {
+    integration: mapIntegration(data.integration),
+    sync: mapIntegrationSync(data.sync),
+  };
+}
+
+export async function getIntegrationSync(
+  integrationId: string
+): Promise<IntegrationSyncResult | null> {
+  try {
+    const data = await apiGet<ApiIntegrationSyncResult>(
+      `/integrations/${encodeURIComponent(integrationId)}/sync`,
+      30_000
+    );
+    return {
+      integration: mapIntegration(data.integration),
+      sync: mapIntegrationSync(data.sync),
+    };
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 export async function deleteIntegration(integrationId: string): Promise<void> {
   await apiSend<Record<string, never>>(
     `/integrations/${encodeURIComponent(integrationId)}`,

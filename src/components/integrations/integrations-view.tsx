@@ -8,6 +8,7 @@ import {
   Loader2,
   Plug,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
@@ -19,6 +20,7 @@ import {
   createIntegration,
   deleteIntegration,
   listIntegrations,
+  syncIntegration,
   testIntegration,
   updateIntegration,
 } from "@/lib/oneone-api";
@@ -69,6 +71,45 @@ function formatDate(value: string | null): string {
   });
 }
 
+interface LastSyncSummary {
+  provider: string;
+  ok: boolean;
+  summary: string;
+  counts: Record<string, number>;
+  durationMs: number;
+  error: string | null;
+  finishedAt: string;
+}
+
+function readLastSync(config: Record<string, unknown>): LastSyncSummary | null {
+  const raw = config.last_sync;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const counts: Record<string, number> = {};
+  if (
+    value.counts &&
+    typeof value.counts === "object" &&
+    !Array.isArray(value.counts)
+  ) {
+    for (const [key, count] of Object.entries(
+      value.counts as Record<string, unknown>
+    )) {
+      if (typeof count === "number") counts[key] = count;
+    }
+  }
+  return {
+    provider: typeof value.provider === "string" ? value.provider : "",
+    ok: value.ok === true,
+    summary: typeof value.summary === "string" ? value.summary : "",
+    counts,
+    durationMs: typeof value.duration_ms === "number" ? value.duration_ms : 0,
+    error: typeof value.error === "string" ? value.error : null,
+    finishedAt: typeof value.finished_at === "string" ? value.finished_at : "",
+  };
+}
+
+type IntegrationAction = "test" | "sync" | "disconnect" | "delete";
+
 export function IntegrationsView() {
   const [items, setItems] = React.useState<Integration[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -84,6 +125,9 @@ export function IntegrationsView() {
   });
   const [saving, setSaving] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [busyAction, setBusyAction] = React.useState<IntegrationAction | null>(
+    null
+  );
 
   const refresh = React.useCallback(async () => {
     setLoading(true);
@@ -147,6 +191,7 @@ export function IntegrationsView() {
 
   async function testConnection(item: Integration) {
     setBusyId(item.id);
+    setBusyAction("test");
     try {
       const result = await testIntegration(item.id);
       setItems((current) =>
@@ -168,11 +213,43 @@ export function IntegrationsView() {
       });
     } finally {
       setBusyId(null);
+      setBusyAction(null);
+    }
+  }
+
+  async function syncNow(item: Integration) {
+    setBusyId(item.id);
+    setBusyAction("sync");
+    try {
+      const result = await syncIntegration(item.id);
+      setItems((current) =>
+        current.map((entry) =>
+          entry.id === item.id ? result.integration : entry
+        )
+      );
+      setSelected(result.integration);
+      if (result.sync.ok) {
+        toast.success(`${item.name} synced`, {
+          description: result.sync.summary,
+        });
+      } else {
+        toast.error(`${item.name} sync failed`, {
+          description: result.sync.error ?? "The provider rejected the sync request.",
+        });
+      }
+    } catch (cause) {
+      toast.error("Could not sync the integration", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+      setBusyAction(null);
     }
   }
 
   async function disconnect(item: Integration) {
     setBusyId(item.id);
+    setBusyAction("disconnect");
     try {
       const updated = await updateIntegration(item.id, { status: "disconnected" });
       setItems((current) =>
@@ -186,11 +263,13 @@ export function IntegrationsView() {
       });
     } finally {
       setBusyId(null);
+      setBusyAction(null);
     }
   }
 
   async function remove(item: Integration) {
     setBusyId(item.id);
+    setBusyAction("delete");
     try {
       await deleteIntegration(item.id);
       setItems((current) => current.filter((entry) => entry.id !== item.id));
@@ -202,6 +281,7 @@ export function IntegrationsView() {
       });
     } finally {
       setBusyId(null);
+      setBusyAction(null);
     }
   }
 
@@ -342,8 +422,10 @@ export function IntegrationsView() {
       <IntegrationDialog
         item={selected}
         busy={Boolean(busyId)}
+        busyAction={busyAction}
         onOpenChange={(open) => !open && setSelected(null)}
         onTest={(item) => void testConnection(item)}
+        onSync={(item) => void syncNow(item)}
         onDisconnect={(item) => void disconnect(item)}
         onDelete={(item) => void remove(item)}
       />
@@ -455,18 +537,23 @@ function IntegrationCard({ item, onOpen }: { item: Integration; onOpen: () => vo
 function IntegrationDialog({
   item,
   busy,
+  busyAction,
   onOpenChange,
   onTest,
+  onSync,
   onDisconnect,
   onDelete,
 }: {
   item: Integration | null;
   busy: boolean;
+  busyAction: IntegrationAction | null;
   onOpenChange: (open: boolean) => void;
   onTest: (item: Integration) => void;
+  onSync: (item: Integration) => void;
   onDisconnect: (item: Integration) => void;
   onDelete: (item: Integration) => void;
 }) {
+  const lastSync = item ? readLastSync(item.config) : null;
   return (
     <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -501,6 +588,52 @@ function IntegrationDialog({
                   <span className="text-[10px] text-muted-foreground">Last verified</span>
                   <span className="text-[11px]">{formatDate(item.lastSyncedAt)}</span>
                 </div>
+                <div className="flex items-center justify-between gap-3 px-3 py-2">
+                  <span className="text-[10px] text-muted-foreground">Last sync</span>
+                  <span className="text-[11px]">
+                    {lastSync
+                      ? `${formatDate(lastSync.finishedAt)} · ${lastSync.ok ? "ok" : "failed"}`
+                      : "Never"}
+                  </span>
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-surface-subtle p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
+                    Sync result
+                  </span>
+                  {lastSync ? (
+                    <Badge variant={lastSync.ok ? "success" : "danger"} dot>
+                      {lastSync.ok ? "ok" : "failed"}
+                    </Badge>
+                  ) : null}
+                </div>
+                {lastSync ? (
+                  <>
+                    <p
+                      className={`mt-1.5 text-[11px] leading-relaxed ${
+                        lastSync.ok ? "text-muted-foreground" : "text-danger"
+                      }`}
+                    >
+                      {lastSync.ok
+                        ? lastSync.summary
+                        : lastSync.error ?? "Sync failed."}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-subtle-foreground">
+                      <span>{lastSync.durationMs} ms</span>
+                      <span>{formatDate(lastSync.finishedAt)}</span>
+                      {Object.entries(lastSync.counts).map(([key, value]) => (
+                        <span key={key}>
+                          {key}: {value}
+                        </span>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-1.5 text-[11px] text-muted-foreground">
+                    No data sync has run yet.
+                  </p>
+                )}
               </div>
               <div>
                 <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
@@ -511,7 +644,7 @@ function IntegrationDialog({
                 </pre>
               </div>
             </DialogBody>
-            <DialogFooter>
+            <DialogFooter className="flex-wrap">
               <Button
                 variant="ghost"
                 size="sm"
@@ -532,12 +665,27 @@ function IntegrationDialog({
                 </Button>
               ) : null}
               <Button
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={() => onSync(item)}
+              >
+                {busyAction === "sync" ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="size-3.5" />
+                )}
+                Sync now
+              </Button>
+              <Button
                 variant="primary"
                 size="sm"
                 disabled={busy || !item.hasCredentials}
                 onClick={() => onTest(item)}
               >
-                {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                {busyAction === "test" ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : null}
                 Test connection
               </Button>
             </DialogFooter>

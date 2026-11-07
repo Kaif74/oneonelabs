@@ -1,10 +1,12 @@
+from datetime import datetime
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Response, status
+from pydantic import BaseModel, Field, ValidationError
 from sqlmodel import select
 
 from app.api.deps import WorkspaceSessionDep
-from app.integrations import IntegrationCheckError, test_integration
+from app.integrations import IntegrationCheckError, sync_integration, test_integration
 from app.models import Integration, utcnow
 from app.schemas import (
     IntegrationCreate,
@@ -16,6 +18,23 @@ from app.schemas import (
 from app.security import encrypt_secret
 
 router = APIRouter(tags=["integrations"], prefix="/integrations")
+
+
+class IntegrationSyncSummary(BaseModel):
+    """Non-secret result of the most recent provider data sync."""
+
+    provider: str
+    ok: bool
+    summary: str
+    counts: dict[str, int] = Field(default_factory=dict)
+    duration_ms: int
+    error: str | None = None
+    finished_at: datetime
+
+
+class IntegrationSyncResult(BaseModel):
+    integration: IntegrationRead
+    sync: IntegrationSyncSummary
 
 
 def _read(integration: Integration) -> IntegrationRead:
@@ -30,6 +49,16 @@ def _read(integration: Integration) -> IntegrationRead:
         created_at=integration.created_at,
         updated_at=integration.updated_at,
     )
+
+
+def _last_sync(integration: Integration) -> IntegrationSyncSummary | None:
+    raw = (integration.config or {}).get("last_sync")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return IntegrationSyncSummary.model_validate(raw)
+    except ValidationError:
+        return None
 
 
 @router.get("", response_model=IntegrationList)
@@ -92,6 +121,46 @@ def check_integration(
     return IntegrationTestResult(
         integration=_read(integration), ok=True, detail=detail
     )
+
+
+@router.post("/{integration_id}/sync", response_model=IntegrationSyncResult)
+def sync_integration_now(
+    integration_id: str, session: WorkspaceSessionDep
+) -> IntegrationSyncResult:
+    integration = session.get(Integration, integration_id)
+    if integration is None:
+        raise HTTPException(status_code=404, detail="Integration not found")
+    outcome = sync_integration(integration)
+    summary = IntegrationSyncSummary.model_validate(outcome.as_summary())
+    integration.config = {
+        **(integration.config or {}),
+        "last_sync": summary.model_dump(mode="json"),
+    }
+    if outcome.ok:
+        integration.status = "connected"
+        integration.last_synced_at = utcnow()
+    else:
+        integration.status = "error"
+    integration.updated_at = utcnow()
+    session.add(integration)
+    session.commit()
+    session.refresh(integration)
+    return IntegrationSyncResult(integration=_read(integration), sync=summary)
+
+
+@router.get("/{integration_id}/sync", response_model=IntegrationSyncResult)
+def get_integration_sync(
+    integration_id: str, session: WorkspaceSessionDep
+) -> IntegrationSyncResult:
+    integration = session.get(Integration, integration_id)
+    if integration is None:
+        raise HTTPException(status_code=404, detail="Integration not found")
+    summary = _last_sync(integration)
+    if summary is None:
+        raise HTTPException(
+            status_code=404, detail="Integration has not been synced yet"
+        )
+    return IntegrationSyncResult(integration=_read(integration), sync=summary)
 
 
 @router.patch("/{integration_id}", response_model=IntegrationRead)

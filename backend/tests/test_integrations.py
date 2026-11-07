@@ -1,6 +1,77 @@
+import base64
+import json
+
+import pytest
 from fastapi.testclient import TestClient
 
 from app.integrations import IntegrationCheckError
+
+ZENDESK_AUTH = "Basic " + base64.b64encode(
+    b"agent@acme.com/token:zd-token"
+).decode("ascii")
+
+
+def _create_integration(
+    client: TestClient,
+    provider: str,
+    credentials: dict[str, str],
+    config: dict[str, object] | None = None,
+) -> dict[str, object]:
+    created = client.post(
+        "/api/v1/integrations",
+        json={
+            "provider": provider,
+            "name": f"{provider} integration",
+            "config": config or {},
+            "credentials": credentials,
+        },
+    )
+    assert created.status_code == 201, created.text
+    return created.json()
+
+
+def _install_fake_http(
+    monkeypatch,
+    routes: dict[str, dict[str, object]],
+    calls: list[dict[str, object]],
+    *,
+    status_code: int = 200,
+) -> None:
+    """Replace httpx.Client with a deterministic provider transport."""
+
+    class FakeResponse:
+        def __init__(self, payload: dict[str, object]) -> None:
+            self._payload = payload
+            self.status_code = status_code
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> bool:
+            return False
+
+        def request(self, method, url, headers, **kwargs):
+            body = kwargs.get("json")
+            calls.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": headers,
+                    "json": body,
+                }
+            )
+            if url not in routes:
+                raise AssertionError(f"unexpected provider URL: {url}")
+            return FakeResponse(routes[url])
+
+    monkeypatch.setattr("app.integrations.httpx.Client", FakeClient)
 
 
 def test_integration_requires_a_real_connection_test(
@@ -87,3 +158,326 @@ def test_custom_provider_requires_health_url(client: TestClient) -> None:
     body = tested.json()
     assert body["ok"] is False
     assert "health_url" in body["detail"]
+
+
+def test_successful_sync_persists_real_counts_and_endpoints(
+    client: TestClient, monkeypatch
+) -> None:
+    integration = _create_integration(
+        client, "slack", {"token": "xoxb-sync-token"}
+    )
+    calls: list[dict[str, object]] = []
+    _install_fake_http(
+        monkeypatch,
+        {
+            "https://slack.com/api/users.list?limit=200": {
+                "ok": True,
+                "members": [{"id": "U1"}, {"id": "U2"}],
+            },
+            "https://slack.com/api/conversations.list?limit=200"
+            "&types=public_channel,private_channel": {
+                "ok": True,
+                "channels": [{"id": "C1"}],
+            },
+        },
+        calls,
+    )
+
+    response = client.post(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sync"]["ok"] is True
+    assert body["sync"]["provider"] == "slack"
+    assert body["sync"]["counts"] == {"users": 2, "channels": 1}
+    assert body["sync"]["error"] is None
+    assert body["sync"]["duration_ms"] >= 0
+    assert body["sync"]["finished_at"]
+    assert body["integration"]["status"] == "connected"
+    assert body["integration"]["last_synced_at"] is not None
+
+    persisted = body["integration"]["config"]["last_sync"]
+    assert persisted["ok"] is True
+    assert persisted["counts"] == {"users": 2, "channels": 1}
+    # Raw provider payloads and credentials must never be persisted.
+    serialized = json.dumps(persisted)
+    assert "members" not in serialized
+    assert "xoxb-sync-token" not in serialized
+    assert "xoxb-sync-token" not in response.text
+
+    fetched = client.get(f"/api/v1/integrations/{integration['id']}/sync")
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["sync"]["counts"] == {"users": 2, "channels": 1}
+
+    assert calls[0]["method"] == "GET"
+    assert calls[0]["url"] == "https://slack.com/api/users.list?limit=200"
+    assert calls[0]["headers"] == {"Authorization": "Bearer xoxb-sync-token"}
+    assert calls[1]["url"] == (
+        "https://slack.com/api/conversations.list?limit=200"
+        "&types=public_channel,private_channel"
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "provider",
+        "credentials",
+        "config",
+        "routes",
+        "expected_counts",
+        "expected_auth",
+    ),
+    [
+        (
+            "hubspot",
+            {"token": "hs-token"},
+            {},
+            {
+                "https://api.hubapi.com/crm/v3/objects/contacts?limit=100": {
+                    "total": 12,
+                    "results": [],
+                },
+                "https://api.hubapi.com/crm/v3/objects/companies?limit=100": {
+                    "total": 4,
+                    "results": [],
+                },
+            },
+            {"contacts": 12, "companies": 4},
+            "Bearer hs-token",
+        ),
+        (
+            "salesforce",
+            {
+                "instance_url": "https://example.my.salesforce.com",
+                "access_token": "sf-token",
+            },
+            {},
+            {
+                "https://example.my.salesforce.com/services/data/v60.0/query"
+                "?q=SELECT+COUNT%28%29+FROM+Contact": {
+                    "totalSize": 17,
+                    "done": True,
+                    "records": [],
+                }
+            },
+            {"contacts": 17},
+            "Bearer sf-token",
+        ),
+        (
+            "zendesk",
+            {
+                "subdomain": "acme",
+                "email": "agent@acme.com",
+                "api_token": "zd-token",
+            },
+            {},
+            {
+                "https://acme.zendesk.com/api/v2/tickets/count.json": {
+                    "count": {"value": 25}
+                },
+                "https://acme.zendesk.com/api/v2/users/count.json": {
+                    "count": {"value": 8}
+                },
+            },
+            {"tickets": 25, "users": 8},
+            ZENDESK_AUTH,
+        ),
+        (
+            "intercom",
+            {"token": "ic-token"},
+            {},
+            {
+                "https://api.intercom.io/contacts?per_page=1": {
+                    "total_count": 42,
+                    "data": [],
+                }
+            },
+            {"contacts": 42},
+            "Bearer ic-token",
+        ),
+        (
+            "stripe",
+            {"secret_key": "sk-test"},
+            {},
+            {
+                "https://api.stripe.com/v1/customers?limit=100": {
+                    "data": [{"id": "cus_1"}, {"id": "cus_2"}],
+                    "has_more": False,
+                }
+            },
+            {"customers": 2},
+            "Bearer sk-test",
+        ),
+        (
+            "notion",
+            {"token": "notion-token"},
+            {},
+            {
+                "https://api.notion.com/v1/search": {
+                    "results": [{"id": "page_1"}],
+                    "has_more": False,
+                },
+                "https://api.notion.com/v1/users?page_size=100": {
+                    "results": [{"id": "user_1"}, {"id": "user_2"}]
+                },
+            },
+            {"pages": 1, "users": 2},
+            "Bearer notion-token",
+        ),
+    ],
+)
+def test_provider_sync_uses_real_endpoints_and_auth(
+    client: TestClient,
+    monkeypatch,
+    provider: str,
+    credentials: dict[str, str],
+    config: dict[str, object],
+    routes: dict[str, dict[str, object]],
+    expected_counts: dict[str, int],
+    expected_auth: str,
+) -> None:
+    if provider in {"salesforce", "custom", "webhook"}:
+        monkeypatch.setattr(
+            "app.integrations.ensure_allowed_url", lambda url, **_: url
+        )
+    integration = _create_integration(client, provider, credentials, config)
+    calls: list[dict[str, object]] = []
+    _install_fake_http(monkeypatch, routes, calls)
+
+    response = client.post(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sync"]["ok"] is True, body
+    assert body["sync"]["counts"] == expected_counts
+    assert body["integration"]["status"] == "connected"
+    assert body["integration"]["config"]["last_sync"]["counts"] == expected_counts
+    assert {call["url"] for call in calls} == set(routes)
+    for call in calls:
+        assert call["headers"]["Authorization"] == expected_auth
+
+    if provider == "notion":
+        assert all(
+            call["headers"].get("Notion-Version") == "2022-06-28"
+            for call in calls
+        )
+        search = next(
+            call
+            for call in calls
+            if call["url"] == "https://api.notion.com/v1/search"
+        )
+        assert search["method"] == "POST"
+        assert search["json"]["filter"] == {
+            "property": "object",
+            "value": "page",
+        }
+
+
+@pytest.mark.parametrize("provider", ["custom", "webhook"])
+def test_custom_sync_reruns_health_url_and_reports_latency(
+    client: TestClient, monkeypatch, provider: str
+) -> None:
+    monkeypatch.setattr(
+        "app.integrations.ensure_allowed_url", lambda url, **_: url
+    )
+    integration = _create_integration(
+        client,
+        provider,
+        {"token": "health-token"},
+        {"health_url": "https://hooks.example.com/health"},
+    )
+    calls: list[dict[str, object]] = []
+    _install_fake_http(
+        monkeypatch,
+        {"https://hooks.example.com/health": {"status": "ok"}},
+        calls,
+    )
+
+    response = client.post(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sync"]["ok"] is True
+    assert body["sync"]["counts"]["latency_ms"] >= 0
+    assert "ms" in body["sync"]["summary"]
+    assert calls == [
+        {
+            "method": "GET",
+            "url": "https://hooks.example.com/health",
+            "headers": {"Authorization": "Bearer health-token"},
+            "json": None,
+        }
+    ]
+
+
+def test_failed_sync_sets_error_and_persists_provider_error(
+    client: TestClient, monkeypatch
+) -> None:
+    integration = _create_integration(
+        client, "slack", {"token": "xoxb-rejected-token"}
+    )
+    calls: list[dict[str, object]] = []
+    _install_fake_http(
+        monkeypatch,
+        {"https://slack.com/api/users.list?limit=200": {}},
+        calls,
+        status_code=401,
+    )
+
+    response = client.post(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sync"]["ok"] is False
+    assert "401" in body["sync"]["error"]
+    assert body["integration"]["status"] == "error"
+    assert body["integration"]["last_synced_at"] is None
+    persisted = body["integration"]["config"]["last_sync"]
+    assert persisted["ok"] is False
+    assert "401" in persisted["error"]
+    assert persisted["counts"] == {}
+
+    fetched = client.get(f"/api/v1/integrations/{integration['id']}/sync")
+    assert fetched.status_code == 200
+    assert fetched.json()["sync"]["ok"] is False
+    assert "401" in fetched.json()["sync"]["error"]
+
+
+def test_sync_unknown_provider_fails_explicitly(client: TestClient) -> None:
+    integration = _create_integration(
+        client, "mystery-crm", {"token": "secret"}
+    )
+
+    response = client.post(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sync"]["ok"] is False
+    assert "not supported" in body["sync"]["error"].lower()
+    assert body["integration"]["status"] == "error"
+    assert body["integration"]["config"]["last_sync"]["ok"] is False
+
+    fetched = client.get(f"/api/v1/integrations/{integration['id']}/sync")
+    assert fetched.status_code == 200
+    assert fetched.json()["sync"]["ok"] is False
+
+
+def test_sync_without_credentials_fails_explicitly(
+    client: TestClient, monkeypatch
+) -> None:
+    integration = _create_integration(client, "hubspot", {})
+    calls: list[dict[str, object]] = []
+    _install_fake_http(monkeypatch, {}, calls)
+
+    response = client.post(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sync"]["ok"] is False
+    assert "hubspot token is required" in body["sync"]["error"].lower()
+    assert body["integration"]["status"] == "error"
+    assert calls == []
+
+
+def test_get_sync_before_first_run_returns_404(client: TestClient) -> None:
+    integration = _create_integration(
+        client, "slack", {"token": "xoxb-never-synced"}
+    )
+
+    response = client.get(f"/api/v1/integrations/{integration['id']}/sync")
+    assert response.status_code == 404
+    assert "not been synced" in response.json()["detail"]

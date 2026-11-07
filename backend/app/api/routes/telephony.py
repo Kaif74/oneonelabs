@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
@@ -42,6 +42,7 @@ from app.schemas import (
     TelephonyStats,
     TestCallRequest,
 )
+from app.telephony_media import run_twilio_media_stream
 
 router = APIRouter(tags=["telephony"], prefix="/telephony")
 
@@ -622,6 +623,17 @@ async def twilio_status(request: Request) -> Response:
         session.add(call)
         session.commit()
     return Response(status_code=204)
+
+
+@router.websocket("/twilio/media")
+async def twilio_media_stream(websocket: WebSocket) -> None:
+    """Twilio Media Streams bridge for real carrier audio.
+
+    Twilio connects here after a TwiML ``<Start><Stream>`` instruction. The
+    stream's ``customParameters`` must include ``call_id`` and ``session_id`` so
+    the bridge can resolve the tenant-scoped call and runtime session.
+    """
+    await run_twilio_media_stream(websocket, websocket.app.state.engine)
 
 
 def _telnyx_signature_valid(request: Request, body: bytes) -> bool:

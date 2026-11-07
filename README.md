@@ -150,6 +150,7 @@ template.
 | `ONEONE_TELNYX_API_KEY` / `_PUBLIC_KEY` | Dialing | Telnyx carrier credentials and webhook verification |
 | `ONEONE_TELEPHONY_WEBHOOK_BASE_URL` | Dialing | Public base URL for carrier status callbacks |
 | `ONEONE_TELEPHONY_VOICE_URL` | Dialing | Public WebSocket/TwiML voice URL |
+| `ONEONE_TELEPHONY_MEDIA_TOKEN` | No | Shared token required on the Twilio media WebSocket |
 | `ONEONE_ALLOWED_HOSTS` | No | Trusted Host allowlist; defaults to `*` |
 | `ONEONE_CORS_ORIGINS` | No | JSON list; defaults to `ONEONE_FRONTEND_URL` |
 | `ONEONE_AUTO_CREATE_TABLES` | No | `false` in production; migrations own the schema |
@@ -173,6 +174,15 @@ There is no simulated dialing. A test call or campaign dial requires:
 Carrier status and inbound webhooks are verified with the provider signature. Numbers are
 registered from numbers the operator already owns (E.164 or a SIP URI); the UI does not
 invent "purchased" numbers.
+
+Inbound Twilio audio uses the real Media Streams bridge at
+`WS /api/v1/telephony/twilio/media`. The external TwiML gateway must create the `Call` and
+`RuntimeSession` records and pass `call_id` and `session_id` as stream
+`customParameters`. The bridge decodes 8 kHz µ-law, feeds the existing local audio
+pipeline, and returns TTS audio as µ-law. Set `ONEONE_TELEPHONY_MEDIA_TOKEN` to require a
+shared `token` custom parameter on the unauthenticated media WebSocket. Telnyx media
+streaming is not implemented because it requires a Call Control `streaming_start` command
+that this deployment does not issue.
 
 Campaign audiences are imported as CSV or JSON per campaign and stored as contact rows.
 The runner dials only eligible contacts: pending contacts, or previously dialed contacts

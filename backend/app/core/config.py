@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     telnyx_public_key: str = ""
     telephony_webhook_base_url: str = ""
     telephony_voice_url: str = ""
+    telephony_media_token: str = ""
 
     audio_enabled: bool = True
     audio_sample_rate: int = 16000

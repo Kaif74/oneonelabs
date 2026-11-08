@@ -1078,6 +1078,7 @@ class AnalyticsLatency(BaseModel):
     llm_ms: float
     tts_ms: float
     total_ms: float
+    available: bool = False
 
 
 class AnalyticsSummary(BaseModel):

@@ -19,8 +19,9 @@ def test_list_campaigns_stats_and_filters(client: TestClient) -> None:
     assert first["status"] == "running"
     assert first["contacts"] == 420
     assert first["completed"] == 268
-    assert first["connect_rate"] == 64
-    assert first["meetings_booked"] == 24
+    assert first["connected"] == 0
+    assert first["connect_rate"] == 0
+    assert first["meetings_booked"] == 0
     assert first["calling_window_start"] == 9
     assert first["calling_window_end"] == 20
     assert first["max_attempts"] == 3
@@ -51,9 +52,9 @@ def test_list_campaigns_stats_and_filters(client: TestClient) -> None:
     assert stats_body["draft"] == 1
     assert stats_body["completed"] == 1
     assert stats_body["contacts"] == 1006
-    assert stats_body["reached"] == 578
-    assert stats_body["avg_connect_rate"] == 61.0
-    assert stats_body["meetings_booked"] == 42
+    assert stats_body["reached"] == 0
+    assert stats_body["avg_connect_rate"] == 0
+    assert stats_body["meetings_booked"] == 0
     assert stats_body["dnc_entries"] == 4
 
 
@@ -144,8 +145,8 @@ def test_campaign_dial_logs_call_and_updates_progress(
     call = body["call"]
 
     assert campaign["completed"] == 269
-    assert campaign["connected"] == 172
-    assert campaign["connect_rate"] == 64
+    assert campaign["connected"] == 0
+    assert campaign["connect_rate"] == 0
     assert campaign["status"] == "running"
 
     assert call["status"] == "in_progress"

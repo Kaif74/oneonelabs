@@ -292,14 +292,21 @@ def test_system_tool_execution_and_schema(client: TestClient) -> None:
     )
     assert transferred.status_code == 200
     call = transferred.json()
-    assert call["status"] == "success"
+    assert call["status"] == "error"
     assert call["status_code"] is None
     assert call["request_method"] == "-"
-    assert call["response_json"] == {
-        "action": "transfer",
-        "target": "Front desk manager",
-        "status": "queued",
-    }
+    assert call["response_json"] is None
+    assert "unavailable" in call["error"]
+
+    voicemail = client.post(
+        "/api/v1/tools/tool_voicemail/test",
+        json={"arguments": {"result": "human"}},
+    )
+    assert voicemail.status_code == 200
+    voicemail_call = voicemail.json()
+    assert voicemail_call["status"] == "error"
+    assert voicemail_call["response_json"] is None
+    assert "unavailable" in voicemail_call["error"]
 
     invalid = client.post(
         "/api/v1/tools/tool_end_call/test",

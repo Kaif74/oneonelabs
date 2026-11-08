@@ -31,6 +31,7 @@ from app.schemas import (
     AnalyticsTopic,
     WorkspaceAnalytics,
 )
+from app.services import CAMPAIGN_SUMMARY_PREFIX, MEETING_OUTCOMES
 
 SUCCESS_OUTCOMES = {
     "Booked",
@@ -66,9 +67,6 @@ TOPIC_LABELS = {
     "pets": "Pets",
     "parking": "Parking & transit",
 }
-COST_COLORS = ["#18181b", "#5b8cff", "#7cc4a4", "#f0b35b", "#d9d8d3"]
-
-
 @dataclass
 class Bucket:
     conversations: int = 0
@@ -332,6 +330,9 @@ def _summary(
     )
     channels_statement = select(ChannelDeployment)
     campaigns_statement = select(OutboundCampaign)
+    campaign_calls_statement = select(Call).where(
+        Call.summary.like(f"{CAMPAIGN_SUMMARY_PREFIX}%")  # type: ignore[attr-defined]
+    )
     tools_statement = select(Tool)
     if agent_id:
         tests_statement = tests_statement.where(AgentTest.agent_id == agent_id)
@@ -342,11 +343,15 @@ def _summary(
         campaigns_statement = campaigns_statement.where(
             OutboundCampaign.agent_id == agent_id
         )
+        campaign_calls_statement = campaign_calls_statement.where(
+            Call.agent_id == agent_id
+        )
     tests = session.exec(tests_statement).all()
     tool_calls = session.exec(tool_calls_statement).all()
     tool_errors = sum(1 for call in tool_calls if call.status == "error")
     channels = session.exec(channels_statement).all()
     campaigns = session.exec(campaigns_statement).all()
+    campaign_calls = session.exec(campaign_calls_statement).all()
     tools = session.exec(tools_statement).all()
     if agent_id:
         tools = [tool for tool in tools if agent_id in tool.agent_ids]
@@ -400,8 +405,12 @@ def _summary(
         campaigns_active=sum(
             1 for campaign in campaigns if campaign.status == "running"
         ),
-        campaign_reached=sum(campaign.connected for campaign in campaigns),
-        campaign_meetings=sum(campaign.meetings_booked for campaign in campaigns),
+        campaign_reached=sum(
+            1 for call in campaign_calls if call.status == "completed"
+        ),
+        campaign_meetings=sum(
+            1 for call in campaign_calls if call.outcome in MEETING_OUTCOMES
+        ),
     )
 
 
@@ -591,28 +600,12 @@ def _sentiment(conversations: list[Conversation]) -> AnalyticsSentiment:
     )
 
 
-def _outcomes(
-    conversations: list[Conversation], total: int | None = None
-) -> list[AnalyticsOutcome]:
+def _outcomes(conversations: list[Conversation]) -> list[AnalyticsOutcome]:
     counts: dict[str, int] = defaultdict(int)
     for conversation in conversations:
         counts[conversation.outcome] += 1
     ordered = [label for label in OUTCOME_ORDER if label in counts]
     ordered.extend(label for label in counts if label not in OUTCOME_ORDER)
-    if not counts:
-        return []
-    observed = sum(counts.values())
-    target = total if total and total > 0 else observed
-    if target != observed:
-        scaled = {
-            label: max(0, round(counts[label] / observed * target))
-            for label in ordered
-        }
-        drift = target - sum(scaled.values())
-        if scaled:
-            largest = max(scaled, key=scaled.get)
-            scaled[largest] = max(0, scaled[largest] + drift)
-        counts = defaultdict(int, scaled)
     return [AnalyticsOutcome(label=label, value=counts[label]) for label in ordered]
 
 
@@ -705,11 +698,32 @@ def workspace_analytics(session: Session, days: int = 7) -> WorkspaceAnalytics:
         series=series,
         stats=_workspace_stats(metrics, series),
         by_agent=_by_agent(session, days),
-        outcomes=_outcomes(conversations, summary.conversations),
+        outcomes=_outcomes(conversations),
         sentiment=_sentiment(conversations),
         topics=_topics(conversations, previous),
         evaluations=_evaluations(conversations),
     )
+
+
+def _cost_breakdown(current: Bucket) -> list[AnalyticsCostSlice]:
+    """Return only observed spend categories, never estimated splits."""
+    observed = [
+        ("LLM inference", current.llm_cost),
+        ("Telephony", current.calls_cost),
+        ("Unclassified", max(0.0, current.cost - current.llm_cost)),
+    ]
+    slices = [(label, amount) for label, amount in observed if amount > 0]
+    cost_total = sum(amount for _, amount in slices)
+    if cost_total <= 0:
+        return []
+    return [
+        AnalyticsCostSlice(
+            label=label,
+            value=round(amount / cost_total * 100, 1),
+            amount=round(amount, 2),
+        )
+        for label, amount in slices
+    ]
 
 
 def agent_analytics(session: Session, agent_id: str, days: int = 7) -> AgentAnalytics:
@@ -721,27 +735,6 @@ def agent_analytics(session: Session, agent_id: str, days: int = 7) -> AgentAnal
     summary = _summary(session, metrics, days, agent_id)
     conversations = _conversations_in_window(session, days, agent_id)
     previous = _previous_conversations(session, days, agent_id)
-    current = metrics.current
-    total = current.total_cost
-    llm = current.llm_cost
-    telephony = current.calls_cost
-    remaining = max(0.0, total - llm - telephony)
-    slices = [
-        ("LLM inference", llm, COST_COLORS[0]),
-        ("Speech to text", remaining * 0.42, COST_COLORS[1]),
-        ("Text to speech", remaining * 0.37, COST_COLORS[2]),
-        ("Telephony", telephony, COST_COLORS[3]),
-        ("Platform", remaining * 0.21, COST_COLORS[4]),
-    ]
-    cost_total = sum(amount for _, amount, _ in slices) or 1
-    cost_breakdown = [
-        AnalyticsCostSlice(
-            label=label,
-            value=round(amount / cost_total * 100, 1),
-            amount=round(amount, 2),
-        )
-        for label, amount, _ in slices
-    ]
     return AgentAnalytics(
         days=days,
         generated_at=utcnow(),
@@ -751,12 +744,12 @@ def agent_analytics(session: Session, agent_id: str, days: int = 7) -> AgentAnal
         summary=summary,
         series=series,
         stats=_agent_stats(metrics, series),
-        outcomes=_outcomes(conversations, summary.conversations),
+        outcomes=_outcomes(conversations),
         sentiment=_sentiment(conversations),
         topics=_topics(conversations, previous),
         evaluations=_evaluations(conversations),
-        cost_breakdown=cost_breakdown,
+        cost_breakdown=_cost_breakdown(metrics.current),
         latency=AnalyticsLatency(
-            stt_ms=180, llm_ms=410, tts_ms=90, total_ms=680
+            stt_ms=0, llm_ms=0, tts_ms=0, total_ms=0, available=False
         ),
     )

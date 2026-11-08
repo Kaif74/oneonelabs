@@ -27,6 +27,10 @@ class ToolArgumentError(ValueError):
     """The supplied arguments do not satisfy the tool schema."""
 
 
+class ToolUnavailableError(ToolConfigError):
+    """The tool is recognised but this deployment cannot execute it."""
+
+
 def validate_tool_config(tool: Tool) -> None:
     if tool.kind == "system":
         if tool.name not in BUILTIN_TOOL_NAMES:
@@ -115,23 +119,18 @@ def _prepare_request(
 
 def _run_builtin(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     if tool.name == "transfer_to_human":
-        target = (
-            arguments.get("department")
-            or arguments.get("phone_number")
-            or arguments.get("target")
-            or "human"
+        raise ToolUnavailableError(
+            "transfer_to_human is unavailable: no human-transfer integration is configured."
         )
-        return {"action": "transfer", "target": target, "status": "queued"}
     if tool.name == "end_call":
         return {
             "action": "end_call",
             "reason": arguments.get("reason", "completed"),
         }
     if tool.name == "detect_voicemail":
-        return {
-            "action": "detect_voicemail",
-            "result": arguments.get("result", "human"),
-        }
+        raise ToolUnavailableError(
+            "detect_voicemail is unavailable: no voicemail-detection integration is configured."
+        )
     raise ToolConfigError(f"Unknown system tool '{tool.name}'")
 
 
@@ -180,7 +179,26 @@ def execute_tool(
 
     if tool.kind == "system":
         started = time.perf_counter()
-        output = _run_builtin(tool, arguments)
+        try:
+            output = _run_builtin(tool, arguments)
+        except ToolUnavailableError as exc:
+            call = ToolCall(
+                tool_id=tool.id,
+                tool_name=tool.name,
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                status="error",
+                status_code=None,
+                attempts=1,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                request_method="-",
+                request_url=tool.endpoint,
+                arguments=arguments,
+                response_body="",
+                response_json=None,
+                error=str(exc),
+            )
+            return _record_call(session, tool, call, success=False)
         call = ToolCall(
             tool_id=tool.id,
             tool_name=tool.name,

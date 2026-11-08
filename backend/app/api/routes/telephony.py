@@ -93,6 +93,16 @@ def validate_provider_config(provider: str, sip_uri: str) -> None:
         )
 
 
+def sip_trunk_configured(number: PhoneNumber) -> bool:
+    """A SIP trunk is only live when its URI and digest credentials exist."""
+    return bool(
+        number.provider == "SIP trunk"
+        and number.sip_uri.strip()
+        and number.sip_username.strip()
+        and number.sip_secret.strip()
+    )
+
+
 def redact_config(value: Any) -> Any:
     if isinstance(value, dict):
         redacted: dict[str, Any] = {}
@@ -522,9 +532,7 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
 
     twilio_live = settings.twilio_configured
     telnyx_live = settings.telnyx_configured
-    sip_configured = any(
-        number.provider == "SIP trunk" and number.sip_uri for number in numbers
-    )
+    sip_configured = any(sip_trunk_configured(number) for number in numbers)
 
     items = [
         TelephonyCarrier(

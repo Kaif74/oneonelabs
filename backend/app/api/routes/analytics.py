@@ -1,9 +1,12 @@
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
+from sqlalchemy import func
+from sqlmodel import select
 
 from app.analytics import agent_analytics, workspace_analytics
 from app.api.deps import WorkspaceSessionDep
+from app.models import AnalyticsDaily
 from app.schemas import AgentAnalytics, AnalyticsAgentRead, WorkspaceAnalytics
 
 router = APIRouter(tags=["analytics"], prefix="/analytics")
@@ -56,5 +59,8 @@ def analytics_agent(
 
 
 @router.get("/health")
-def analytics_health() -> dict:
-    return {"status": "ok", "module": "analytics"}
+def analytics_health(session: WorkspaceSessionDep) -> dict:
+    snapshots = session.exec(
+        select(func.count()).select_from(AnalyticsDaily)
+    ).one()
+    return {"status": "ok", "module": "analytics", "snapshots": snapshots}

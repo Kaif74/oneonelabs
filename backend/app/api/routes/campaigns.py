@@ -48,6 +48,7 @@ from app.schemas import (
     DncEntryList,
     DncEntryRead,
 )
+from app.services import campaign_call_filter, campaign_call_metrics
 
 router = APIRouter(tags=["campaigns"], prefix="/campaigns")
 
@@ -83,9 +84,10 @@ def validate_window(start: int, end: int) -> None:
 
 
 def campaign_payload(
-    campaign: OutboundCampaign, agents: dict[str, Agent]
+    session: Session, campaign: OutboundCampaign, agents: dict[str, Agent]
 ) -> dict[str, object]:
     agent = agents.get(campaign.agent_id)
+    _, connected, connect_rate, meetings = campaign_call_metrics(session, campaign.id)
     return {
         "id": campaign.id,
         "name": campaign.name,
@@ -94,9 +96,9 @@ def campaign_payload(
         "status": campaign.status,
         "contacts": campaign.contacts,
         "completed": campaign.completed,
-        "connected": campaign.connected,
-        "connect_rate": campaign.connect_rate,
-        "meetings_booked": campaign.meetings_booked,
+        "connected": connected,
+        "connect_rate": connect_rate,
+        "meetings_booked": meetings,
         "start_date": campaign.start_date,
         "calling_window_start": campaign.calling_window_start,
         "calling_window_end": campaign.calling_window_end,
@@ -110,7 +112,9 @@ def campaign_payload(
 
 
 def campaign_read(session: Session, campaign: OutboundCampaign) -> CampaignRead:
-    return CampaignRead(**campaign_payload(campaign, agent_lookup(session)))
+    return CampaignRead(
+        **campaign_payload(session, campaign, agent_lookup(session))
+    )
 
 
 def call_payload(
@@ -134,10 +138,6 @@ def call_payload(
         "provider_call_id": call.provider_call_id,
         "started_at": call.started_at,
     }
-
-
-def campaign_call_filter(campaign_id: str):
-    return Call.summary.like(f"Outbound campaign [{campaign_id}]%")  # type: ignore[attr-defined]
 
 
 def contact_payload(contact: CampaignContact) -> dict[str, object]:
@@ -177,6 +177,10 @@ def _refresh_campaign_counts(session: Session, campaign: OutboundCampaign) -> No
     ).all()
     campaign.contacts = len(contacts)
     campaign.completed = sum(1 for contact in contacts if contact.attempts > 0)
+    _, connected, connect_rate, meetings = campaign_call_metrics(session, campaign.id)
+    campaign.connected = connected
+    campaign.connect_rate = connect_rate
+    campaign.meetings_booked = meetings
     if contacts and all(
         contact.status in {"completed", "dnc", "failed"} for contact in contacts
     ):
@@ -561,7 +565,7 @@ def list_campaigns(
     agents = agent_lookup(session)
     return CampaignList(
         items=[
-            CampaignRead(**campaign_payload(campaign, agents))
+            CampaignRead(**campaign_payload(session, campaign, agents))
             for campaign in campaigns
         ],
         total=total,
@@ -573,7 +577,8 @@ def list_campaigns(
 @router.get("/stats", response_model=CampaignStats)
 def campaign_stats(session: WorkspaceSessionDep) -> CampaignStats:
     campaigns = session.exec(select(OutboundCampaign)).all()
-    with_rate = [campaign for campaign in campaigns if campaign.connect_rate > 0]
+    metrics = [campaign_call_metrics(session, campaign.id) for campaign in campaigns]
+    with_calls = [metric for metric in metrics if metric[0] > 0]
     dnc_entries = session.exec(
         select(func.count()).select_from(DoNotCallEntry)
     ).one()
@@ -586,13 +591,13 @@ def campaign_stats(session: WorkspaceSessionDep) -> CampaignStats:
         draft=sum(1 for campaign in campaigns if campaign.status == "draft"),
         completed=sum(1 for campaign in campaigns if campaign.status == "completed"),
         contacts=sum(campaign.contacts for campaign in campaigns),
-        reached=sum(campaign.completed for campaign in campaigns),
+        reached=sum(metric[1] for metric in metrics),
         avg_connect_rate=(
-            round(sum(campaign.connect_rate for campaign in with_rate) / len(with_rate), 1)
-            if with_rate
+            round(sum(metric[2] for metric in with_calls) / len(with_calls), 1)
+            if with_calls
             else 0
         ),
-        meetings_booked=sum(campaign.meetings_booked for campaign in campaigns),
+        meetings_booked=sum(metric[3] for metric in metrics),
         dnc_entries=dnc_entries,
     )
 

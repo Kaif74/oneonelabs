@@ -4,10 +4,15 @@ from uuid import uuid4
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from app.models import Agent, AgentVersion
+from app.models import Agent, AgentVersion, Call
 from app.schemas import AgentSetup
 
 _SLUG_STRIP = re.compile(r"[^a-z0-9]+")
+
+CAMPAIGN_SUMMARY_PREFIX = "Outbound campaign ["
+MEETING_OUTCOMES = frozenset(
+    {"Booked", "Demo booked", "Qualified", "Meeting booked"}
+)
 
 SNAPSHOT_FIELDS = (
     "name",
@@ -74,6 +79,23 @@ def unique_agent_id(session: Session, base: str) -> str:
 
 def unique_conversation_id() -> str:
     return f"conv_{uuid4().hex[:10]}"
+
+
+def campaign_call_filter(campaign_id: str):
+    """Match calls logged for a campaign by their summary marker."""
+    return Call.summary.like(f"{CAMPAIGN_SUMMARY_PREFIX}{campaign_id}]%")  # type: ignore[attr-defined]
+
+
+def campaign_call_metrics(
+    session: Session, campaign_id: str
+) -> tuple[int, int, float, int]:
+    """Return (calls, connected, connect_rate, meetings) from real call rows."""
+    calls = session.exec(select(Call).where(campaign_call_filter(campaign_id))).all()
+    total = len(calls)
+    connected = sum(1 for call in calls if call.status == "completed")
+    meetings = sum(1 for call in calls if call.outcome in MEETING_OUTCOMES)
+    connect_rate = round(connected / total * 100, 1) if total else 0.0
+    return total, connected, connect_rate, meetings
 
 
 def agent_snapshot(agent: Agent) -> dict:

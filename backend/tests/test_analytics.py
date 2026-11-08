@@ -34,7 +34,7 @@ def test_workspace_overview(client: TestClient) -> None:
     assert len(hotel["trend"]) == 7
 
     assert any(item["label"] == "Booked" for item in body["outcomes"])
-    assert sum(item["value"] for item in body["outcomes"]) == summary["conversations"]
+    assert 0 < sum(item["value"] for item in body["outcomes"]) <= summary["conversations"]
     assert len(body["evaluations"]) == 5
 
 
@@ -64,10 +64,18 @@ def test_timeseries_and_agent_analytics(client: TestClient) -> None:
     assert agent["summary"]["campaigns_active"] == 0
     assert len(agent["series"]) == 7
     assert len(agent["stats"]) == 6
-    assert len(agent["cost_breakdown"]) == 5
+    labels = {item["label"] for item in agent["cost_breakdown"]}
+    assert labels <= {"LLM inference", "Telephony", "Unclassified"}
+    assert not labels & {"Speech to text", "Text to speech", "Platform"}
     assert round(sum(item["value"] for item in agent["cost_breakdown"])) == 100
-    assert sum(item["value"] for item in agent["outcomes"]) == agent["summary"]["conversations"]
-    assert agent["latency"]["total_ms"] == 680
+    assert 0 < sum(item["value"] for item in agent["outcomes"]) <= agent["summary"]["conversations"]
+    assert agent["latency"] == {
+        "stt_ms": 0,
+        "llm_ms": 0,
+        "tts_ms": 0,
+        "total_ms": 0,
+        "available": False,
+    }
     assert agent["sentiment"]["positive"] > 0
 
     missing = client.get("/api/v1/analytics/agents/missing")
@@ -75,3 +83,12 @@ def test_timeseries_and_agent_analytics(client: TestClient) -> None:
 
     invalid = client.get("/api/v1/analytics/overview", params={"days": 0})
     assert invalid.status_code == 422
+
+
+def test_analytics_health_reads_snapshot_state(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["module"] == "analytics"
+    assert body["snapshots"] >= 1

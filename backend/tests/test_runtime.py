@@ -219,9 +219,9 @@ def test_transfer_tool_is_recorded(
     assert len(body["tool_calls"]) == 1
     tool_call = body["tool_calls"][0]
     assert tool_call["name"] == "transfer_to_human"
-    assert tool_call["status"] == "success"
-    assert tool_call["result"]["action"] == "transfer"
-    assert tool_call["result"]["target"] == "human"
+    assert tool_call["status"] == "error"
+    assert tool_call["result"] is None
+    assert "unavailable" in tool_call["error"]
 
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
     assert [item["role"] for item in detail["transcript"]] == [
@@ -231,6 +231,7 @@ def test_transfer_tool_is_recorded(
         "agent",
     ]
     assert detail["transcript"][2]["tool_name"] == "transfer_to_human"
+    assert detail["transcript"][2]["tool_status"] == "error"
 
     calls = client.get("/api/v1/tools/tool_transfer/calls").json()
     assert calls["total"] == 2

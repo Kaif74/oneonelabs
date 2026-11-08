@@ -597,8 +597,12 @@ export function OutboundView({
                 <CardTitle>Calling window</CardTitle>
                 <CardDescription>Local time, per contact.</CardDescription>
               </div>
-              <Badge variant={activeCampaign?.consentConfirmed ? "success" : "warning"}>
-                {activeCampaign?.consentConfirmed ? "On" : "Review"}
+              <Badge variant={activeCampaign ? (activeCampaign.consentConfirmed ? "success" : "warning") : "neutral"}>
+                {activeCampaign
+                  ? activeCampaign.consentConfirmed
+                    ? "On"
+                    : "Review"
+                  : "No campaign"}
               </Badge>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -609,7 +613,7 @@ export function OutboundView({
                     ? `${hourLabel(activeCampaign.callingWindowStart)} – ${hourLabel(
                         activeCampaign.callingWindowEnd
                       )}`
-                    : "9:00 AM – 5:00 PM"}
+                    : "No campaign selected"}
                 </div>
                 <div className="mt-2 flex gap-0.5">
                   {Array.from({ length: 24 }).map((_, hour) => (
@@ -641,13 +645,13 @@ export function OutboundView({
               <div className="flex items-center justify-between border-t border-border pt-3 text-[10px]">
                 <span className="text-muted-foreground">Max attempts per contact</span>
                 <span className="font-mono font-medium">
-                  {activeCampaign?.maxAttempts ?? 3}
+                  {activeCampaign ? activeCampaign.maxAttempts : "—"}
                 </span>
               </div>
               <div className="flex items-center justify-between text-[10px]">
                 <span className="text-muted-foreground">Retry delay</span>
                 <span className="font-mono font-medium">
-                  {retryLabel(activeCampaign?.retryDelaysMinutes ?? [240, 1440, 4320])}
+                  {activeCampaign ? retryLabel(activeCampaign.retryDelaysMinutes) : "—"}
                 </span>
               </div>
             </CardContent>
@@ -665,8 +669,6 @@ export function OutboundView({
               {[
                 `Do-not-call list synced · ${summary.dncEntries} entries`,
                 `Consent captured · ${consented} of ${summary.total} campaigns`,
-                "Recording disclosure at call start",
-                "Opt-out handled automatically",
               ].map((item) => (
                 <div
                   key={item}

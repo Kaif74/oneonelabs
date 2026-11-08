@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ChevronDown, Star } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { agentNav, workspaceFooterNav, workspaceNavWithAgents } from "@/lib/nav";
 import type { Agent } from "@/lib/types";
@@ -278,22 +278,7 @@ export function AgentSidebarContent({
         ))}
       </nav>
       <div className="mt-auto border-t border-border px-3 py-3">
-        <div className="mb-2">
-          <WorkspaceSwitcher session={session} onNavigate={onNavigate} compact />
-        </div>
-        <div className="rounded-lg border border-border bg-surface p-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-medium text-muted-foreground">Monthly usage</span>
-            <span className="font-mono text-[10px] text-foreground">41%</span>
-          </div>
-          <div className="mt-2 h-1 overflow-hidden rounded-full bg-surface-strong">
-            <div className="h-full w-[41%] rounded-full bg-foreground" />
-          </div>
-          <div className="mt-1.5 flex items-center justify-between text-[9px] text-subtle-foreground">
-            <span>4,120 / 10,000 min</span>
-            <Star className="size-2.5" />
-          </div>
-        </div>
+        <WorkspaceSwitcher session={session} onNavigate={onNavigate} compact />
       </div>
     </div>
   );

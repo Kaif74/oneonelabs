@@ -25,6 +25,7 @@ import {
 import { AgentAvatar } from "@/components/common/agent-avatar";
 import { listAgents } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
+import { toast } from "sonner";
 
 interface CommandItem {
   id: string;
@@ -125,7 +126,14 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
         .then((items) => {
           if (!cancelled) setAgents(items);
         })
-        .catch(() => undefined);
+        .catch((cause) => {
+          if (!cancelled) {
+            toast.error("Could not load agents", {
+              description:
+                cause instanceof Error ? cause.message : "Check the API connection.",
+            });
+          }
+        });
     }
     return () => {
       cancelled = true;

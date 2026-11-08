@@ -173,6 +173,7 @@ export function ConversationsView({
   const [channel, setChannel] = React.useState("all");
   const [outcome, setOutcome] = React.useState("all");
   const [tab, setTab] = React.useState("transcript");
+  const [sortOrder, setSortOrder] = React.useState<"newest" | "oldest">("newest");
 
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   const filtered = items.filter((item) => {
@@ -185,6 +186,7 @@ export function ConversationsView({
     const matchesOutcome = outcome === "all" || item.outcome === outcome;
     return matchesQuery && matchesChannel && matchesOutcome;
   });
+  const ordered = sortOrder === "newest" ? filtered : [...filtered].reverse();
 
   React.useEffect(() => {
     setTab("transcript");
@@ -192,7 +194,7 @@ export function ConversationsView({
 
   function exportCsv() {
     const header = ["id", "user", "email", "agent", "channel", "outcome", "duration_sec", "cost"];
-    const rows = filtered.map((item) => [
+    const rows = ordered.map((item) => [
       item.id,
       item.userName,
       item.userEmail,
@@ -309,13 +311,22 @@ export function ConversationsView({
               <span>{filtered.length} results</span>
               <button
                 type="button"
+                onClick={() =>
+                  setSortOrder((current) => (current === "newest" ? "oldest" : "newest"))
+                }
                 className="flex items-center gap-1 normal-case tracking-normal text-muted-foreground hover:text-foreground"
               >
-                Newest <ChevronDown className="size-3" />
+                {sortOrder === "newest" ? "Newest" : "Oldest"}
+                <ChevronDown
+                  className={cn(
+                    "size-3 transition-transform",
+                    sortOrder === "oldest" && "rotate-180"
+                  )}
+                />
               </button>
             </div>
             <div className="max-h-[320px] overflow-y-auto lg:max-h-[calc(100dvh-15.5rem)] lg:min-h-[520px]">
-              {filtered.map((conversation) => {
+              {ordered.map((conversation) => {
                 const active = conversation.id === selected?.id;
                 return (
                   <button

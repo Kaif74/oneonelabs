@@ -1,5 +1,4 @@
 import { notFound } from "next/navigation";
-import { ChevronRight } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AreaChart, Sparkline } from "@/components/common/charts";
@@ -67,7 +66,7 @@ export default async function DashboardsPage({
         ))}
       </div>
 
-      <div className="mt-5 grid gap-5 xl:grid-cols-[minmax(0,1.7fr)_minmax(320px,1fr)]">
+      <div className="mt-5">
         <Card>
           <CardHeader className="pb-2">
             <div>
@@ -100,44 +99,6 @@ export default async function DashboardsPage({
             </div>
           </CardContent>
         </Card>
-
-        <div className="space-y-5">
-          <Card>
-            <CardHeader className="pb-3">
-              <div>
-                <CardTitle>Saved views</CardTitle>
-                <CardDescription>Shared with this workspace</CardDescription>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-1">
-              {[
-                { name: "Overview", detail: "Default agent health view", active: true },
-                { name: "Cost review", detail: "Spend by model and channel" },
-                { name: "Quality", detail: "Evaluations and sentiment" },
-                { name: "Latency", detail: "STT, LLM, TTS p50/p95" },
-              ].map((view) => (
-                <button
-                  key={view.name}
-                  type="button"
-                  className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition hover:bg-surface-subtle"
-                >
-                  <span className="grid size-6 place-items-center rounded-md border border-border bg-surface text-[9px] font-medium text-muted-foreground">
-                    {view.name.slice(0, 1)}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[11px] font-medium">{view.name}</span>
-                    <span className="block text-[9px] text-subtle-foreground">{view.detail}</span>
-                  </span>
-                  {view.active ? (
-                    <span className="size-1.5 rounded-full bg-success" />
-                  ) : (
-                    <ChevronRight className="size-3 text-subtle-foreground" />
-                  )}
-                </button>
-              ))}
-            </CardContent>
-          </Card>
-        </div>
       </div>
 
       <Card className="mt-5">

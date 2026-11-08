@@ -1290,7 +1290,7 @@ function BillingSettings() {
           <div>
             <div className="flex items-center gap-2">
               <h3 className="text-[15px] font-semibold tracking-[-0.02em]">
-                {settings.plan || "Standard"}
+                {settings.plan || "Not set"}
               </h3>
               <Badge variant="purple">Current plan</Badge>
             </div>

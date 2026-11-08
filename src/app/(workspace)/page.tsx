@@ -88,9 +88,9 @@ export default async function HomePage() {
     <PageShell>
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <button
-            type="button"
-            className="inline-flex h-7 items-center gap-2 rounded-full border border-border bg-surface px-3 text-[11px] text-muted-foreground shadow-[0_1px_1px_rgba(20,20,19,0.02)]"
+          <Link
+            href="/conversations"
+            className="inline-flex h-7 items-center gap-2 rounded-full border border-border bg-surface px-3 text-[11px] text-muted-foreground shadow-[0_1px_1px_rgba(20,20,19,0.02)] transition hover:border-border-strong hover:text-foreground"
           >
             <span className="relative flex size-1.5">
               <span className="absolute inline-flex size-full animate-ping rounded-full bg-success opacity-60" />
@@ -102,7 +102,7 @@ export default async function HomePage() {
               <span className="text-subtle-foreground">· {activeAgent.name}</span>
             ) : null}
             <ChevronRight className="size-3" />
-          </button>
+          </Link>
           <p className="mt-6 text-[11px] font-medium text-muted-foreground">
             {workspaceName}
           </p>

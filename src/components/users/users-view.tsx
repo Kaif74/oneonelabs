@@ -303,7 +303,11 @@ export function UsersView() {
                       <button
                         type="button"
                         className="grid size-7 place-items-center rounded-md text-muted-foreground opacity-0 transition hover:bg-surface-strong group-hover:opacity-100"
-                        aria-label="User actions"
+                        aria-label={`Open ${user.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setSelected(user);
+                        }}
                       >
                         <MoreHorizontal className="size-4" />
                       </button>

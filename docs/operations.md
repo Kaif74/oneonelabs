@@ -105,6 +105,11 @@ reason to change them:
 | `ONEONE_AUTO_CREATE_TABLES` | `false` | Migrations own the schema. Do not enable this in production. |
 | `ONEONE_REGISTRATION_ENABLED` | `false` | Invite-only deployment. |
 | `ONEONE_COOKIE_SECURE` | `false` (from `.env.example`) | Set to `true` when the frontend is served over HTTPS. Secure cookies are rejected on plain HTTP. |
+| `ONEONE_COOKIE_DOMAIN` | empty (pass-through) | Set when the frontend and API share a parent domain; empty keeps the cookie host-only. |
+| `ONEONE_SESSION_TTL_DAYS` | `14` | Session lifetime in days. |
+| `ONEONE_INVITE_TTL_HOURS` | `72` | Invitation lifetime in hours. |
+| `ONEONE_PASSWORD_RESET_TTL_MINUTES` | `60` | Password-reset token lifetime in minutes. |
+| `ONEONE_LOGIN_MAX_ATTEMPTS` / `ONEONE_LOGIN_WINDOW_SECONDS` | `8` / `300` | In-process login throttle. See [Rate limiting and scaling](#rate-limiting-and-scaling). |
 | `ONEONE_ALLOWED_HOSTS` | `["localhost","127.0.0.1","backend"]` | Add your public API hostname before exposing the API through a proxy or load balancer. |
 | `ONEONE_CORS_ORIGINS` | `["<ONEONE_FRONTEND_URL>"]` | Keep it to the real frontend origin. |
 | `ONEONE_LOG_LEVEL` | `INFO` | Use `DEBUG` only temporarily; debug logs can include sensitive operational detail. |
@@ -120,9 +125,20 @@ These are passed through by Compose and are empty by default:
   unset. Postgres uses pgvector and an HNSW cosine index for semantic search.
 - **Telephony** (`ONEONE_TWILIO_*`, `ONEONE_TELNYX_*`,
   `ONEONE_TELEPHONY_WEBHOOK_BASE_URL`, `ONEONE_TELEPHONY_VOICE_URL`): required
-  only for real dialing and carrier webhooks.
+  only for real dialing and carrier webhooks. `ONEONE_TELEPHONY_MEDIA_TOKEN` is
+  optional and adds a shared `token` custom parameter requirement to the
+  unauthenticated Twilio media WebSocket at `WS /api/v1/telephony/twilio/media`.
+  Telnyx media streaming is not implemented; Telnyx is used for dialing and
+  status events only.
 - **SMTP** (`ONEONE_SMTP_*`): required for password-reset email. Invitations can
-  still be copied from the UI without SMTP.
+  still be copied from the UI without SMTP. Reset tokens use the `oneone_rst_`
+  prefix, are stored hashed, are single-use, and expire after
+  `ONEONE_PASSWORD_RESET_TTL_MINUTES` (60 by default). Without SMTP,
+  `POST /api/v1/auth/password/forgot` returns `503`.
+- **Outbound fetch policy** (`ONEONE_ALLOW_PRIVATE_WEBHOOKS`): keep `false` in
+  production. It is the SSRF boundary for tool calls, webhook delivery,
+  integration health checks, and knowledge URL ingestion; setting it to `true`
+  permits private and loopback destinations.
 
 See `.env.example` for the full template and `backend/app/core/config.py` for the
 authoritative setting names and defaults.

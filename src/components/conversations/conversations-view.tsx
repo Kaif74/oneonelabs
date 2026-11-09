@@ -6,10 +6,14 @@ import {
   BarChart3,
   ChevronDown,
   Download,
+  MessagesSquare,
   Search,
+  SearchX,
   Star,
 } from "lucide-react";
 import { toast } from "sonner";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Kbd } from "@astryxdesign/core/Kbd";
 import type { Conversation, TranscriptItem } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -174,6 +178,7 @@ export function ConversationsView({
   const [outcome, setOutcome] = React.useState("all");
   const [tab, setTab] = React.useState("transcript");
   const [sortOrder, setSortOrder] = React.useState<"newest" | "oldest">("newest");
+  const searchRef = React.useRef<HTMLInputElement>(null);
 
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   const filtered = items.filter((item) => {
@@ -191,6 +196,43 @@ export function ConversationsView({
   React.useEffect(() => {
     setTab("transcript");
   }, [selectedId]);
+
+  React.useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
+
+      if (event.key === "/" && !typing) {
+        event.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (event.key === "Escape" && typing) {
+        target?.blur();
+        return;
+      }
+      if (typing || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) {
+        return;
+      }
+      if (ordered.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      const currentIndex = ordered.findIndex((item) => item.id === selectedId);
+      const nextIndex =
+        event.key === "ArrowDown"
+          ? Math.min(ordered.length - 1, Math.max(0, currentIndex) + 1)
+          : Math.max(0, (currentIndex < 0 ? 0 : currentIndex) - 1);
+      setSelectedId(ordered[nextIndex].id);
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [ordered, selectedId]);
 
   function exportCsv() {
     const header = ["id", "user", "email", "agent", "channel", "outcome", "duration_sec", "cost"];
@@ -263,11 +305,15 @@ export function ConversationsView({
         <div className="relative min-w-[220px] flex-1 sm:max-w-[320px]">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
           <Input
+            ref={searchRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search by user, summary, or ID..."
-            className="h-8 pl-8 text-xs"
+            className="h-8 pl-8 pr-12 text-xs"
           />
+          <span className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 items-center gap-1 sm:flex">
+            <Kbd keys="/" />
+          </span>
         </div>
         <Select value={channel} onValueChange={setChannel}>
           <SelectTrigger className="h-8 w-auto min-w-[120px] gap-2 text-xs">
@@ -379,24 +425,25 @@ export function ConversationsView({
                 );
               })}
               {filtered.length === 0 ? (
-                <div className="px-4 py-12 text-center">
-                  <p className="text-xs font-medium">No conversations found</p>
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    Try a different search or filter.
-                  </p>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    className="mt-3"
-                    onClick={() => {
-                      setQuery("");
-                      setChannel("all");
-                      setOutcome("all");
-                    }}
-                  >
-                    Clear filters
-                  </Button>
-                </div>
+                <EmptyState
+                  isCompact
+                  icon={<SearchX className="size-5" />}
+                  title="No conversations found"
+                  description="Try a different search or filter."
+                  actions={
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setQuery("");
+                        setChannel("all");
+                        setOutcome("all");
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  }
+                />
               ) : null}
             </div>
           </div>
@@ -561,13 +608,12 @@ export function ConversationsView({
               </div>
             </div>
           ) : (
-            <div className="grid min-h-[520px] place-items-center p-8 text-center">
-              <div>
-                <p className="text-sm font-medium">Select a conversation</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Pick a call from the list to inspect the transcript.
-                </p>
-              </div>
+            <div className="grid min-h-[520px] place-items-center p-8">
+              <EmptyState
+                icon={<MessagesSquare className="size-5" />}
+                title="Select a conversation"
+                description="Pick a call from the list to inspect the transcript. Use the arrow keys to move between conversations."
+              />
             </div>
           )}
         </div>

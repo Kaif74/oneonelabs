@@ -36,7 +36,7 @@ export function StartConversationRow({ className }: { className?: string }) {
         className
       )}
     >
-      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-surface text-foreground shadow-[0_1px_1px_rgba(20,20,19,0.03)]">
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-surface text-foreground shadow-[0_1px_1px_var(--color-shadow)]">
         <MessageSquareText className="size-4" />
       </span>
       <span className="min-w-0 flex-1">

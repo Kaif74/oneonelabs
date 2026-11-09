@@ -17,9 +17,9 @@ const variants: Record<BadgeVariant, string> = {
   warning: "bg-warning-soft text-warning",
   danger: "bg-danger-soft text-danger",
   info: "bg-info-soft text-info",
-  purple: "bg-[#f4eeff] text-[#6d3fc0]",
+  purple: "bg-purple-subtle text-purple-vivid",
   outline: "border border-border bg-surface text-muted-foreground",
-  dark: "bg-foreground text-white",
+  dark: "bg-foreground text-background",
 };
 
 const dotColors: Record<BadgeVariant, string> = {
@@ -28,9 +28,9 @@ const dotColors: Record<BadgeVariant, string> = {
   warning: "bg-warning",
   danger: "bg-danger",
   info: "bg-info",
-  purple: "bg-[#6d3fc0]",
+  purple: "bg-purple-vivid",
   outline: "bg-muted-foreground",
-  dark: "bg-white",
+  dark: "bg-background",
 };
 
 export function Badge({

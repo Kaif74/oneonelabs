@@ -40,37 +40,37 @@ const kindStyles: Record<
   trigger: {
     icon: Play,
     label: "Trigger",
-    iconBox: "bg-[#eef7ef] text-[#237a43]",
-    border: "border-[#d5ead9]",
+    iconBox: "bg-green-subtle text-green-vivid",
+    border: "border-green-ring",
   },
   agent: {
     icon: Bot,
     label: "Agent",
-    iconBox: "bg-[#f5f4f0] text-[#3f3f3a]",
+    iconBox: "bg-gray-subtle text-gray-vivid",
     border: "border-border",
   },
   tool: {
     icon: Wrench,
     label: "Tool",
-    iconBox: "bg-[#eef3ff] text-[#2d5bb8]",
-    border: "border-[#dbe5fb]",
+    iconBox: "bg-blue-subtle text-blue-vivid",
+    border: "border-blue-ring",
   },
   logic: {
     icon: GitBranch,
     label: "Logic",
-    iconBox: "bg-[#fdf6e9] text-[#8a6114]",
-    border: "border-[#f0e2c5]",
+    iconBox: "bg-yellow-subtle text-yellow-vivid",
+    border: "border-yellow-ring",
   },
   transfer: {
     icon: PhoneForwarded,
     label: "Transfer",
-    iconBox: "bg-[#f4eeff] text-[#6d3fc0]",
-    border: "border-[#e6dbf9]",
+    iconBox: "bg-purple-subtle text-purple-vivid",
+    border: "border-purple-ring",
   },
   end: {
     icon: Square,
     label: "End",
-    iconBox: "bg-[#f5f4f0] text-[#5f5f59]",
+    iconBox: "bg-gray-subtle text-gray-vivid",
     border: "border-border",
   },
 };
@@ -297,7 +297,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                 </Button>
               </div>
             </div>
-            <div className="dot-grid relative overflow-auto bg-[#fbfaf7]" style={{ maxHeight: 660 }}>
+            <div className="dot-grid relative overflow-auto bg-muted" style={{ maxHeight: 660 }}>
               {nodes.length === 0 ? (
                 <div className="flex min-h-[420px] flex-col items-center justify-center gap-2 p-10 text-center">
                   <GitBranch className="size-6 text-subtle-foreground" />
@@ -328,7 +328,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                         markerHeight="6"
                         orient="auto-start-reverse"
                       >
-                        <path d="M 0 0 L 10 5 L 0 10 z" fill="#b9b8b1" />
+                        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-border-emphasized)" />
                       </marker>
                     </defs>
                     {edges.map((edge) => {
@@ -341,7 +341,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                           <path
                             d={path.d}
                             fill="none"
-                            stroke="#c9c8c2"
+                            stroke="var(--color-border-emphasized)"
                             strokeWidth="1.5"
                             markerEnd="url(#workflow-arrow)"
                           />
@@ -353,15 +353,15 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                                 width="44"
                                 height="16"
                                 rx="4"
-                                fill="#fff"
-                                stroke="#e8e7e3"
+                                fill="var(--color-background-surface)"
+                                stroke="var(--color-border)"
                               />
                               <text
                                 x={path.labelX}
                                 y={path.labelY + 3}
                                 textAnchor="middle"
                                 fontSize="9"
-                                fill="#71716d"
+                                fill="var(--color-text-secondary)"
                               >
                                 {edge.label}
                               </text>
@@ -382,9 +382,9 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                         type="button"
                         onClick={() => setSelectedId(node.id)}
                         className={cn(
-                          "absolute w-[200px] rounded-xl border bg-surface px-3 py-2.5 text-left shadow-[0_2px_6px_-2px_rgba(20,20,19,0.08)] transition hover:-translate-y-px hover:shadow-[0_8px_18px_-8px_rgba(20,20,19,0.2)]",
+                          "absolute w-[200px] rounded-xl border bg-surface px-3 py-2.5 text-left shadow-[0_2px_6px_-2px_var(--color-shadow)] transition hover:-translate-y-px hover:shadow-[0_8px_18px_-8px_var(--color-shadow)]",
                           style.border,
-                          active && "ring-2 ring-foreground/70 ring-offset-2 ring-offset-[#fbfaf7]"
+                          active && "ring-2 ring-foreground/70 ring-offset-2 ring-offset-muted"
                         )}
                         style={{ left: node.x, top: node.y, height: NODE_HEIGHT }}
                       >
@@ -409,9 +409,9 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                             </span>
                           </span>
                         </span>
-                        <span className="absolute -right-[5px] top-1/2 size-2.5 -translate-y-1/2 rounded-full border-2 border-surface bg-[#c9c8c2]" />
+                        <span className="absolute -right-[5px] top-1/2 size-2.5 -translate-y-1/2 rounded-full border-2 border-surface bg-border-strong" />
                         {node.kind !== "trigger" ? (
-                          <span className="absolute -left-[5px] top-1/2 size-2.5 -translate-y-1/2 rounded-full border-2 border-surface bg-[#c9c8c2]" />
+                          <span className="absolute -left-[5px] top-1/2 size-2.5 -translate-y-1/2 rounded-full border-2 border-surface bg-border-strong" />
                         ) : null}
                       </button>
                     );

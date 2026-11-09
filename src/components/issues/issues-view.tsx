@@ -349,10 +349,10 @@ export function IssuesView({ agentId }: { agentId?: string }) {
             </CardContent>
           </Card>
 
-          <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
+          <Card className="panel-tint">
             <CardContent className="p-4">
               <div className="flex items-center gap-2 text-xs font-medium">
-                <Filter className="size-3.5 text-[#6d4aff]" /> Triage workflow
+                <Filter className="size-3.5 text-purple-vivid" /> Triage workflow
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
                 Move an issue from open to investigating to resolved. Every change is recorded

@@ -20,12 +20,12 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 const avatarStyles: Record<string, string> = {
-  blue: "bg-[linear-gradient(145deg,#d9e7ff,#c6d4f7)] text-[#23428c]",
-  green: "bg-[linear-gradient(145deg,#dcf2e4,#bfe8cf)] text-[#17643a]",
-  amber: "bg-[linear-gradient(145deg,#f8ebd2,#efd39d)] text-[#754807]",
-  violet: "bg-[linear-gradient(145deg,#f0e8ff,#d9c8fb)] text-[#5b2ba8]",
-  rose: "bg-[linear-gradient(145deg,#ffe8ea,#ffcbd1)] text-[#9c2734]",
-  stone: "bg-[linear-gradient(145deg,#f0f0ec,#deded7)] text-[#4d4d47]",
+  blue: "agent-avatar-tint avatar-blue",
+  green: "agent-avatar-tint avatar-emerald",
+  amber: "agent-avatar-tint avatar-amber",
+  violet: "agent-avatar-tint avatar-violet",
+  rose: "agent-avatar-tint avatar-rose",
+  stone: "agent-avatar-tint avatar-stone",
 };
 
 function avatarClass(color: string) {
@@ -63,7 +63,7 @@ export function UserMenu({
           <button
             type="button"
             className={cn(
-              "ml-1 grid size-8 place-items-center rounded-full text-[11px] font-semibold ring-1 ring-inset ring-black/5 transition hover:brightness-95",
+              "ml-1 grid size-8 place-items-center rounded-full text-[11px] font-semibold ring-1 ring-inset ring-border transition hover:brightness-95",
               avatarClass(session.user.avatarColor)
             )}
             aria-label="Account menu"
@@ -73,11 +73,11 @@ export function UserMenu({
         ) : (
           <button
             type="button"
-            className="flex w-full items-center gap-2.5 rounded-lg border border-border bg-surface px-2 py-2 text-left shadow-[0_1px_1px_rgba(20,20,19,0.02)] transition hover:border-border-strong"
+            className="flex w-full items-center gap-2.5 rounded-lg border border-border bg-surface px-2 py-2 text-left shadow-[0_1px_1px_var(--color-shadow)] transition hover:border-border-strong"
           >
             <span
               className={cn(
-                "grid size-7 shrink-0 place-items-center rounded-full text-[10px] font-semibold ring-1 ring-inset ring-black/5",
+                "grid size-7 shrink-0 place-items-center rounded-full text-[10px] font-semibold ring-1 ring-inset ring-border",
                 avatarClass(session.user.avatarColor)
               )}
             >

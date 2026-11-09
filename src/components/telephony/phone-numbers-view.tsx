@@ -63,9 +63,9 @@ import {
 import { cn, formatCurrency } from "@/lib/utils";
 
 const providerStyles: Record<string, string> = {
-  Twilio: "bg-[#fdf0ef] text-[#b23b34]",
-  Telnyx: "bg-[#eef7ef] text-[#237a43]",
-  "SIP trunk": "bg-[#eef3ff] text-[#2d5bb8]",
+  Twilio: "bg-red-subtle text-red-vivid",
+  Telnyx: "bg-green-subtle text-green-vivid",
+  "SIP trunk": "bg-blue-subtle text-blue-vivid",
 };
 
 const carrierMeta: Record<
@@ -75,17 +75,17 @@ const carrierMeta: Record<
   Twilio: {
     description: "Buy local and toll-free numbers in 100+ countries. SMS included.",
     icon: Phone,
-    tone: "bg-[#fdf0ef] text-[#b23b34]",
+    tone: "bg-red-subtle text-red-vivid",
   },
   Telnyx: {
     description: "Low-latency SIP and programmable voice with competitive rates.",
     icon: Wifi,
-    tone: "bg-[#eef7ef] text-[#237a43]",
+    tone: "bg-green-subtle text-green-vivid",
   },
   "SIP trunk": {
     description: "Point your existing PBX at the Pipecat media edge.",
     icon: Radio,
-    tone: "bg-[#eef3ff] text-[#2d5bb8]",
+    tone: "bg-blue-subtle text-blue-vivid",
   },
 };
 
@@ -535,7 +535,7 @@ export function PhoneNumbersView({
                 className={cn(
                   "rounded-full px-2.5 py-1 capitalize transition-colors",
                   callFilter === filter
-                    ? "bg-foreground font-medium text-white"
+                    ? "bg-foreground font-medium text-on-accent"
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >

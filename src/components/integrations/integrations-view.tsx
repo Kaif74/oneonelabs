@@ -386,9 +386,9 @@ export function IntegrationsView() {
       )}
 
       <div className="mt-6 grid gap-3 lg:grid-cols-2">
-        <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
+        <Card className="panel-tint">
           <CardContent className="p-5">
-            <span className="grid size-8 place-items-center rounded-lg bg-[#f4eeff] text-[#6d3fc0]">
+            <span className="grid size-8 place-items-center rounded-lg bg-purple-subtle text-purple-vivid">
               <Webhook className="size-4" />
             </span>
             <h3 className="mt-3 text-[13px] font-semibold">Build your own action</h3>

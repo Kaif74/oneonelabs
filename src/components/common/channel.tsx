@@ -10,11 +10,11 @@ import type { Channel } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const map: Record<Channel, { icon: LucideIcon; className: string }> = {
-  Web: { icon: Globe2, className: "bg-[#eef3ff] text-[#2d5bb8]" },
-  Phone: { icon: Phone, className: "bg-[#eef7ef] text-[#237a43]" },
-  WhatsApp: { icon: MessageCircle, className: "bg-[#e8f8ee] text-[#1a7f45]" },
-  SMS: { icon: MessageSquare, className: "bg-[#f9f1e6] text-[#9a5b17]" },
-  Slack: { icon: Hash, className: "bg-[#f5eeff] text-[#6b3aa8]" },
+  Web: { icon: Globe2, className: "bg-blue-subtle text-blue-vivid" },
+  Phone: { icon: Phone, className: "bg-green-subtle text-green-vivid" },
+  WhatsApp: { icon: MessageCircle, className: "bg-green-subtle text-green-vivid" },
+  SMS: { icon: MessageSquare, className: "bg-orange-subtle text-orange-vivid" },
+  Slack: { icon: Hash, className: "bg-purple-subtle text-purple-vivid" },
 };
 
 export function ChannelIcon({

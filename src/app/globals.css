@@ -184,6 +184,65 @@ a {
   background-size: 18px 18px;
 }
 
+/*
+ * Token-backed decorative surfaces. These replace the old hand-picked hex
+ * gradients so every tint follows the active Astryx theme.
+ */
+.panel-tint {
+  background-image: linear-gradient(
+    145deg,
+    var(--color-background-surface) 0%,
+    var(--color-background-muted) 100%
+  );
+}
+
+.panel-tint-accent {
+  background-image: linear-gradient(
+    110deg,
+    var(--color-background-surface) 0%,
+    color-mix(in srgb, var(--color-background-purple) 16%, var(--color-background-surface)) 100%
+  );
+}
+
+.agent-avatar-tint {
+  background-image: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--avatar-hue) 45%, var(--color-background-surface)) 0%,
+    var(--avatar-hue) 100%
+  );
+  color: var(--avatar-ink);
+}
+
+.avatar-amber {
+  --avatar-hue: var(--color-background-yellow);
+  --avatar-ink: var(--color-text-yellow);
+}
+
+.avatar-violet {
+  --avatar-hue: var(--color-background-purple);
+  --avatar-ink: var(--color-text-purple);
+}
+
+.avatar-emerald {
+  --avatar-hue: var(--color-background-green);
+  --avatar-ink: var(--color-text-green);
+}
+
+.avatar-blue {
+  --avatar-hue: var(--color-background-blue);
+  --avatar-ink: var(--color-text-blue);
+}
+
+.avatar-rose {
+  --avatar-hue: var(--color-background-red);
+  --avatar-ink: var(--color-text-red);
+}
+
+.avatar-stone {
+  --avatar-hue: var(--color-background-gray);
+  --avatar-ink: var(--color-text-gray);
+}
+
 .sheen {
   background-image: linear-gradient(
     100deg,

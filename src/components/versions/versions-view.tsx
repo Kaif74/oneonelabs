@@ -308,10 +308,10 @@ export function VersionsView({
               </Card>
             ) : null}
 
-            <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
+            <Card className="panel-tint">
               <CardContent className="p-4">
                 <div className="flex items-center gap-2 text-xs font-medium">
-                  <Rocket className="size-3.5 text-[#6d4aff]" /> Voice-native versioning
+                  <Rocket className="size-3.5 text-purple-vivid" /> Voice-native versioning
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
                   Prompts, tools, workflow JSON, and voice settings are versioned together so a

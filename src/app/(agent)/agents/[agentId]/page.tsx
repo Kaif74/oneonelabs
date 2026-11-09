@@ -124,7 +124,7 @@ export default async function SpotlightPage({
         }
       />
 
-      <div className="overflow-hidden rounded-2xl border border-border bg-[linear-gradient(135deg,#f8f6ef_0%,#fbfaf7_48%,#f4f3ed_100%)]">
+      <div className="panel-tint overflow-hidden rounded-2xl border border-border">
         <div className="relative px-5 py-6 sm:px-8 sm:py-8 lg:px-10">
           <div className="dot-grid pointer-events-none absolute inset-0 opacity-[0.35]" />
           <div className="relative grid items-center gap-8 lg:grid-cols-[1.15fr_0.85fr]">
@@ -186,11 +186,11 @@ export default async function SpotlightPage({
 
             <div className="relative hidden lg:block">
               <div className="relative mx-auto flex size-[310px] items-center justify-center">
-                <div className="absolute inset-0 rounded-full border border-[#e7e3d8]" />
-                <div className="absolute inset-8 rounded-full border border-[#e9e5db]" />
-                <div className="absolute inset-16 rounded-full border border-[#ede9e0]" />
-                <div className="absolute inset-0 rounded-full bg-[radial-gradient(circle_at_50%_40%,rgba(255,255,255,0.85),transparent_62%)]" />
-                <div className="absolute inset-20 rounded-full bg-surface shadow-[0_22px_60px_-20px_rgba(20,20,19,0.28)] ring-1 ring-black/[0.04]" />
+                <div className="absolute inset-0 rounded-full border border-border" />
+                <div className="absolute inset-8 rounded-full border border-border/70" />
+                <div className="absolute inset-16 rounded-full border border-border/50" />
+                <div className="absolute inset-0 rounded-full bg-[radial-gradient(circle_at_50%_40%,var(--color-background-surface),transparent_62%)]" />
+                <div className="absolute inset-20 rounded-full bg-surface shadow-[0_22px_60px_-20px_var(--color-shadow)] ring-1 ring-border" />
                 <div className="relative flex flex-col items-center">
                   <AgentAvatar
                     initials={agent.initials}
@@ -213,11 +213,11 @@ export default async function SpotlightPage({
                   </div>
                 </div>
               </div>
-              <div className="absolute -bottom-1 left-1/2 w-[270px] -translate-x-1/2 rounded-xl border border-border bg-surface/90 p-3 shadow-[0_12px_32px_-18px_rgba(20,20,19,0.3)] backdrop-blur">
+              <div className="absolute -bottom-1 left-1/2 w-[270px] -translate-x-1/2 rounded-xl border border-border bg-surface/90 p-3 shadow-[0_12px_32px_-18px_var(--color-shadow)] backdrop-blur">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <span className="grid size-7 place-items-center rounded-lg bg-[#f4f1e8]">
-                      <AudioLines className="size-3.5 text-[#7d641d]" />
+                    <span className="grid size-7 place-items-center rounded-lg bg-yellow-subtle">
+                      <AudioLines className="size-3.5 text-yellow-vivid" />
                     </span>
                     <div>
                       <div className="text-[10px] font-medium">{agent.voiceName}</div>
@@ -358,7 +358,7 @@ export default async function SpotlightPage({
                 return (
                   <div key={item.key} className="flex items-start gap-2.5 py-1.5">
                     {done ? (
-                      <span className="mt-0.5 grid size-4 place-items-center rounded-full bg-foreground text-white">
+                      <span className="mt-0.5 grid size-4 place-items-center rounded-full bg-foreground text-on-accent">
                         <Check className="size-2.5" />
                       </span>
                     ) : (
@@ -408,7 +408,7 @@ export default async function SpotlightPage({
                 : "No chunks indexed",
             href: `/agents/${agent.id}/knowledge-base`,
             icon: BookOpen,
-            tone: "bg-[#eef3ff] text-[#2d5bb8]",
+            tone: "bg-blue-subtle text-blue-vivid",
           },
           {
             label: "Tools",
@@ -419,7 +419,7 @@ export default async function SpotlightPage({
                 : "No tools configured",
             href: `/agents/${agent.id}/tools`,
             icon: Wrench,
-            tone: "bg-[#fdf6e9] text-[#8a6114]",
+            tone: "bg-yellow-subtle text-yellow-vivid",
           },
           {
             label: "Tests",
@@ -427,7 +427,7 @@ export default async function SpotlightPage({
             detail: agentTests.length > 0 ? "Across configured tests" : "No tests created",
             href: `/agents/${agent.id}/tests`,
             icon: FlaskConical,
-            tone: "bg-[#eef7ef] text-[#237a43]",
+            tone: "bg-green-subtle text-green-vivid",
           },
           {
             label: "Phone Numbers",
@@ -437,7 +437,7 @@ export default async function SpotlightPage({
               : "Attach a number in Telephony",
             href: `/agents/${agent.id}/settings`,
             icon: Phone,
-            tone: "bg-[#f4eeff] text-[#6d3fc0]",
+            tone: "bg-purple-subtle text-purple-vivid",
           },
         ].map((module) => {
           const Icon = module.icon;
@@ -445,7 +445,7 @@ export default async function SpotlightPage({
             <Link
               key={module.label}
               href={module.href}
-              className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-4 transition hover:border-border-strong hover:shadow-[0_8px_24px_-18px_rgba(20,20,19,0.3)]"
+              className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-4 transition hover:border-border-strong hover:shadow-[0_8px_24px_-18px_var(--color-shadow)]"
             >
               <span className={`grid size-8 shrink-0 place-items-center rounded-lg ${module.tone}`}>
                 <Icon className="size-4" />
@@ -465,9 +465,9 @@ export default async function SpotlightPage({
         })}
       </div>
 
-      <div className="mt-6 flex items-center justify-between rounded-xl border border-border bg-[linear-gradient(110deg,#fcfbf7,#f7f4ff)] px-4 py-3">
+      <div className="panel-tint mt-6 flex items-center justify-between rounded-xl border border-border px-4 py-3">
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-          <Sparkles className="size-3.5 text-[#6d4aff]" />
+          <Sparkles className="size-3.5 text-purple-vivid" />
           Need to change how this agent behaves? Update its prompt, voice, and tools.
         </div>
         <Button variant="secondary" size="sm" asChild>

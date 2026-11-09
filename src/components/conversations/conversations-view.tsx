@@ -142,7 +142,7 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
             "rounded-xl px-3 py-2 text-xs leading-relaxed",
             isAgent
               ? "rounded-tl-sm border border-border bg-surface"
-              : "rounded-tr-sm bg-foreground text-white"
+              : "rounded-tr-sm bg-foreground text-on-accent"
           )}
         >
           {item.text}

@@ -322,7 +322,7 @@ export function CommandMenuButton({
     <button
       type="button"
       onClick={() => setOpen(true)}
-      className="group flex h-8 w-full items-center gap-2 rounded-lg border border-border bg-surface px-2.5 text-xs text-muted-foreground shadow-[0_1px_1px_rgba(20,20,19,0.02)] transition hover:border-border-strong hover:text-foreground"
+      className="group flex h-8 w-full items-center gap-2 rounded-lg border border-border bg-surface px-2.5 text-xs text-muted-foreground shadow-[0_1px_1px_var(--color-shadow)] transition hover:border-border-strong hover:text-foreground"
     >
       <Search className="size-3.5" />
       <span className="flex-1 text-left">Search & create</span>

@@ -24,18 +24,18 @@ export default async function AnalysisPage({
   const maxTopic = Math.max(1, ...analytics.topics.map((topic) => topic.count));
   const costColors = [
     "bg-foreground",
-    "bg-[#5b8cff]",
-    "bg-[#7cc4a4]",
-    "bg-[#f0b35b]",
-    "bg-[#d9d8d3]",
+    "bg-blue-vivid",
+    "bg-teal-vivid",
+    "bg-yellow-vivid",
+    "bg-border-strong",
   ];
   const outcomeColors = [
-    "#18181b",
-    "#5b8cff",
-    "#7cc4a4",
-    "#f0b35b",
-    "#d9d8d3",
-    "#e08a8a",
+    "var(--color-text-primary)",
+    "var(--color-text-blue)",
+    "var(--color-text-teal)",
+    "var(--color-text-yellow)",
+    "var(--color-text-gray)",
+    "var(--color-text-red)",
   ];
 
   return (
@@ -131,7 +131,7 @@ export default async function AnalysisPage({
           <CardContent className="space-y-4">
             {[
               { label: "Positive", value: analytics.sentiment.positive, icon: ThumbsUp, tone: "text-success", bar: "bg-success" },
-              { label: "Neutral", value: analytics.sentiment.neutral, icon: Minus, tone: "text-muted-foreground", bar: "bg-[#c9c8c2]" },
+              { label: "Neutral", value: analytics.sentiment.neutral, icon: Minus, tone: "text-muted-foreground", bar: "bg-border-strong" },
               { label: "Negative", value: analytics.sentiment.negative, icon: ThumbsDown, tone: "text-danger", bar: "bg-danger" },
             ].map((item) => {
               const Icon = item.icon;
@@ -172,7 +172,7 @@ export default async function AnalysisPage({
               data={analytics.series.map((point) => point.successRate)}
               height={170}
               labels={false}
-              color="#6d4aff"
+              color="var(--color-text-purple)"
             />
             <div className="mt-2 flex justify-between px-1 text-[10px] text-subtle-foreground">
               {analytics.series.map((point) => (

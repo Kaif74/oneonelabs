@@ -60,7 +60,7 @@ export default async function DashboardsPage({
             <Sparkline
               data={stat.history.length > 1 ? stat.history : [stat.value, stat.value]}
               className="mt-1.5 w-full opacity-70"
-              color={stat.positive ? "#16803c" : "#b42318"}
+              color={stat.positive ? "var(--color-text-success)" : "var(--color-text-error)"}
             />
           </div>
         ))}

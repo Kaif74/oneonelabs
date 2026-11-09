@@ -155,7 +155,7 @@ export function SettingsView() {
                       className={cn(
                         "flex h-8 shrink-0 items-center gap-2 rounded-md px-2 text-left text-xs transition",
                         active === section.id
-                          ? "bg-surface font-medium text-foreground shadow-[0_1px_2px_rgba(20,20,19,0.05)]"
+                          ? "bg-surface font-medium text-foreground shadow-[0_1px_2px_var(--color-shadow)]"
                           : "text-muted-foreground hover:bg-surface-subtle hover:text-foreground"
                       )}
                     >
@@ -318,7 +318,7 @@ function GeneralSettings() {
         }
       >
         <div className="flex items-center gap-4">
-          <span className="grid size-14 place-items-center overflow-hidden rounded-xl bg-[linear-gradient(145deg,#f4eeff,#e5d9ff)] text-lg font-semibold text-[#6d3fc0]">
+          <span className="agent-avatar-tint avatar-violet grid size-14 place-items-center overflow-hidden rounded-xl text-lg font-semibold">
             {logoUrl ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={logoUrl} alt="" className="size-full object-cover" />
@@ -836,7 +836,7 @@ interface Member {
 }
 
 const roleStyles: Record<Member["role"], string> = {
-  Owner: "bg-[#f4eeff] text-[#6d3fc0]",
+  Owner: "bg-purple-subtle text-purple-vivid",
   Admin: "bg-info-soft text-info",
   Editor: "bg-success-soft text-success",
   Viewer: "bg-surface-strong text-muted-foreground",
@@ -1285,7 +1285,7 @@ function BillingSettings() {
 
   return (
     <div className="space-y-4">
-      <Card className="overflow-hidden bg-[linear-gradient(120deg,#fbfaf7,#f8f5ff)]">
+      <Card className="panel-tint overflow-hidden">
         <CardContent className="flex flex-wrap items-start justify-between gap-4 p-5">
           <div>
             <div className="flex items-center gap-2">
@@ -1520,9 +1520,9 @@ function ApiKeysSettings() {
         </div>
       </Panel>
 
-      <div className="rounded-xl border border-border bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)] p-4">
+      <div className="panel-tint rounded-xl border border-border p-4">
         <div className="flex items-center gap-1.5 text-xs font-medium">
-          <Lock className="size-3.5 text-[#6d3fc0]" /> Keys are shown once
+          <Lock className="size-3.5 text-purple-vivid" /> Keys are shown once
         </div>
         <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
           Store keys in a secret manager. Requests are scoped, rate-limited, and logged in the

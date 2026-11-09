@@ -66,11 +66,11 @@ export function WorkspaceSwitcher({
           <button
             type="button"
             className={cn(
-              "flex w-full items-center gap-2.5 rounded-lg border border-border bg-surface px-2 text-left shadow-[0_1px_1px_rgba(20,20,19,0.02)] transition hover:border-border-strong",
+              "flex w-full items-center gap-2.5 rounded-lg border border-border bg-surface px-2 text-left shadow-[0_1px_1px_var(--color-shadow)] transition hover:border-border-strong",
               compact ? "py-1.5" : "py-2"
             )}
           >
-            <span className="grid size-7 shrink-0 place-items-center rounded-md bg-[#dcf2e4] text-[10px] font-semibold text-[#17643a]">
+            <span className="grid size-7 shrink-0 place-items-center rounded-md bg-green-subtle text-[10px] font-semibold text-green-vivid">
               {workspaceInitial(current.name)}
             </span>
             <span className="min-w-0 flex-1">

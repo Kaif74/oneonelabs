@@ -140,7 +140,7 @@ export function VoicesView() {
               className="group overflow-hidden transition hover:border-border-strong"
             >
               <div className="relative flex items-start gap-3 p-4">
-                <span className="panel-tint grid size-10 shrink-0 place-items-center rounded-lg text-[11px] font-semibold uppercase text-muted-foreground">
+                <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-[linear-gradient(145deg,#f6f5f0,#e9e7df)] text-[11px] font-semibold uppercase text-muted-foreground">
                   {voice.id}
                 </span>
                 <div className="min-w-0 flex-1">
@@ -217,9 +217,9 @@ export function VoicesView() {
           </CardContent>
         </Card>
 
-        <div className="panel-tint rounded-xl border border-border p-5">
+        <div className="rounded-xl border border-border bg-[linear-gradient(145deg,#fcfbf7,#f4f1ff)] p-5">
           <span className="grid size-9 place-items-center rounded-lg bg-surface shadow-sm">
-            <AudioLines className="size-4 text-purple-vivid" />
+            <AudioLines className="size-4 text-[#6d4aff]" />
           </span>
           <h3 className="mt-3 text-sm font-semibold tracking-[-0.01em]">Bring your own voice</h3>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">

@@ -371,10 +371,10 @@ export function GuardrailsView({ agentId }: { agentId?: string }) {
         </div>
       )}
 
-      <Card className="panel-tint mt-6">
+      <Card className="mt-6 bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
         <CardContent className="p-4">
           <div className="flex items-center gap-2 text-xs font-medium">
-            <ShieldCheck className="size-3.5 text-purple-vivid" /> How guardrails run
+            <ShieldCheck className="size-3.5 text-[#6d4aff]" /> How guardrails run
           </div>
           <p className="mt-1.5 max-w-3xl text-[11px] leading-relaxed text-muted-foreground">
             The runtime evaluates enabled guardrails against the caller message and the model

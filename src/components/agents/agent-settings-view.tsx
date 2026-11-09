@@ -233,7 +233,7 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
             </CardContent>
           </Card>
 
-          <Card className="border-red-ring">
+          <Card className="border-[#f0c9c4]">
             <CardHeader>
               <div>
                 <CardTitle className="text-danger">Danger zone</CardTitle>

@@ -61,9 +61,9 @@ function typeIcon(type: AgentTest["type"]) {
 }
 
 function typeTone(type: AgentTest["type"]) {
-  if (type === "Scenario") return "bg-blue-subtle text-blue-vivid";
-  if (type === "Tool") return "bg-yellow-subtle text-yellow-vivid";
-  return "bg-purple-subtle text-purple-vivid";
+  if (type === "Scenario") return "bg-[#eef3ff] text-[#2d5bb8]";
+  if (type === "Tool") return "bg-[#fdf6e9] text-[#8a6114]";
+  return "bg-[#f4eeff] text-[#6d3fc0]";
 }
 
 function latencyLabel(ms: number): string {
@@ -518,7 +518,7 @@ export function TestsView({
           </Card>
         )}
         <Card className="flex items-start gap-3 p-4">
-          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-blue-subtle text-blue-vivid">
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[#eef3ff] text-[#2d5bb8]">
             <History className="size-4" />
           </span>
           <div className="min-w-0 flex-1">
@@ -882,8 +882,8 @@ function RunResultDialog({
                           turn.role === "agent"
                             ? "border-border bg-surface-subtle"
                             : turn.role === "tool"
-                              ? "border-yellow-ring bg-yellow-subtle"
-                              : "border-blue-ring bg-blue-subtle"
+                              ? "border-[#f1e2c4] bg-[#fdf6e9]"
+                              : "border-[#dce6fb] bg-[#eef3ff]"
                         )}
                       >
                         <div className="text-[9px] font-medium uppercase tracking-[0.06em] text-subtle-foreground">

@@ -190,9 +190,9 @@ export function ProceduresView({ agentId }: { agentId?: string }) {
         }
       />
 
-      <div className="panel-tint mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border px-4 py-3">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-[linear-gradient(110deg,#fcfbf7,#f7f4ff)] px-4 py-3">
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-          <GitBranch className="size-3.5 text-purple-vivid" />
+          <GitBranch className="size-3.5 text-[#6d4aff]" />
           Procedures keep complex flows deterministic without hard-coding every turn.
         </div>
         <Button variant="secondary" size="sm" asChild>
@@ -312,7 +312,7 @@ export function ProceduresView({ agentId }: { agentId?: string }) {
               onClick={openCreate}
               className={cn(
                 "flex min-h-[190px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border-strong",
-                "bg-surface-subtle/40 p-4 text-muted-foreground transition hover:border-border-strong hover:bg-surface-subtle hover:text-foreground"
+                "bg-surface-subtle/40 p-4 text-muted-foreground transition hover:border-[#c4c3bd] hover:bg-surface-subtle hover:text-foreground"
               )}
             >
               <span className="grid size-8 place-items-center rounded-full border border-border bg-surface">

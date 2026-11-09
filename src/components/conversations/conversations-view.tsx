@@ -6,14 +6,10 @@ import {
   BarChart3,
   ChevronDown,
   Download,
-  MessagesSquare,
   Search,
-  SearchX,
   Star,
 } from "lucide-react";
 import { toast } from "sonner";
-import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { Kbd } from "@astryxdesign/core/Kbd";
 import type { Conversation, TranscriptItem } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -146,7 +142,7 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
             "rounded-xl px-3 py-2 text-xs leading-relaxed",
             isAgent
               ? "rounded-tl-sm border border-border bg-surface"
-              : "rounded-tr-sm bg-foreground text-on-accent"
+              : "rounded-tr-sm bg-foreground text-white"
           )}
         >
           {item.text}
@@ -312,7 +308,7 @@ export function ConversationsView({
             className="h-8 pl-8 pr-12 text-xs"
           />
           <span className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 items-center gap-1 sm:flex">
-            <Kbd keys="/" />
+            <kbd className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-subtle-foreground">/</kbd>
           </span>
         </div>
         <Select value={channel} onValueChange={setChannel}>
@@ -425,25 +421,24 @@ export function ConversationsView({
                 );
               })}
               {filtered.length === 0 ? (
-                <EmptyState
-                  isCompact
-                  icon={<SearchX className="size-5" />}
-                  title="No conversations found"
-                  description="Try a different search or filter."
-                  actions={
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        setQuery("");
-                        setChannel("all");
-                        setOutcome("all");
-                      }}
-                    >
-                      Clear filters
-                    </Button>
-                  }
-                />
+                <div className="px-4 py-12 text-center">
+                  <p className="text-xs font-medium">No conversations found</p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Try a different search or filter.
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="mt-3"
+                    onClick={() => {
+                      setQuery("");
+                      setChannel("all");
+                      setOutcome("all");
+                    }}
+                  >
+                    Clear filters
+                  </Button>
+                </div>
               ) : null}
             </div>
           </div>
@@ -609,11 +604,12 @@ export function ConversationsView({
             </div>
           ) : (
             <div className="grid min-h-[520px] place-items-center p-8">
-              <EmptyState
-                icon={<MessagesSquare className="size-5" />}
-                title="Select a conversation"
-                description="Pick a call from the list to inspect the transcript. Use the arrow keys to move between conversations."
-              />
+              <div className="text-center">
+                <p className="text-sm font-medium">Select a conversation</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Pick a call from the list to inspect the transcript. Use the arrow keys to move between conversations.
+                </p>
+              </div>
             </div>
           )}
         </div>

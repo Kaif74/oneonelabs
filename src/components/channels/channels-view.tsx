@@ -63,14 +63,14 @@ const channelMeta: Record<
   ChannelDeploymentKind,
   { icon: typeof Globe2; tone: string }
 > = {
-  web: { icon: Globe2, tone: "bg-blue-subtle text-blue-vivid" },
-  phone: { icon: Phone, tone: "bg-green-subtle text-green-vivid" },
-  whatsapp: { icon: MessageCircle, tone: "bg-green-subtle text-green-vivid" },
-  sms: { icon: MessageSquare, tone: "bg-orange-subtle text-orange-vivid" },
-  slack: { icon: Hash, tone: "bg-purple-subtle text-purple-vivid" },
-  email: { icon: Mail, tone: "bg-gray-subtle text-gray-vivid" },
-  telegram: { icon: Send, tone: "bg-cyan-subtle text-cyan-vivid" },
-  teams: { icon: Users, tone: "bg-blue-subtle text-blue-vivid" },
+  web: { icon: Globe2, tone: "bg-[#eef3ff] text-[#2d5bb8]" },
+  phone: { icon: Phone, tone: "bg-[#eef7ef] text-[#237a43]" },
+  whatsapp: { icon: MessageCircle, tone: "bg-[#e8f8ee] text-[#1a7f45]" },
+  sms: { icon: MessageSquare, tone: "bg-[#f9f1e6] text-[#9a5b17]" },
+  slack: { icon: Hash, tone: "bg-[#f5eeff] text-[#6b3aa8]" },
+  email: { icon: Mail, tone: "bg-[#f2f2ef] text-[#52525b]" },
+  telegram: { icon: Send, tone: "bg-[#eef7fb] text-[#1f7a9e]" },
+  teams: { icon: Users, tone: "bg-[#f0f3ff] text-[#4353b8]" },
 };
 
 const statusMeta: Record<
@@ -393,24 +393,24 @@ export function ChannelsView({
             </Tabs>
           </CardHeader>
           <CardContent>
-            <div className="relative overflow-hidden rounded-lg border border-border bg-foreground">
-              <div className="flex items-center justify-between border-b border-background/10 px-3 py-2">
+            <div className="relative overflow-hidden rounded-lg border border-border bg-[#1b1b19]">
+              <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
                 <div className="flex items-center gap-1.5">
-                  <span className="size-2 rounded-full bg-error" />
-                  <span className="size-2 rounded-full bg-warning" />
-                  <span className="size-2 rounded-full bg-success" />
+                  <span className="size-2 rounded-full bg-[#ff5f57]" />
+                  <span className="size-2 rounded-full bg-[#febc2e]" />
+                  <span className="size-2 rounded-full bg-[#28c840]" />
                 </div>
-                <span className="font-mono text-[9px] text-background/40">oneone.dev</span>
+                <span className="font-mono text-[9px] text-white/40">oneone.dev</span>
                 <button
                   type="button"
                   onClick={copySnippet}
-                  className="flex items-center gap-1 text-[10px] text-background/50 transition hover:text-background"
+                  className="flex items-center gap-1 text-[10px] text-white/50 transition hover:text-white"
                 >
                   {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
                   {copied ? "Copied" : "Copy"}
                 </button>
               </div>
-              <pre className="overflow-x-auto px-4 py-4 font-mono text-[10px] leading-relaxed text-background/80">
+              <pre className="overflow-x-auto px-4 py-4 font-mono text-[10px] leading-relaxed text-[#d8d6cf]">
                 {snippets[snippet]}
               </pre>
             </div>
@@ -509,9 +509,9 @@ export function ChannelsView({
             </CardContent>
           </Card>
 
-          <div className="panel-tint rounded-xl border border-border p-4">
+          <div className="rounded-xl border border-border bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)] p-4">
             <div className="flex items-center gap-1.5 text-xs font-medium">
-              <Radio className="size-3.5 text-purple-vivid" /> One agent, every channel
+              <Radio className="size-3.5 text-[#6d3fc0]" /> One agent, every channel
             </div>
             <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
               Agents keep their prompt, tools, and memory across channels. Channel adapters
@@ -638,7 +638,7 @@ function AddChannelDialog({
                   className={cn(
                     "rounded-lg border p-3 text-left transition",
                     kind === item.kind
-                      ? "border-foreground/40 bg-surface-subtle shadow-[0_1px_2px_var(--color-shadow)]"
+                      ? "border-foreground/40 bg-surface-subtle shadow-[0_1px_2px_rgba(20,20,19,0.06)]"
                       : "border-border hover:border-border-strong"
                   )}
                 >

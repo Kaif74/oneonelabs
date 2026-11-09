@@ -11,13 +11,13 @@ import {
   MoreHorizontal,
   PhoneCall,
   Settings,
+  Menu,
 } from "lucide-react";
 import { toast } from "sonner";
-import { TopNav, TopNavHeading } from "@astryxdesign/core/TopNav";
-import { Button } from "@astryxdesign/core/Button";
-import { IconButton } from "@astryxdesign/core/IconButton";
 import type { Agent } from "@/lib/types";
 import type { AuthSession } from "@/lib/auth-types";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
 import {
   DropdownMenu,
@@ -27,25 +27,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
 import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 
-const statusLabel: Record<Agent["status"], string> = {
-  active: "Live",
-  draft: "Draft",
-  paused: "Paused",
-};
-
-export function AgentTopbar({
-  agent,
-  session,
-}: {
-  agent: Agent;
-  session: AuthSession;
-  agents?: Agent[];
-}) {
+export function AgentTopbar({ agent, session, agents }: { agent: Agent; session: AuthSession; agents: Agent[] }) {
   const router = useRouter();
+  const [mobileOpen, setMobileOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const { openPreview } = useAgentPreview();
 
@@ -115,48 +105,98 @@ export function AgentTopbar({
   }
 
   return (
-    <TopNav
-      label="Agent"
-      heading={
-        <TopNavHeading
-          logo={
-            <AgentAvatar
-              initials={agent.initials}
-              color={agent.color}
-              size="sm"
-              status={agent.status}
+    <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border bg-background/90 px-4 backdrop-blur-md lg:px-5">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+          <button
+            type="button"
+            onClick={() => setMobileOpen(true)}
+            className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong lg:hidden"
+            aria-label="Open agent navigation"
+          >
+            <Menu className="size-4" />
+          </button>
+          <SheetContent side="left" className="max-w-[280px] p-0" hideClose>
+            <SheetTitle className="sr-only">Agent navigation</SheetTitle>
+            <AgentSidebarContent
+              agentId={agent.id}
+              onNavigate={() => setMobileOpen(false)}
+              session={session}
+              agents={agents}
+              agent={agent}
             />
-          }
-          heading={agent.name}
-          subheading={statusLabel[agent.status]}
-          headingHref={`/agents/${agent.id}`}
+          </SheetContent>
+        </Sheet>
+        <AgentAvatar
+          initials={agent.initials}
+          color={agent.color}
+          size="sm"
+          status={agent.status}
+          className="hidden sm:inline-grid"
         />
-      }
-      endContent={
-        <div className="flex shrink-0 items-center gap-1.5">
+        <span className="truncate text-[13px] font-medium">{agent.name}</span>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              className="grid size-6 place-items-center rounded text-muted-foreground transition hover:bg-surface-strong hover:text-foreground"
+              aria-label="Agent actions"
+            >
+              <MoreHorizontal className="size-4" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-56">
+            <DropdownMenuLabel>Agent</DropdownMenuLabel>
+            <DropdownMenuItem onSelect={copyId}>
+              <Copy className="size-3.5" /> Copy agent ID
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={busy} onSelect={() => void duplicate()}>
+              <Clipboard className="size-3.5" /> Duplicate agent
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={exportConfig}>
+              <Download className="size-3.5" /> Export config
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem asChild>
+              <Link href={`/agents/${agent.id}/settings`}>
+                <Settings className="size-3.5" /> Agent settings
+              </Link>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <Badge
+          variant={agent.status === "active" ? "success" : agent.status === "draft" ? "neutral" : "warning"}
+          dot
+          className="hidden md:inline-flex"
+        >
+          {agent.status === "active" ? "Live" : agent.status === "draft" ? "Draft" : "Paused"}
+        </Badge>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button variant="secondary" size="sm" onClick={openPreview}>
+          <PhoneCall className="size-3.5" />
+          <span className="hidden sm:inline">Preview</span>
+        </Button>
+        <div className="flex">
           <Button
-            label="Preview"
-            variant="secondary"
-            size="sm"
-            icon={<PhoneCall className="size-3.5" />}
-            onClick={openPreview}
-          />
-          <Button
-            label={agent.status === "active" ? "Published" : "Publish"}
             variant="primary"
             size="sm"
-            isDisabled={busy || agent.status === "active"}
-            isLoading={busy}
+            className="rounded-r-none pr-2.5"
+            disabled={busy || agent.status === "active"}
             onClick={() => void setStatus("active", "Agent published")}
-          />
+          >
+            Publish
+          </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <IconButton
-                label="Publish options"
-                variant="primary"
-                size="sm"
-                icon={<ChevronDown className="size-3.5" />}
-              />
+              <button
+                type="button"
+                className="grid h-8 w-6 place-items-center rounded-r-lg border-l border-white/20 bg-foreground text-white transition hover:bg-[#2b2b29]"
+                aria-label="Publish options"
+              >
+                <ChevronDown className="size-3.5" />
+              </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuLabel>Publish</DropdownMenuLabel>
@@ -182,39 +222,14 @@ export function AgentTopbar({
               <DropdownMenuItem asChild>
                 <Link href={`/agents/${agent.id}/versions`}>View version history</Link>
               </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <IconButton
-                label="Agent actions"
-                variant="ghost"
-                size="sm"
-                icon={<MoreHorizontal className="size-4" />}
-              />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-56">
-              <DropdownMenuLabel>Agent</DropdownMenuLabel>
               <DropdownMenuItem onSelect={copyId}>
                 <Copy className="size-3.5" /> Copy agent ID
               </DropdownMenuItem>
-              <DropdownMenuItem disabled={busy} onSelect={() => void duplicate()}>
-                <Clipboard className="size-3.5" /> Duplicate agent
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={exportConfig}>
-                <Download className="size-3.5" /> Export config
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem asChild>
-                <Link href={`/agents/${agent.id}/settings`}>
-                  <Settings className="size-3.5" /> Agent settings
-                </Link>
-              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          <UserMenu session={session} />
         </div>
-      }
-    />
+        <UserMenu session={session} />
+      </div>
+    </header>
   );
 }

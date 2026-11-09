@@ -1,9 +1,0 @@
-/*
- * Canonical cascade-layer order for the app.
- *
- * This file must be imported before any stylesheet that names a layer,
- * including globals.css and the generated Astryx theme module. Next.js
- * hoists @import content above inline CSS, so the order cannot live inside
- * globals.css itself.
- */
-@layer reset, theme, base, astryx-base, astryx-theme, components, utilities;

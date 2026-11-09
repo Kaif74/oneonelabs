@@ -624,7 +624,7 @@ export function OutboundView({
                         activeCampaign &&
                           hour >= activeCampaign.callingWindowStart &&
                           hour < activeCampaign.callingWindowEnd
-                          ? "bg-green-subtle"
+                          ? "bg-[#b7e4c7]"
                           : "bg-surface-strong"
                       )}
                     />
@@ -688,9 +688,9 @@ export function OutboundView({
             </CardContent>
           </Card>
 
-          <div className="panel-tint rounded-xl border border-border p-4">
+          <div className="rounded-xl border border-border bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)] p-4">
             <div className="flex items-center gap-1.5 text-xs font-medium">
-              <PhoneOutgoing className="size-3.5 text-purple-vivid" /> Built on outbound SIP
+              <PhoneOutgoing className="size-3.5 text-[#6d3fc0]" /> Built on outbound SIP
             </div>
             <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
               Campaigns dial through your connected carrier. OneOne manages concurrency,

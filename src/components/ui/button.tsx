@@ -15,16 +15,16 @@ type Size = "xs" | "sm" | "md" | "lg" | "icon" | "icon-sm";
 
 const variantClasses: Record<Variant, string> = {
   primary:
-    "bg-foreground text-on-accent shadow-[inset_0_1px_0_var(--color-border)] hover:opacity-90 active:opacity-100",
+    "bg-foreground text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] hover:bg-[#2b2b29] active:bg-foreground",
   secondary:
-    "border border-border bg-surface text-foreground shadow-[0_1px_2px_var(--color-shadow)] hover:border-border-strong hover:bg-surface-subtle",
+    "border border-border bg-surface text-foreground shadow-[0_1px_2px_rgba(20,20,19,0.04)] hover:border-border-strong hover:bg-surface-subtle",
   outline:
     "border border-border-strong bg-transparent text-foreground hover:bg-surface-subtle",
   ghost: "text-muted-foreground hover:bg-surface-strong hover:text-foreground",
-  subtle: "bg-surface-strong text-foreground hover:brightness-95",
-  danger: "bg-danger text-on-error hover:brightness-95",
+  subtle: "bg-surface-strong text-foreground hover:bg-[#e9e8e4]",
+  danger: "bg-danger text-white hover:bg-[#941c13]",
   architect:
-    "border border-transparent bg-surface text-foreground shadow-[0_1px_2px_var(--color-shadow)] [background:linear-gradient(var(--color-background-surface),var(--color-background-surface))_padding-box,linear-gradient(110deg,var(--color-border-blue),var(--color-border-purple),var(--color-border-green))_border-box] hover:brightness-[0.985]",
+    "border border-transparent bg-surface text-foreground shadow-[0_1px_2px_rgba(20,20,19,0.04)] [background:linear-gradient(#fff,#fff)_padding-box,linear-gradient(110deg,#dbeafe,#fae8ff,#dcfce7)_border-box] hover:brightness-[0.985]",
   link: "h-auto p-0 text-foreground underline-offset-4 hover:underline",
 };
 

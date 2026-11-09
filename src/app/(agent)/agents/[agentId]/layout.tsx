@@ -1,5 +1,4 @@
 import { notFound, redirect } from "next/navigation";
-import { AppShell } from "@astryxdesign/core/AppShell";
 import { AgentSidebar } from "@/components/shell/sidebars";
 import { AgentTopbar } from "@/components/shell/agent-topbar";
 import { AgentPreviewProvider } from "@/components/agents/agent-preview";
@@ -26,23 +25,13 @@ export default async function AgentLayout({
 
   return (
     <AgentPreviewProvider agent={agent}>
-      <AppShell
-        height="auto"
-        variant="section"
-        contentPadding={0}
-        topNav={<AgentTopbar agent={agent} session={auth} />}
-        sideNav={
-          <AgentSidebar
-            agentId={agent.id}
-            session={auth}
-            agents={agents}
-            agent={agent}
-          />
-        }
-        mobileNav={{ breakpoint: "lg" }}
-      >
-        {children}
-      </AppShell>
+      <div className="min-h-dvh">
+        <AgentSidebar agentId={agent.id} session={auth} agents={agents} agent={agent} />
+        <div className="lg:pl-[248px]">
+          <AgentTopbar agent={agent} session={auth} agents={agents} />
+          <main className="min-h-[calc(100dvh-3.5rem)]">{children}</main>
+        </div>
+      </div>
     </AgentPreviewProvider>
   );
 }

@@ -57,12 +57,12 @@ import {
 import { cn } from "@/lib/utils";
 
 const typeStyles: Record<string, string> = {
-  PDF: "bg-red-subtle text-red-vivid",
-  URL: "bg-blue-subtle text-blue-vivid",
-  CSV: "bg-green-subtle text-green-vivid",
-  Markdown: "bg-purple-subtle text-purple-vivid",
-  Text: "bg-gray-subtle text-gray-vivid",
-  HTML: "bg-yellow-subtle text-yellow-vivid",
+  PDF: "bg-[#fdf0ef] text-[#b23b34]",
+  URL: "bg-[#eef3ff] text-[#2d5bb8]",
+  CSV: "bg-[#eef7ef] text-[#237a43]",
+  Markdown: "bg-[#f4eeff] text-[#6d3fc0]",
+  Text: "bg-[#f5f4f0] text-[#5f5f59]",
+  HTML: "bg-[#fdf6e9] text-[#8a6114]",
 };
 
 const documentTypes: KnowledgeDocument["type"][] = [
@@ -414,9 +414,9 @@ export function KnowledgeBaseView({
             </CardContent>
           </Card>
 
-          <div className="panel-tint rounded-xl border border-border p-4">
+          <div className="rounded-xl border border-border bg-[linear-gradient(135deg,#fcfbf7,#f7f4ff)] p-4">
             <div className="flex items-center gap-2 text-xs font-medium">
-              <Sparkles className="size-3.5 text-purple-vivid" /> Local RAG, no lock-in
+              <Sparkles className="size-3.5 text-[#6d4aff]" /> Local RAG, no lock-in
             </div>
             <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
               Sources are chunked and indexed by the OneOne knowledge service. Retrieval uses the

@@ -1,43 +1,24 @@
-@import "tailwindcss/theme.css" layer(theme);
-@import "tailwindcss/preflight.css" layer(base);
-@import "@astryxdesign/core/reset.css";
-@import "@astryxdesign/core/astryx.css";
-@import "@astryxdesign/theme-neutral/theme.css";
-@import "@astryxdesign/core/tailwind-theme.css";
-@import "tailwindcss/utilities.css" layer(utilities);
+@import "tailwindcss";
 
-/*
- * Legacy design tokens, now backed by the Astryx neutral theme.
- *
- * Existing screens keep using names like `bg-surface` and
- * `text-muted-foreground`, but every value resolves to a design-system
- * token so the whole app inherits the new palette, radii, and typography.
- * Declared at :root (unlayered) because the root <Theme> mirrors its
- * attributes onto <html>, which is where the theme tokens live.
- */
 :root {
-  --font-family-body: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
-  --font-family-heading: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
-  --font-family-code: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
-
-  --background: var(--color-background-body);
-  --surface: var(--color-background-surface);
-  --surface-subtle: var(--color-background-muted);
-  --surface-strong: var(--color-background-muted);
-  --foreground: var(--color-text-primary);
-  --muted-foreground: var(--color-text-secondary);
-  --subtle-foreground: var(--color-text-disabled);
-  --border: var(--color-border);
-  --border-strong: var(--color-border-emphasized);
-  --ring: var(--color-border-emphasized);
-  --success: var(--color-text-success);
-  --success-soft: var(--color-success-muted);
-  --warning: var(--color-text-warning);
-  --warning-soft: var(--color-warning-muted);
-  --danger: var(--color-text-error);
-  --danger-soft: var(--color-error-muted);
-  --info: var(--color-text-info);
-  --info-soft: var(--color-info-muted);
+  --background: #fbfbfa;
+  --surface: #ffffff;
+  --surface-subtle: #f7f7f5;
+  --surface-strong: #f0f0ed;
+  --foreground: #141413;
+  --muted-foreground: #71716d;
+  --subtle-foreground: #989892;
+  --border: #e8e7e3;
+  --border-strong: #d9d8d3;
+  --ring: #a8a8a2;
+  --success: #16803c;
+  --success-soft: #e9f7ee;
+  --warning: #a85b0a;
+  --warning-soft: #fdf3e4;
+  --danger: #b42318;
+  --danger-soft: #fef0ee;
+  --info: #2158c7;
+  --info-soft: #eef3fe;
 }
 
 @theme inline {
@@ -48,6 +29,8 @@
   --color-foreground: var(--foreground);
   --color-muted-foreground: var(--muted-foreground);
   --color-subtle-foreground: var(--subtle-foreground);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
   --color-ring: var(--ring);
   --color-success: var(--success);
   --color-success-soft: var(--success-soft);
@@ -64,15 +47,8 @@
   --animate-pulse-ring: pulse-ring 2s ease-out infinite;
 }
 
-@layer base {
-  * {
-    border-color: var(--border);
-  }
-
-  :focus-visible {
-    outline: 2px solid var(--ring);
-    outline-offset: 2px;
-  }
+* {
+  border-color: var(--border);
 }
 
 html {
@@ -89,13 +65,17 @@ body {
 }
 
 ::selection {
-  background: var(--color-accent-muted);
-  color: var(--color-text-primary);
+  background: #dcdedd;
 }
 
 button,
 a {
   -webkit-tap-highlight-color: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 
 ::-webkit-scrollbar {
@@ -108,14 +88,14 @@ a {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--color-border-emphasized);
+  background: #d8d7d2;
   border: 2px solid transparent;
   background-clip: content-box;
-  border-radius: var(--radius-full);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-text-disabled);
+  background: #c1c0ba;
   border: 2px solid transparent;
   background-clip: content-box;
 }
@@ -180,74 +160,15 @@ a {
 }
 
 .dot-grid {
-  background-image: radial-gradient(circle, var(--color-border-emphasized) 0.8px, transparent 0.8px);
+  background-image: radial-gradient(circle, #dcdbd6 0.8px, transparent 0.8px);
   background-size: 18px 18px;
-}
-
-/*
- * Token-backed decorative surfaces. These replace the old hand-picked hex
- * gradients so every tint follows the active Astryx theme.
- */
-.panel-tint {
-  background-image: linear-gradient(
-    145deg,
-    var(--color-background-surface) 0%,
-    var(--color-background-muted) 100%
-  );
-}
-
-.panel-tint-accent {
-  background-image: linear-gradient(
-    110deg,
-    var(--color-background-surface) 0%,
-    color-mix(in srgb, var(--color-background-purple) 16%, var(--color-background-surface)) 100%
-  );
-}
-
-.agent-avatar-tint {
-  background-image: linear-gradient(
-    145deg,
-    color-mix(in srgb, var(--avatar-hue) 45%, var(--color-background-surface)) 0%,
-    var(--avatar-hue) 100%
-  );
-  color: var(--avatar-ink);
-}
-
-.avatar-amber {
-  --avatar-hue: var(--color-background-yellow);
-  --avatar-ink: var(--color-text-yellow);
-}
-
-.avatar-violet {
-  --avatar-hue: var(--color-background-purple);
-  --avatar-ink: var(--color-text-purple);
-}
-
-.avatar-emerald {
-  --avatar-hue: var(--color-background-green);
-  --avatar-ink: var(--color-text-green);
-}
-
-.avatar-blue {
-  --avatar-hue: var(--color-background-blue);
-  --avatar-ink: var(--color-text-blue);
-}
-
-.avatar-rose {
-  --avatar-hue: var(--color-background-red);
-  --avatar-ink: var(--color-text-red);
-}
-
-.avatar-stone {
-  --avatar-hue: var(--color-background-gray);
-  --avatar-ink: var(--color-text-gray);
 }
 
 .sheen {
   background-image: linear-gradient(
     100deg,
     transparent 20%,
-    color-mix(in srgb, var(--color-background-surface) 55%, transparent) 50%,
+    rgba(255, 255, 255, 0.55) 50%,
     transparent 80%
   );
   background-size: 200% 100%;

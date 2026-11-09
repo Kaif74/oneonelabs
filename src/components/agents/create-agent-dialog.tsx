@@ -159,7 +159,7 @@ function CreateAgentDialog({
             </p>
           ) : null}
           <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5">
-            <Sparkles className="mt-0.5 size-3.5 shrink-0 text-purple-vivid" />
+            <Sparkles className="mt-0.5 size-3.5 shrink-0 text-[#8b5cf6]" />
             <p className="text-[11px] leading-relaxed text-muted-foreground">
               Tip: describe the outcome, guardrails, and tools you need after the agent is
               created.
@@ -265,7 +265,7 @@ export function CreateAgentTemplateButton({
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-4 text-left transition hover:border-border-strong hover:shadow-[0_8px_24px_-18px_var(--color-shadow)]"
+        className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-4 text-left transition hover:border-border-strong hover:shadow-[0_8px_24px_-18px_rgba(20,20,19,0.3)]"
       >
         <span className={`grid size-9 shrink-0 place-items-center rounded-lg text-base ${tone}`}>
           {icon}

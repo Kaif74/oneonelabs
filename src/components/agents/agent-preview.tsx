@@ -433,8 +433,8 @@ export function AgentPreviewProvider({
               {callState === "idle" ? (
                 <div className="flex h-full flex-col items-center justify-center pb-10 text-center">
                   <div className="relative mb-5">
-                    <div className="absolute inset-0 rounded-full bg-border blur-xl" />
-                    <div className="panel-tint relative grid size-24 place-items-center rounded-full border border-border shadow-[inset_0_1px_0_var(--color-background-surface),0_10px_30px_-14px_var(--color-shadow)]">
+                    <div className="absolute inset-0 rounded-full bg-[#e7e5df] blur-xl" />
+                    <div className="relative grid size-24 place-items-center rounded-full border border-border bg-[linear-gradient(145deg,#f7f5ef,#e9e5da)] shadow-[inset_0_1px_0_white,0_10px_30px_-14px_rgba(20,20,19,0.35)]">
                       <Mic className="size-8 text-foreground/70" />
                     </div>
                   </div>
@@ -450,7 +450,7 @@ export function AgentPreviewProvider({
                       className={
                         audioMode
                           ? "rounded-full px-3 py-1 text-muted-foreground transition-colors hover:text-foreground"
-                          : "rounded-full bg-foreground px-3 py-1 font-medium text-on-accent"
+                          : "rounded-full bg-foreground px-3 py-1 font-medium text-white"
                       }
                     >
                       Text
@@ -460,7 +460,7 @@ export function AgentPreviewProvider({
                       onClick={() => setAudioMode(true)}
                       className={
                         audioMode
-                          ? "rounded-full bg-foreground px-3 py-1 font-medium text-on-accent"
+                          ? "rounded-full bg-foreground px-3 py-1 font-medium text-white"
                           : "rounded-full px-3 py-1 text-muted-foreground transition-colors hover:text-foreground"
                       }
                     >
@@ -479,7 +479,7 @@ export function AgentPreviewProvider({
                 </div>
               ) : (
                 <div className="flex h-full flex-col">
-                  <div className="panel-tint rounded-xl border border-border px-4 py-5 text-center">
+                  <div className="rounded-xl border border-border bg-[linear-gradient(180deg,#fbfaf7,#f5f3ed)] px-4 py-5 text-center">
                     <div className="mb-3 flex items-center justify-center gap-2 text-[11px] font-medium text-muted-foreground">
                       {callState === "connecting" ? (
                         <>
@@ -604,7 +604,7 @@ export function AgentPreviewProvider({
                             className={
                               item.role === "agent"
                                 ? "max-w-[290px] rounded-xl rounded-tl-sm border border-border bg-surface px-3 py-2 text-xs leading-relaxed"
-                                : "max-w-[290px] rounded-xl rounded-tr-sm bg-foreground px-3 py-2 text-xs leading-relaxed text-on-accent"
+                                : "max-w-[290px] rounded-xl rounded-tr-sm bg-foreground px-3 py-2 text-xs leading-relaxed text-white"
                             }
                           >
                             <div>{item.text}</div>
@@ -621,7 +621,7 @@ export function AgentPreviewProvider({
                                 {item.tools?.map((name) => (
                                   <span
                                     key={name}
-                                    className="rounded bg-purple-subtle px-1.5 py-0.5 text-[9px] text-purple-vivid"
+                                    className="rounded bg-[#f3eefc] px-1.5 py-0.5 text-[9px] text-[#7c3aed]"
                                   >
                                     tool · {name}
                                   </span>
@@ -685,7 +685,7 @@ export function AgentPreviewProvider({
             </div>
 
             <div className="flex items-center gap-2 border-t border-border bg-surface-subtle px-5 py-3 text-[10px] text-muted-foreground">
-              <Sparkles className="size-3 text-purple-vivid" />
+              <Sparkles className="size-3 text-[#8b5cf6]" />
               {transport === "backend"
                 ? audioMode
                   ? "Voice preview — local Whisper STT, Pipecat pipeline, and Flite TTS."

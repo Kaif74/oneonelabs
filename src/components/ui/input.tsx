@@ -6,7 +6,7 @@ export function Input({ className, type, ...props }: React.ComponentProps<"input
     <input
       type={type}
       className={cn(
-        "h-9 w-full rounded-lg border border-border bg-surface px-3 text-[13px] text-foreground shadow-[0_1px_1px_var(--color-shadow)] outline-none transition placeholder:text-subtle-foreground focus:border-border-strong focus:ring-2 focus:ring-border disabled:cursor-not-allowed disabled:opacity-50",
+        "h-9 w-full rounded-lg border border-border bg-surface px-3 text-[13px] text-foreground shadow-[0_1px_1px_rgba(20,20,19,0.02)] outline-none transition placeholder:text-subtle-foreground focus:border-border-strong focus:ring-2 focus:ring-[#e9e8e3] disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...props}
@@ -18,7 +18,7 @@ export function Textarea({ className, ...props }: React.ComponentProps<"textarea
   return (
     <textarea
       className={cn(
-        "min-h-24 w-full resize-y rounded-lg border border-border bg-surface px-3 py-2.5 text-[13px] leading-relaxed text-foreground shadow-[0_1px_1px_var(--color-shadow)] outline-none transition placeholder:text-subtle-foreground focus:border-border-strong focus:ring-2 focus:ring-border disabled:cursor-not-allowed disabled:opacity-50",
+        "min-h-24 w-full resize-y rounded-lg border border-border bg-surface px-3 py-2.5 text-[13px] leading-relaxed text-foreground shadow-[0_1px_1px_rgba(20,20,19,0.02)] outline-none transition placeholder:text-subtle-foreground focus:border-border-strong focus:ring-2 focus:ring-[#e9e8e3] disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...props}

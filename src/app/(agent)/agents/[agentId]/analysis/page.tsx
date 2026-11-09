@@ -24,18 +24,18 @@ export default async function AnalysisPage({
   const maxTopic = Math.max(1, ...analytics.topics.map((topic) => topic.count));
   const costColors = [
     "bg-foreground",
-    "bg-blue-vivid",
-    "bg-teal-vivid",
-    "bg-yellow-vivid",
-    "bg-border-strong",
+    "bg-[#5b8cff]",
+    "bg-[#7cc4a4]",
+    "bg-[#f0b35b]",
+    "bg-[#d9d8d3]",
   ];
   const outcomeColors = [
-    "var(--color-text-primary)",
-    "var(--color-text-blue)",
-    "var(--color-text-teal)",
-    "var(--color-text-yellow)",
-    "var(--color-text-gray)",
-    "var(--color-text-red)",
+    "#18181b",
+    "#5b8cff",
+    "#7cc4a4",
+    "#f0b35b",
+    "#d9d8d3",
+    "#e08a8a",
   ];
 
   return (
@@ -131,7 +131,7 @@ export default async function AnalysisPage({
           <CardContent className="space-y-4">
             {[
               { label: "Positive", value: analytics.sentiment.positive, icon: ThumbsUp, tone: "text-success", bar: "bg-success" },
-              { label: "Neutral", value: analytics.sentiment.neutral, icon: Minus, tone: "text-muted-foreground", bar: "bg-border-strong" },
+              { label: "Neutral", value: analytics.sentiment.neutral, icon: Minus, tone: "text-muted-foreground", bar: "bg-[#c9c8c2]" },
               { label: "Negative", value: analytics.sentiment.negative, icon: ThumbsDown, tone: "text-danger", bar: "bg-danger" },
             ].map((item) => {
               const Icon = item.icon;
@@ -172,7 +172,7 @@ export default async function AnalysisPage({
               data={analytics.series.map((point) => point.successRate)}
               height={170}
               labels={false}
-              color="var(--color-text-purple)"
+              color="#6d4aff"
             />
             <div className="mt-2 flex justify-between px-1 text-[10px] text-subtle-foreground">
               {analytics.series.map((point) => (
@@ -302,24 +302,17 @@ export default async function AnalysisPage({
             </CardContent>
           </Card>
 
-          <Card className="bg-[var(--color-background-muted)]">
+          <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
             <CardContent className="p-4">
               <div className="flex items-center gap-2 text-xs font-medium">
-                <Clock3 className="size-3.5 text-[var(--color-text-accent)]" /> Latency budget
+                <Clock3 className="size-3.5 text-[#6d4aff]" /> Latency budget
               </div>
-              {analytics.latency.available ? (
-                <div className="mt-2 space-y-1.5 text-[10px] text-muted-foreground">
-                  <div className="flex justify-between"><span>STT finalization</span><span className="font-mono">{analytics.latency.sttMs} ms</span></div>
-                  <div className="flex justify-between"><span>LLM first token</span><span className="font-mono">{analytics.latency.llmMs} ms</span></div>
-                  <div className="flex justify-between"><span>TTS first chunk</span><span className="font-mono">{analytics.latency.ttsMs} ms</span></div>
-                  <div className="flex justify-between border-t border-border pt-1.5 font-medium text-foreground"><span>Total</span><span className="font-mono">{analytics.latency.totalMs} ms</span></div>
-                </div>
-              ) : (
-                <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
-                  Latency is not measured in this deployment. Stage timings are
-                  recorded only when the runtime reports them for a conversation.
-                </p>
-              )}
+              <div className="mt-2 space-y-1.5 text-[10px] text-muted-foreground">
+                <div className="flex justify-between"><span>STT finalization</span><span className="font-mono">{analytics.latency.available ? `${analytics.latency.sttMs} ms` : "Unavailable"}</span></div>
+                <div className="flex justify-between"><span>LLM first token</span><span className="font-mono">{analytics.latency.available ? `${analytics.latency.llmMs} ms` : "Unavailable"}</span></div>
+                <div className="flex justify-between"><span>TTS first chunk</span><span className="font-mono">{analytics.latency.available ? `${analytics.latency.ttsMs} ms` : "Unavailable"}</span></div>
+                <div className="flex justify-between border-t border-border pt-1.5 font-medium text-foreground"><span>Total</span><span className="font-mono">{analytics.latency.available ? `${analytics.latency.totalMs} ms` : "Unavailable"}</span></div>
+              </div>
             </CardContent>
           </Card>
         </div>

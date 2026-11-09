@@ -268,7 +268,7 @@ export function UsersView() {
                   >
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2.5">
-                        <span className="panel-tint grid size-8 shrink-0 place-items-center rounded-full text-[10px] font-semibold text-muted-foreground">
+                        <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[linear-gradient(145deg,#f6f5f0,#e9e7df)] text-[10px] font-semibold text-muted-foreground">
                           {initials(user.name)}
                         </span>
                         <div className="min-w-0">
@@ -331,7 +331,7 @@ export function UsersView() {
             <div className="flex h-full flex-col">
               <div className="border-b border-border px-5 py-5 pr-12">
                 <div className="flex items-center gap-3">
-                  <span className="panel-tint grid size-12 place-items-center rounded-full text-sm font-semibold text-muted-foreground">
+                  <span className="grid size-12 place-items-center rounded-full bg-[linear-gradient(145deg,#f6f5f0,#e9e7df)] text-sm font-semibold text-muted-foreground">
                     {initials(selected.name)}
                   </span>
                   <div>

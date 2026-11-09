@@ -23,7 +23,7 @@ function buildLinePath(values: number[], width: number, height: number, padding 
 export function AreaChart({
   data,
   height = 160,
-  color = "var(--color-text-primary)",
+  color = "#18181b",
   labels = true,
   className,
 }: {
@@ -36,7 +36,7 @@ export function AreaChart({
   const width = 720;
   const { path, points } = buildLinePath(data, width, height, 14);
   const area = `${path} L ${width - 14} ${height} L 14 ${height} Z`;
-  const gradientId = `area-${color.replace(/[^a-zA-Z0-9]/g, "")}`;
+  const gradientId = `area-${color.replace("#", "")}`;
 
   return (
     <div className={cn("w-full", className)}>
@@ -60,7 +60,7 @@ export function AreaChart({
             x2={width}
             y1={height * ratio}
             y2={height * ratio}
-            stroke="var(--color-border)"
+            stroke="#eeede9"
             strokeWidth="1"
             vectorEffect="non-scaling-stroke"
           />
@@ -80,7 +80,7 @@ export function AreaChart({
             cx={point.x}
             cy={point.y}
             r="3"
-            fill="var(--color-background-surface)"
+            fill="#fff"
             stroke={color}
             strokeWidth="1.5"
             vectorEffect="non-scaling-stroke"
@@ -101,7 +101,7 @@ export function AreaChart({
 
 export function Sparkline({
   data,
-  color = "var(--color-text-primary)",
+  color = "#18181b",
   className,
 }: {
   data: number[];
@@ -150,7 +150,7 @@ export function DonutChart({
     <div className="flex items-center gap-8">
       <div className="relative size-36 shrink-0">
         <svg viewBox="0 0 100 100" className="size-full -rotate-90">
-          <circle cx="50" cy="50" r="41" fill="none" stroke="var(--color-background-muted)" strokeWidth="12" />
+          <circle cx="50" cy="50" r="41" fill="none" stroke="#f1f0ec" strokeWidth="12" />
           {segments.map((segment) => {
             const percent = (segment.value / total) * 100;
             const circle = (
@@ -214,7 +214,7 @@ export function MiniBars({
       {data.map((value, index) => (
         <div
           key={index}
-          className="w-full rounded-[3px] bg-surface-strong transition-colors hover:bg-border-strong"
+          className="w-full rounded-[3px] bg-[#e8e7e2] transition-colors hover:bg-[#c9c8c2]"
           style={{ height: `${Math.max((value / ceiling) * 100, 4)}%` }}
         />
       ))}

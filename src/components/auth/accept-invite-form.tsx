@@ -39,7 +39,7 @@ export function AcceptInviteForm({ token }: { token: string }) {
 
   return (
     <div className="grid min-h-dvh lg:grid-cols-[1.05fr_minmax(480px,0.95fr)]">
-      <aside className="relative hidden overflow-hidden border-r border-border bg-[linear-gradient(145deg,var(--color-background-body)_0%,var(--color-background-muted)_55%,var(--color-accent-muted)_100%)] p-10 lg:flex lg:flex-col">
+      <aside className="relative hidden overflow-hidden border-r border-border bg-[linear-gradient(145deg,#f7f6f1_0%,#f1f0ea_55%,#ece9f7_100%)] p-10 lg:flex lg:flex-col">
         <div className="dot-grid absolute inset-0 opacity-60" />
         <div className="relative flex items-center gap-2">
           <BrandMark className="size-7" />

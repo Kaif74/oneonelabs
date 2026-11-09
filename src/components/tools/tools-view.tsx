@@ -51,11 +51,11 @@ import { createTool, deleteTool, listTools, testTool } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
 
 const methodStyles: Record<string, string> = {
-  GET: "bg-blue-subtle text-blue-vivid",
-  POST: "bg-green-subtle text-green-vivid",
-  PUT: "bg-yellow-subtle text-yellow-vivid",
-  PATCH: "bg-purple-subtle text-purple-vivid",
-  DELETE: "bg-red-subtle text-red-vivid",
+  GET: "bg-[#eef3ff] text-[#2d5bb8]",
+  POST: "bg-[#eef7ef] text-[#237a43]",
+  PUT: "bg-[#fdf6e9] text-[#8a6114]",
+  PATCH: "bg-[#f4eeff] text-[#6d3fc0]",
+  DELETE: "bg-[#fdf0ef] text-[#b23b34]",
   "-": "bg-surface-strong text-muted-foreground",
 };
 
@@ -257,7 +257,7 @@ export function ToolsView({
                   className={cn(
                     "mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg text-[9px] font-semibold",
                     tool.kind === "system"
-                      ? "bg-gray-subtle text-gray-vivid"
+                      ? "bg-[#f5f4f0] text-[#5f5f59]"
                       : methodStyles[tool.method]
                   )}
                 >
@@ -358,9 +358,9 @@ export function ToolsView({
         ) : null}
       </div>
 
-      <div className="panel-tint mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border px-4 py-3">
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-[linear-gradient(110deg,#fcfbf7,#f7f4ff)] px-4 py-3">
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-          <Sparkles className="size-3.5 text-purple-vivid" />
+          <Sparkles className="size-3.5 text-[#6d4aff]" />
           Pipecat executes tool calls inline with the conversation. Every call is logged with
           arguments, latency, and the final result.
         </div>

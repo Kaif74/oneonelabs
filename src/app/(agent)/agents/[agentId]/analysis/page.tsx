@@ -302,17 +302,24 @@ export default async function AnalysisPage({
             </CardContent>
           </Card>
 
-          <Card className="bg-[linear-gradient(145deg,#fcfbf7,#f7f4ff)]">
+          <Card className="bg-[var(--color-background-muted)]">
             <CardContent className="p-4">
               <div className="flex items-center gap-2 text-xs font-medium">
-                <Clock3 className="size-3.5 text-[#6d4aff]" /> Latency budget
+                <Clock3 className="size-3.5 text-[var(--color-text-accent)]" /> Latency budget
               </div>
-              <div className="mt-2 space-y-1.5 text-[10px] text-muted-foreground">
-                <div className="flex justify-between"><span>STT finalization</span><span className="font-mono">{analytics.latency.sttMs} ms</span></div>
-                <div className="flex justify-between"><span>LLM first token</span><span className="font-mono">{analytics.latency.llmMs} ms</span></div>
-                <div className="flex justify-between"><span>TTS first chunk</span><span className="font-mono">{analytics.latency.ttsMs} ms</span></div>
-                <div className="flex justify-between border-t border-border pt-1.5 font-medium text-foreground"><span>Total</span><span className="font-mono">{analytics.latency.totalMs} ms</span></div>
-              </div>
+              {analytics.latency.available ? (
+                <div className="mt-2 space-y-1.5 text-[10px] text-muted-foreground">
+                  <div className="flex justify-between"><span>STT finalization</span><span className="font-mono">{analytics.latency.sttMs} ms</span></div>
+                  <div className="flex justify-between"><span>LLM first token</span><span className="font-mono">{analytics.latency.llmMs} ms</span></div>
+                  <div className="flex justify-between"><span>TTS first chunk</span><span className="font-mono">{analytics.latency.ttsMs} ms</span></div>
+                  <div className="flex justify-between border-t border-border pt-1.5 font-medium text-foreground"><span>Total</span><span className="font-mono">{analytics.latency.totalMs} ms</span></div>
+                </div>
+              ) : (
+                <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
+                  Latency is not measured in this deployment. Stage timings are
+                  recorded only when the runtime reports them for a conversation.
+                </p>
+              )}
             </CardContent>
           </Card>
         </div>

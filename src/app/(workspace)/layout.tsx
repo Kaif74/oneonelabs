@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import { AppShell } from "@astryxdesign/core/AppShell";
 import { GlobalSidebar } from "@/components/shell/sidebars";
 import { GlobalTopbar } from "@/components/shell/global-topbar";
 import { listAgents } from "@/lib/oneone-api";
@@ -16,12 +17,15 @@ export default async function WorkspaceLayout({
   const agents = await listAgents();
 
   return (
-    <div className="min-h-dvh">
-      <GlobalSidebar session={auth} agents={agents} />
-      <div className="lg:pl-[248px]">
-        <GlobalTopbar session={auth} agents={agents} />
-        <main className="min-h-[calc(100dvh-3.5rem)]">{children}</main>
-      </div>
-    </div>
+    <AppShell
+      height="auto"
+      variant="section"
+      contentPadding={0}
+      topNav={<GlobalTopbar session={auth} />}
+      sideNav={<GlobalSidebar session={auth} agents={agents} />}
+      mobileNav={{ breakpoint: "lg" }}
+    >
+      {children}
+    </AppShell>
   );
 }

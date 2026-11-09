@@ -1,12 +1,17 @@
 import Link from "next/link";
 import { ArrowUpRight, Clock3 } from "lucide-react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Text } from "@astryxdesign/core/Text";
+import { VStack } from "@astryxdesign/core/VStack";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AgentAvatar } from "@/components/common/agent-avatar";
 import { AgentStatusBadge } from "@/components/common/status-badge";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import {
   CreateAgentButton,
   CreateAgentTemplateButton,
@@ -18,22 +23,22 @@ const templates = [
     template: "booking",
     name: "Booking & reservations",
     description: "Check availability, collect details, and confirm bookings.",
-    icon: "🏨",
-    tone: "bg-[#fdf6e9]",
+    icon: "📅",
+    tone: "bg-[var(--color-warning-muted)]",
   },
   {
     template: "support",
     name: "Customer support",
     description: "Resolve common issues with knowledge-grounded answers.",
-    icon: "🎧",
-    tone: "bg-[#eef3ff]",
+    icon: "💬",
+    tone: "bg-[var(--color-info-muted)]",
   },
   {
     template: "sales",
     name: "Lead qualification",
     description: "Qualify inbound leads and book demos on outbound calls.",
-    icon: "📈",
-    tone: "bg-[#f4eeff]",
+    icon: "🎯",
+    tone: "bg-[var(--color-accent-muted)]",
   },
 ];
 
@@ -54,29 +59,29 @@ export default async function AgentsPage() {
         actions={<CreateAgentButton />}
       />
 
-      <div className="mb-6 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
+      <Grid columns={{ minWidth: 160, max: 4 }} gap={3} className="mb-6">
         {[
           { label: "Total agents", value: agents.length },
           { label: "Live", value: live, dot: true },
           { label: "Drafts", value: drafts },
           { label: "Conversations", value: totalConversations },
         ].map((stat) => (
-          <div key={stat.label} className="bg-surface px-4 py-3.5">
-            <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <Card key={stat.label} padding={4}>
+            <HStack gap={1.5} align="center">
               {stat.dot ? <span className="size-1.5 rounded-full bg-success" /> : null}
-              {stat.label}
-            </div>
-            <div className="mt-1 text-xl font-semibold tracking-[-0.03em]">
+              <Text type="supporting">{stat.label}</Text>
+            </HStack>
+            <Text type="body" size="xl" weight="semibold" className="mt-1 block">
               {stat.value.toLocaleString()}
-            </div>
-          </div>
+            </Text>
+          </Card>
         ))}
-      </div>
+      </Grid>
 
-      <div className="grid gap-4 xl:grid-cols-2">
+      <Grid columns={{ minWidth: 420, max: 2 }} gap={4}>
         {agents.map((agent) => (
-          <Card key={agent.id} className="group overflow-hidden transition hover:border-border-strong">
-            <div className="flex items-start gap-3.5 p-4">
+          <Card key={agent.id} padding={0} className="group overflow-hidden">
+            <HStack gap={3} align="start" padding={4}>
               <AgentAvatar
                 initials={agent.initials}
                 color={agent.color}
@@ -84,97 +89,110 @@ export default async function AgentsPage() {
                 status={agent.status}
               />
               <div className="min-w-0 flex-1">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <Link
-                      href={`/agents/${agent.id}`}
-                      className="text-[13px] font-semibold tracking-[-0.01em] hover:underline"
-                    >
-                      {agent.name}
-                    </Link>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <AgentStatusBadge status={agent.status} />
-                      {agent.tags.slice(0, 2).map((tag) => (
-                        <Badge key={tag} variant="outline">
-                          {tag}
-                        </Badge>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-                <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
+                <Link
+                  href={`/agents/${agent.id}`}
+                  className="text-[13px] font-semibold tracking-[-0.01em] hover:underline"
+                >
+                  {agent.name}
+                </Link>
+                <HStack gap={1.5} align="center" className="mt-1 flex-wrap">
+                  <AgentStatusBadge status={agent.status} />
+                  {agent.tags.slice(0, 2).map((tag) => (
+                    <Badge key={tag} variant="neutral" label={tag} />
+                  ))}
+                </HStack>
+                <Text type="supporting" maxLines={2} className="mt-2 block">
                   {agent.description}
-                </p>
-                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-subtle-foreground">
-                  <span>
-                    Voice <span className="font-medium text-foreground">{agent.voiceName}</span>
-                  </span>
-                  <span>
-                    LLM <span className="font-medium text-foreground">{agent.llmModel}</span>
-                  </span>
-                  <span>
-                    Lang <span className="font-medium text-foreground">{agent.language}</span>
-                  </span>
-                </div>
+                </Text>
+                <HStack gap={4} align="center" className="mt-3 flex-wrap">
+                  <Text type="supporting">
+                    Voice{" "}
+                    <span className="font-medium text-foreground">{agent.voiceName}</span>
+                  </Text>
+                  <Text type="supporting">
+                    LLM{" "}
+                    <span className="font-medium text-foreground">{agent.llmModel}</span>
+                  </Text>
+                  <Text type="supporting">
+                    Lang{" "}
+                    <span className="font-medium text-foreground">{agent.language}</span>
+                  </Text>
+                </HStack>
               </div>
-            </div>
-            <div className="grid grid-cols-4 border-t border-border bg-surface-subtle/55">
+            </HStack>
+            <Grid columns={4} gap={0} className="border-t border-border bg-surface-subtle">
               {[
-                { label: "Conversations", value: agent.metrics.conversations.toLocaleString() },
+                {
+                  label: "Conversations",
+                  value: agent.metrics.conversations.toLocaleString(),
+                },
                 { label: "Success", value: `${agent.metrics.successRate}%` },
                 { label: "Avg. cost", value: `$${agent.metrics.avgCost.toFixed(2)}` },
-                { label: "CSAT", value: agent.metrics.csat || "-" },
+                { label: "CSAT", value: agent.metrics.csat || "—" },
               ].map((metric) => (
-                <div key={metric.label} className="border-r border-border px-3 py-2.5 last:border-0">
-                  <div className="text-[9px] uppercase tracking-[0.06em] text-subtle-foreground">
-                    {metric.label}
-                  </div>
-                  <div className="mt-0.5 font-mono text-[11px] text-foreground">{metric.value}</div>
+                <div
+                  key={metric.label}
+                  className="border-r border-border px-3 py-2.5 last:border-0"
+                >
+                  <Text type="supporting">{metric.label}</Text>
+                  <Text type="code" className="mt-0.5 block">
+                    {metric.value}
+                  </Text>
                 </div>
               ))}
-            </div>
-            <div className="flex items-center justify-between border-t border-border px-4 py-2.5">
-              <span className="flex items-center gap-1.5 text-[10px] text-subtle-foreground">
-                <Clock3 className="size-3" /> Updated {agent.updatedAt}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button variant="ghost" size="xs" asChild>
-                  <Link href={`/agents/${agent.id}/agent`}>Configure</Link>
-                </Button>
-                <Button variant="secondary" size="xs" asChild>
-                  <Link href={`/agents/${agent.id}`}>
-                    Open <ArrowUpRight className="size-3" />
-                  </Link>
-                </Button>
-              </div>
-            </div>
+            </Grid>
+            <HStack
+              justify="between"
+              align="center"
+              className="border-t border-border px-4 py-2.5"
+            >
+              <HStack gap={1.5} align="center">
+                <Clock3 className="size-3 text-subtle-foreground" />
+                <Text type="supporting">Updated {agent.updatedAt}</Text>
+              </HStack>
+              <HStack gap={1.5} align="center">
+                <Button
+                  label="Configure"
+                  variant="ghost"
+                  size="sm"
+                  href={`/agents/${agent.id}/agent`}
+                />
+                <Button
+                  label="Open"
+                  variant="secondary"
+                  size="sm"
+                  icon={<ArrowUpRight className="size-3" />}
+                  href={`/agents/${agent.id}`}
+                />
+              </HStack>
+            </HStack>
           </Card>
         ))}
-      </div>
+      </Grid>
 
-      <div className="mt-8">
-        <div className="mb-3 flex items-end justify-between">
-          <div>
-            <h2 className="text-[13px] font-semibold">Start from a template</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
+      <VStack gap={0.5} className="mt-8">
+        <HStack justify="between" align="end">
+          <VStack gap={0.5}>
+            <Heading level={2}>Start from a template</Heading>
+            <Text type="supporting">
               Pre-built prompts, tools, and test cases for common jobs.
-            </p>
-          </div>
-          <span className="text-[11px] text-subtle-foreground">{templates.length} templates</span>
-        </div>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          {templates.map((template) => (
-            <CreateAgentTemplateButton
-              key={template.name}
-              template={template.template}
-              name={template.name}
-              description={template.description}
-              icon={template.icon}
-              tone={template.tone}
-            />
-          ))}
-        </div>
-      </div>
+            </Text>
+          </VStack>
+          <Text type="supporting">{templates.length} templates</Text>
+        </HStack>
+      </VStack>
+      <Grid columns={{ minWidth: 240, max: 3 }} gap={3} className="mt-3">
+        {templates.map((template) => (
+          <CreateAgentTemplateButton
+            key={template.name}
+            template={template.template}
+            name={template.name}
+            description={template.description}
+            icon={template.icon}
+            tone={template.tone}
+          />
+        ))}
+      </Grid>
     </PageShell>
   );
 }

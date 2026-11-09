@@ -33,7 +33,7 @@ unavailable rather than simulated.
 | Data lifecycle | JSON export, typed-confirmation purge, conversation retention, scheduled retention command |
 | Observability | Request IDs, one-line request logs, Prometheus text metrics at `/metrics` |
 | Architect / WhatsApp | Disabled until their external services are configured |
-| Backend test suite | 149 passing; ruff clean |
+| Backend test suite | 150 passing; ruff clean |
 | Type check / production build | Passing |
 
 ## Quick start (local development)

@@ -1,20 +1,10 @@
 "use client";
 
-import * as React from "react";
-import Link from "next/link";
+import { BookOpen, Command } from "lucide-react";
 import { usePathname } from "next/navigation";
-import {
-  BookOpen,
-  Command,
-  ExternalLink,
-  Home,
-  Menu,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { TopNav, TopNavHeading } from "@astryxdesign/core/TopNav";
+import { Button } from "@astryxdesign/core/Button";
 import type { AuthSession } from "@/lib/auth-types";
-import type { Agent } from "@/lib/types";
-import { GlobalSidebarContent } from "./sidebars";
 import { useCommandMenu } from "./command-menu";
 import { UserMenu } from "./user-menu";
 
@@ -35,59 +25,39 @@ const titles: Record<string, string> = {
   "/settings": "Settings",
 };
 
-export function GlobalTopbar({ session, agents }: { session: AuthSession; agents: Agent[] }) {
+export function GlobalTopbar({ session }: { session: AuthSession }) {
   const pathname = usePathname();
-  const [mobileOpen, setMobileOpen] = React.useState(false);
   const { setOpen } = useCommandMenu();
   const title = titles[pathname] ?? "Workspace";
 
   return (
-    <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border bg-background/90 px-4 backdrop-blur-md lg:px-6">
-      <div className="flex min-w-0 items-center gap-2">
-        <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-          <button
-            type="button"
-            onClick={() => setMobileOpen(true)}
-            className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong lg:hidden"
-            aria-label="Open navigation"
-          >
-            <Menu className="size-4" />
-          </button>
-          <SheetContent side="left" className="max-w-[280px] p-0" hideClose>
-            <SheetTitle className="sr-only">Navigation</SheetTitle>
-            <GlobalSidebarContent
-              onNavigate={() => setMobileOpen(false)}
-              session={session}
-              agents={agents}
-            />
-          </SheetContent>
-        </Sheet>
-        <div className="flex items-center gap-2 text-[13px]">
-          <Home className="size-3.5 text-muted-foreground" />
-          <span className="font-medium text-foreground">{title}</span>
+    <TopNav
+      label="Workspace"
+      heading={<TopNavHeading heading={title} />}
+      endContent={
+        <div className="flex items-center gap-1.5">
+          <Button
+            label="Search"
+            variant="secondary"
+            size="sm"
+            icon={<Command className="size-3.5" />}
+            tooltip="Search the workspace (⌘K)"
+            className="hidden md:inline-flex"
+            onClick={() => setOpen(true)}
+          />
+          <Button
+            label="Docs"
+            variant="ghost"
+            size="sm"
+            icon={<BookOpen className="size-3.5" />}
+            className="hidden lg:inline-flex"
+            href="https://docs.pipecat.ai"
+            target="_blank"
+            rel="noreferrer"
+          />
+          <UserMenu session={session} />
         </div>
-      </div>
-
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className="mr-1 hidden h-8 items-center gap-2 rounded-lg border border-border bg-surface px-2.5 text-xs text-muted-foreground transition hover:border-border-strong md:flex"
-        >
-          <Command className="size-3" />
-          <span>Search</span>
-          <kbd className="ml-1 rounded border border-border bg-surface-subtle px-1 font-mono text-[9px]">
-            ⌘K
-          </kbd>
-        </button>
-        <Button variant="ghost" size="sm" className="hidden lg:inline-flex" asChild>
-          <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
-            <BookOpen className="size-3.5" /> Docs
-            <ExternalLink className="size-2.5 opacity-50" />
-          </a>
-        </Button>
-        <UserMenu session={session} />
-      </div>
-    </header>
+      }
+    />
   );
 }

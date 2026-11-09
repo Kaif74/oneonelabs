@@ -4,9 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  ArrowRight,
   Check,
-  Loader2,
   Lock,
   Mail,
   ShieldCheck,
@@ -14,9 +12,12 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { BrandMark } from "@/components/common/agent-avatar";
-import { Button } from "@/components/ui/button";
-import { Field, Input } from "@/components/ui/input";
 import { login } from "@/lib/oneone-auth";
 
 export function AuthForm() {
@@ -51,7 +52,7 @@ export function AuthForm() {
 
   return (
     <div className="grid min-h-dvh lg:grid-cols-[1.05fr_minmax(480px,0.95fr)]">
-      <aside className="relative hidden overflow-hidden border-r border-border bg-[linear-gradient(145deg,#f7f6f1_0%,#f1f0ea_55%,#ece9f7_100%)] p-10 lg:flex lg:flex-col">
+      <aside className="relative hidden overflow-hidden border-r border-border bg-[linear-gradient(145deg,var(--color-background-body)_0%,var(--color-background-muted)_55%,var(--color-accent-muted)_100%)] p-10 lg:flex lg:flex-col">
         <div className="dot-grid absolute inset-0 opacity-60" />
         <div className="relative flex items-center gap-2">
           <BrandMark className="size-7" />
@@ -62,16 +63,16 @@ export function AuthForm() {
 
         <div className="relative my-auto max-w-[440px]">
           <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface/70 px-2.5 py-1 text-[10px] font-medium text-muted-foreground backdrop-blur">
-            <Sparkles className="size-3 text-[#6d4aff]" />
+            <Sparkles className="size-3 text-[var(--color-text-accent)]" />
             Open-source voice infrastructure
           </div>
-          <h1 className="mt-4 text-balance text-[34px] font-semibold leading-[1.08] tracking-[-0.045em]">
+          <Heading level={1} className="mt-4 max-w-[440px]">
             Build voice agents that sound human and stay yours.
-          </h1>
-          <p className="mt-3 text-[13px] leading-relaxed text-muted-foreground">
-            Design, test, and deploy Pipecat agents with a fully open-source pipeline. Bring
-            your own model keys when you want them — never because you have to.
-          </p>
+          </Heading>
+          <Text type="supporting" as="p" className="mt-3 max-w-[440px]">
+            Design, test, and deploy Pipecat agents with a fully open-source pipeline.
+            Bring your own model keys when you want them — never because you have to.
+          </Text>
 
           <div className="mt-7 grid gap-2.5">
             {[
@@ -93,20 +94,19 @@ export function AuthForm() {
             ].map((item) => {
               const Icon = item.icon;
               return (
-                <div
-                  key={item.title}
-                  className="flex items-start gap-3 rounded-xl border border-border bg-surface/65 p-3 backdrop-blur"
-                >
-                  <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface-strong text-foreground">
-                    <Icon className="size-3.5" />
-                  </span>
-                  <div>
-                    <div className="text-[11px] font-medium">{item.title}</div>
-                    <div className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">
-                      {item.body}
+                <Card key={item.title} padding={3} variant="muted">
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface-strong text-foreground">
+                      <Icon className="size-3.5" />
+                    </span>
+                    <div>
+                      <Text type="label">{item.title}</Text>
+                      <Text type="supporting" as="p" className="mt-0.5">
+                        {item.body}
+                      </Text>
                     </div>
                   </div>
-                </div>
+                </Card>
               );
             })}
           </div>
@@ -127,42 +127,35 @@ export function AuthForm() {
             </span>
           </div>
 
-          <h2 className="text-[22px] font-semibold tracking-[-0.03em]">Welcome back</h2>
-          <p className="mt-1 text-[12px] text-muted-foreground">
+          <Heading level={1}>Welcome back</Heading>
+          <Text type="supporting" as="p" className="mt-1">
             Sign in to your workspace.
-          </p>
+          </Text>
 
           <form className="mt-5 space-y-3.5" onSubmit={handleSubmit}>
-            <Field label="Work email">
-              <div className="relative">
-                <Mail className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
-                <Input
-                  type="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  placeholder="you@company.com"
-                  className="pl-9"
-                  required
-                  autoComplete="email"
-                />
-              </div>
-            </Field>
+            <TextInput
+              label="Work email"
+              type="email"
+              value={email}
+              onChange={(value) => setEmail(value)}
+              placeholder="you@company.com"
+              startIcon={<Mail className="size-3.5" />}
+              isRequired
+              autoComplete="email"
+              width="100%"
+            />
 
-            <Field label="Password">
-              <div className="relative">
-                <Lock className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
-                <Input
-                  type="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  placeholder="••••••••••"
-                  className="pl-9"
-                  required
-                  minLength={1}
-                  autoComplete="current-password"
-                />
-              </div>
-            </Field>
+            <TextInput
+              label="Password"
+              type="password"
+              value={password}
+              onChange={(value) => setPassword(value)}
+              placeholder="••••••••••"
+              startIcon={<Lock className="size-3.5" />}
+              isRequired
+              autoComplete="current-password"
+              width="100%"
+            />
 
             <div className="flex justify-end">
               <Link
@@ -181,20 +174,21 @@ export function AuthForm() {
 
             <Button
               type="submit"
+              label="Sign in"
               variant="primary"
-              size="md"
-              className="w-full"
-              disabled={busy}
-            >
-              {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
-              Sign in
-              {!busy ? <ArrowRight className="size-3.5" /> : null}
-            </Button>
+              size="lg"
+              width="100%"
+              isLoading={busy}
+            />
           </form>
 
-          <p className="mt-5 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-center text-[10px] leading-relaxed text-muted-foreground">
+          <Text
+            type="supporting"
+            as="p"
+            className="mt-5 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-center"
+          >
             OneOne is invite-only. Ask a workspace owner to send you an invitation.
-          </p>
+          </Text>
         </div>
       </main>
     </div>

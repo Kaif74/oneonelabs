@@ -1,24 +1,43 @@
-@import "tailwindcss";
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
+@import "@astryxdesign/core/reset.css";
+@import "@astryxdesign/core/astryx.css";
+@import "@astryxdesign/theme-neutral/theme.css";
+@import "@astryxdesign/core/tailwind-theme.css";
+@import "tailwindcss/utilities.css" layer(utilities);
 
+/*
+ * Legacy design tokens, now backed by the Astryx neutral theme.
+ *
+ * Existing screens keep using names like `bg-surface` and
+ * `text-muted-foreground`, but every value resolves to a design-system
+ * token so the whole app inherits the new palette, radii, and typography.
+ * Declared at :root (unlayered) because the root <Theme> mirrors its
+ * attributes onto <html>, which is where the theme tokens live.
+ */
 :root {
-  --background: #fbfbfa;
-  --surface: #ffffff;
-  --surface-subtle: #f7f7f5;
-  --surface-strong: #f0f0ed;
-  --foreground: #141413;
-  --muted-foreground: #71716d;
-  --subtle-foreground: #989892;
-  --border: #e8e7e3;
-  --border-strong: #d9d8d3;
-  --ring: #a8a8a2;
-  --success: #16803c;
-  --success-soft: #e9f7ee;
-  --warning: #a85b0a;
-  --warning-soft: #fdf3e4;
-  --danger: #b42318;
-  --danger-soft: #fef0ee;
-  --info: #2158c7;
-  --info-soft: #eef3fe;
+  --font-family-body: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-family-heading: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-family-code: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+
+  --background: var(--color-background-body);
+  --surface: var(--color-background-surface);
+  --surface-subtle: var(--color-background-muted);
+  --surface-strong: var(--color-background-muted);
+  --foreground: var(--color-text-primary);
+  --muted-foreground: var(--color-text-secondary);
+  --subtle-foreground: var(--color-text-disabled);
+  --border: var(--color-border);
+  --border-strong: var(--color-border-emphasized);
+  --ring: var(--color-border-emphasized);
+  --success: var(--color-text-success);
+  --success-soft: var(--color-success-muted);
+  --warning: var(--color-text-warning);
+  --warning-soft: var(--color-warning-muted);
+  --danger: var(--color-text-error);
+  --danger-soft: var(--color-error-muted);
+  --info: var(--color-text-info);
+  --info-soft: var(--color-info-muted);
 }
 
 @theme inline {
@@ -29,8 +48,6 @@
   --color-foreground: var(--foreground);
   --color-muted-foreground: var(--muted-foreground);
   --color-subtle-foreground: var(--subtle-foreground);
-  --color-border: var(--border);
-  --color-border-strong: var(--border-strong);
   --color-ring: var(--ring);
   --color-success: var(--success);
   --color-success-soft: var(--success-soft);
@@ -47,8 +64,15 @@
   --animate-pulse-ring: pulse-ring 2s ease-out infinite;
 }
 
-* {
-  border-color: var(--border);
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
 }
 
 html {
@@ -65,17 +89,13 @@ body {
 }
 
 ::selection {
-  background: #dcdedd;
+  background: var(--color-accent-muted);
+  color: var(--color-text-primary);
 }
 
 button,
 a {
   -webkit-tap-highlight-color: transparent;
-}
-
-:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
 }
 
 ::-webkit-scrollbar {
@@ -88,14 +108,14 @@ a {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #d8d7d2;
+  background: var(--color-border-emphasized);
   border: 2px solid transparent;
   background-clip: content-box;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #c1c0ba;
+  background: var(--color-text-disabled);
   border: 2px solid transparent;
   background-clip: content-box;
 }
@@ -160,7 +180,7 @@ a {
 }
 
 .dot-grid {
-  background-image: radial-gradient(circle, #dcdbd6 0.8px, transparent 0.8px);
+  background-image: radial-gradient(circle, var(--color-border-emphasized) 0.8px, transparent 0.8px);
   background-size: 18px 18px;
 }
 
@@ -168,7 +188,7 @@ a {
   background-image: linear-gradient(
     100deg,
     transparent 20%,
-    rgba(255, 255, 255, 0.55) 50%,
+    color-mix(in srgb, var(--color-background-surface) 55%, transparent) 50%,
     transparent 80%
   );
   background-size: 200% 100%;
@@ -232,4 +252,3 @@ a {
 .sheet-content[data-state="open"] {
   animation: sheet-in 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-

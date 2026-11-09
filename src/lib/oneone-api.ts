@@ -573,6 +573,7 @@ interface ApiAnalyticsLatency {
   llm_ms: number;
   tts_ms: number;
   total_ms: number;
+  available: boolean;
 }
 
 interface ApiAnalyticsSummary {
@@ -1290,6 +1291,7 @@ function mapAgentAnalytics(analytics: ApiAgentAnalytics): AgentAnalytics {
       llmMs: analytics.latency.llm_ms,
       ttsMs: analytics.latency.tts_ms,
       totalMs: analytics.latency.total_ms,
+      available: analytics.latency.available,
     },
   };
 }

@@ -536,6 +536,7 @@ export interface AnalyticsLatency {
   llmMs: number;
   ttsMs: number;
   totalMs: number;
+  available: boolean;
 }
 
 export interface AnalyticsSummary {

@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Text } from "@astryxdesign/core/Text";
 import { cn } from "@/lib/utils";
 
 export function PageHeader({
@@ -25,13 +27,11 @@ export function PageHeader({
               {eyebrow}
             </div>
           ) : null}
-          <h1 className="text-[22px] font-semibold leading-7 tracking-[-0.025em] text-foreground">
-            {title}
-          </h1>
+          <Heading level={1}>{title}</Heading>
           {description ? (
-            <p className="mt-1 max-w-2xl text-[13px] leading-5 text-muted-foreground">
+            <Text type="supporting" as="p" className="mt-1 max-w-2xl">
               {description}
-            </p>
+            </Text>
           ) : null}
         </div>
         {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
@@ -55,9 +55,11 @@ export function SectionHeading({
   return (
     <div className={cn("mb-3 flex items-end justify-between gap-4", className)}>
       <div>
-        <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-foreground">{title}</h2>
+        <Heading level={2}>{title}</Heading>
         {description ? (
-          <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+          <Text type="supporting" as="p" className="mt-0.5">
+            {description}
+          </Text>
         ) : null}
       </div>
       {actions}

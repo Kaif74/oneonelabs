@@ -160,14 +160,10 @@ def _invitation_read(invitation: Invitation) -> InvitationRead:
 def register(
     payload: RegisterRequest, request: Request, response: Response, session: SessionDep
 ) -> AuthSessionRead:
-    settings = get_settings()
-    if not settings.registration_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Registration is disabled. Ask an administrator for an invitation.",
-        )
-    key = limiter_key(request)
+    key = f"register:{limiter_key(request)}"
     login_limiter.check(key)
+    # Count every signup attempt, including successful account creation.
+    login_limiter.record_failure(key)
     try:
         validate_password(payload.password)
     except ValueError as exc:
@@ -190,7 +186,6 @@ def register(
     workspace, _ = create_workspace(session, payload.workspace_name, user)
 
     token, record = create_auth_session(session, user, workspace)
-    login_limiter.reset(key)
     _set_session_cookie(response, token)
     principal = Principal(
         user=user, workspace=workspace, role="owner", session_id=record.id

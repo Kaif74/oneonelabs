@@ -91,7 +91,7 @@ Copy `.env.example` to `.env` and fill it in. Never commit the populated `.env`.
 | `POSTGRES_PASSWORD` | Database password. Use a long random value; do not keep the example default. |
 | `ONEONE_FRONTEND_URL` | Public frontend origin used for CORS, origin checks, and invite links. |
 | `NEXT_PUBLIC_ONEONE_API_URL` | Browser-facing API URL, baked into the frontend bundle at build time. Changing it requires rebuilding the frontend image. |
-| `ONEONE_BOOTSTRAP_EMAIL` / `ONEONE_BOOTSTRAP_PASSWORD` | Creates the first owner only when the `users` table is empty. Changing these later does not change an existing password. |
+| `ONEONE_BOOTSTRAP_EMAIL` / `ONEONE_BOOTSTRAP_PASSWORD` | Optional: creates the first owner only when the `users` table is empty. Public signup at `/register` also creates an owner and workspace. Changing bootstrap values later does not change an existing password. |
 
 ### Set by Compose for the backend
 
@@ -103,7 +103,6 @@ reason to change them:
 | `ONEONE_ENVIRONMENT` | `production` | Enables production behavior such as HSTS. |
 | `ONEONE_DATABASE_URL` | `postgresql+psycopg://...@db:5432/...` | Internal Compose network address. |
 | `ONEONE_AUTO_CREATE_TABLES` | `false` | Migrations own the schema. Do not enable this in production. |
-| `ONEONE_REGISTRATION_ENABLED` | `false` | Invite-only deployment. |
 | `ONEONE_COOKIE_SECURE` | `false` (from `.env.example`) | Set to `true` when the frontend is served over HTTPS. Secure cookies are rejected on plain HTTP. |
 | `ONEONE_COOKIE_DOMAIN` | empty (pass-through) | Set when the frontend and API share a parent domain; empty keeps the cookie host-only. |
 | `ONEONE_SESSION_TTL_DAYS` | `14` | Session lifetime in days. |

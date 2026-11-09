@@ -17,11 +17,17 @@ import { Card } from "@astryxdesign/core/Card";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { Grid } from "@astryxdesign/core/Grid";
+import { HStack } from "@astryxdesign/core/HStack";
+import { VStack } from "@astryxdesign/core/VStack";
 import { BrandMark } from "@/components/common/agent-avatar";
-import { login } from "@/lib/oneone-auth";
+import { login, register } from "@/lib/oneone-auth";
 
-export function AuthForm() {
+export function AuthForm({ mode = "login" }: { mode?: "login" | "register" }) {
+  const isRegister = mode === "register";
   const router = useRouter();
+  const [name, setName] = React.useState("");
+  const [workspaceName, setWorkspaceName] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -35,11 +41,28 @@ export function AuthForm() {
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (busy) return;
+    if (!email.trim() || !password) {
+      setError("Enter your email and password.");
+      return;
+    }
+    if (isRegister && (!name.trim() || !workspaceName.trim())) {
+      setError("Enter your name and workspace name.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      await login(email.trim(), password);
-      toast.success("Welcome back");
+      if (isRegister) {
+        await register({
+          name: name.trim(),
+          workspaceName: workspaceName.trim(),
+          email: email.trim(),
+          password,
+        });
+      } else {
+        await login(email.trim(), password);
+      }
+      toast.success(isRegister ? "Your workspace is ready" : "Welcome back");
       finish();
     } catch (caught) {
       const message =
@@ -51,30 +74,30 @@ export function AuthForm() {
   }
 
   return (
-    <div className="grid min-h-dvh lg:grid-cols-[1.05fr_minmax(480px,0.95fr)]">
-      <aside className="relative hidden overflow-hidden border-r border-border bg-[linear-gradient(145deg,var(--color-background-body)_0%,var(--color-background-muted)_55%,var(--color-accent-muted)_100%)] p-10 lg:flex lg:flex-col">
-        <div className="dot-grid absolute inset-0 opacity-60" />
-        <div className="relative flex items-center gap-2">
+    <Grid className="min-h-dvh lg:grid-cols-2">
+      <aside className="relative hidden overflow-hidden border-r border-border bg-background p-10 lg:flex lg:flex-col">
+        <VStack className="dot-grid absolute inset-0 opacity-60" />
+        <HStack className="relative flex items-center gap-2">
           <BrandMark className="size-7" />
-          <span className="text-sm font-semibold tracking-[-0.02em]">
-            OneOne<span className="ml-1 font-normal text-muted-foreground">Labs</span>
-          </span>
-        </div>
+          <Text type="inherit" className="text-sm font-semibold tracking-tight">
+            OneOne<Text type="inherit" className="ml-1 font-normal text-muted-foreground">Labs</Text>
+          </Text>
+        </HStack>
 
-        <div className="relative my-auto max-w-[440px]">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface/70 px-2.5 py-1 text-[10px] font-medium text-muted-foreground backdrop-blur">
-            <Sparkles className="size-3 text-[var(--color-text-accent)]" />
+        <VStack className="relative my-auto max-w-md">
+          <HStack className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface/70 px-2.5 py-1 text-xs font-medium text-muted-foreground backdrop-blur">
+            <Sparkles className="size-3 text-accent" />
             Open-source voice infrastructure
-          </div>
-          <Heading level={1} className="mt-4 max-w-[440px]">
+          </HStack>
+          <Heading level={2} className="mt-4 max-w-md">
             Build voice agents that sound human and stay yours.
           </Heading>
-          <Text type="supporting" as="p" className="mt-3 max-w-[440px]">
+          <Text type="supporting" as="p" className="mt-3 max-w-md">
             Design, test, and deploy Pipecat agents with a fully open-source pipeline.
             Bring your own model keys when you want them — never because you have to.
           </Text>
 
-          <div className="mt-7 grid gap-2.5">
+          <VStack className="mt-7 grid gap-2.5">
             {[
               {
                 icon: Zap,
@@ -95,44 +118,50 @@ export function AuthForm() {
               const Icon = item.icon;
               return (
                 <Card key={item.title} padding={3} variant="muted">
-                  <div className="flex items-start gap-3">
-                    <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface-strong text-foreground">
+                  <HStack className="flex items-start gap-3">
+                    <Text type="inherit" className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface-strong text-foreground">
                       <Icon className="size-3.5" />
-                    </span>
-                    <div>
+                    </Text>
+                    <VStack>
                       <Text type="label">{item.title}</Text>
                       <Text type="supporting" as="p" className="mt-0.5">
                         {item.body}
                       </Text>
-                    </div>
-                  </div>
+                    </VStack>
+                  </HStack>
                 </Card>
               );
             })}
-          </div>
-        </div>
+          </VStack>
+        </VStack>
 
-        <div className="relative flex items-center gap-2 text-[10px] text-muted-foreground">
+        <HStack className="relative flex items-center gap-2 text-xs text-muted-foreground">
           <Check className="size-3 text-success" />
           SQLite for local development · PostgreSQL + pgvector in production
-        </div>
+        </HStack>
       </aside>
 
       <main className="flex min-h-dvh items-center justify-center px-5 py-10 sm:px-10">
-        <div className="w-full max-w-[400px]">
-          <div className="mb-7 flex items-center gap-2 lg:hidden">
+        <VStack className="w-full max-w-sm">
+          <HStack className="mb-7 flex items-center gap-2 lg:hidden">
             <BrandMark />
-            <span className="text-[13px] font-semibold tracking-[-0.02em]">
-              OneOne<span className="ml-1 font-normal text-muted-foreground">Labs</span>
-            </span>
-          </div>
+            <Text type="inherit" className="text-sm font-semibold tracking-tight">
+              OneOne<Text type="inherit" className="ml-1 font-normal text-muted-foreground">Labs</Text>
+            </Text>
+          </HStack>
 
-          <Heading level={1}>Welcome back</Heading>
+          <Heading level={1}>{isRegister ? "Create your account" : "Welcome back"}</Heading>
           <Text type="supporting" as="p" className="mt-1">
-            Sign in to your workspace.
+            {isRegister ? "Start building agents in your own workspace." : "Sign in to your workspace."}
           </Text>
 
           <form className="mt-5 space-y-3.5" onSubmit={handleSubmit}>
+            {isRegister ? (
+              <>
+                <TextInput label="Full name" value={name} onChange={setName} autoComplete="name" isRequired width="100%" />
+                <TextInput label="Workspace name" value={workspaceName} onChange={setWorkspaceName} autoComplete="organization" isRequired width="100%" />
+              </>
+            ) : null}
             <TextInput
               label="Work email"
               type="email"
@@ -153,28 +182,29 @@ export function AuthForm() {
               placeholder="••••••••••"
               startIcon={<Lock className="size-3.5" />}
               isRequired
-              autoComplete="current-password"
+              autoComplete={isRegister ? "new-password" : "current-password"}
+              description={isRegister ? "Use 12–200 characters and at least three of: lowercase, uppercase, numbers, symbols." : undefined}
               width="100%"
             />
 
-            <div className="flex justify-end">
+            {!isRegister ? <HStack className="flex justify-end">
               <Link
                 href="/forgot-password"
-                className="text-[11px] text-muted-foreground transition hover:text-foreground"
+                className="text-xs text-muted-foreground transition hover:text-foreground"
               >
                 Forgot password?
               </Link>
-            </div>
+            </HStack> : null}
 
             {error ? (
-              <div className="rounded-lg border border-danger/20 bg-danger-soft px-3 py-2 text-[11px] leading-relaxed text-danger">
+              <VStack role="alert" className="rounded-lg border border-danger/20 bg-danger-soft px-3 py-2 text-xs leading-relaxed text-danger">
                 {error}
-              </div>
+              </VStack>
             ) : null}
 
             <Button
               type="submit"
-              label="Sign in"
+              label={isRegister ? "Create account" : "Sign in"}
               variant="primary"
               size="lg"
               width="100%"
@@ -187,10 +217,13 @@ export function AuthForm() {
             as="p"
             className="mt-5 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-center"
           >
-            OneOne is invite-only. Ask a workspace owner to send you an invitation.
+            {isRegister ? "Already have an account? " : "New to OneOne Labs? "}
+            <Link href={isRegister ? "/login" : "/register"} className="text-foreground hover:underline">
+              {isRegister ? "Sign in" : "Create an account"}
+            </Link>
           </Text>
-        </div>
+        </VStack>
       </main>
-    </div>
+    </Grid>
   );
 }

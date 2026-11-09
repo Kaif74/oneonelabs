@@ -1,5 +1,6 @@
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -7,6 +8,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.auth import bootstrap_owner, hash_password, verify_password
 from app.core.config import get_settings
 from app.models import User
+from app.security import login_limiter
 
 TEST_PASSWORD = "Test-Password-123"
 
@@ -52,26 +54,15 @@ def test_anonymous_requests_are_rejected(anonymous_client: TestClient) -> None:
     assert anonymous_client.get("/api/v1/auth/workspace").status_code == 401
 
 
-def test_registration_is_disabled_by_default(client: TestClient) -> None:
-    response = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "new@example.com",
-            "password": "New-Password-123",
-            "name": "New Owner",
-            "workspace_name": "New Workspace",
-        },
-    )
-    assert response.status_code == 403
-    assert "invitation" in response.json()["detail"].lower()
+@pytest.fixture(autouse=True)
+def reset_auth_limiter():
+    login_limiter.clear()
+    yield
+    login_limiter.clear()
 
 
-def test_register_creates_workspace_when_enabled(
-    client: TestClient, monkeypatch
-) -> None:
-    settings = get_settings().model_copy(update={"registration_enabled": True})
-    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
-
+def test_register_creates_workspace(anonymous_client: TestClient) -> None:
+    client = anonymous_client
     response = client.post(
         "/api/v1/auth/register",
         json={
@@ -86,6 +77,13 @@ def test_register_creates_workspace_when_enabled(
     assert body["workspace"]["name"] == "New Workspace"
     assert body["role"] == "owner"
     assert body["workspaces"][0]["role"] == "owner"
+    assert len(body["workspaces"]) == 1
+    assert body["workspace"]["id"] not in {"ws_demo", "ws_acme"}
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert client.get("/api/v1/agents").json()["total"] == 0
+    assert client.get("/api/v1/agents/hotel-reservation-agent").status_code == 404
+    forbidden = client.post("/api/v1/auth/workspace", json={"workspace_id": "ws_demo"})
+    assert forbidden.status_code == 403
     assert client.get("/api/v1/auth/me").json()["user"]["email"] == "new@example.com"
 
     duplicate = client.post(
@@ -100,9 +98,8 @@ def test_register_creates_workspace_when_enabled(
     assert duplicate.status_code == 409
 
 
-def test_register_rejects_weak_passwords(client: TestClient, monkeypatch) -> None:
-    settings = get_settings().model_copy(update={"registration_enabled": True})
-    monkeypatch.setattr("app.api.routes.auth.get_settings", lambda: settings)
+def test_register_rejects_weak_passwords(anonymous_client: TestClient) -> None:
+    client = anonymous_client
 
     response = client.post(
         "/api/v1/auth/register",
@@ -115,6 +112,37 @@ def test_register_rejects_weak_passwords(client: TestClient, monkeypatch) -> Non
     )
     assert response.status_code == 400
     assert "three of" in response.json()["detail"].lower()
+
+
+def test_registration_rate_limits_successful_signups(
+    anonymous_client: TestClient, monkeypatch
+) -> None:
+    settings = get_settings().model_copy(update={"login_max_attempts": 2})
+    monkeypatch.setattr("app.security.get_settings", lambda: settings)
+    for index in range(2):
+        response = anonymous_client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": f"owner{index}@example.com",
+                "password": "New-Password-123",
+                "name": "New Owner",
+                "workspace_name": "New Workspace",
+            },
+        )
+        assert response.status_code == 201
+    blocked = anonymous_client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "blocked@example.com",
+            "password": "New-Password-123",
+            "name": "Blocked Owner",
+            "workspace_name": "Blocked Workspace",
+        },
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["retry-after"]) > 0
+    # Signup throttling must not prevent an existing customer from logging in.
+    assert login(anonymous_client, "inni@oneonelabs.dev").status_code == 200
 
 
 def test_workspace_switch_scopes_data(client: TestClient) -> None:

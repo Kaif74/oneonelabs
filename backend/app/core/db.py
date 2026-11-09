@@ -128,7 +128,7 @@ def init_db() -> None:
     with Session(engine) as session:
         bootstrap_owner(session)
         if session.exec(select(User)).first() is None:
-            logger.warning(
-                "No users exist. Set ONEONE_BOOTSTRAP_EMAIL and "
-                "ONEONE_BOOTSTRAP_PASSWORD to create the first owner."
+            logger.info(
+                "No users exist yet. Create an account at /register "
+                "to start a workspace."
             )

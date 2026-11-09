@@ -21,7 +21,6 @@ class Settings(BaseSettings):
     bootstrap_email: str = ""
     bootstrap_password: str = ""
     bootstrap_workspace_name: str = "Workspace"
-    registration_enabled: bool = False
     session_ttl_days: int = 14
     cookie_secure: bool | None = None
     cookie_domain: str = ""

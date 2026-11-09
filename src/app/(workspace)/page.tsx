@@ -480,10 +480,10 @@ export default async function HomePage() {
               <CircleAlert className="size-4" />
             </span>
             <VStack gap={0.5}>
-              <Text type="label">Invite-only access</Text>
+              <Text type="label">Workspace access</Text>
               <Text type="supporting">
-                Public registration is disabled. Invite teammates from workspace
-                settings.
+                Anyone can create a workspace. Add teammates and manage their
+                roles from workspace settings.
               </Text>
             </VStack>
           </HStack>

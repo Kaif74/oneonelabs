@@ -1,6 +1,6 @@
 # OneOne Labs
 
-An invite-only workspace for building, testing, and deploying voice and chat agents.
+A platform for building, testing, and deploying voice and chat agents.
 The Next.js frontend and FastAPI backend are fully wired: every screen reads and writes
 through the API, with no mock data, demo accounts, or client-side fallbacks. Features
 whose external services are not configured (Architect, WhatsApp) are shown as explicitly
@@ -17,7 +17,7 @@ unavailable rather than simulated.
 | Area | State |
 | --- | --- |
 | Frontend routes & interactions | Complete and API-backed; no mock data or offline fallbacks |
-| Auth & multi-tenancy | Invite-only, hashed sessions, workspace roles, API keys, first-owner bootstrap, SMTP password reset |
+| Auth & multi-tenancy | Public signup, hashed sessions, workspace roles, API keys, first-owner bootstrap, SMTP password reset |
 | Agents & versions | CRUD, duplicate, delete, voice validation, version snapshots and restore |
 | Conversations, users, issues | API-backed list/detail/edit flows |
 | Knowledge base | PDF/Markdown/text/CSV/JSON/HTML uploads, SSRF-protected URL fetch, chunking, reindexing, cited retrieval (lexical or hybrid) |
@@ -56,13 +56,11 @@ ONEONE_ENVIRONMENT=development
 ONEONE_DATABASE_URL=sqlite:///./oneone-dev.db
 ONEONE_SECRET_KEY=<at-least-32-random-characters>
 ONEONE_FRONTEND_URL=http://localhost:3000
-ONEONE_BOOTSTRAP_EMAIL=owner@example.com
-ONEONE_BOOTSTRAP_PASSWORD=<a-strong-password>
-ONEONE_BOOTSTRAP_WORKSPACE_NAME=Workspace
 ```
 
-The first owner is created only when the users table is empty. Public registration stays
-disabled; everyone else joins through an invitation from an owner or admin.
+Create an account at `/register` to start your own workspace. Bootstrap credentials are
+optional and create an initial owner only when the users table is empty. Owners and
+admins can also invite teammates to an existing workspace.
 
 - API: http://localhost:8000
 - OpenAPI: http://localhost:8000/docs
@@ -85,15 +83,14 @@ ONEONE_API_URL=http://localhost:8000/api/v1
 NEXT_PUBLIC_ONEONE_API_URL=http://localhost:8000/api/v1
 ```
 
-Sign in at `/login` with the bootstrapped owner account. `/register` redirects to
-`/login`; there is no public sign-up.
+Create an account at `/register`, or sign in at `/login` with an existing account.
+Signup creates a separate workspace, grants its creator the owner role, and signs them in.
 
 ### 3. Production with Docker Compose
 
 ```bash
 cp .env.example .env
-# Fill in ONEONE_SECRET_KEY, ONEONE_BOOTSTRAP_EMAIL, ONEONE_BOOTSTRAP_PASSWORD,
-# POSTGRES_PASSWORD, and any optional provider credentials.
+# Fill in ONEONE_SECRET_KEY, POSTGRES_PASSWORD, and any optional provider credentials.
 docker compose up -d --build
 ```
 
@@ -118,8 +115,9 @@ scraping.
 
 ## Authentication and invitations
 
-- `ONEONE_REGISTRATION_ENABLED=false` by default. `POST /api/v1/auth/register` returns
-  `403` unless it is explicitly enabled.
+- Public signup is available at `/register` and `POST /api/v1/auth/register`. Each
+  account starts with its own workspace and owner role. Signup attempts, including
+  successful signups, are rate-limited separately from login attempts.
 - The bootstrap owner is created from `ONEONE_BOOTSTRAP_EMAIL` and
   `ONEONE_BOOTSTRAP_PASSWORD` when the users table is empty.
 - Owners and admins invite members by email from **Settings → Members**. Invitations use
@@ -153,7 +151,6 @@ template.
 | `ONEONE_COOKIE_SECURE` | No | Force secure cookies; defaults to `true` in production |
 | `ONEONE_COOKIE_DOMAIN` | No | Cookie domain for subdomain deployments; empty means host-only |
 | `ONEONE_SESSION_TTL_DAYS` | No | Session lifetime; 14 days by default |
-| `ONEONE_REGISTRATION_ENABLED` | No | Public registration; `false` by default |
 | `ONEONE_INVITE_TTL_HOURS` | No | Invitation lifetime; 72 hours by default |
 | `ONEONE_PASSWORD_RESET_TTL_MINUTES` | No | Reset-token lifetime; 60 minutes by default |
 | `ONEONE_LOGIN_MAX_ATTEMPTS` / `ONEONE_LOGIN_WINDOW_SECONDS` | No | In-process login throttle; 8 attempts per 300 seconds by default |
@@ -337,7 +334,7 @@ src/
   app/
     (workspace)/            Workspace routes (global sidebar + topbar)
     (agent)/agents/[agentId]/  Agent routes (agent sidebar + topbar)
-    (auth)/                 Login, register redirect, invite acceptance, password reset
+    (auth)/                 Login, public signup, invite acceptance, password reset
   components/
     ui/                     Radix-based primitives
     shell/                  Sidebars, topbars, command palette

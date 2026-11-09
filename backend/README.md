@@ -25,14 +25,11 @@ ONEONE_ENVIRONMENT=development
 ONEONE_DATABASE_URL=sqlite:///./oneone-dev.db
 ONEONE_SECRET_KEY=<at-least-32-random-characters>
 ONEONE_FRONTEND_URL=http://localhost:3000
-ONEONE_BOOTSTRAP_EMAIL=owner@example.com
-ONEONE_BOOTSTRAP_PASSWORD=<a-strong-password>
-ONEONE_BOOTSTRAP_WORKSPACE_NAME=Workspace
 ```
 
-SQLite is the zero-config development default. No demo data is seeded at runtime; the
-first owner is created from the bootstrap variables when the users table is empty. The
-`app/seed.py` fixtures are used by tests only.
+SQLite is the zero-config development default. Create an account at `/register` to
+start your own workspace. No demo data is seeded at runtime; `app/seed.py` fixtures
+are used by tests only.
 
 ## PostgreSQL + pgvector
 
@@ -59,7 +56,7 @@ retrieval is lexical-only.
 
 ## Authentication
 
-There are no demo accounts. The first owner is bootstrapped from the environment:
+There are no demo accounts. Optionally provision an initial owner from the environment when the users table is empty:
 
 ```bash
 ONEONE_BOOTSTRAP_EMAIL=owner@example.com
@@ -67,8 +64,9 @@ ONEONE_BOOTSTRAP_PASSWORD=<a-strong-password>
 ONEONE_BOOTSTRAP_WORKSPACE_NAME=Workspace
 ```
 
-`POST /auth/register` returns `403` unless `ONEONE_REGISTRATION_ENABLED=true`. Everyone
-else joins through an invitation created by an owner or admin.
+`POST /api/v1/auth/register` is public. Signup creates an account and a separate
+workspace with the owner role, then starts a session. Owners and admins can also
+invite teammates to an existing workspace. Bootstrap credentials are optional.
 
 - Passwords require 12+ characters and three of four character classes, and are checked
   against a common-password blocklist.
@@ -80,8 +78,8 @@ else joins through an invitation created by an owner or admin.
 - Login throttling uses an in-process sliding window. Run a single replica or move the
   limiter to shared storage before scaling horizontally.
 - Integration credentials are encrypted with a Fernet key derived from
-  `ONEONE_SECRET_KEY`. Rotating the key invalidates sessions and makes stored credentials
-  unreadable.
+  `ONEONE_SECRET_KEY`. Rotating the key makes stored credentials unreadable; it does
+  not revoke sessions.
 
 Webhook execution rejects private/loopback destinations unless
 `ONEONE_ALLOW_PRIVATE_WEBHOOKS=true`.
@@ -118,7 +116,7 @@ the default. Check readiness with `GET /api/v1/runtime/status`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/v1/auth/register` | Create a user and owned workspace; `403` unless registration is enabled |
+| POST | `/api/v1/auth/register` | Public signup: create a user, owned workspace, and session |
 | POST | `/api/v1/auth/login` | Start a session and set the HttpOnly cookie |
 | POST | `/api/v1/auth/accept-invite` | Accept an invitation and start a session |
 | POST | `/api/v1/auth/logout` | Revoke the current session |

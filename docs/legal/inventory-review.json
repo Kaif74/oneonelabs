@@ -1,0 +1,579 @@
+{
+  "lockfile_sha256": {
+    "package-lock.json": "e780303794a031706f55affd3af94ff418453b126aed88b94b512cfb3528f418",
+    "backend\\uv.lock": "9ff0173adf031d11a7d9510dddaffd9e25d417905b4df76c539d544a1f22aba5"
+  },
+  "components": 241,
+  "uncollected_notices": [
+    {
+      "name": "@img/sharp-darwin-arm64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-darwin-x64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-freebsd-wasm32",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-darwin-arm64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-darwin-x64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linux-arm",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linux-arm64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linux-ppc64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linux-riscv64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linux-s390x",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linux-x64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linuxmusl-arm64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-libvips-linuxmusl-x64",
+      "version": "1.3.4",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linux-arm",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linux-arm64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linux-ppc64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linux-riscv64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linux-s390x",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linux-x64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linuxmusl-arm64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-linuxmusl-x64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-webcontainers-wasm32",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-win32-arm64",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@img/sharp-win32-ia32",
+      "version": "0.35.5",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/env",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-darwin-arm64",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-darwin-x64",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-linux-arm64-gnu",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-linux-arm64-musl",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-linux-x64-gnu",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-linux-x64-musl",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-win32-arm64-msvc",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@next/swc-win32-x64-msvc",
+      "version": "16.4.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-android-arm64",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-darwin-arm64",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-darwin-x64",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-freebsd-x64",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-linux-arm-gnueabihf",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-linux-arm64-gnu",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-linux-arm64-musl",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-linux-x64-gnu",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-linux-x64-musl",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-wasm32-wasi",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "@tailwindcss/oxide-win32-arm64-msvc",
+      "version": "4.3.3",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "client-only",
+      "version": "0.0.1",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-android-arm64",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-darwin-arm64",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-darwin-x64",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-freebsd-x64",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-linux-arm-gnueabihf",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-linux-arm64-gnu",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-linux-arm64-musl",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-linux-x64-gnu",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-linux-x64-musl",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "lightningcss-win32-arm64-msvc",
+      "version": "1.32.0",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "react-remove-scroll-bar",
+      "version": "2.3.8",
+      "ecosystem": "npm",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "aiofiles",
+      "version": "25.1.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "aiohappyeyeballs",
+      "version": "2.7.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "aiohttp",
+      "version": "3.14.5",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "aiosignal",
+      "version": "1.4.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "async-timeout",
+      "version": "5.0.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "audioop-lts",
+      "version": "0.2.2",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "docopt",
+      "version": "0.6.2",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "docstring-parser",
+      "version": "0.18.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "flatbuffers",
+      "version": "25.12.19",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "frozenlist",
+      "version": "1.8.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "httpcore2",
+      "version": "2.16.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "httpx2",
+      "version": "2.16.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "httpx2-jsfetch",
+      "version": "1.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "jiter",
+      "version": "0.18.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "llvmlite",
+      "version": "0.50.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "loguru",
+      "version": "0.7.3",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "loudness",
+      "version": "0.2.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "markdown",
+      "version": "3.11.2",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "multidict",
+      "version": "7.2.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "num2words",
+      "version": "0.5.14",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "numba",
+      "version": "0.68.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "numpy",
+      "version": "2.4.6",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.4",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "onnxruntime",
+      "version": "1.31.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "openai",
+      "version": "3.39.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "pipecat-ai",
+      "version": "1.14.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "propcache",
+      "version": "0.5.4",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "protobuf",
+      "version": "6.33.6",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "resampy",
+      "version": "0.4.3",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "sentencex",
+      "version": "1.0.32",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "sniffio",
+      "version": "1.3.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "soundfile",
+      "version": "0.13.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "soxr",
+      "version": "1.0.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "truststore",
+      "version": "0.10.5",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "uvloop",
+      "version": "0.23.0",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "wait-for2",
+      "version": "0.4.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "win32-setctime",
+      "version": "1.2.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "yarl",
+      "version": "1.25.1",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    }
+  ]
+}

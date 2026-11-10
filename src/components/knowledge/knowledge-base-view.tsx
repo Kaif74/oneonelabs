@@ -17,7 +17,7 @@ import { toast } from "sonner";
 import type { KnowledgeDocument } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
-import { DocumentStatusBadge } from "@/components/common/status-badge";
+import { DocumentStatusBadge, KnowledgeJobStatusBadge } from "@/components/common/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,6 +50,7 @@ import {
   deleteKnowledgeDocument,
   listKnowledgeDocuments,
   reindexKnowledgeDocument,
+  retryKnowledgeJob,
   searchKnowledge,
   uploadKnowledgeDocument,
   type KnowledgeSearchHit,
@@ -100,21 +101,47 @@ export function KnowledgeBaseView({
   const [searching, setSearching] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
 
-  const refresh = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      setItems(await listKnowledgeDocuments(agentId));
-      setError(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load knowledge documents.");
-    } finally {
-      setLoading(false);
-    }
-  }, [agentId]);
+  const refresh = React.useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        setItems(await listKnowledgeDocuments(agentId));
+        setError(null);
+      } catch (cause) {
+        if (!silent) {
+          setError(
+            cause instanceof Error ? cause.message : "Could not load knowledge documents."
+          );
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [agentId]
+  );
 
   React.useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const activeJobs = items.filter(
+    (item) => item.job?.status === "queued" || item.job?.status === "running"
+  ).length;
+
+  React.useEffect(() => {
+    if (activeJobs === 0) return;
+    let stopped = false;
+    let timer: number;
+    async function poll() {
+      await refresh(true);
+      if (!stopped) timer = window.setTimeout(() => void poll(), 3000);
+    }
+    timer = window.setTimeout(() => void poll(), 3000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeJobs, refresh]);
 
   const filtered = items.filter((item) =>
     `${item.name} ${item.type}`.toLowerCase().includes(query.toLowerCase())
@@ -139,13 +166,31 @@ export function KnowledgeBaseView({
   async function reindex(document: KnowledgeDocument) {
     setBusyId(document.id);
     try {
-      const updated = await reindexKnowledgeDocument(document.id);
+      const submission = await reindexKnowledgeDocument(document.id);
       setItems((current) =>
-        current.map((item) => (item.id === document.id ? updated : item))
+        current.map((item) => (item.id === document.id ? submission.document : item))
       );
-      toast.success("Source re-indexed");
+      toast.success(submission.job ? "Re-index queued" : "Source re-indexed");
     } catch (cause) {
       toast.error("Could not re-index the source", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function retry(document: KnowledgeDocument) {
+    if (!document.job) return;
+    setBusyId(document.id);
+    try {
+      const submission = await retryKnowledgeJob(document.job.id);
+      setItems((current) =>
+        current.map((item) => (item.id === document.id ? submission.document : item))
+      );
+      toast.success("Retry queued");
+    } catch (cause) {
+      toast.error("Could not retry indexing", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
     } finally {
@@ -176,7 +221,7 @@ export function KnowledgeBaseView({
     file?: File | null;
   }) {
     try {
-      const created = input.file
+      const submission = input.file
         ? await uploadKnowledgeDocument(input.file, {
             name: input.name,
             agentIds: agentId ? [agentId] : [],
@@ -187,8 +232,8 @@ export function KnowledgeBaseView({
             content: input.content,
             agentIds: agentId ? [agentId] : [],
           });
-      setItems((current) => [created, ...current]);
-      toast.success("Source indexed");
+      setItems((current) => [submission.document, ...current]);
+      toast.success(submission.job ? "Source queued for indexing" : "Source indexed");
       setAddOpen(false);
     } catch (cause) {
       toast.error("Could not add the source", {
@@ -288,11 +333,21 @@ export function KnowledgeBaseView({
                           <div className="mt-0.5 text-[10px] text-subtle-foreground">
                             {doc.type} · {doc.size}
                           </div>
+                          {doc.job?.status === "failed" && doc.job.error ? (
+                            <div className="mt-1 max-w-[320px] text-[10px] leading-snug text-danger">
+                              {doc.job.error}
+                            </div>
+                          ) : null}
                         </div>
                       </div>
                     </td>
                     <td className="px-3 py-3">
-                      <DocumentStatusBadge status={doc.status} />
+                      <div className="flex flex-col items-start gap-1">
+                        <DocumentStatusBadge status={doc.status} />
+                        {doc.job && doc.job.status !== "completed" ? (
+                          <KnowledgeJobStatusBadge status={doc.job.status} />
+                        ) : null}
+                      </div>
                     </td>
                     <td className="px-3 py-3 font-mono text-[11px] text-muted-foreground">
                       {doc.chunks}
@@ -315,6 +370,17 @@ export function KnowledgeBaseView({
                           </button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
+                          {doc.job?.status === "failed" && doc.job.retryable ? (
+                            <>
+                              <DropdownMenuItem
+                                disabled={busyId === doc.id}
+                                onSelect={() => void retry(doc)}
+                              >
+                                <RefreshCw className="size-3.5" /> Retry indexing
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                            </>
+                          ) : null}
                           <DropdownMenuItem
                             disabled={busyId === doc.id}
                             onSelect={() => void reindex(doc)}

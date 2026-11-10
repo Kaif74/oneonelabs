@@ -16,6 +16,7 @@ from sqlmodel import select
 
 from app.api.deps import AdminDep, PrincipalDep, WorkspaceSessionDep
 from app.core.db import TenantSession
+from app.knowledge_jobs import delete_document_records
 from app.models import (
     Agent,
     AgentTest,
@@ -30,7 +31,6 @@ from app.models import (
     Guardrail,
     Integration,
     Issue,
-    KnowledgeChunk,
     KnowledgeDocument,
     OutboundCampaign,
     PhoneNumber,
@@ -43,6 +43,7 @@ from app.models import (
     WebhookEndpoint,
     utcnow,
 )
+from app.storage import StorageError
 
 router = APIRouter(tags=["data"], prefix="/data")
 
@@ -251,13 +252,9 @@ def export_workspace_data(
     workspace = principal.workspace
 
     agents = session.exec(select(Agent).order_by(Agent.created_at)).all()
-    conversations = session.exec(
-        select(Conversation).order_by(Conversation.started_at)
-    ).all()
+    conversations = session.exec(select(Conversation).order_by(Conversation.started_at)).all()
     end_users = session.exec(select(EndUser).order_by(EndUser.created_at)).all()
-    campaigns = session.exec(
-        select(OutboundCampaign).order_by(OutboundCampaign.created_at)
-    ).all()
+    campaigns = session.exec(select(OutboundCampaign).order_by(OutboundCampaign.created_at)).all()
     campaign_contacts = session.exec(
         select(CampaignContact).order_by(CampaignContact.campaign_id, CampaignContact.phone)
     ).all()
@@ -265,12 +262,8 @@ def export_workspace_data(
     knowledge_documents = session.exec(
         select(KnowledgeDocument).order_by(KnowledgeDocument.created_at)
     ).all()
-    channels = session.exec(
-        select(ChannelDeployment).order_by(ChannelDeployment.created_at)
-    ).all()
-    integrations = session.exec(
-        select(Integration).order_by(Integration.created_at)
-    ).all()
+    channels = session.exec(select(ChannelDeployment).order_by(ChannelDeployment.created_at)).all()
+    integrations = session.exec(select(Integration).order_by(Integration.created_at)).all()
     guardrails = session.exec(select(Guardrail).order_by(Guardrail.created_at)).all()
     procedures = session.exec(select(Procedure).order_by(Procedure.created_at)).all()
     workflows = session.exec(select(AgentWorkflow).order_by(AgentWorkflow.created_at)).all()
@@ -279,9 +272,7 @@ def export_workspace_data(
     test_runs = session.exec(select(TestRun).order_by(TestRun.created_at)).all()
     versions = session.exec(select(AgentVersion).order_by(AgentVersion.created_at)).all()
     issues = session.exec(select(Issue).order_by(Issue.created_at)).all()
-    phone_numbers = session.exec(
-        select(PhoneNumber).order_by(PhoneNumber.created_at)
-    ).all()
+    phone_numbers = session.exec(select(PhoneNumber).order_by(PhoneNumber.created_at)).all()
     webhook_endpoints = session.exec(
         select(WebhookEndpoint).order_by(WebhookEndpoint.created_at)
     ).all()
@@ -297,13 +288,9 @@ def export_workspace_data(
         "campaigns": [_dump(campaign) for campaign in campaigns],
         "campaign_contacts": [_dump(contact) for contact in campaign_contacts],
         "calls": [_dump(call) for call in calls],
-        "knowledge_documents": [
-            _knowledge_metadata(document) for document in knowledge_documents
-        ],
+        "knowledge_documents": [_knowledge_metadata(document) for document in knowledge_documents],
         "channels": [_channel_metadata(channel) for channel in channels],
-        "integrations": [
-            _integration_metadata(integration) for integration in integrations
-        ],
+        "integrations": [_integration_metadata(integration) for integration in integrations],
         "guardrails": [_dump(guardrail) for guardrail in guardrails],
         "procedures": [_dump(procedure) for procedure in procedures],
         "workflow": [_dump(workflow) for workflow in workflows],
@@ -378,9 +365,7 @@ def _purge_conversations(
             session.delete(tool_call)
         deleted["tool_calls"] = len(tool_calls)
 
-        calls = session.exec(
-            select(Call).where(Call.conversation_id.in_(conversation_ids))
-        ).all()
+        calls = session.exec(select(Call).where(Call.conversation_id.in_(conversation_ids))).all()
         for call in calls:
             call.conversation_id = None
             session.add(call)
@@ -440,16 +425,21 @@ def _purge_campaigns(
 def _purge_knowledge(
     session: TenantSession,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    chunks = session.exec(select(KnowledgeChunk)).all()
-    for chunk in chunks:
-        session.delete(chunk)
-    documents = session.exec(select(KnowledgeDocument)).all()
-    for document in documents:
-        session.delete(document)
-    return {
-        "knowledge_chunks": len(chunks),
-        "knowledge_documents": len(documents),
-    }, {}
+    documents = session.exec(
+        select(KnowledgeDocument)
+        .order_by(KnowledgeDocument.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    deleted = {"knowledge_jobs": 0, "knowledge_chunks": 0, "knowledge_documents": 0}
+    try:
+        for document in documents:
+            _merge(deleted, delete_document_records(session, document))
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=503, detail="Source cleanup failed; retry purging knowledge"
+        ) from exc
+    return deleted, {}
 
 
 def _purge_all(

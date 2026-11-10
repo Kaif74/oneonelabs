@@ -1,6 +1,7 @@
 """Opt-in integration checks against a migrated database using the runtime role."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
@@ -10,13 +11,18 @@ from sqlalchemy.orm import aliased
 from sqlmodel import Session, create_engine, select
 
 from app.core.db import TenantSession
+from app.knowledge_jobs import claim_job, process_job
 from app.models import (
     Agent,
     AgentTest,
     Conversation,
     Guardrail,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeJob,
     RuntimeSession,
     Workspace,
+    utcnow,
 )
 from app.models import (
     TestRun as EvaluationRun,
@@ -110,6 +116,91 @@ def test_postgres_runtime_role_scopes_joins_aliases_counts_and_writes(pg_engine)
             session.delete(session.get(Agent, aid))
             session.delete(session.get(Agent, bid))
             session.commit()
+            session.delete(session.get(Workspace, a))
+            session.delete(session.get(Workspace, b))
+            session.commit()
+
+
+def test_postgres_knowledge_jobs_are_workspace_scoped_and_claimed_once(pg_engine):
+    suffix = uuid4().hex
+    a, b = f"ws_job_a_{suffix}", f"ws_job_b_{suffix}"
+    doc_a = f"doc_job_a_{suffix}"
+    job_a = f"job_job_a_{suffix}"
+    with Session(pg_engine) as session:
+        session.add_all([Workspace(id=a, name="A", slug=a), Workspace(id=b, name="B", slug=b)])
+        session.commit()
+    try:
+        with TenantSession(pg_engine, workspace_id=a) as session:
+            session.add(
+                KnowledgeDocument(
+                    id=doc_a,
+                    name="Scoped",
+                    content="Scoped content",
+                    status="processing",
+                    revision=1,
+                )
+            )
+            session.flush()
+            session.add(
+                KnowledgeJob(
+                    id=job_a,
+                    document_id=doc_a,
+                    operation="create",
+                    status="queued",
+                    document_revision=1,
+                    source_kind="document",
+                )
+            )
+            session.commit()
+
+        now = utcnow()
+
+        def claim(worker):
+            with TenantSession(pg_engine, workspace_id=a) as session:
+                return claim_job(session, job_id=job_a, workspace_id=a, worker_id=worker, now=now)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            tokens = list(workers.map(claim, ["worker-a", "worker-b", "worker-c", "worker-d"]))
+        assert sum(token is not None for token in tokens) == 1
+
+        # The same lock used by API edits refreshes ORM state after a competing edit.
+        from app.api.routes.knowledge import get_document_or_404
+
+        def edit(_):
+            with TenantSession(pg_engine, workspace_id=a) as session:
+                session.get(KnowledgeDocument, doc_a)  # Potentially stale identity map.
+                document = get_document_or_404(session, doc_a, lock=True)
+                document.revision += 1
+                revision = document.revision
+                session.add(document)
+                session.commit()
+                return revision
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            revisions = list(workers.map(edit, range(4)))
+        assert sorted(revisions) == [2, 3, 4, 5]
+        with TenantSession(pg_engine, workspace_id=b) as session:
+            assert session.get(KnowledgeJob, job_a) is None
+            assert session.get(KnowledgeDocument, doc_a) is None
+        with TenantSession(pg_engine, workspace_id=a) as session:
+            assert (
+                claim_job(
+                    session,
+                    job_id=job_a,
+                    workspace_id=a,
+                    worker_id="worker-b",
+                    now=now,
+                )
+                is None
+            )
+        rejected = process_job(job_a, b, engine=pg_engine)
+        assert rejected["status"] == "rejected"
+    finally:
+        with Session(pg_engine) as session:
+            for model in (KnowledgeJob, KnowledgeChunk, KnowledgeDocument):
+                for row in session.exec(select(model).where(model.workspace_id.in_([a, b]))):
+                    session.delete(row)
+                session.commit()
             session.delete(session.get(Workspace, a))
             session.delete(session.get(Workspace, b))
             session.commit()

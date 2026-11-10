@@ -34,6 +34,8 @@ import type {
   IssueStats,
   IssueStatus,
   KnowledgeDocument,
+  KnowledgeJob,
+  KnowledgeSubmission,
   PhoneCall,
   PhoneNumber,
   Procedure,
@@ -253,6 +255,23 @@ interface ApiList<T> {
   total?: number;
 }
 
+interface ApiKnowledgeJob {
+  id: string;
+  document_id: string;
+  operation: string;
+  status: string;
+  document_revision: number;
+  attempts: number;
+  max_attempts: number;
+  error: string;
+  retryable: boolean;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  available_at: string;
+}
+
 interface ApiKnowledgeDocument {
   id: string;
   name: string;
@@ -262,7 +281,13 @@ interface ApiKnowledgeDocument {
   tokens_count: number;
   status: string;
   agent_names: string[];
+  latest_job?: ApiKnowledgeJob | null;
   updated_at: string;
+}
+
+interface ApiKnowledgeSubmission {
+  document: ApiKnowledgeDocument;
+  job: ApiKnowledgeJob | null;
 }
 
 interface ApiTool {
@@ -899,6 +924,29 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function mapKnowledgeJob(job: ApiKnowledgeJob): KnowledgeJob {
+  return {
+    id: job.id,
+    documentId: job.document_id,
+    operation: oneOf(["create", "update", "reindex"] as const, job.operation, "reindex"),
+    status: oneOf(
+      ["queued", "running", "completed", "failed"] as const,
+      job.status,
+      "queued"
+    ),
+    documentRevision: job.document_revision,
+    attempts: job.attempts,
+    maxAttempts: job.max_attempts,
+    error: job.error,
+    retryable: job.retryable,
+    createdAt: job.created_at,
+    updatedAt: job.updated_at,
+    startedAt: job.started_at,
+    finishedAt: job.finished_at,
+    availableAt: job.available_at,
+  };
+}
+
 function mapKnowledgeDocument(document: ApiKnowledgeDocument): KnowledgeDocument {
   return {
     id: document.id,
@@ -914,6 +962,14 @@ function mapKnowledgeDocument(document: ApiKnowledgeDocument): KnowledgeDocument
     status: oneOf(["indexed", "processing", "failed"] as const, document.status, "processing"),
     updatedAt: relativeTime(ensureUtc(document.updated_at)),
     usedBy: document.agent_names.length ? document.agent_names.join(", ") : "All agents",
+    job: document.latest_job ? mapKnowledgeJob(document.latest_job) : null,
+  };
+}
+
+function mapKnowledgeSubmission(submission: ApiKnowledgeSubmission): KnowledgeSubmission {
+  return {
+    document: mapKnowledgeDocument(submission.document),
+    job: submission.job ? mapKnowledgeJob(submission.job) : null,
   };
 }
 
@@ -1705,26 +1761,29 @@ export interface NewKnowledgeDocument {
 
 export async function createKnowledgeDocument(
   input: NewKnowledgeDocument
-): Promise<KnowledgeDocument> {
-  const data = await apiSend<ApiKnowledgeDocument>("/knowledge/documents", "POST", {
+): Promise<KnowledgeSubmission> {
+  const data = await apiSend<ApiKnowledgeSubmission>("/knowledge/documents", "POST", {
     name: input.name,
     type: input.type,
     content: input.content,
     agent_ids: input.agentIds ?? [],
   });
-  return mapKnowledgeDocument(data);
+  return mapKnowledgeSubmission(data);
 }
 
 export async function uploadKnowledgeDocument(
   file: File,
   input: { name?: string; agentIds?: string[] } = {}
-): Promise<KnowledgeDocument> {
+): Promise<KnowledgeSubmission> {
   const form = new FormData();
   form.append("file", file);
   if (input.name?.trim()) form.append("name", input.name.trim());
   if (input.agentIds?.length) form.append("agent_ids", input.agentIds.join(","));
-  const data = await apiUpload<ApiKnowledgeDocument>("/knowledge/documents/upload", form);
-  return mapKnowledgeDocument(data);
+  const data = await apiUpload<ApiKnowledgeSubmission>(
+    "/knowledge/documents/upload",
+    form
+  );
+  return mapKnowledgeSubmission(data);
 }
 
 export async function deleteKnowledgeDocument(documentId: string): Promise<void> {
@@ -1736,12 +1795,37 @@ export async function deleteKnowledgeDocument(documentId: string): Promise<void>
 
 export async function reindexKnowledgeDocument(
   documentId: string
-): Promise<KnowledgeDocument> {
-  const data = await apiSend<ApiKnowledgeDocument>(
+): Promise<KnowledgeSubmission> {
+  const data = await apiSend<ApiKnowledgeSubmission>(
     `/knowledge/documents/${encodeURIComponent(documentId)}/reindex`,
     "POST"
   );
-  return mapKnowledgeDocument(data);
+  return mapKnowledgeSubmission(data);
+}
+
+export async function listKnowledgeJobs(
+  filters: { documentId?: string; status?: KnowledgeJob["status"] } = {}
+): Promise<KnowledgeJob[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (filters.documentId) query.set("document_id", filters.documentId);
+  if (filters.status) query.set("status", filters.status);
+  const data = await apiGet<ApiList<ApiKnowledgeJob>>(`/knowledge/jobs?${query}`);
+  return data.items.map(mapKnowledgeJob);
+}
+
+export async function getKnowledgeJob(jobId: string): Promise<KnowledgeJob> {
+  const data = await apiGet<ApiKnowledgeJob>(
+    `/knowledge/jobs/${encodeURIComponent(jobId)}`
+  );
+  return mapKnowledgeJob(data);
+}
+
+export async function retryKnowledgeJob(jobId: string): Promise<KnowledgeSubmission> {
+  const data = await apiSend<ApiKnowledgeSubmission>(
+    `/knowledge/jobs/${encodeURIComponent(jobId)}/retry`,
+    "POST"
+  );
+  return mapKnowledgeSubmission(data);
 }
 
 export interface KnowledgeSearchHit {

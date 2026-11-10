@@ -154,6 +154,32 @@ class ConversationList(BaseModel):
 
 DocumentType = Literal["PDF", "URL", "CSV", "Markdown", "Text", "HTML"]
 DocumentStatus = Literal["indexed", "processing", "failed"]
+KnowledgeJobStatus = Literal["queued", "running", "completed", "failed"]
+KnowledgeJobOperation = Literal["create", "update", "reindex"]
+
+
+class KnowledgeJobRead(BaseModel):
+    id: str
+    document_id: str
+    operation: KnowledgeJobOperation
+    status: KnowledgeJobStatus
+    document_revision: int
+    attempts: int
+    max_attempts: int
+    error: str
+    retryable: bool = False
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    available_at: datetime
+
+
+class KnowledgeJobList(BaseModel):
+    items: list[KnowledgeJobRead]
+    total: int
+    limit: int
+    offset: int
 
 
 class KnowledgeDocumentCreate(BaseModel):
@@ -171,7 +197,6 @@ class KnowledgeDocumentUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=240)
     type: DocumentType | None = None
     content: str | None = Field(default=None, min_length=1, max_length=2_000_000)
-    status: DocumentStatus | None = None
     agent_ids: list[str] | None = Field(default=None, max_length=32)
 
 
@@ -187,6 +212,7 @@ class KnowledgeDocumentRead(BaseModel):
     status: DocumentStatus
     agent_ids: list[str]
     agent_names: list[str]
+    latest_job: KnowledgeJobRead | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -200,6 +226,11 @@ class KnowledgeDocumentList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class KnowledgeSubmission(BaseModel):
+    document: KnowledgeDocumentDetail
+    job: KnowledgeJobRead | None = None
 
 
 class KnowledgeChunkRead(BaseModel):

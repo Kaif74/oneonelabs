@@ -124,7 +124,10 @@ bom = {
         "properties": [
             {
                 "name": "oneone:scope",
-                "value": "Locked npm/Python dependencies; OS/container/model inventory requires release review",
+                "value": (
+                    "Locked npm/Python dependencies; OS/container/model inventory "
+                    "requires release review"
+                ),
             }
         ],
     },
@@ -135,7 +138,8 @@ bom = {
 )
 (OUTPUT / "THIRD_PARTY_NOTICES.txt").write_text(
     "OneOne Labs third-party notices collected from installed packages.\n"
-    "See inventory-review.json for uncollected notices. Container and model obligations remain separate.\n"
+    "See inventory-review.json for uncollected notices. "
+    "Container and model obligations remain separate.\n"
     + "\n".join(notices),
     encoding="utf-8",
 )

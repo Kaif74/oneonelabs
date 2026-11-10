@@ -1,5 +1,21 @@
 # Verification record — 2026-11-10
 
+## Durable knowledge ingestion review checkpoint
+
+- Full backend suite: **208 passed**, zero failed/skipped, with local PostgreSQL and Redis.
+- Final knowledge-focused suite: **34 passed**, including the added pending-edit reversal
+  regression after the full run. Earlier combined knowledge/data/PostgreSQL review run:
+  **42 passed**.
+- Real Linux Celery worker smoke passed for private Unicode upload, duplicate delivery,
+  process kill, expired-lease recovery and restart completion.
+- Migration `b9d4f6a7c8e1`: PostgreSQL and SQLite upgrade/downgrade/upgrade passed.
+- Frontend types/build, Python lint, Docker image build, Compose configuration and diff
+  whitespace checks passed. Updated offline dependency SBOM/notices include Celery;
+  unresolved redistribution review items remain explicit.
+- See [review findings and remaining limits](KNOWLEDGE_INGESTION_REVIEW.md).
+- No paid AI, carrier or cloud usage. Browser visual and production capacity qualification
+  remain open; the existing Starlette TestClient warning remains.
+
 ## Shared evaluation checkpoint
 
 - Full backend suite: **185 passed**, including opt-in local PostgreSQL and Redis checks.

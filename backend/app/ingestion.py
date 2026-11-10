@@ -48,6 +48,10 @@ class IngestionError(ValueError):
 class UrlFetchError(IngestionError):
     """The remote URL could not be fetched."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class _HtmlTextExtractor(HTMLParser):
     _BLOCK_TAGS = {
@@ -132,8 +136,13 @@ def _pdf_text(data: bytes, label: str) -> str:
     return text
 
 
-def extract_upload(filename: str, data: bytes) -> tuple[str, str]:
-    """Return ``(text, document_type)`` for an uploaded file."""
+def validate_upload(filename: str, data: bytes) -> str:
+    """Validate an upload's size/type without extracting its text.
+
+    Extraction runs in the worker. Rejecting unsupported input before a job is
+    accepted keeps permanent input errors out of the retry path.
+    """
+
     settings = get_settings()
     if not data:
         raise IngestionError("The uploaded file is empty")
@@ -147,6 +156,13 @@ def extract_upload(filename: str, data: bytes) -> tuple[str, str]:
     if document_type is None:
         supported = ", ".join(sorted(_EXTENSIONS))
         raise IngestionError(f"Unsupported file type '{suffix or 'unknown'}'. Use {supported}.")
+    return document_type
+
+
+def extract_upload(filename: str, data: bytes) -> tuple[str, str]:
+    """Return ``(text, document_type)`` for an uploaded file."""
+    document_type = validate_upload(filename, data)
+    suffix = Path(filename or "").suffix.lower()
 
     if suffix == ".pdf":
         return _pdf_text(data, filename), document_type
@@ -190,10 +206,18 @@ def _fetch_once(url: str, settings: Settings) -> tuple[bytes, str, str]:
             return _read_limited(response, settings.knowledge_fetch_max_bytes), content_type, ""
 
 
-def fetch_url_text(url: str) -> str:
-    """Fetch a public URL and return indexable text."""
+def validate_url(url: str) -> str:
+    """Validate URL shape and host policy without fetching it.
+
+    The worker still applies the same checks (and re-checks every redirect)
+    immediately before fetching. This early check keeps obviously unsafe input
+    from becoming an accepted job.
+    """
+
     settings = get_settings()
     current = url.strip()
+    if not current.lower().startswith(("http://", "https://")):
+        raise IngestionError("Knowledge URLs must start with http:// or https://")
     try:
         ensure_allowed_url(
             current,
@@ -202,16 +226,26 @@ def fetch_url_text(url: str) -> str:
         )
     except UrlPolicyError as exc:
         raise IngestionError(str(exc)) from exc
+    return current
+
+
+def fetch_url_text(url: str) -> str:
+    """Fetch a public URL and return indexable text."""
+    settings = get_settings()
+    current = validate_url(url)
 
     for _ in range(_MAX_REDIRECTS + 1):
         try:
             data, content_type, redirect = _fetch_once(current, settings)
         except httpx.HTTPStatusError as exc:
             raise UrlFetchError(
-                f"The URL returned HTTP {exc.response.status_code}"
+                f"The URL returned HTTP {exc.response.status_code}",
+                status_code=exc.response.status_code,
             ) from exc
         except httpx.HTTPError as exc:
-            raise UrlFetchError(f"Could not fetch the URL: {exc}") from exc
+            # Do not surface the transport exception: it can include the full
+            # URL, including userinfo or query credentials.
+            raise UrlFetchError("Could not fetch the URL") from exc
         if redirect:
             current = redirect
             try:

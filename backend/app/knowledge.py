@@ -2,14 +2,37 @@ import math
 import re
 import time
 from collections import Counter
+from dataclasses import dataclass
 
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
-from app.embeddings import EmbeddingProviderError, cosine_similarity, embed_text, embed_texts
+from app.embeddings import (
+    EmbeddingDimensionMismatchError,
+    EmbeddingProviderError,
+    cosine_similarity,
+    embed_text,
+    embed_texts,
+)
 from app.execution_config import current_config
-from app.models import KnowledgeChunk, KnowledgeDocument, utcnow
+from app.models import EMBEDDING_DIMENSIONS, KnowledgeChunk, KnowledgeDocument, utcnow
 from app.schemas import KnowledgeSearchHit, KnowledgeSearchResponse
+
+
+class NoIndexableTextError(ValueError):
+    """The source produced no searchable chunks."""
+
+
+@dataclass(frozen=True)
+class IndexBuild:
+    text: str
+    pieces: list[str]
+    vectors: list[list[float] | None]
+    tokens: list[int]
+
+    @property
+    def total_tokens(self) -> int:
+        return sum(self.tokens)
 
 _TARGET_CHARS = 900
 _OVERLAP_CHARS = 120
@@ -138,7 +161,47 @@ def tokenize(text: str) -> list[str]:
     ]
 
 
-def reindex_document(session: Session, document: KnowledgeDocument) -> KnowledgeDocument:
+def build_index(content: str) -> IndexBuild:
+    """Chunk and embed source text without changing persisted index state."""
+
+    pieces = chunk_text(content)
+    if not pieces:
+        raise NoIndexableTextError("The document contains no indexable text")
+
+    settings = get_settings()
+    if settings.embedding_configured:
+        if settings.embedding_dimensions != EMBEDDING_DIMENSIONS:
+            raise EmbeddingDimensionMismatchError(
+                "Configured embedding dimensions "
+                f"{settings.embedding_dimensions} do not match the "
+                f"{EMBEDDING_DIMENSIONS}-dimension knowledge index"
+            )
+        vectors: list[list[float] | None] = list(embed_texts(pieces))
+        for vector in vectors:
+            if vector is None or len(vector) != EMBEDDING_DIMENSIONS:
+                received = 0 if vector is None else len(vector)
+                raise EmbeddingDimensionMismatchError(
+                    "Embedding dimension mismatch: expected "
+                    f"{EMBEDDING_DIMENSIONS}, received {received}"
+                )
+    else:
+        vectors = [None] * len(pieces)
+
+    return IndexBuild(
+        text=content,
+        pieces=pieces,
+        vectors=vectors,
+        tokens=[estimate_tokens(piece) for piece in pieces],
+    )
+
+
+def install_index(
+    session: Session,
+    document: KnowledgeDocument,
+    build: IndexBuild,
+) -> KnowledgeDocument:
+    """Replace a document's chunks and counts in the caller's transaction."""
+
     existing = session.exec(
         select(KnowledgeChunk).where(KnowledgeChunk.document_id == document.id)
     ).all()
@@ -146,35 +209,33 @@ def reindex_document(session: Session, document: KnowledgeDocument) -> Knowledge
         session.delete(chunk)
     session.flush()
 
-    pieces = chunk_text(document.content)
-    settings = get_settings()
-    vectors: list[list[float] | None] = (
-        list(embed_texts(pieces))
-        if settings.embedding_configured and pieces
-        else [None] * len(pieces)
-    )
-    total_tokens = 0
-    for ordinal, piece in enumerate(pieces):
-        tokens = estimate_tokens(piece)
-        total_tokens += tokens
+    for ordinal, piece in enumerate(build.pieces):
         session.add(
             KnowledgeChunk(
                 document_id=document.id,
                 ordinal=ordinal,
                 text=piece,
-                tokens=tokens,
-                embedding=vectors[ordinal],
+                tokens=build.tokens[ordinal],
+                embedding=build.vectors[ordinal],
             )
         )
 
-    document.chunks_count = len(pieces)
-    document.tokens_count = total_tokens
-    document.size_bytes = len(document.content.encode("utf-8"))
-    document.status = "indexed" if pieces else "failed"
+    document.content = build.text
+    document.chunks_count = len(build.pieces)
+    document.tokens_count = build.total_tokens
+    document.size_bytes = len(build.text.encode("utf-8"))
+    document.status = "indexed"
     document.updated_at = utcnow()
     session.add(document)
     session.flush()
     return document
+
+
+def reindex_document(session: Session, document: KnowledgeDocument) -> KnowledgeDocument:
+    """Synchronously rebuild a document index (seed and test helper)."""
+
+    build = build_index(document.content)
+    return install_index(session, document, build)
 
 
 def search_knowledge(

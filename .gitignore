@@ -41,3 +41,7 @@ __pycache__/
 
 # local audio models
 /backend/models/
+
+# private knowledge upload storage
+/backend/knowledge-storage/
+/knowledge-storage/

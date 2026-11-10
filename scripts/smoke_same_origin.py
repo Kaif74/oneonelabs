@@ -72,5 +72,6 @@ with httpx.Client(base_url=base, timeout=60, headers={"origin": base}) as client
         client.get(f"/api/v1/runtime/sessions/{session_id}").json()["status"] == "ended"
     )
 print(
-    "Same-origin signup, secure cookie, agent creation, endpoint policy, socket ticket, ping and end passed"
+    "Same-origin signup, secure cookie, agent creation, endpoint policy, "
+    "socket ticket, ping and end passed"
 )

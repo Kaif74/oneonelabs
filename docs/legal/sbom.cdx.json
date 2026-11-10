@@ -2345,6 +2345,21 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/amqp@5.4.2",
+      "name": "amqp",
+      "version": "5.4.2",
+      "purl": "pkg:pypi/amqp@5.4.2",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/annotated-doc@0.0.5",
       "name": "annotated-doc",
       "version": "0.0.5",
@@ -2421,6 +2436,36 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/billiard@4.3.2",
+      "name": "billiard",
+      "version": "4.3.2",
+      "purl": "pkg:pypi/billiard@4.3.2",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/celery@5.7.0",
+      "name": "celery",
+      "version": "5.7.0",
+      "purl": "pkg:pypi/celery@5.7.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD-3-Clause"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/certifi@2026.10.23",
       "name": "certifi",
       "version": "2026.10.23",
@@ -2445,6 +2490,51 @@
         {
           "license": {
             "name": "MIT-0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/click-didyoumean@0.3.1",
+      "name": "click-didyoumean",
+      "version": "0.3.1",
+      "purl": "pkg:pypi/click-didyoumean@0.3.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/click-plugins@1.1.1.2",
+      "name": "click-plugins",
+      "version": "1.1.1.2",
+      "purl": "pkg:pypi/click-plugins@1.1.1.2",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "New BSD"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/click-repl@0.4.1",
+      "name": "click-repl",
+      "version": "0.4.1",
+      "purl": "pkg:pypi/click-repl@0.4.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
           }
         }
       ]
@@ -2688,6 +2778,21 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/kombu@5.7.0",
+      "name": "kombu",
+      "version": "5.7.0",
+      "purl": "pkg:pypi/kombu@5.7.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD-3-Clause"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/llvmlite@0.50.0",
       "name": "llvmlite",
       "version": "0.50.0",
@@ -2882,6 +2987,14 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/prompt-toolkit@3.0.53",
+      "name": "prompt-toolkit",
+      "version": "3.0.53",
+      "purl": "pkg:pypi/prompt-toolkit@3.0.53",
+      "scope": "required"
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/propcache@0.5.4",
       "name": "propcache",
       "version": "0.5.4",
@@ -3033,6 +3146,21 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/python-dateutil@2.9.0.post0",
+      "name": "python-dateutil",
+      "version": "2.9.0.post0",
+      "purl": "pkg:pypi/python-dateutil@2.9.0.post0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "Dual License"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/python-dotenv@1.2.4",
       "name": "python-dotenv",
       "version": "1.2.4",
@@ -3151,6 +3279,21 @@
       "version": "1.0.32",
       "purl": "pkg:pypi/sentencex@1.0.32",
       "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/six@1.17.0",
+      "name": "six",
+      "version": "1.17.0",
+      "purl": "pkg:pypi/six@1.17.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
     },
     {
       "type": "library",
@@ -3276,6 +3419,21 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/tzlocal@5.4.5",
+      "name": "tzlocal",
+      "version": "5.4.5",
+      "purl": "pkg:pypi/tzlocal@5.4.5",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/uvicorn@0.54.0",
       "name": "uvicorn",
       "version": "0.54.0",
@@ -3299,6 +3457,21 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/vine@5.1.0",
+      "name": "vine",
+      "version": "5.1.0",
+      "purl": "pkg:pypi/vine@5.1.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "BSD"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/wait-for2@0.4.1",
       "name": "wait-for2",
       "version": "0.4.1",
@@ -3319,6 +3492,14 @@
           }
         }
       ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/wcwidth@0.9.4",
+      "name": "wcwidth",
+      "version": "0.9.4",
+      "purl": "pkg:pypi/wcwidth@0.9.4",
+      "scope": "required"
     },
     {
       "type": "library",

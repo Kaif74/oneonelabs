@@ -36,15 +36,22 @@ OWNER_EMAIL = "inni@oneonelabs.dev"
 
 
 @pytest.fixture(autouse=True)
-def isolated_settings(monkeypatch):
+def isolated_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("ONEONE_SECRET_KEY", "test-only-encryption-key-do-not-deploy")
     monkeypatch.setenv("ONEONE_REDIS_URL", "")
     monkeypatch.setenv("ONEONE_ENVIRONMENT", "development")
     monkeypatch.setenv("ONEONE_ALLOW_UNPUBLISHED_AGENTS", "true")
+    monkeypatch.setenv(
+        "ONEONE_KNOWLEDGE_STORAGE_DIR", str(tmp_path / "knowledge-storage")
+    )
     get_settings.cache_clear()
+    from app.storage import clear_storage_cache
+
+    clear_storage_cache()
     from app.security import login_limiter
     login_limiter.clear()
     yield
+    clear_storage_cache()
     get_settings.cache_clear()
 
 

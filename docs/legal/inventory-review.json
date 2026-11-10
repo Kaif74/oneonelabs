@@ -1,9 +1,9 @@
 {
   "lockfile_sha256": {
     "package-lock.json": "e780303794a031706f55affd3af94ff418453b126aed88b94b512cfb3528f418",
-    "backend\\uv.lock": "9ff0173adf031d11a7d9510dddaffd9e25d417905b4df76c539d544a1f22aba5"
+    "backend\\uv.lock": "6cd8f56c3f6006d4335ca89564535a23f8d942bb6a06758395133b3f93a116e1"
   },
-  "components": 241,
+  "components": 254,
   "uncollected_notices": [
     {
       "name": "@img/sharp-darwin-arm64",

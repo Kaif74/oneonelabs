@@ -122,8 +122,17 @@ services:
       ONEONE_KNOWLEDGE_MAX_UPLOAD_BYTES: ${ONEONE_KNOWLEDGE_MAX_UPLOAD_BYTES:-10000000}
       ONEONE_KNOWLEDGE_FETCH_MAX_BYTES: ${ONEONE_KNOWLEDGE_FETCH_MAX_BYTES:-5000000}
       ONEONE_KNOWLEDGE_FETCH_TIMEOUT_SECONDS: ${ONEONE_KNOWLEDGE_FETCH_TIMEOUT_SECONDS:-15}
+      ONEONE_KNOWLEDGE_STORAGE_DIR: /app/knowledge-storage
+      ONEONE_KNOWLEDGE_JOB_MAX_ATTEMPTS: ${ONEONE_KNOWLEDGE_JOB_MAX_ATTEMPTS:-3}
+      ONEONE_KNOWLEDGE_JOB_LEASE_SECONDS: ${ONEONE_KNOWLEDGE_JOB_LEASE_SECONDS:-300}
+      ONEONE_KNOWLEDGE_JOB_RETRY_BACKOFF_SECONDS: ${ONEONE_KNOWLEDGE_JOB_RETRY_BACKOFF_SECONDS:-15}
+      ONEONE_KNOWLEDGE_JOB_RETENTION_DAYS: ${ONEONE_KNOWLEDGE_JOB_RETENTION_DAYS:-30}
+      ONEONE_KNOWLEDGE_DISPATCH_GRACE_SECONDS: ${ONEONE_KNOWLEDGE_DISPATCH_GRACE_SECONDS:-30}
+      ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS: ${ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS:-30}
       ONEONE_ALLOW_PRIVATE_WEBHOOKS: ${ONEONE_ALLOW_PRIVATE_WEBHOOKS:-false}
       ONEONE_AUDIO_ENABLED: ${ONEONE_AUDIO_ENABLED:-true}
+    volumes:
+      - knowledge_storage:/app/knowledge-storage
     healthcheck:
       test:
         [
@@ -136,6 +145,76 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 5
+
+  knowledge-worker:
+    healthcheck:
+      disable: true
+    build:
+      context: ./backend
+    restart: unless-stopped
+    entrypoint: []
+    command:
+      [
+        "celery",
+        "-A",
+        "app.celery_app:celery_app",
+        "worker",
+        "--loglevel=INFO",
+        "--queues=knowledge",
+        "--concurrency=2",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: &knowledge-environment
+      ONEONE_ENVIRONMENT: production
+      ONEONE_DATABASE_URL: postgresql+psycopg://oneone_app:${ONEONE_APP_DB_PASSWORD:?Set ONEONE_APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-oneone}
+      ONEONE_RUN_MIGRATIONS: "false"
+      ONEONE_AUTO_CREATE_TABLES: "false"
+      ONEONE_SECRET_KEY: ${ONEONE_SECRET_KEY:?Set ONEONE_SECRET_KEY in .env}
+      ONEONE_REDIS_URL: redis://redis:6379/0
+      ONEONE_LOG_LEVEL: ${ONEONE_LOG_LEVEL:-INFO}
+      ONEONE_KNOWLEDGE_STORAGE_DIR: /app/knowledge-storage
+      ONEONE_KNOWLEDGE_MAX_UPLOAD_BYTES: ${ONEONE_KNOWLEDGE_MAX_UPLOAD_BYTES:-10000000}
+      ONEONE_KNOWLEDGE_FETCH_MAX_BYTES: ${ONEONE_KNOWLEDGE_FETCH_MAX_BYTES:-5000000}
+      ONEONE_KNOWLEDGE_FETCH_TIMEOUT_SECONDS: ${ONEONE_KNOWLEDGE_FETCH_TIMEOUT_SECONDS:-15}
+      ONEONE_KNOWLEDGE_JOB_MAX_ATTEMPTS: ${ONEONE_KNOWLEDGE_JOB_MAX_ATTEMPTS:-3}
+      ONEONE_KNOWLEDGE_JOB_LEASE_SECONDS: ${ONEONE_KNOWLEDGE_JOB_LEASE_SECONDS:-300}
+      ONEONE_KNOWLEDGE_JOB_RETRY_BACKOFF_SECONDS: ${ONEONE_KNOWLEDGE_JOB_RETRY_BACKOFF_SECONDS:-15}
+      ONEONE_KNOWLEDGE_JOB_RETENTION_DAYS: ${ONEONE_KNOWLEDGE_JOB_RETENTION_DAYS:-30}
+      ONEONE_KNOWLEDGE_DISPATCH_GRACE_SECONDS: ${ONEONE_KNOWLEDGE_DISPATCH_GRACE_SECONDS:-30}
+      ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS: ${ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS:-30}
+      ONEONE_ALLOW_PRIVATE_WEBHOOKS: ${ONEONE_ALLOW_PRIVATE_WEBHOOKS:-false}
+      ONEONE_EMBEDDING_BASE_URL: ${ONEONE_EMBEDDING_BASE_URL:-}
+      ONEONE_EMBEDDING_API_KEY: ${ONEONE_EMBEDDING_API_KEY:-}
+      ONEONE_EMBEDDING_MODEL: ${ONEONE_EMBEDDING_MODEL:-}
+      ONEONE_EMBEDDING_DIMENSIONS: ${ONEONE_EMBEDDING_DIMENSIONS:-768}
+      ONEONE_EMBEDDING_TIMEOUT_SECONDS: ${ONEONE_EMBEDDING_TIMEOUT_SECONDS:-20}
+    volumes:
+      - knowledge_storage:/app/knowledge-storage
+
+  knowledge-recovery:
+    healthcheck:
+      disable: true
+    build:
+      context: ./backend
+    restart: unless-stopped
+    entrypoint: []
+    command: ["python", "-m", "app.knowledge_jobs", "recover", "--loop"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: *knowledge-environment
+    volumes:
+      - knowledge_storage:/app/knowledge-storage
 
   frontend:
     build:
@@ -151,5 +230,6 @@ services:
 volumes:
   pgdata:
   redis_data:
+  knowledge_storage:
   caddy_data:
   caddy_config:

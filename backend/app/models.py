@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, Column, DateTime, Text, UniqueConstraint
+from sqlalchemy import JSON, Column, DateTime, Index, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 EMBEDDING_DIMENSIONS = 768
@@ -263,6 +263,7 @@ class KnowledgeDocument(SQLModel, table=True):
     chunks_count: int = Field(default=0, ge=0)
     tokens_count: int = Field(default=0, ge=0)
     status: str = Field(default="indexed", max_length=16, index=True)
+    revision: int = Field(default=0, ge=0, index=True)
     agent_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
@@ -288,6 +289,64 @@ class KnowledgeChunk(SQLModel, table=True):
             Vector(EMBEDDING_DIMENSIONS).with_variant(JSON(), "sqlite"),
             nullable=True,
         ),
+    )
+
+
+class KnowledgeJob(SQLModel, table=True):
+    """Durable outbox record for asynchronous knowledge work.
+
+    The row is committed before a broker message is published. Recovery scans
+    ``queued`` rows whose dispatch is missing/stale, so a lost publish cannot
+    lose accepted work. Workers claim rows with a conditional update and carry
+    ``claim_token`` through finalization to reject abandoned or superseded work.
+    """
+
+    __tablename__ = "knowledge_jobs"
+    __table_args__ = (
+        Index("ix_knowledge_jobs_status_available", "status", "available_at"),
+        Index("ix_knowledge_jobs_workspace_status", "workspace_id", "status"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    document_id: str = Field(
+        foreign_key="knowledge_documents.id", max_length=64, index=True
+    )
+    operation: str = Field(default="reindex", max_length=16, index=True)
+    status: str = Field(default="queued", max_length=16, index=True)
+    document_revision: int = Field(default=0, ge=0)
+    source_kind: str = Field(default="document", max_length=16)
+    source_text: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    source_path: str | None = Field(default=None, max_length=500)
+    source_name: str | None = Field(default=None, max_length=240)
+    source_url: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    attempts: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    error: str = Field(default="", max_length=500)
+    claim_token: str | None = Field(default=None, max_length=64)
+    locked_by: str | None = Field(default=None, max_length=120)
+    available_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    dispatched_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    lease_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    started_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    finished_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
     )
 
 

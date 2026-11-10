@@ -91,6 +91,25 @@ export interface Voice {
 }
 
 export type DocumentStatus = "indexed" | "processing" | "failed";
+export type KnowledgeJobStatus = "queued" | "running" | "completed" | "failed";
+export type KnowledgeJobOperation = "create" | "update" | "reindex";
+
+export interface KnowledgeJob {
+  id: string;
+  documentId: string;
+  operation: KnowledgeJobOperation;
+  status: KnowledgeJobStatus;
+  documentRevision: number;
+  attempts: number;
+  maxAttempts: number;
+  error: string;
+  retryable: boolean;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  availableAt: string;
+}
 
 export interface KnowledgeDocument {
   id: string;
@@ -102,6 +121,12 @@ export interface KnowledgeDocument {
   status: DocumentStatus;
   updatedAt: string;
   usedBy: string;
+  job: KnowledgeJob | null;
+}
+
+export interface KnowledgeSubmission {
+  document: KnowledgeDocument;
+  job: KnowledgeJob | null;
 }
 
 export interface Tool {

@@ -120,7 +120,9 @@ Production requires `ONEONE_REDIS_URL`. Authentication, public traffic and ticke
 fail closed on Redis failure. Session turn locks prevent parallel execution for the same
 runtime session; socket leases prevent two browser transports owning that session. Dev-only
 memory fallback does not provide cross-process coordination. The runtime remains unqualified
-for multi-replica failover, certified ten-call concurrency or durable background dispatch.
+for multi-replica failover, certified ten-call concurrency or durable runtime/campaign
+dispatch. Knowledge ingestion jobs are durable (see below); that does not make runtime turns
+or campaign execution durable.
 
 Preview sockets are bounded to 15 minutes. LLM turns have a 120-second bridge timeout with
 bounded upstream read timeouts; cancellation prevents finalizing a cancelled turn, but an
@@ -135,6 +137,70 @@ environment files, authorization headers or customer content in diagnostics.
 `/healthz` checks the database; it does not establish provider readiness. `/metrics` is
 process-local and private through Caddy; set `ONEONE_METRICS_TOKEN` for direct scraping.
 No off-host backup or diagnostic-bundle automation is yet implemented.
+
+## Knowledge ingestion jobs
+
+Knowledge uploads, URL fetches, reindexes and retries are accepted by the API and processed
+by a separate Celery worker. The database `knowledge_jobs` row is the durable record of accepted
+work; Redis only carries a message with the job and workspace IDs. No upload bytes, fetched
+page text, source paths or customer document content are placed on the queue. If the API
+commits the job but cannot publish to Redis, the row stays `queued` and the recovery loop
+publishes it later. Re-delivered messages are safe because a worker must claim the row with a
+conditional update and a claim token.
+
+Compose starts `knowledge-worker` (Celery, `knowledge` queue) and `knowledge-recovery` (a
+recovery loop every `ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS`). Both use the runtime
+database role. Start or restart them with the rest of the stack:
+
+```powershell
+docker compose up -d knowledge-worker knowledge-recovery
+docker compose logs -f knowledge-worker knowledge-recovery
+docker compose stop knowledge-worker knowledge-recovery
+```
+
+Run a one-off recovery scan or retention cleanup from the backend environment:
+
+```powershell
+cd backend
+uv run python -m app.knowledge_jobs recover
+uv run python -m app.knowledge_jobs cleanup
+```
+
+Recovery republishes `queued` jobs whose dispatch is missing or older than the dispatch grace
+period, and requeues `running` jobs whose lease expired. A worker that dies mid-job therefore
+does not strand the document. Retries are bounded by `ONEONE_KNOWLEDGE_JOB_MAX_ATTEMPTS`
+with database-backed backoff; permanent input failures (for example an unsupported file or a
+non-retryable HTTP status) fail immediately with a safe message. A failed reindex leaves the
+previous index and chunk count installed, and an explicit retry is available from the UI and
+`POST /api/v1/knowledge/jobs/{job_id}/retry`.
+
+Worker tasks have soft/hard time limits just below the configured lease (default 300
+seconds; supported lease range 30–3600). Work exceeding that bound fails or is recovered
+after lease expiry, subject to the attempt limit. Row locking serializes document edits,
+retry, recovery and finalization on PostgreSQL; SQLite is for development and deterministic
+tests. Run workers in Linux containers. The worker/recovery containers do not run the API
+image's HTTP health check; inspect job progress and worker logs for operational readiness.
+
+Uploads are written to a private directory before the API acknowledges the request. In Compose
+this is the `knowledge_storage` volume mounted at `/app/knowledge-storage`; it is never served
+by Caddy. Successful upload sources are deleted immediately. Sources for failed jobs remain
+until a retry succeeds or `cleanup` removes terminal jobs older than
+`ONEONE_KNOWLEDGE_JOB_RETENTION_DAYS`. Back up the database and this volume together, or accept
+that retained failed-upload sources must be re-uploaded after a restore.
+
+Retention protects sources still referenced by queued/running retries. Storage deletion
+failures retain database references for a later cleanup attempt; document/workspace purge
+reports a retryable error rather than silently discarding those references. Run cleanup
+periodically; the recovery loop does not schedule retention automatically. A process crash
+between writing an upload and committing its job can leave an unreferenced file; automated
+orphan-file reconciliation is still pending. Do not erase the storage volume to repair a
+single failed job.
+
+Run migrations with the migration service as usual (`docker compose run --rm migrate`); the
+new knowledge-job table is applied by `alembic upgrade head`. The job and retry routes are
+workspace-scoped API routes, not public management endpoints. This work does not implement
+versioned shared indexes or download a multilingual embedding model; retrieval still uses the
+configured embedding provider (or the lexical fallback) and rejects dimension mismatches.
 
 ## Carrier restrictions
 

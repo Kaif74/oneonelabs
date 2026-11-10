@@ -21,6 +21,10 @@ class EmbeddingProviderError(RuntimeError):
     """The configured embedding provider failed."""
 
 
+class EmbeddingDimensionMismatchError(EmbeddingProviderError):
+    """The configured or returned vector width does not match the index."""
+
+
 def _normalize(vector: list[float]) -> list[float]:
     norm = math.sqrt(sum(value * value for value in vector))
     if norm <= 0:
@@ -31,7 +35,7 @@ def _normalize(vector: list[float]) -> list[float]:
 def _fit(vector: list[float], dimensions: int) -> list[float]:
     if len(vector) == dimensions:
         return vector
-    raise EmbeddingProviderError(
+    raise EmbeddingDimensionMismatchError(
         f"Embedding dimension mismatch: expected {dimensions}, received {len(vector)}"
     )
 
@@ -79,7 +83,9 @@ def cosine_similarity(first: list[float], second: list[float]) -> float:
     if not first or not second:
         return 0.0
     if len(first) != len(second):
-        raise EmbeddingProviderError("Embedding dimension mismatch during retrieval")
+        raise EmbeddingDimensionMismatchError(
+            "Embedding dimension mismatch during retrieval"
+        )
     length = len(first)
     dot = sum(first[index] * second[index] for index in range(length))
     first_norm = math.sqrt(sum(value * value for value in first[:length]))

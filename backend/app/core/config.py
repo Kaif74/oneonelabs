@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     knowledge_max_upload_bytes: int = 10_000_000
     knowledge_fetch_max_bytes: int = 5_000_000
     knowledge_fetch_timeout_seconds: float = 15
+    knowledge_storage_dir: str = "knowledge-storage"
+    knowledge_job_max_attempts: int = Field(default=3, ge=1, le=10)
+    knowledge_job_lease_seconds: int = Field(default=300, ge=30, le=3600)
+    knowledge_job_retry_backoff_seconds: int = 15
+    knowledge_job_retention_days: int = 30
+    knowledge_dispatch_grace_seconds: int = 30
+    knowledge_recovery_interval_seconds: int = 30
 
     login_max_attempts: int = 8
     login_window_seconds: int = 300

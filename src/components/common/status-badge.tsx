@@ -1,5 +1,10 @@
 import { Badge } from "@/components/ui/badge";
-import type { AgentStatus, DocumentStatus, TestStatus } from "@/lib/types";
+import type {
+  AgentStatus,
+  DocumentStatus,
+  KnowledgeJobStatus,
+  TestStatus,
+} from "@/lib/types";
 
 const statusMap: Record<
   AgentStatus,
@@ -36,6 +41,25 @@ const docMap: Record<
 
 export function DocumentStatusBadge({ status }: { status: DocumentStatus }) {
   const item = docMap[status];
+  return (
+    <Badge variant={item.variant} dot>
+      {item.label}
+    </Badge>
+  );
+}
+
+const jobMap: Record<
+  KnowledgeJobStatus,
+  { label: string; variant: "success" | "neutral" | "warning" | "danger" }
+> = {
+  queued: { label: "Queued", variant: "neutral" },
+  running: { label: "Running", variant: "warning" },
+  completed: { label: "Completed", variant: "success" },
+  failed: { label: "Failed", variant: "danger" },
+};
+
+export function KnowledgeJobStatusBadge({ status }: { status: KnowledgeJobStatus }) {
+  const item = jobMap[status];
   return (
     <Badge variant={item.variant} dot>
       {item.label}

@@ -39,6 +39,42 @@ Speech is restricted to `https://api.deepgram.com`, model `nova-3`, and a suppli
 `flux-*-en` or `flux-*-hi` voice. Consult Deepgram's catalog for actual voice IDs.
 No provider failure silently selects another connection or installation key.
 
+## Knowledge ingestion
+
+All paths below have the `/api/v1` prefix and require workspace authentication.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| GET / POST | `/knowledge/documents` | List sources / accept a text source and return `{document, job}` (202) |
+| POST | `/knowledge/documents/upload` | Persist a private upload and return `{document, job}` (202) |
+| PATCH | `/knowledge/documents/{id}` | Update metadata/content/URL and return `{document, job}` |
+| POST | `/knowledge/documents/{id}/reindex` | Queue a rebuild; return `{document, job}` (202) |
+| GET | `/knowledge/jobs` | List workspace jobs (`document_id`, `status` filters) |
+| GET | `/knowledge/jobs/{id}` | Read one workspace job |
+| POST | `/knowledge/jobs/{id}/retry` | Retry a failed retryable job (202) |
+
+Document `status` describes index availability (`indexed` / `processing` / `failed`);
+`latest_job` carries queued/running/completed/failed and the safe error. Uploads, URL fetches
+and chunking run in the Celery worker, not in the request. Accepted work is persisted in the
+database before dispatch; Redis messages contain only job/workspace IDs. A failed rebuild
+leaves the prior chunks and `indexed` status in place. Upload sources live in the private
+`ONEONE_KNOWLEDGE_STORAGE_DIR` and are not publicly served.
+
+Development requires Redis (`ONEONE_REDIS_URL`) and a Linux worker process. Prefer the
+Compose `knowledge-worker` and `knowledge-recovery` services on Windows. For a Linux
+backend environment:
+
+```sh
+uv run celery -A app.celery_app:celery_app worker --loglevel=INFO --queues=knowledge
+uv run python -m app.knowledge_jobs recover --loop
+```
+
+The API still accepts submissions when the worker or broker is down; the job stays queued
+until the worker/recovery loop can publish it. Use `uv run python -m app.knowledge_jobs
+cleanup` to remove terminal jobs and retained failed-upload sources past
+`ONEONE_KNOWLEDGE_JOB_RETENTION_DAYS`. Do not point storage at a shared or public directory,
+and back up the database and storage together. See [operating notes](../docs/operations.md).
+
 ## Runtime protocol
 
 Create `POST /runtime/sessions` with `agent_id` and `preview: true`. Then obtain

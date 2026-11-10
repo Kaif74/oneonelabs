@@ -6,3 +6,6 @@ Dockerfile text eol=lf
 *.dockerignore text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+
+# License notices contain literal seven-character reStructuredText underlines.
+docs/legal/THIRD_PARTY_NOTICES.txt conflict-marker-size=16

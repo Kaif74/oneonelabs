@@ -54,6 +54,41 @@ ready/ping/end exchange through the real Next proxy. It does not call any extern
 provider. Stop verification servers and use `docker compose -f docker-compose.test.yml down`
 after testing. PostgreSQL tmpfs contents are disposable.
 
+## Knowledge ingestion jobs
+
+`backend/tests/test_knowledge_jobs.py` drives the durable lifecycle without Redis or a live
+Celery worker: it claims a queued job, simulates repeated and concurrent delivery, expires a
+lease to exercise recovery, injects broker publication failure, exhausts retries, checks
+permanent input failures, rejects stale document revisions after edit/delete/reindex races,
+verifies a failed rebuild preserves the prior chunks/count/status, rejects embedding dimension
+mismatches and checks retained-source cleanup. `backend/tests/test_knowledge.py` covers the
+workspace-scoped async API, job list/detail/retry, cross-workspace rejection, private upload
+storage and English/Hindi retrieval. The PostgreSQL run above adds restricted-role job scoping
+and claiming.
+
+These pytest cases are deterministic component tests. For a real Linux worker check,
+use the disposable PostgreSQL/Redis services above, then run from the repository root:
+
+```powershell
+docker build -t oneone-knowledge-review:local backend
+$env:ONEONE_DATABASE_URL='postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test'
+$env:ONEONE_REDIS_URL='redis://127.0.0.1:56379/0'
+backend/.venv/Scripts/python.exe scripts/smoke_knowledge_worker.py
+```
+
+The script refuses other database/Redis targets, starts its own Linux worker container,
+tests a persisted private Unicode upload and duplicate delivery, kills the worker during
+a controlled local HTTP fetch, expires the lease, runs recovery and verifies completion
+after restart. It deletes its own container/workspace and uses no AI provider. The test
+explicitly permits its private local HTTP source; this is not a production endpoint-policy
+setting or a full Compose/installation acceptance test.
+
+For an API-level manual restart check, submit an upload or reindex with the worker
+stopped, confirm the document/job remains `queued`, start `knowledge-worker`, and confirm one
+completed job with one installed index. Stop Redis during submission to confirm the API still
+returns the accepted job and the recovery loop publishes it after Redis returns. Never run
+these checks against customer data or a customer database.
+
 ## What deterministic tests establish
 
 The BYOK tests exercise encrypted storage, masked read/export/validation responses,

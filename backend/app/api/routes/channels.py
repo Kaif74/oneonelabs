@@ -195,7 +195,7 @@ def create_channel(payload: ChannelCreate, session: WorkspaceSessionDep) -> Chan
         payload.kind, payload.status, payload.agent_id, payload.allowed_domains
     )
 
-    channel_id = payload.id or f"ch_{uuid4().hex[:10]}"
+    channel_id = payload.id or f"ch_{uuid4().hex}"
     if session.get(ChannelDeployment, channel_id) is not None:
         raise HTTPException(status_code=409, detail=f"Channel '{channel_id}' already exists")
 

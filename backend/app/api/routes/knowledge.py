@@ -177,7 +177,7 @@ async def upload_document(
     ids = [part.strip() for part in agent_ids.split(",") if part.strip()]
     document = _create_document(
         session,
-        document_id=f"doc_{uuid4().hex[:12]}",
+        document_id=f"doc_{uuid4().hex}",
         name=(name or file.filename or "Uploaded document").strip()[:240],
         document_type=document_type,
         content=content,
@@ -197,7 +197,7 @@ def create_document(
 ) -> KnowledgeDocumentDetail:
     document = _create_document(
         session,
-        document_id=payload.id or f"doc_{uuid4().hex[:12]}",
+        document_id=payload.id or f"doc_{uuid4().hex}",
         name=payload.name,
         document_type=payload.type,
         content=payload.content,

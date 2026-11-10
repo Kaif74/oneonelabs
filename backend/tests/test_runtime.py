@@ -48,9 +48,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
             type(self).tool_sequence += 1
             message = {
                 "content": "",
-                "tool_calls": [
-                    _tool_call("transfer_to_human", f"call_{type(self).tool_sequence}")
-                ],
+                "tool_calls": [_tool_call("transfer_to_human", f"call_{type(self).tool_sequence}")],
             }
         elif role == "user" and ("goodbye" in lowered or "that's all" in lowered):
             type(self).tool_sequence += 1
@@ -65,7 +63,27 @@ class ProviderHandler(BaseHTTPRequestHandler):
         else:
             message = {"content": "Provider reply: the pool is open until 10 PM."}
 
-        self._respond(200, {"choices": [{"message": message}]})
+        if payload.get("stream"):
+            delta = dict(message)
+            if delta.get("tool_calls"):
+                delta["tool_calls"] = [
+                    {"index": index, **call} for index, call in enumerate(delta["tool_calls"])
+                ]
+            events = [
+                {"choices": [{"delta": delta, "finish_reason": None}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+            data = (
+                "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+                + "data: [DONE]\n\n"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self._respond(200, {"choices": [{"message": message}]})
 
     def _respond(self, status_code: int, payload: dict[str, Any]) -> None:
         data = json.dumps(payload).encode("utf-8")
@@ -97,13 +115,12 @@ def provider_server() -> Generator[dict[str, Any], None, None]:
 
 
 @pytest.fixture()
-def llm_settings(
-    provider_server: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> Settings:
+def llm_settings(provider_server: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Settings:
     settings = Settings(
         llm_base_url=provider_server["url"],
         llm_model="oneone-test-model",
         llm_api_key="provider-key",
+        allow_installation_llm=True,
     )
     monkeypatch.setattr("app.runtime.get_settings", lambda: settings)
     monkeypatch.setattr("app.api.routes.runtime.get_settings", lambda: settings)
@@ -173,12 +190,10 @@ def test_message_without_provider_returns_503(client: TestClient) -> None:
         json={"text": "Can I cancel my reservation inside 48 hours?"},
     )
     assert reply.status_code == 503
-    assert "No LLM provider is configured" in reply.json()["detail"]
+    assert "workspace LLM connection" in reply.json()["detail"]
 
 
-def test_message_uses_provider_and_knowledge(
-    client: TestClient, llm_settings: Settings
-) -> None:
+def test_message_uses_provider_and_knowledge(client: TestClient, llm_settings: Settings) -> None:
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -205,9 +220,7 @@ def test_message_uses_provider_and_knowledge(
     assert "Agent:" in conversation["summary"]
 
 
-def test_transfer_tool_is_recorded(
-    client: TestClient, llm_settings: Settings
-) -> None:
+def test_transfer_tool_is_recorded(client: TestClient, llm_settings: Settings) -> None:
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -238,9 +251,7 @@ def test_transfer_tool_is_recorded(
     assert calls["items"][0]["conversation_id"] == session["conversation_id"]
 
 
-def test_end_call_finishes_session(
-    client: TestClient, llm_settings: Settings
-) -> None:
+def test_end_call_finishes_session(client: TestClient, llm_settings: Settings) -> None:
     session = create_session(client)
     reply = client.post(
         f"/api/v1/runtime/sessions/{session['id']}/messages",
@@ -312,14 +323,17 @@ def test_manual_end_and_validation(client: TestClient) -> None:
     assert missing.status_code == 404
 
 
-def test_websocket_streaming_and_disconnect(
-    client: TestClient, llm_settings: Settings
-) -> None:
+def test_websocket_streaming_and_disconnect(client: TestClient, llm_settings: Settings) -> None:
     session = create_session(client)
     url = f"/api/v1/runtime/sessions/{session['id']}/stream"
     deltas: list[str] = []
 
-    with client.websocket_connect(url) as websocket:
+    ticket = client.post(f"/api/v1/runtime/sessions/{session['id']}/connection-ticket").json()
+    with client.websocket_connect(
+        url,
+        headers={"origin": "http://localhost:3000"},
+        subprotocols=[ticket["protocol"], f"ticket.{ticket['ticket']}"],
+    ) as websocket:
         ready = websocket.receive_json()
         assert ready["type"] == "session.ready"
         assert ready["protocol"] == "oneone.runtime.v1"
@@ -329,6 +343,7 @@ def test_websocket_streaming_and_disconnect(
         completed = None
         while completed is None:
             event = websocket.receive_json()
+            assert event["type"] != "error", event
             if event["type"] == "assistant.delta":
                 deltas.append(event["text"])
             elif event["type"] == "assistant.completed":
@@ -352,7 +367,12 @@ def test_websocket_streaming_and_disconnect(
 
 def test_websocket_disconnect_ends_session(client: TestClient) -> None:
     session = create_session(client)
-    with client.websocket_connect(f"/api/v1/runtime/sessions/{session['id']}/stream") as websocket:
+    ticket = client.post(f"/api/v1/runtime/sessions/{session['id']}/connection-ticket").json()
+    with client.websocket_connect(
+        f"/api/v1/runtime/sessions/{session['id']}/stream",
+        headers={"origin": "http://localhost:3000"},
+        subprotocols=[ticket["protocol"], f"ticket.{ticket['ticket']}"],
+    ) as websocket:
         assert websocket.receive_json()["type"] == "session.ready"
 
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
@@ -406,6 +426,7 @@ def test_provider_failure_returns_503(
 ) -> None:
     settings = Settings(
         llm_base_url=f"{provider_server['url']}/fail",
+        allow_installation_llm=True,
         llm_model="oneone-test-model",
         llm_api_key="provider-key",
     )
@@ -418,7 +439,7 @@ def test_provider_failure_returns_503(
     )
     assert reply.status_code == 503
     assert "LLM provider request failed" in reply.json()["detail"]
-    assert "500" in reply.json()["detail"]
+    assert "provider-key" not in reply.text
     assert len(provider_server["requests"]) == 1
 
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
@@ -595,9 +616,7 @@ def test_workflow_guidance_advances_and_ends(
         json={"text": "I'd like to book a room."},
     )
     assert first.status_code == 200
-    first_system = json.loads(provider_server["requests"][0]["body"])["messages"][0][
-        "content"
-    ]
+    first_system = json.loads(provider_server["requests"][0]["body"])["messages"][0]["content"]
     assert "Collect stay dates" in first_system
     assert "Ask for check-in and check-out dates." in first_system
     assert first.json()["session_status"] == "active"
@@ -607,9 +626,7 @@ def test_workflow_guidance_advances_and_ends(
         json={"text": "Friday to Sunday."},
     )
     assert second.status_code == 200
-    second_system = json.loads(provider_server["requests"][1]["body"])["messages"][0][
-        "content"
-    ]
+    second_system = json.loads(provider_server["requests"][1]["body"])["messages"][0]["content"]
     assert "Confirm booking" in second_system
     assert "Thank you for calling." in second_system
     assert second.json()["session_status"] == "ended"

@@ -48,9 +48,7 @@ class Principal:
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(
-        password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32
-    )
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
     return "scrypt${}${}".format(
         base64.b64encode(salt).decode("ascii"),
         base64.b64encode(digest).decode("ascii"),
@@ -64,9 +62,7 @@ def verify_password(password: str, encoded: str) -> bool:
             return False
         salt = base64.b64decode(salt_b64)
         expected = base64.b64decode(digest_b64)
-        actual = hashlib.scrypt(
-            password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32
-        )
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(actual, expected)
@@ -88,7 +84,7 @@ def as_utc(value: datetime) -> datetime:
 
 def slugify(value: str) -> str:
     slug = _SLUG_STRIP.sub("-", value.lower()).strip("-")
-    return slug[:100] or f"workspace-{uuid4().hex[:6]}"
+    return slug[:100] or f"workspace-{uuid4().hex}"
 
 
 def unique_workspace_slug(session: Session, base: str) -> str:
@@ -101,23 +97,31 @@ def unique_workspace_slug(session: Session, base: str) -> str:
 
 
 def create_workspace(
-    session: Session, name: str, owner: User, *, plan: str = "pro"
+    session: Session,
+    name: str,
+    owner: User,
+    *,
+    plan: str = "pro",
+    commit: bool = True,
 ) -> tuple[Workspace, WorkspaceMember]:
     workspace = Workspace(
-        id=f"ws_{uuid4().hex[:12]}",
+        id=f"ws_{uuid4().hex}",
         name=name.strip()[:120] or "Workspace",
         slug=unique_workspace_slug(session, name),
         plan=plan,
     )
     membership = WorkspaceMember(
-        id=f"wsm_{uuid4().hex[:12]}",
+        id=f"wsm_{uuid4().hex}",
         workspace_id=workspace.id,
         user_id=owner.id,
         role="owner",
     )
     session.add(workspace)
     session.add(membership)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     session.refresh(workspace)
     session.refresh(membership)
     return workspace, membership
@@ -129,11 +133,12 @@ def create_auth_session(
     workspace: Workspace,
     *,
     ttl_days: int | None = None,
+    commit: bool = True,
 ) -> tuple[str, AuthSession]:
     settings = get_settings()
     token = f"{SESSION_PREFIX}{secrets.token_urlsafe(32)}"
     record = AuthSession(
-        id=f"sess_{uuid4().hex[:16]}",
+        id=f"sess_{uuid4().hex}",
         user_id=user.id,
         workspace_id=workspace.id,
         token_hash=token_hash(token),
@@ -141,7 +146,10 @@ def create_auth_session(
         + timedelta(days=ttl_days if ttl_days is not None else settings.session_ttl_days),
     )
     session.add(record)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     session.refresh(record)
     return token, record
 
@@ -214,9 +222,7 @@ def _resolve_api_key(session: Session, token: str) -> Principal | None:
     )
 
 
-def _membership(
-    session: Session, workspace_id: str, user_id: str
-) -> WorkspaceMember | None:
+def _membership(session: Session, workspace_id: str, user_id: str) -> WorkspaceMember | None:
     return session.exec(
         select(WorkspaceMember).where(
             WorkspaceMember.workspace_id == workspace_id,
@@ -250,13 +256,13 @@ def bootstrap_owner(session: Session) -> User | None:
     validate_password(settings.bootstrap_password)
     email = normalize_email(settings.bootstrap_email)
     workspace = Workspace(
-        id=f"ws_{uuid4().hex[:12]}",
+        id=f"ws_{uuid4().hex}",
         name=settings.bootstrap_workspace_name.strip()[:120] or "Workspace",
         slug=unique_workspace_slug(session, settings.bootstrap_workspace_name),
         plan="pro",
     )
     user = User(
-        id=f"usr_{uuid4().hex[:12]}",
+        id=f"usr_{uuid4().hex}",
         email=email,
         name=email.split("@")[0].replace(".", " ").title()[:120],
         password_hash=hash_password(settings.bootstrap_password),
@@ -264,12 +270,12 @@ def bootstrap_owner(session: Session) -> User | None:
     )
     session.add(workspace)
     session.add(user)
-    session.commit()
+    session.flush()
     session.refresh(workspace)
     session.refresh(user)
     session.add(
         WorkspaceMember(
-            id=f"wsm_{uuid4().hex[:12]}",
+            id=f"wsm_{uuid4().hex}",
             workspace_id=workspace.id,
             user_id=user.id,
             role="owner",
@@ -289,7 +295,7 @@ def create_invitation(
     settings = get_settings()
     token = f"{INVITE_PREFIX}{secrets.token_urlsafe(32)}"
     record = Invitation(
-        id=f"inv_{uuid4().hex[:12]}",
+        id=f"inv_{uuid4().hex}",
         workspace_id=workspace_id,
         email=normalize_email(email),
         role=role,
@@ -309,18 +315,14 @@ def accept_invitation(
     record = session.exec(
         select(Invitation).where(Invitation.token_hash == token_hash(token))
     ).first()
-    if (
-        record is None
-        or record.accepted_at is not None
-        or as_utc(record.expires_at) <= utcnow()
-    ):
+    if record is None or record.accepted_at is not None or as_utc(record.expires_at) <= utcnow():
         raise ValueError("This invitation is invalid or has expired")
     existing = session.exec(select(User).where(User.email == record.email)).first()
     if existing is not None:
         raise ValueError("An account with this email already exists. Sign in instead.")
     validate_password(password)
     user = User(
-        id=f"usr_{uuid4().hex[:12]}",
+        id=f"usr_{uuid4().hex}",
         email=record.email,
         name=name.strip()[:120] or record.email.split("@")[0].title(),
         password_hash=hash_password(password),
@@ -330,7 +332,7 @@ def accept_invitation(
     if workspace is None:
         raise ValueError("This invitation is no longer valid")
     membership = WorkspaceMember(
-        id=f"wsm_{uuid4().hex[:12]}",
+        id=f"wsm_{uuid4().hex}",
         workspace_id=workspace.id,
         user_id=user.id,
         role=record.role,
@@ -358,11 +360,10 @@ def create_password_reset(session: Session, user: User) -> tuple[str, PasswordRe
     for record in existing:
         session.delete(record)
     reset = PasswordReset(
-        id=f"rst_{uuid4().hex[:12]}",
+        id=f"rst_{uuid4().hex}",
         user_id=user.id,
         token_hash=token_hash(token),
-        expires_at=utcnow()
-        + timedelta(minutes=settings.password_reset_ttl_minutes),
+        expires_at=utcnow() + timedelta(minutes=settings.password_reset_ttl_minutes),
     )
     session.add(reset)
     session.commit()
@@ -374,11 +375,7 @@ def reset_password(session: Session, token: str, new_password: str) -> User:
     record = session.exec(
         select(PasswordReset).where(PasswordReset.token_hash == token_hash(token))
     ).first()
-    if (
-        record is None
-        or record.used_at is not None
-        or as_utc(record.expires_at) <= utcnow()
-    ):
+    if record is None or record.used_at is not None or as_utc(record.expires_at) <= utcnow():
         raise ValueError("This password reset link is invalid or has expired")
     user = session.get(User, record.user_id)
     if user is None:
@@ -390,9 +387,7 @@ def reset_password(session: Session, token: str, new_password: str) -> User:
     session.add(user)
     session.add(record)
     # A password reset signs out every existing session for the account.
-    sessions = session.exec(
-        select(AuthSession).where(AuthSession.user_id == user.id)
-    ).all()
+    sessions = session.exec(select(AuthSession).where(AuthSession.user_id == user.id)).all()
     for auth_session in sessions:
         session.delete(auth_session)
     session.commit()
@@ -408,9 +403,7 @@ def change_password(session: Session, user: User, current: str, new: str) -> Non
     user.updated_at = utcnow()
     session.add(user)
     # Revoke every other session after a credential change.
-    sessions = session.exec(
-        select(AuthSession).where(AuthSession.user_id == user.id)
-    ).all()
+    sessions = session.exec(select(AuthSession).where(AuthSession.user_id == user.id)).all()
     for record in sessions:
         session.delete(record)
     session.commit()
@@ -423,7 +416,7 @@ def create_api_key(
         raise ValueError("Unknown role")
     secret = f"{API_KEY_PREFIX}{secrets.token_urlsafe(24)}"
     record = ApiKey(
-        id=f"key_{uuid4().hex[:12]}",
+        id=f"key_{uuid4().hex}",
         workspace_id=workspace_id,
         name=name.strip()[:120] or "API key",
         prefix=secret[:16],

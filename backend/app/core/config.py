@@ -47,6 +47,9 @@ class Settings(BaseSettings):
 
     login_max_attempts: int = 8
     login_window_seconds: int = 300
+    redis_url: str = ""
+    provider_allowed_hosts: list[str] = ["api.openai.com", "api.deepgram.com"]
+    allow_installation_llm: bool = False
 
     llm_base_url: str = ""
     llm_api_key: str = ""
@@ -69,6 +72,7 @@ class Settings(BaseSettings):
     telephony_media_token: str = ""
 
     audio_enabled: bool = True
+    allow_local_audio: bool = False
     audio_sample_rate: int = 16000
     stt_model_path: str = "models/ggml-tiny.en.bin"
     stt_language: str = "en"

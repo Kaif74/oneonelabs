@@ -35,6 +35,18 @@ VIEWER_EMAIL = "viewer@oneonelabs.dev"
 OWNER_EMAIL = "inni@oneonelabs.dev"
 
 
+@pytest.fixture(autouse=True)
+def isolated_settings(monkeypatch):
+    monkeypatch.setenv("ONEONE_SECRET_KEY", "test-only-encryption-key-do-not-deploy")
+    monkeypatch.setenv("ONEONE_REDIS_URL", "")
+    monkeypatch.setenv("ONEONE_ENVIRONMENT", "development")
+    get_settings.cache_clear()
+    from app.security import login_limiter
+    login_limiter.clear()
+    yield
+    get_settings.cache_clear()
+
+
 def seed_test_accounts(session: Session) -> None:
     owner = User(
         id="usr_inni",
@@ -240,6 +252,7 @@ def llm_server(
             "llm_base_url": f"http://127.0.0.1:{server.server_port}",
             "llm_model": "oneone-test-model",
             "llm_api_key": "test-key",
+            "allow_installation_llm": True,
         }
     )
     monkeypatch.setattr("app.runtime.get_settings", lambda: settings)

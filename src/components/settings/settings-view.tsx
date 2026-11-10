@@ -101,8 +101,10 @@ import type {
   WebhookStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { ProviderSettings } from "./provider-settings";
 
 type SectionId =
+  | "providers"
   | "general"
   | "members"
   | "billing"
@@ -116,6 +118,7 @@ const sections: {
   icon: typeof Building2;
   group: string;
 }[] = [
+  { id: "providers", label: "AI connections", icon: KeyRound, group: "Workspace" },
   { id: "general", label: "General", icon: Building2, group: "Workspace" },
   { id: "members", label: "Members", icon: Users, group: "Workspace" },
   { id: "billing", label: "Billing & usage", icon: CreditCard, group: "Workspace" },
@@ -169,6 +172,7 @@ export function SettingsView() {
         </nav>
 
         <div className="min-w-0">
+          {active === "providers" ? <ProviderSettings /> : null}
           {active === "general" ? <GeneralSettings /> : null}
           {active === "members" ? <MembersSettings /> : null}
           {active === "billing" ? <BillingSettings /> : null}

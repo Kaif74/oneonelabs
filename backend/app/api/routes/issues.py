@@ -79,7 +79,7 @@ def create_issue(payload: IssueCreate, session: WorkspaceSessionDep) -> IssueRea
     if payload.conversation_id:
         if session.get(Conversation, payload.conversation_id) is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
-    issue = Issue(id=f"iss_{uuid4().hex[:12]}", **payload.model_dump())
+    issue = Issue(id=f"iss_{uuid4().hex}", **payload.model_dump())
     session.add(issue)
     session.commit()
     session.refresh(issue)

@@ -174,18 +174,17 @@ def register(
         raise HTTPException(status_code=409, detail="An account with that email already exists")
 
     user = User(
-        id=f"usr_{uuid4().hex[:12]}",
+        id=f"usr_{uuid4().hex}",
         email=email,
         name=payload.name.strip(),
         password_hash=hash_password(payload.password),
         avatar_color="blue",
     )
     session.add(user)
+    session.flush()
+    workspace, _ = create_workspace(session, payload.workspace_name, user, commit=False)
+    token, record = create_auth_session(session, user, workspace, commit=False)
     session.commit()
-    session.refresh(user)
-    workspace, _ = create_workspace(session, payload.workspace_name, user)
-
-    token, record = create_auth_session(session, user, workspace)
     _set_session_cookie(response, token)
     principal = Principal(
         user=user, workspace=workspace, role="owner", session_id=record.id
@@ -503,7 +502,7 @@ def add_member(
         if existing is not None:
             raise HTTPException(status_code=409, detail="That user is already a member")
         membership = WorkspaceMember(
-            id=f"wsm_{uuid4().hex[:12]}",
+            id=f"wsm_{uuid4().hex}",
             workspace_id=principal.workspace.id,
             user_id=user.id,
             role=payload.role,

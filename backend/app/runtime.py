@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -11,6 +12,7 @@ from sqlmodel import Session, select
 from app.core.config import get_settings
 from app.guardrails import evaluate_guardrails
 from app.knowledge import search_knowledge
+from app.limits import runtime_turn_lock
 from app.models import (
     Agent,
     Conversation,
@@ -21,6 +23,7 @@ from app.models import (
     Tool,
     utcnow,
 )
+from app.provider_network import PublicProviderTransport
 from app.schemas import (
     KnowledgeSearchHit,
     RuntimeProvider,
@@ -30,6 +33,7 @@ from app.schemas import (
     RuntimeToolEvent,
     TranscriptItem,
 )
+from app.security import decrypt_secret
 from app.services import unique_conversation_id
 from app.tools import execute_tool
 from app.workflow_engine import (
@@ -57,7 +61,7 @@ def as_utc(value: datetime) -> datetime:
 
 
 def message_id(role: str) -> str:
-    return f"{role[:1]}_{uuid4().hex[:10]}"
+    return f"{role[:1]}_{uuid4().hex}"
 
 
 def format_elapsed(seconds: float) -> str:
@@ -168,9 +172,7 @@ def _finalize_turn(
     terminal: bool,
 ) -> None:
     conversation.transcript = transcript
-    conversation.duration_sec = int(
-        (finished - as_utc(runtime.created_at)).total_seconds()
-    )
+    conversation.duration_sec = int((finished - as_utc(runtime.created_at)).total_seconds())
     conversation.summary = _running_summary(transcript)
     runtime.turn_count += 1
     runtime.updated_at = finished
@@ -187,9 +189,7 @@ def _finalize_turn(
     session.refresh(runtime)
 
 
-def _upsert_end_user(
-    session: Session, payload: RuntimeSessionCreate
-) -> EndUser | None:
+def _upsert_end_user(session: Session, payload: RuntimeSessionCreate) -> EndUser | None:
     if payload.preview:
         return None
     email = payload.user_email.strip().lower()
@@ -200,7 +200,7 @@ def _upsert_end_user(
     now = utcnow()
     if user is None:
         user = EndUser(
-            id=f"eu_{uuid4().hex[:12]}",
+            id=f"eu_{uuid4().hex}",
             name=name,
             email=email,
             first_seen_at=now,
@@ -258,7 +258,7 @@ def start_session(
         evaluation={"task_completion": 0, "tone": 0, "accuracy": 0},
     )
     runtime = RuntimeSession(
-        id=f"rt_{uuid4().hex[:10]}",
+        id=f"rt_{uuid4().hex}",
         agent_id=agent.id,
         conversation_id=conversation_id,
         channel_id=channel_id,
@@ -303,11 +303,7 @@ def session_payload(session: Session, runtime: RuntimeSession, agent: Agent) -> 
 
 def _available_tools(session: Session, agent_id: str) -> list[Tool]:
     tools = session.exec(select(Tool).where(Tool.status != "disabled")).all()
-    return [
-        tool
-        for tool in tools
-        if not tool.agent_ids or agent_id in tool.agent_ids
-    ]
+    return [tool for tool in tools if not tool.agent_ids or agent_id in tool.agent_ids]
 
 
 def _tool_definitions(tools: list[Tool]) -> list[dict[str, Any]]:
@@ -395,20 +391,89 @@ def _provider_messages(
     return messages
 
 
-def _post_completion(payload: dict[str, Any]) -> dict[str, Any]:
-    settings = get_settings()
+def _post_completion(
+    payload: dict[str, Any],
+    settings=None,
+    on_delta: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    settings = settings or get_settings()
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     try:
-        with httpx.Client(timeout=settings.llm_timeout_seconds) as client:
+        with httpx.Client(
+            timeout=settings.llm_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+            transport=PublicProviderTransport() if not settings.allow_installation_llm else None,
+        ) as client:
+            if on_delta is not None:
+                return _stream_completion(client, url, headers, payload, on_delta)
             response = client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
         return data["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-        raise RuntimeProviderError(f"LLM provider request failed: {exc}") from exc
+        raise RuntimeProviderError(
+            "LLM provider request failed; check the assigned connection"
+        ) from exc
+
+
+def _stream_completion(client, url, headers, payload, on_delta) -> dict[str, Any]:
+    content = ""
+    calls: dict[int, dict] = {}
+    finished = False
+    with client.stream("POST", url, headers=headers, json={**payload, "stream": True}) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if len(line) > 100_000:
+                raise RuntimeProviderError("Provider stream event is too large")
+            if not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if raw == "[DONE]":
+                finished = True
+                break
+            data = json.loads(raw)
+            if data.get("error"):
+                raise RuntimeProviderError("Provider stream failed")
+            choices = data.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") or {}
+            piece = delta.get("content") or ""
+            if piece:
+                content += piece
+                if len(content) > 32_000:
+                    raise RuntimeProviderError("Provider reply is too large")
+                on_delta(piece)
+            for fragment in delta.get("tool_calls") or []:
+                index = fragment["index"]
+                if index not in calls and len(calls) >= 8:
+                    raise RuntimeProviderError("Too many tool calls in one turn")
+                call = calls.setdefault(
+                    index,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {
+                            "name": "",
+                            "arguments": "",
+                        },
+                    },
+                )
+                call["id"] += fragment.get("id", "")
+                for key in ("name", "arguments"):
+                    call["function"][key] += (fragment.get("function") or {}).get(key, "")
+                    if len(call["function"][key]) > 16_000:
+                        raise RuntimeProviderError("Tool arguments are too large")
+            if choice.get("finish_reason"):
+                finished = True
+    if not finished:
+        raise RuntimeProviderError("Provider stream ended before completion")
+    return {"content": content, "tool_calls": list(calls.values())}
 
 
 def generate_reply(
@@ -419,8 +484,27 @@ def generate_reply(
     citations: list[KnowledgeSearchHit],
     elapsed: float,
     instructions: list[str] | None = None,
+    on_delta: Callable[[str], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
     settings = get_settings()
+    from app.provider_connections import runtime_connection
+
+    try:
+        connection = runtime_connection(session, agent.id, "llm")
+        if connection:
+            settings = settings.model_copy(
+                update={
+                    "llm_base_url": connection.endpoint,
+                    "llm_model": connection.model,
+                    "llm_api_key": decrypt_secret(connection.credentials_encrypted),
+                    "allow_installation_llm": False,
+                }
+            )
+    except (ValueError, RuntimeError) as exc:
+        raise RuntimeProviderError("Assigned LLM connection is unavailable") from exc
+    if not connection and not settings.allow_installation_llm:
+        raise RuntimeProviderError("Assign a workspace LLM connection before starting a turn")
     if not settings.llm_configured:
         raise RuntimeProviderError(
             "No LLM provider is configured. Set ONEONE_LLM_BASE_URL and ONEONE_LLM_MODEL."
@@ -433,6 +517,8 @@ def generate_reply(
     tool_items: list[dict[str, Any]] = []
 
     for _ in range(_MAX_TOOL_ROUNDS):
+        if check_cancelled:
+            check_cancelled()
         payload: dict[str, Any] = {
             "model": settings.llm_model,
             "messages": messages,
@@ -443,8 +529,10 @@ def generate_reply(
             payload["tools"] = _tool_definitions(tools)
             payload["tool_choice"] = "auto"
 
-        message = _post_completion(payload)
+        message = _post_completion(payload, settings, on_delta)
         tool_calls = message.get("tool_calls") or []
+        if len(tool_calls) > 8:
+            raise RuntimeProviderError("Too many tool calls in one turn")
         if not tool_calls:
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
@@ -485,9 +573,9 @@ def generate_reply(
                     }
                 )
                 continue
-            event, item = _run_tool(
-                session, tool, agent, conversation_id, arguments, elapsed
-            )
+            if check_cancelled:
+                check_cancelled()
+            event, item = _run_tool(session, tool, agent, conversation_id, arguments, elapsed)
             events.append(event)
             tool_items.append(item)
             messages.append(
@@ -501,11 +589,19 @@ def generate_reply(
     raise RuntimeProviderError("LLM provider exceeded the tool-call limit")
 
 
-def process_message(
+def process_message(session, runtime, agent, text, on_delta=None, check_cancelled=None):
+    with runtime_turn_lock(runtime.id):
+        session.refresh(runtime)
+        return _process_message(session, runtime, agent, text, on_delta, check_cancelled)
+
+
+def _process_message(
     session: Session,
     runtime: RuntimeSession,
     agent: Agent,
     text: str,
+    on_delta: Callable[[str], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> RuntimeReply:
     if runtime.status != "active":
         raise RuntimeSessionError("This session has ended")
@@ -520,6 +616,8 @@ def process_message(
     transcript = [dict(item) for item in conversation.transcript]
 
     rules = _agent_guardrails(session, agent.id)
+    # Full-output policies must inspect the complete reply before any text reaches speech.
+    live_delta = on_delta if not rules else None
     input_outcome = evaluate_guardrails(rules, text, direction="input")
     guardrail_events = [event.as_dict() for event in input_outcome.events]
 
@@ -562,6 +660,8 @@ def process_message(
             citations,
             elapsed,
             instructions,
+            live_delta,
+            check_cancelled,
         )
 
         transcript.extend(tool_items)
@@ -581,6 +681,10 @@ def process_message(
         terminal = True
 
     assistant_item = _transcript_item("agent", reply_text, elapsed)
+    if check_cancelled:
+        check_cancelled()
+    if on_delta and (rules or input_outcome.blocked):
+        on_delta(reply_text)
     transcript.append(assistant_item)
 
     finished = utcnow()
@@ -593,10 +697,7 @@ def process_message(
         terminal=terminal,
     )
 
-    settings = get_settings()
-    provider: RuntimeProvider = (
-        "openai-compatible" if settings.llm_configured else "local"
-    )
+    provider: RuntimeProvider = "openai-compatible"
     return RuntimeReply(
         session_id=runtime.id,
         message=TranscriptItem(**assistant_item),

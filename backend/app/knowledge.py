@@ -12,7 +12,7 @@ from app.schemas import KnowledgeSearchHit, KnowledgeSearchResponse
 
 _TARGET_CHARS = 900
 _OVERLAP_CHARS = 120
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9'-]*")
+_TOKEN_RE = re.compile(r"[^\W_][\w'\u0900-\u097f-]*", re.UNICODE)
 
 _STOPWORDS = {
     "a",

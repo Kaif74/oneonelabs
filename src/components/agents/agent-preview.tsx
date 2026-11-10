@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import type { Agent } from "@/lib/types";
 import {
   createRuntimeSession,
+  createConnectionTicket,
   endRuntimeSession,
   runtimeAudioSocketUrl,
   runtimeSocketUrl,
@@ -162,10 +163,14 @@ export function AgentPreviewProvider({
     streamingRef.current = "";
   }
 
-  function connectSocket(id: string, voice: boolean) {
+  async function connectSocket(id: string, voice: boolean) {
     closeSocket();
+    const callToken = callTokenRef.current;
+    const { ticket, protocol } = await createConnectionTicket(id, voice);
+    if (callTokenRef.current !== callToken) return;
     const socket = new WebSocket(
-      voice ? runtimeAudioSocketUrl(id) : runtimeSocketUrl(id)
+      voice ? runtimeAudioSocketUrl(id) : runtimeSocketUrl(id),
+      [protocol, `ticket.${ticket}`]
     );
     socket.binaryType = "arraybuffer";
     socketRef.current = socket;
@@ -221,6 +226,12 @@ export function AgentPreviewProvider({
         }
       } else if (payload.type === "audio.started") {
         setSpeaking(true);
+      } else if (payload.type === "audio.interrupted") {
+        playerRef.current?.stop();
+        setSpeaking(false);
+        setPendingReply(false);
+        setStreamingText("");
+        streamingRef.current = "";
       } else if (payload.type === "audio.completed") {
         setSpeaking(false);
         if (hangupAfterAudioRef.current) {
@@ -244,14 +255,18 @@ export function AgentPreviewProvider({
     };
 
     socket.onclose = () => {
-      if (socketRef.current === socket) socketRef.current = null;
+      if (socketRef.current !== socket) return;
+      socketRef.current = null;
       if (voice) stopMicrophone();
       setSpeaking(false);
+      setCallState((current) => current === "connecting" || current === "live" ? "ended" : current);
+      void endRuntimeSession(id).catch(() => undefined);
     };
   }
 
   async function startCall() {
     const token = ++callTokenRef.current;
+    let createdSession: string | null = null;
     setSeconds(0);
     setMessages([]);
     setPendingReply(false);
@@ -295,6 +310,7 @@ export function AgentPreviewProvider({
 
     try {
       const session = await createRuntimeSession({ agentId: agent.id });
+      createdSession = session.id;
       if (callTokenRef.current !== token) {
         void endRuntimeSession(session.id).catch(() => undefined);
         stopAudio();
@@ -307,9 +323,10 @@ export function AgentPreviewProvider({
           .filter((item) => item.role === "agent" || item.role === "user")
           .map((item) => ({ role: item.role as "agent" | "user", text: item.text }))
       );
-      connectSocket(session.id, audioMode);
-      if (!audioMode) setCallState("live");
+      await connectSocket(session.id, audioMode);
+      if (callTokenRef.current === token && !audioMode) setCallState("live");
     } catch (error) {
+      if (createdSession) void endRuntimeSession(createdSession).catch(() => undefined);
       if (callTokenRef.current !== token) return;
       stopAudio();
       setCallState("idle");
@@ -473,8 +490,8 @@ export function AgentPreviewProvider({
                   </Button>
                   <p className="mt-4 max-w-[300px] text-[10px] text-subtle-foreground">
                     {audioMode
-                      ? "Live voice preview · microphone → Whisper STT → Pipecat → Flite TTS"
-                      : "Live text preview · connects to the local FastAPI runtime"}
+                      ? "Live voice preview · uses your assigned speech and LLM connections"
+                      : "Live text preview · uses the assigned workspace LLM connection"}
                   </p>
                 </div>
               ) : (
@@ -690,7 +707,7 @@ export function AgentPreviewProvider({
                 ? audioMode
                   ? "Voice preview — local Whisper STT, Pipecat pipeline, and Flite TTS."
                   : "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Switch to Voice for the audio pipeline."
-                : "Start a preview to connect to the OneOne runtime. Voice uses the local Pipecat audio pipeline."}
+                : "Start a preview to connect to OneOne. Assign LLM and speech providers in Settings → AI connections."}
               <AudioLines className="ml-auto size-3.5" />
             </div>
           </div>

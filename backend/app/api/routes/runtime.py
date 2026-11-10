@@ -3,17 +3,18 @@ import importlib.util
 import json
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import PaginationDep, WorkspaceSessionDep
+from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
 from app.audio import audio_available, audio_status
 from app.core.config import get_settings
 from app.core.db import TenantSession
-from app.models import Agent, RuntimeSession
+from app.limits import release_socket
+from app.models import Agent, ProviderConnection, RuntimeSession
 from app.runtime import (
     RuntimeProviderError,
     RuntimeSessionError,
@@ -23,8 +24,8 @@ from app.runtime import (
     resolve_runtime,
     session_payload,
     start_session,
-    stream_chunks,
 )
+from app.runtime_stream import turn_events
 from app.schemas import (
     RuntimeEndRequest,
     RuntimeMessageRequest,
@@ -36,6 +37,7 @@ from app.schemas import (
     RuntimeSessionSummary,
     RuntimeStatus,
 )
+from app.session_access import PROTOCOL, TicketRead, authorize_socket, issue_ticket
 
 router = APIRouter(tags=["runtime"], prefix="/runtime")
 
@@ -80,15 +82,35 @@ def runtime_status(session: WorkspaceSessionDep) -> RuntimeStatus:
         select(func.count()).select_from(RuntimeSession).where(RuntimeSession.status == "active")
     ).one()
     audio = audio_status(settings)
+    connections = session.exec(select(ProviderConnection)).all()
+    llm = next(
+        (row for row in connections if row.kind == "llm" and row.credentials_encrypted), None
+    )
+    speech = next(
+        (row for row in connections if row.kind == "speech" and row.credentials_encrypted), None
+    )
+    configured = bool(llm or (settings.allow_installation_llm and settings.llm_configured))
+    if speech and settings.audio_enabled:
+        audio = {
+            "audio_available": True,
+            "audio_transport": "deepgram-websocket",
+            "stt_provider": "deepgram-nova-3",
+            "tts_provider": "deepgram-flux",
+        }
+    elif not settings.allow_local_audio:
+        audio = {
+            "audio_available": False,
+            "audio_transport": None,
+            "stt_provider": "none",
+            "tts_provider": "none",
+        }
     return RuntimeStatus(
         engine="text",
-        llm_provider="openai-compatible" if settings.llm_configured else "none",
-        llm_model=settings.llm_model or None,
-        llm_configured=settings.llm_configured,
+        llm_provider="openai-compatible" if configured else "none",
+        llm_model=llm.model if llm else (settings.llm_model or None) if configured else None,
+        llm_configured=configured,
         pipecat_available=importlib.util.find_spec("pipecat") is not None,
-        media_transport=(
-            "text+audio-websocket" if audio["audio_available"] else "text-websocket"
-        ),
+        media_transport=("text+audio-websocket" if audio["audio_available"] else "text-websocket"),
         audio_available=bool(audio["audio_available"]),
         audio_transport=audio["audio_transport"],
         stt_provider=str(audio["stt_provider"]),
@@ -175,24 +197,40 @@ def finish_session(
     return session_payload(session, runtime, agent)
 
 
-def _load_for_websocket(engine: Engine, session_id: str) -> dict:
-    with TenantSession(engine) as session:
+@router.post("/sessions/{session_id}/connection-ticket", response_model=TicketRead)
+def connection_ticket(
+    session_id: str,
+    request: Request,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+    transport: Annotated[str, Query(pattern="^(stream|audio)$")] = "stream",
+) -> TicketRead:
+    return issue_ticket(session, principal, request, session_id, transport)
+
+
+def _load_for_websocket(engine: Engine, session_id: str, workspace_id: str) -> dict:
+    with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         session.workspace_id = runtime.workspace_id
         agent = resolve_agent(session, runtime.agent_id)
         return session_payload(session, runtime, agent).model_dump(mode="json")
 
 
-def _process_for_websocket(engine: Engine, session_id: str, text: str) -> dict:
-    with TenantSession(engine) as session:
+def _process_for_websocket(engine: Engine, session_id: str, text: str, workspace_id: str) -> dict:
+    with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         session.workspace_id = runtime.workspace_id
         agent = resolve_agent(session, runtime.agent_id)
         return process_message(session, runtime, agent, text).model_dump(mode="json")
 
 
-def _end_for_websocket(engine: Engine, session_id: str, outcome: str | None = None) -> dict:
-    with TenantSession(engine) as session:
+def _end_for_websocket(
+    engine: Engine,
+    session_id: str,
+    workspace_id: str,
+    outcome: str | None = None,
+) -> dict:
+    with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         session.workspace_id = runtime.workspace_id
         agent = resolve_agent(session, runtime.agent_id)
@@ -202,10 +240,24 @@ def _end_for_websocket(engine: Engine, session_id: str, outcome: str | None = No
 
 @router.websocket("/sessions/{session_id}/stream")
 async def stream_session(websocket: WebSocket, session_id: str) -> None:
-    engine = websocket.app.state.engine
-    await websocket.accept()
     try:
-        payload = await run_in_threadpool(_load_for_websocket, engine, session_id)
+        async with asyncio.timeout(900):
+            await _stream_session(websocket, session_id)
+    finally:
+        token = websocket.scope.get("oneone_socket_lease")
+        if token:
+            await run_in_threadpool(release_socket, session_id, token)
+
+
+async def _stream_session(websocket: WebSocket, session_id: str) -> None:
+    engine = websocket.app.state.engine
+    workspace_id = await run_in_threadpool(authorize_socket, websocket, session_id, "stream")
+    if workspace_id is None:
+        await websocket.close(code=4403)
+        return
+    await websocket.accept(subprotocol=PROTOCOL)
+    try:
+        payload = await run_in_threadpool(_load_for_websocket, engine, session_id, workspace_id)
     except LookupError as exc:
         await websocket.send_json({"type": "error", "detail": str(exc)})
         await websocket.close(code=4404)
@@ -238,33 +290,21 @@ async def stream_session(websocket: WebSocket, session_id: str) -> None:
                     continue
 
                 await websocket.send_json({"type": "assistant.started"})
-                try:
-                    reply = await run_in_threadpool(
-                        _process_for_websocket, engine, session_id, text
+                reply = None
+                async for event in turn_events(engine, session_id, workspace_id, text):
+                    await asyncio.wait_for(websocket.send_json(event), timeout=5)
+                    if event["type"] == "assistant.completed":
+                        reply = event
+                if reply and reply["session_status"] == "ended":
+                    ended = await run_in_threadpool(
+                        _end_for_websocket, engine, session_id, workspace_id
                     )
-                except RuntimeSessionError as exc:
-                    await websocket.send_json({"type": "error", "detail": str(exc)})
-                    continue
-                except RuntimeProviderError as exc:
-                    await websocket.send_json({"type": "error", "detail": str(exc)})
-                    continue
-                except LookupError as exc:
-                    await websocket.send_json({"type": "error", "detail": str(exc)})
-                    break
-
-                for chunk in stream_chunks(reply["message"]["text"]):
-                    await websocket.send_json({"type": "assistant.delta", "text": chunk})
-                    await asyncio.sleep(0.012)
-
-                await websocket.send_json({"type": "assistant.completed", **reply})
-                if reply["session_status"] == "ended":
-                    ended = await run_in_threadpool(_end_for_websocket, engine, session_id)
                     await websocket.send_json({"type": "session.ended", "session": ended})
                     break
 
             elif message_type == "end":
                 ended = await run_in_threadpool(
-                    _end_for_websocket, engine, session_id, message.get("outcome")
+                    _end_for_websocket, engine, session_id, workspace_id, message.get("outcome")
                 )
                 await websocket.send_json({"type": "session.ended", "session": ended})
                 break
@@ -282,12 +322,12 @@ async def stream_session(websocket: WebSocket, session_id: str) -> None:
 
     except WebSocketDisconnect:
         try:
-            await run_in_threadpool(_end_for_websocket, engine, session_id)
+            await run_in_threadpool(_end_for_websocket, engine, session_id, workspace_id)
         except LookupError:
             pass
     except Exception:
         try:
-            await run_in_threadpool(_end_for_websocket, engine, session_id)
+            await run_in_threadpool(_end_for_websocket, engine, session_id, workspace_id)
         except LookupError:
             pass
         await websocket.close(code=1011)
@@ -296,6 +336,16 @@ async def stream_session(websocket: WebSocket, session_id: str) -> None:
 
 @router.websocket("/sessions/{session_id}/audio")
 async def stream_audio(websocket: WebSocket, session_id: str) -> None:
+    try:
+        async with asyncio.timeout(900):
+            await _stream_audio(websocket, session_id)
+    finally:
+        token = websocket.scope.get("oneone_socket_lease")
+        if token:
+            await run_in_threadpool(release_socket, session_id, token)
+
+
+async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
     """Bidirectional PCM16 audio for the live preview (Pipecat pipeline).
 
     Client -> server: raw little-endian PCM16, mono, 16 kHz binary frames, plus
@@ -304,16 +354,40 @@ async def stream_audio(websocket: WebSocket, session_id: str) -> None:
     """
     engine = websocket.app.state.engine
     settings = get_settings()
-    await websocket.accept()
+    workspace_id = await run_in_threadpool(authorize_socket, websocket, session_id, "audio")
+    if workspace_id is None:
+        await websocket.close(code=4403)
+        return
+    await websocket.accept(subprotocol=PROTOCOL)
 
-    if not audio_available(settings):
+    from app.deepgram_audio import speech_config, stream_deepgram
+
+    if not settings.audio_enabled:
+        await websocket.send_json(
+            {"type": "error", "detail": "Audio is disabled by the administrator"}
+        )
+        await websocket.close(code=4403)
+        return
+
+    try:
+        config = await run_in_threadpool(speech_config, engine, session_id, workspace_id)
+    except (ValueError, RuntimeError):
+        await websocket.send_json(
+            {"type": "error", "detail": "Assigned speech connection is unavailable"}
+        )
+        await websocket.close(code=4403)
+        return
+    if config:
+        await stream_deepgram(websocket, session_id, workspace_id, config)
+        return
+
+    if not settings.allow_local_audio or not audio_available(settings):
         await websocket.send_json(
             {
                 "type": "error",
                 "detail": (
-                    "Local audio is unavailable. Install the audio extra "
-                    "(uv sync --extra audio), ensure ffmpeg is on PATH, and download "
-                    "the Whisper model."
+                    "Assign a Deepgram speech connection in Settings > AI connections. "
+                    "Local audio requires explicit deployment opt-in."
                 ),
             }
         )
@@ -321,7 +395,7 @@ async def stream_audio(websocket: WebSocket, session_id: str) -> None:
         return
 
     try:
-        payload = await run_in_threadpool(_load_for_websocket, engine, session_id)
+        payload = await run_in_threadpool(_load_for_websocket, engine, session_id, workspace_id)
     except LookupError as exc:
         await websocket.send_json({"type": "error", "detail": str(exc)})
         await websocket.close(code=4404)
@@ -416,7 +490,7 @@ async def stream_audio(websocket: WebSocket, session_id: str) -> None:
                 await emit({"type": "pong"})
             elif command_type == "end":
                 ended = await run_in_threadpool(
-                    _end_for_websocket, engine, session_id, command.get("outcome")
+                    _end_for_websocket, engine, session_id, workspace_id, command.get("outcome")
                 )
                 await emit({"type": "session.ended", "session": ended})
                 break
@@ -437,7 +511,6 @@ async def stream_audio(websocket: WebSocket, session_id: str) -> None:
     finally:
         await pipeline.stop()
         try:
-            await run_in_threadpool(_end_for_websocket, engine, session_id)
+            await run_in_threadpool(_end_for_websocket, engine, session_id, workspace_id)
         except LookupError:
             pass
-

@@ -64,6 +64,11 @@ def _resolve_voice(voice_id: str | None, voice_name: str | None) -> tuple[str, s
 
 
 def _delete_agent_dependencies(session: Session, agent_id: str) -> None:
+    from app.models import AgentConnection
+
+    binding = session.get(AgentConnection, agent_id)
+    if binding:
+        session.delete(binding)
     campaigns = session.exec(
         select(OutboundCampaign).where(OutboundCampaign.agent_id == agent_id)
     ).all()

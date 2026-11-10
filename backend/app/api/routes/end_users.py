@@ -50,7 +50,7 @@ def create_end_user(payload: EndUserCreate, session: WorkspaceSessionDep) -> End
     data = payload.model_dump()
     metadata_json = data.pop("metadata", {})
     user = EndUser(
-        id=f"eu_{uuid4().hex[:12]}",
+        id=f"eu_{uuid4().hex}",
         metadata_json=metadata_json,
         **data,
     )

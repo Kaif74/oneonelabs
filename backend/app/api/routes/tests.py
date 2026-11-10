@@ -124,7 +124,7 @@ def create_test(payload: TestCreate, session: WorkspaceSessionDep) -> TestRead:
     if not scenario:
         raise HTTPException(status_code=422, detail="A test needs at least one caller turn")
 
-    test_id = payload.id or f"test_{uuid4().hex[:10]}"
+    test_id = payload.id or f"test_{uuid4().hex}"
     if session.get(AgentTest, test_id) is not None:
         raise HTTPException(status_code=409, detail=f"Test '{test_id}' already exists")
 

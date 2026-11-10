@@ -6,6 +6,7 @@ from sqlalchemy.schema import CreateTable
 from sqlmodel import Session, select
 
 from app.embeddings import (
+    EmbeddingProviderError,
     EmbeddingUnavailableError,
     cosine_similarity,
     embed_text,
@@ -32,6 +33,8 @@ def test_cosine_similarity_bounds() -> None:
     assert math.isclose(cosine_similarity(first, second), 1.0)
     assert math.isclose(cosine_similarity(first, third), 0.0)
     assert cosine_similarity([], first) == 0.0
+    with pytest.raises(EmbeddingProviderError, match="dimension mismatch"):
+        cosine_similarity(first, [1.0, 0.0])
 
 
 def test_seeded_chunks_are_lexical_without_a_provider(engine) -> None:

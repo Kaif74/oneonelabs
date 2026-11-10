@@ -145,7 +145,7 @@ def test_create_and_execute_webhook_with_auth(
     assert created.status_code == 201
     tool = created.json()
     tool_id = tool["id"]
-    assert tool_id == "tool_echo_guest"
+    assert tool_id.startswith("tool_")
     assert tool["has_auth"] is True
     assert tool["auth_type"] == "bearer"
     assert secret not in created.text

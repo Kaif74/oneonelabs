@@ -87,6 +87,7 @@ export type RuntimeEvent =
   | ({ type: "assistant.completed" } & RuntimeReply)
   | { type: "audio.started"; sample_rate?: number }
   | { type: "audio.completed" }
+  | { type: "audio.interrupted" }
   | {
       type: "session.ended";
       session: RuntimeSession | { id: string; status: RuntimeSessionStatus };
@@ -94,18 +95,23 @@ export type RuntimeEvent =
   | { type: "pong" }
   | { type: "error"; detail: string };
 
-const API_BASE = (
-  process.env.NEXT_PUBLIC_ONEONE_API_URL ?? "http://localhost:8000/api/v1"
-).replace(/\/$/, "");
+const API_BASE = "/api/v1";
 
 const REQUEST_TIMEOUT_MS = 4000;
 
 export function runtimeSocketUrl(sessionId: string): string {
-  return `${API_BASE.replace(/^http/, "ws")}/runtime/sessions/${sessionId}/stream`;
+  return `${window.location.origin.replace(/^http/, "ws")}${API_BASE}/runtime/sessions/${encodeURIComponent(sessionId)}/stream`;
 }
 
 export function runtimeAudioSocketUrl(sessionId: string): string {
-  return `${API_BASE.replace(/^http/, "ws")}/runtime/sessions/${sessionId}/audio`;
+  return `${window.location.origin.replace(/^http/, "ws")}${API_BASE}/runtime/sessions/${encodeURIComponent(sessionId)}/audio`;
+}
+
+export function createConnectionTicket(sessionId: string, voice: boolean) {
+  return runtimeRequest<{ ticket: string; protocol: string; expires_in: number }>(
+    `/runtime/sessions/${encodeURIComponent(sessionId)}/connection-ticket?transport=${voice ? "audio" : "stream"}`,
+    { method: "POST" }
+  );
 }
 
 async function runtimeRequest<T>(path: string, init: RequestInit): Promise<T> {

@@ -60,9 +60,9 @@ import type {
 } from "./types";
 
 export const API_BASE = (
-  process.env.ONEONE_API_URL ??
-  process.env.NEXT_PUBLIC_ONEONE_API_URL ??
-  "http://localhost:8000/api/v1"
+  typeof window === "undefined"
+    ? process.env.ONEONE_API_URL ?? "http://localhost:8000/api/v1"
+    : "/api/v1"
 ).replace(/\/$/, "");
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -110,7 +110,7 @@ async function parseError(response: Response): Promise<string> {
   return `Request failed (${response.status})`;
 }
 
-async function request<T>(
+export async function request<T>(
   path: string,
   options: {
     method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";

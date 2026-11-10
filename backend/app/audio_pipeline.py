@@ -36,6 +36,7 @@ from sqlmodel import Session
 
 from app.audio import synthesize_pcm, transcribe_pcm
 from app.core.config import get_settings
+from app.core.db import TenantSession
 from app.runtime import process_message, resolve_agent, resolve_runtime, stream_chunks
 
 EmitEvent = Callable[[dict], Awaitable[None]]
@@ -176,7 +177,11 @@ class WhisperSTTProcessor(FrameProcessor):
 
 
 def run_runtime_turn(engine: Engine, session_id: str, text: str) -> dict:
+    # The transport has authorized this target. Resolve the tenant once, then scope all work.
     with Session(engine) as session:
+        runtime = resolve_runtime(session, session_id)
+        workspace_id = runtime.workspace_id
+    with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         agent = resolve_agent(session, runtime.agent_id)
         return process_message(session, runtime, agent, text).model_dump(mode="json")

@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse
 from sqlmodel import Session
 
 from app.api.deps import SessionDep
+from app.limits import shared_limit
 from app.models import Agent, ChannelDeployment, RuntimeSession, utcnow
 from app.runtime import (
     RuntimeProviderError,
@@ -47,17 +48,15 @@ WEB_KIND = "web"
 
 
 class PublicRateLimiter:
-    """In-process sliding-window limiter for public widget traffic.
-
-    A single API instance is the supported deployment shape. Move this state
-    to Redis before running multiple replicas.
-    """
+    """Redis-backed admission with a local development fallback."""
 
     def __init__(self) -> None:
         self._attempts: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
     def check(self, key: str, *, limit: int, window_seconds: float) -> None:
+        if shared_limit(f"public:{key}", limit, window_seconds):
+            return
         with self._lock:
             bucket = self._attempts[key]
             cutoff = time.monotonic() - window_seconds
@@ -231,6 +230,7 @@ def create_public_session(
 def _channel_session(
     session: Session, channel: ChannelDeployment, session_id: str
 ) -> RuntimeSession:
+    session.workspace_id = channel.workspace_id
     try:
         runtime = resolve_runtime(session, session_id)
     except LookupError as exc:

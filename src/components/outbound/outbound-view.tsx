@@ -853,7 +853,7 @@ function NewCampaignDialog({
         callingWindowEnd: Number(windowEnd),
         maxAttempts: 3,
         retryDelaysMinutes: [240, 1440, 4320],
-        consentConfirmed: true,
+        consentConfirmed: false,
       },
       file
     );

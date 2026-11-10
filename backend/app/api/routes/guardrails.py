@@ -44,7 +44,7 @@ def create_guardrail(
     payload: GuardrailCreate, session: WorkspaceSessionDep
 ) -> GuardrailRead:
     _agent_or_404(session, payload.agent_id)
-    guardrail = Guardrail(id=f"grd_{uuid4().hex[:12]}", **payload.model_dump())
+    guardrail = Guardrail(id=f"grd_{uuid4().hex}", **payload.model_dump())
     session.add(guardrail)
     session.commit()
     session.refresh(guardrail)

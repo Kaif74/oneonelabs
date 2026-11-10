@@ -1,0 +1,77 @@
+"""Bounded async bridge to the shared synchronous execution engine."""
+
+import asyncio
+import concurrent.futures
+import threading
+from collections.abc import AsyncIterator
+
+from app.core.db import TenantSession
+from app.runtime import process_message, resolve_agent, resolve_runtime
+
+
+class TurnCancelled(RuntimeError):
+    pass
+
+
+async def turn_events(engine, session_id: str, workspace_id: str, text: str) -> AsyncIterator[dict]:
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+    cancelled = threading.Event()
+
+    def check():
+        if cancelled.is_set():
+            raise TurnCancelled("Turn cancelled")
+
+    def put(event):
+        check()
+        pending = asyncio.run_coroutine_threadsafe(queue.put(event), loop)
+        try:
+            pending.result(timeout=5)
+        except concurrent.futures.TimeoutError as exc:
+            pending.cancel()
+            raise TurnCancelled("Slow consumer") from exc
+
+    def run():
+        try:
+            with TenantSession(engine, workspace_id=workspace_id) as session:
+                runtime = resolve_runtime(session, session_id)
+                agent = resolve_agent(session, runtime.agent_id)
+                reply = process_message(
+                    session,
+                    runtime,
+                    agent,
+                    text,
+                    on_delta=lambda piece: put({"type": "assistant.delta", "text": piece}),
+                    check_cancelled=check,
+                )
+                put({"type": "assistant.completed", **reply.model_dump(mode="json")})
+        except TurnCancelled:
+            pass
+        except Exception:
+            if not cancelled.is_set():
+                put({"type": "error", "detail": "Agent turn failed; check provider connections"})
+
+    task = asyncio.create_task(asyncio.to_thread(run))
+    event_task = None
+    try:
+        async with asyncio.timeout(120):
+            while True:
+                event_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    {event_task, task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if event_task in done:
+                    yield event_task.result()
+                else:
+                    event_task.cancel()
+                    if queue.empty():
+                        break
+                    continue
+                if task.done() and queue.empty():
+                    break
+    finally:
+        cancelled.set()
+        if event_task and not event_task.done():
+            event_task.cancel()
+        # HTTP reads have a bounded timeout; no detached thread may commit a cancelled turn.
+        await asyncio.shield(task)

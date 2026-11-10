@@ -241,7 +241,7 @@ def create_number(payload: PhoneNumberCreate, session: WorkspaceSessionDep) -> P
             detail=f"Phone number '{number_value}' already exists",
         )
 
-    number_id = payload.id or f"pn_{uuid4().hex[:10]}"
+    number_id = payload.id or f"pn_{uuid4().hex}"
     if session.get(PhoneNumber, number_id) is not None:
         raise HTTPException(status_code=409, detail=f"Phone number '{number_id}' already exists")
 
@@ -352,7 +352,7 @@ def record_call(session: Session, payload: CallCreate) -> Call:
         ended_at = started_at + timedelta(seconds=payload.duration_sec)
 
     call = Call(
-        id=f"call_{uuid4().hex[:10]}",
+        id=f"call_{uuid4().hex}",
         phone_number_id=number.id,
         agent_id=number.agent_id,
         direction=direction,
@@ -395,7 +395,7 @@ def _dial(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     call = Call(
-        id=f"call_{uuid4().hex[:10]}",
+        id=f"call_{uuid4().hex}",
         phone_number_id=number.id,
         agent_id=number.agent_id,
         direction="outbound",

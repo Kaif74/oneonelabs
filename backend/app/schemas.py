@@ -858,7 +858,7 @@ class CampaignCreate(BaseModel):
     retry_delays_minutes: list[int] = Field(
         default_factory=lambda: list(DEFAULT_RETRY_DELAYS), max_length=6
     )
-    consent_confirmed: bool = True
+    consent_confirmed: bool = False
 
 
 class CampaignUpdate(BaseModel):

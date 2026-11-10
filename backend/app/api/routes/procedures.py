@@ -44,7 +44,7 @@ def create_procedure(
     payload: ProcedureCreate, session: WorkspaceSessionDep
 ) -> ProcedureRead:
     _agent_or_404(session, payload.agent_id)
-    procedure = Procedure(id=f"prc_{uuid4().hex[:12]}", **payload.model_dump())
+    procedure = Procedure(id=f"prc_{uuid4().hex}", **payload.model_dump())
     session.add(procedure)
     session.commit()
     session.refresh(procedure)

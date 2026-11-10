@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
@@ -21,6 +22,7 @@ from app.schemas import (
     ToolTestRequest,
     ToolUpdate,
 )
+from app.tool_secrets import sensitive_header
 from app.tools import (
     ToolArgumentError,
     ToolConfigError,
@@ -65,16 +67,7 @@ def validate_agent_ids(session: Session, agent_ids: list[str]) -> None:
 
 
 def unique_tool_id(session: Session, name: str) -> str:
-    base = f"tool_{name}"[:64]
-    if session.get(Tool, base) is None:
-        return base
-    index = 2
-    while True:
-        suffix = f"_{index}"
-        candidate = f"{base[: 64 - len(suffix)]}{suffix}"
-        if session.get(Tool, candidate) is None:
-            return candidate
-        index += 1
+    return f"tool_{uuid4().hex}"
 
 
 def ensure_unique_name(session: Session, name: str, *, exclude_id: str | None = None) -> None:
@@ -87,7 +80,7 @@ def redact_headers(headers: dict[str, str]) -> dict[str, str]:
     redacted = {}
     for name, value in headers.items():
         lowered = name.lower()
-        if lowered in SENSITIVE_HEADERS or "token" in lowered or "secret" in lowered:
+        if sensitive_header(lowered):
             redacted[name] = "••••"
         else:
             redacted[name] = value

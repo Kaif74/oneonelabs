@@ -58,7 +58,7 @@ def test_create_update_and_delete_agent(client: TestClient) -> None:
     )
     assert created.status_code == 201
     body = created.json()
-    assert body["id"] == "billing-support-agent"
+    assert body["id"].startswith("billing-support-agent-")
     assert body["initials"] == "BA"
     assert body["status"] == "draft"
     assert body["setup"]["prompt"] is True
@@ -66,12 +66,12 @@ def test_create_update_and_delete_agent(client: TestClient) -> None:
 
     conflict = client.post(
         "/api/v1/agents",
-        json={"name": "Billing Support Agent", "id": "billing-support-agent"},
+        json={"name": "Billing Support Agent", "id": body["id"]},
     )
     assert conflict.status_code == 409
 
     updated = client.patch(
-        "/api/v1/agents/billing-support-agent",
+        f"/api/v1/agents/{body['id']}",
         json={"status": "active", "voice_id": "rms"},
     )
     assert updated.status_code == 200
@@ -79,14 +79,14 @@ def test_create_update_and_delete_agent(client: TestClient) -> None:
     assert updated.json()["voice_name"] == "RMS"
 
     invalid_voice = client.patch(
-        "/api/v1/agents/billing-support-agent",
+        f"/api/v1/agents/{body['id']}",
         json={"voice_id": "not-a-voice"},
     )
     assert invalid_voice.status_code == 400
 
-    deleted = client.delete("/api/v1/agents/billing-support-agent")
+    deleted = client.delete(f"/api/v1/agents/{body['id']}")
     assert deleted.status_code == 204
-    assert client.get("/api/v1/agents/billing-support-agent").status_code == 404
+    assert client.get(f"/api/v1/agents/{body['id']}").status_code == 404
 
 
 def test_explicit_id_validation(client: TestClient) -> None:
@@ -111,7 +111,7 @@ def test_duplicate_agent_resets_metrics(client: TestClient) -> None:
     )
     assert response.status_code == 201
     body = response.json()
-    assert body["id"] == "hotel-reservation-agent-copy"
+    assert body["id"].startswith("hotel-reservation-agent-copy-")
     assert body["status"] == "draft"
     assert body["metrics"]["conversations"] == 0
     assert body["setup"]["test"] is False

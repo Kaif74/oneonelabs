@@ -12,6 +12,50 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class ProviderConnection(SQLModel, table=True):
+    __tablename__ = "provider_connections"
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    name: str = Field(max_length=120)
+    kind: str = Field(max_length=16)
+    endpoint: str = Field(max_length=500)
+    model: str = Field(max_length=100)
+    voice: str = Field(default="flux-hannah-en", max_length=100)
+    credentials_encrypted: str = Field(sa_column=Column(Text, nullable=False))
+    status: str = Field(default="untested", max_length=16)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class ProviderEvent(SQLModel, table=True):
+    __tablename__ = "provider_events"
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    connection_id: str = Field(max_length=64)
+    actor_id: str = Field(max_length=64)
+    action: str = Field(max_length=40)
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class AgentConnection(SQLModel, table=True):
+    __tablename__ = "agent_connections"
+    agent_id: str = Field(primary_key=True, foreign_key="agents.id", max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    llm_connection_id: str | None = Field(default=None, max_length=64)
+    speech_connection_id: str | None = Field(default=None, max_length=64)
+
+
+class ConnectionTicket(SQLModel, table=True):
+    __tablename__ = "connection_tickets"
+    token_hash: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    session_id: str = Field(max_length=64, index=True)
+    user_id: str = Field(max_length=64)
+    auth_hash: str = Field(max_length=64)
+    transport: str = Field(max_length=16)
+    expires_at: datetime
+    used_at: datetime | None = None
+
+
 class User(SQLModel, table=True):
     __tablename__ = "users"
 
@@ -507,7 +551,7 @@ class OutboundCampaign(SQLModel, table=True):
         default_factory=lambda: [240, 1440, 4320],
         sa_column=Column(JSON, nullable=False),
     )
-    consent_confirmed: bool = Field(default=True)
+    consent_confirmed: bool = Field(default=False)
     dnc_synced_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )

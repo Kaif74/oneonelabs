@@ -197,7 +197,7 @@ def deliver_event(
     if not force and endpoint.status != "active":
         return None
 
-    event_id = f"evt_{uuid4().hex[:18]}"
+    event_id = f"evt_{uuid4().hex}"
     created = datetime.now(UTC).isoformat()
     envelope = {
         "id": event_id,

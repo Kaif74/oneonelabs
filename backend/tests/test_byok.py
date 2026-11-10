@@ -1,0 +1,446 @@
+import asyncio
+import json
+import socket
+from datetime import timedelta
+
+import httpx
+import pytest
+from sqlalchemy import text
+from sqlmodel import Session, select
+from starlette.websockets import WebSocketDisconnect
+
+from app.models import ConnectionTicket, ProviderConnection, ProviderEvent, utcnow
+from app.provider_connections import validate_endpoint
+from app.security import decrypt_secret
+
+AGENT = "hotel-reservation-agent"
+BASE = "/api/v1/provider-connections"
+ORIGIN = {"origin": "http://localhost:3000"}
+
+
+@pytest.fixture
+def provider_http(client, monkeypatch):
+    calls = []
+    original = httpx.Client
+
+    def handle(request):
+        calls.append(request)
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        payload = json.loads(request.content)
+        if "messages" not in payload:
+            return httpx.Response(200, json={"accepted": True})  # Workspace event webhook.
+        last = payload["messages"][-1]
+        if last["role"] == "user" and "goodbye" in last["content"].lower():
+            message = {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tool-1",
+                        "type": "function",
+                        "function": {"name": "end_call", "arguments": "{}"},
+                    }
+                ],
+            }
+        else:
+            message = {"content": "The pool closes at 10 PM [1]."}
+        if payload.get("stream"):
+            if message.get("tool_calls"):
+                pieces = [{"tool_calls": [{"index": 0, **message["tool_calls"][0]}]}]
+            else:
+                pieces = [{"content": "The pool closes "}, {"content": "at 10 PM [1]."}]
+            events = [{"choices": [{"delta": piece, "finish_reason": None}]} for piece in pieces]
+            events.append({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            data = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+            return httpx.Response(
+                200, text=data + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handle)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("app.provider_connections.httpx.Client", factory)
+    monkeypatch.setattr("app.provider_connections.public_address", lambda _: "93.184.216.34")
+    monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
+    return calls
+
+
+def create_connection(client, kind="llm", key="customer-private-key"):
+    result = client.post(
+        BASE,
+        json={
+            "name": f"My {kind}",
+            "kind": kind,
+            "endpoint": "https://api.openai.com/v1"
+            if kind == "llm"
+            else "https://api.deepgram.com",
+            "model": "test-model" if kind == "llm" else "nova-3",
+            "api_key": key,
+        },
+    )
+    assert result.status_code == 201, result.text
+    assert key not in result.text
+    return result.json()
+
+
+def start(client):
+    response = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT, "preview": True})
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def ticket(client, session_id, transport="stream"):
+    result = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/connection-ticket?transport={transport}",
+    )
+    assert result.status_code == 200, result.text
+    value = result.json()
+    return [value["protocol"], f"ticket.{value['ticket']}"]
+
+
+def test_connections_are_encrypted_rotatable_audited_and_scoped(client, engine, provider_http):
+    record = create_connection(client)
+    with Session(engine) as session:
+        stored = session.get(ProviderConnection, record["id"])
+        assert stored.credentials_encrypted != "customer-private-key"
+        assert decrypt_secret(stored.credentials_encrypted) == "customer-private-key"
+    tested = client.post(f"{BASE}/{record['id']}/test")
+    assert tested.json()["status"] == "connected"
+    assert provider_http[-1].headers["Authorization"] == "Bearer customer-private-key"
+    rotated = client.post(f"{BASE}/{record['id']}/rotate", json={"api_key": "new-private-key"})
+    assert rotated.status_code == 200
+    assert rotated.json()["status"] == "untested"
+    assert "new-private-key" not in rotated.text
+    archive = client.get("/api/v1/data/export").text
+    assert "customer-private-key" not in archive and "new-private-key" not in archive
+    with Session(engine) as session:
+        assert [e.action for e in session.exec(select(ProviderEvent)).all()] == [
+            "created",
+            "tested:connected",
+            "rotated",
+        ]
+    client.post("/api/v1/auth/workspace", json={"workspace_id": "ws_acme"})
+    assert client.get(BASE).json() == []
+    assert (
+        client.post(f"{BASE}/{record['id']}/rotate", json={"api_key": "foreign"}).status_code == 404
+    )
+    agent = client.post("/api/v1/agents", json={"name": "Acme"}).json()
+    assert (
+        client.put(
+            f"{BASE}/agents/{agent['id']}", json={"llm_connection_id": record["id"]}
+        ).status_code
+        == 404
+    )
+
+
+def test_viewer_cannot_configure_or_open_sockets(client, provider_http):
+    record = create_connection(client)
+    session_id = start(client)
+    client.post(
+        "/api/v1/auth/login",
+        json={"email": "viewer@oneonelabs.dev", "password": "Test-Password-123"},
+    )
+    assert (
+        client.post(f"{BASE}/{record['id']}/rotate", json={"api_key": "forbidden"}).status_code
+        == 403
+    )
+    assert (
+        client.post(f"/api/v1/runtime/sessions/{session_id}/connection-ticket").status_code == 403
+    )
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://api.openai.com/v1",
+        "https://key@api.openai.com/v1",
+        "https://api.openai.com/v1?key=x",
+        "https://api.openai.com:444/v1",
+        "https://127.0.0.1",
+        "https://169.254.169.254",
+        "https://unapproved.example/v1",
+        "https://api.openai.com/v1#fragment",
+    ],
+)
+def test_unsafe_endpoints_rejected(endpoint):
+    with pytest.raises(ValueError):
+        validate_endpoint(endpoint, "llm")
+
+
+def test_private_and_mixed_dns_are_rejected(monkeypatch):
+    for addresses in (["127.0.0.1"], ["93.184.216.34", "169.254.169.254"]):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *args, addresses=addresses, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in addresses
+            ],
+        )
+        with pytest.raises(ValueError):
+            validate_endpoint("https://api.openai.com/v1", "llm")
+
+
+def test_secret_validation_does_not_echo_input(client):
+    secret = "private-value-" * 500
+    result = client.post(
+        BASE,
+        json={
+            "name": "Key",
+            "kind": "llm",
+            "endpoint": "https://api.openai.com/v1",
+            "model": "x",
+            "api_key": secret,
+        },
+    )
+    assert result.status_code == 422
+    assert "private-value" not in result.text
+
+
+def test_socket_requires_origin_session_ticket_and_workspace(client, engine):
+    session_id = start(client)
+    path = f"/api/v1/runtime/sessions/{session_id}/stream"
+    protocols = ticket(client, session_id)
+    for headers, offered in (
+        ({}, protocols),
+        ({"origin": "https://evil.example"}, protocols),
+        (ORIGIN, []),
+    ):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(path, headers=headers.copy(), subprotocols=offered):
+                pass
+    # Wrong transport must fail without consuming a valid ticket.
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            path.replace("/stream", "/audio"), headers=ORIGIN.copy(), subprotocols=protocols
+        ):
+            pass
+    with client.websocket_connect(
+        path, headers=ORIGIN.copy(), subprotocols=protocols
+    ) as socket_client:
+        assert socket_client.receive_json()["type"] == "session.ready"
+        # Replay while the original session is still active.
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(path, headers=ORIGIN.copy(), subprotocols=protocols):
+                pass
+    second = start(client)
+    expired = ticket(client, second)
+    with Session(engine) as session:
+        for row in session.exec(
+            select(ConnectionTicket).where(ConnectionTicket.session_id == second)
+        ).all():
+            row.expires_at = utcnow() - timedelta(seconds=1)
+            session.add(row)
+        session.commit()
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            path.replace(session_id, second), headers=ORIGIN.copy(), subprotocols=expired
+        ):
+            pass
+    third = start(client)
+    foreign = ticket(client, third)
+    client.post("/api/v1/auth/workspace", json={"workspace_id": "ws_acme"})
+    assert client.post(f"/api/v1/runtime/sessions/{third}/connection-ticket").status_code == 404
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            path.replace(session_id, third), headers=ORIGIN.copy(), subprotocols=foreign
+        ):
+            pass
+
+
+def test_byok_streaming_knowledge_and_tools(client, provider_http):
+    connection = create_connection(client)
+    assert (
+        client.put(
+            f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]}
+        ).status_code
+        == 200
+    )
+    session_id = start(client)
+    with client.websocket_connect(
+        f"/api/v1/runtime/sessions/{session_id}/stream",
+        headers=ORIGIN.copy(),
+        subprotocols=ticket(client, session_id),
+    ) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_json({"type": "user_message", "text": "When does the pool close?"})
+        deltas = []
+        while True:
+            event = ws.receive_json()
+            assert event["type"] != "error", event
+            if event["type"] == "assistant.delta":
+                deltas.append(event["text"])
+            if event["type"] == "assistant.completed":
+                assert event["citations"]
+                assert "".join(deltas) == event["message"]["text"]
+                break
+        assert len(deltas) == 2  # Actual provider events, with no simulated splitting.
+        ws.send_json({"type": "user_message", "text": "Goodbye"})
+        while True:
+            event = ws.receive_json()
+            assert event["type"] != "error", event
+            if event["type"] == "assistant.completed":
+                assert event["tool_calls"][0]["name"] == "end_call"
+                assert event["session_status"] == "ended"
+                break
+        assert ws.receive_json()["type"] == "session.ended"
+    detail = client.get(f"/api/v1/runtime/sessions/{session_id}").json()
+    assert detail["turn_count"] == 2 and detail["status"] == "ended"
+    assert all(
+        request.headers["authorization"] == "Bearer customer-private-key"
+        for request in provider_http
+    )
+
+
+def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
+    llm = create_connection(client)
+    speech = create_connection(client, "speech", "speech-private-key")
+    client.put(
+        f"{BASE}/agents/{AGENT}",
+        json={"llm_connection_id": llm["id"], "speech_connection_id": speech["id"]},
+    )
+    seen = []
+    commands = []
+
+    class SpeechSocket:
+        def __init__(self, uri, **kwargs):
+            self.uri = uri
+            self.queue = asyncio.Queue()
+            self.first_flush = True
+            seen.append((uri, kwargs))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await self.queue.get()
+
+        async def send(self, data):
+            if isinstance(data, bytes):
+                await self.queue.put(
+                    json.dumps(
+                        {
+                            "type": "Results",
+                            "is_final": True,
+                            "speech_final": True,
+                            "channel": {
+                                "alternatives": [{"transcript": "When does the pool close?"}]
+                            },
+                        }
+                    )
+                )
+            else:
+                command = json.loads(data)
+                commands.append(command)
+                if command["type"] == "Speak":
+                    await self.queue.put(json.dumps({"type": "SpeechStarted"}))
+                    await self.queue.put(b"\x00\x01" * 160)
+                elif command["type"] == "Flush":
+                    if self.first_flush:
+                        self.first_flush = False  # Hold the greeting so interruption is testable.
+                    else:
+                        await self.queue.put(json.dumps({"type": "SpeechMetadata"}))
+                elif command["type"] == "Interrupt":
+                    await self.queue.put(json.dumps({"type": "SpeechInterrupted"}))
+
+    monkeypatch.setattr("app.deepgram_audio.connect", SpeechSocket)
+    session_id = start(client)
+    with client.websocket_connect(
+        f"/api/v1/runtime/sessions/{session_id}/audio",
+        headers=ORIGIN.copy(),
+        subprotocols=ticket(client, session_id, "audio"),
+    ) as ws:
+        assert ws.receive_json()["type"] == "audio.ready"
+        while True:
+            greeting_event = ws.receive()
+            if greeting_event.get("text"):
+                if json.loads(greeting_event["text"])["type"] == "audio.started":
+                    break
+        ws.send_json({"type": "interrupt"})
+        while True:
+            interrupted = ws.receive()
+            if interrupted.get("text"):
+                if json.loads(interrupted["text"])["type"] == "audio.interrupted":
+                    break
+        ws.send_bytes(b"\x00\x01" * 160)
+        heard_audio = False
+        while True:
+            raw = ws.receive()
+            if raw.get("bytes"):
+                heard_audio = True
+            elif raw.get("text"):
+                event = json.loads(raw["text"])
+                assert event["type"] != "error", event
+                if event["type"] == "assistant.completed":
+                    assert event["citations"]
+                    break
+        assert heard_audio
+        ws.send_json({"type": "end"})
+    detail = client.get(f"/api/v1/runtime/sessions/{session_id}").json()
+    assert detail["status"] == "ended" and detail["turn_count"] == 1
+    assert all(
+        kwargs["additional_headers"]["Authorization"] == "Token speech-private-key"
+        for _, kwargs in seen
+    )
+    assert "/v2/speak?" in seen[1][0]
+    assert any(command["type"] == "Interrupt" for command in commands)
+    assert "speech-private-key" not in json.dumps(detail)
+
+
+def test_speech_failure_is_redacted_and_finalizes_without_fallback(
+    client,
+    monkeypatch,
+    provider_http,
+):
+    llm = create_connection(client)
+    speech = create_connection(client, "speech", "speech-private-key")
+    client.put(
+        f"{BASE}/agents/{AGENT}",
+        json={
+            "llm_connection_id": llm["id"],
+            "speech_connection_id": speech["id"],
+        },
+    )
+
+    def failed(*args, **kwargs):
+        raise OSError("upstream refused speech-private-key")
+
+    monkeypatch.setattr("app.deepgram_audio.connect", failed)
+    session_id = start(client)
+    with client.websocket_connect(
+        f"/api/v1/runtime/sessions/{session_id}/audio",
+        headers=ORIGIN.copy(),
+        subprotocols=ticket(client, session_id, "audio"),
+    ) as ws:
+        error = ws.receive_json()
+        assert error["type"] == "error"
+        assert "speech-private-key" not in json.dumps(error)
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+    assert client.get(f"/api/v1/runtime/sessions/{session_id}").json()["status"] == "ended"
+
+
+def test_tool_secret_migration_is_idempotent(client, engine):
+    from app.tool_secrets import migrate_tool_secrets
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE tools SET auth_secret = 'legacy-private-key' "
+                "WHERE id = 'tool_check_availability'"
+            )
+        )
+    assert migrate_tool_secrets(engine) == 1
+    assert migrate_tool_secrets(engine) == 0
+    with engine.connect() as conn:
+        assert (
+            "legacy-private-key"
+            not in conn.execute(text("SELECT auth_secret FROM tools")).scalars().all()
+        )

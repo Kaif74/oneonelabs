@@ -183,7 +183,7 @@ def list_endpoints(
 def create_endpoint(
     payload: WebhookEndpointCreate, session: WorkspaceSessionDep
 ) -> WebhookEndpointRead:
-    endpoint_id = payload.id or f"wh_{uuid4().hex[:10]}"
+    endpoint_id = payload.id or f"wh_{uuid4().hex}"
     if session.get(WebhookEndpoint, endpoint_id) is not None:
         raise HTTPException(
             status_code=409, detail=f"Webhook endpoint '{endpoint_id}' already exists"

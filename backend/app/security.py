@@ -12,6 +12,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request, status
 
 from app.core.config import get_settings
+from app.limits import reset_limit, shared_limit
 
 PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_LENGTH = 200
@@ -51,11 +52,7 @@ def validate_password(password: str) -> None:
 
 
 class LoginRateLimiter:
-    """In-process sliding-window limiter for credential endpoints.
-
-    A single API instance is the supported deployment shape. If you run
-    multiple replicas, move this state to Redis so limits are shared.
-    """
+    """Shared atomic admission in production; a local window for development."""
 
     def __init__(self) -> None:
         self._attempts: dict[str, deque[float]] = defaultdict(deque)
@@ -70,6 +67,8 @@ class LoginRateLimiter:
 
     def check(self, key: str) -> None:
         settings = get_settings()
+        if shared_limit(f"auth:{key}", settings.login_max_attempts, settings.login_window_seconds):
+            return
         with self._lock:
             bucket = self._prune(key, settings.login_window_seconds)
             if len(bucket) >= settings.login_max_attempts:
@@ -82,12 +81,14 @@ class LoginRateLimiter:
                     detail="Too many attempts. Try again later.",
                     headers={"Retry-After": str(retry_after)},
                 )
+            bucket.append(time.monotonic())
 
     def record_failure(self, key: str) -> None:
-        with self._lock:
-            self._attempts[key].append(time.monotonic())
+        # Admission is charged atomically in check(), including concurrent attempts.
+        pass
 
     def reset(self, key: str) -> None:
+        reset_limit(f"auth:{key}")
         with self._lock:
             self._attempts.pop(key, None)
 
@@ -100,9 +101,7 @@ login_limiter = LoginRateLimiter()
 
 
 def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    # Uvicorn's trusted proxy configuration owns forwarded-header parsing.
     return request.client.host if request.client else "unknown"
 
 

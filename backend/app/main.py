@@ -5,6 +5,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
@@ -42,7 +43,7 @@ class ProductionMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
         settings = get_settings()
-        request_id = request.headers.get(_REQUEST_ID) or uuid.uuid4().hex[:16]
+        request_id = request.headers.get(_REQUEST_ID) or uuid.uuid4().hex
         request.state.request_id = request_id
         started = time.perf_counter()
 
@@ -91,9 +92,7 @@ class ProductionMiddleware(BaseHTTPMiddleware):
         response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(self)"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         if settings.is_production:
-            response.headers["Strict-Transport-Security"] = (
-                "max-age=31536000; includeSubDomains"
-            )
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         elapsed_ms = (time.perf_counter() - started) * 1000
         logger.info(
             "%s %s -> %s %.1fms request_id=%s",
@@ -126,6 +125,19 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
         lifespan=lifespan if init_storage else None,
     )
     app.state.engine = engine or get_engine()
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, exc: RequestValidationError):
+        # Pydantic's default error includes raw input, which can contain customer keys.
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"loc": list(error["loc"]), "type": error["type"], "msg": error["msg"]}
+                    for error in exc.errors()
+                ]
+            },
+        )
 
     app.add_middleware(ProductionMiddleware)
     app.add_middleware(

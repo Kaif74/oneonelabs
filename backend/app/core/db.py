@@ -4,14 +4,24 @@ from functools import lru_cache
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import with_loader_criteria
+from sqlalchemy.orm.attributes import get_history
 from sqlalchemy.sql import Select
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.auth import bootstrap_owner
 from app.core.config import get_settings
-from app.models import User
+from app.models import Tool, User
+from app.tool_secrets import migrate_tool_secrets, protect_tool
 
 logger = logging.getLogger("oneone.db")
+
+
+@event.listens_for(Session, "before_flush")
+def _encrypt_tools(session, _context, _instances) -> None:
+    for obj in session.new | session.dirty:
+        if isinstance(obj, Tool):
+            protect_tool(obj)
 
 
 class TenantSession(Session):
@@ -43,9 +53,7 @@ class TenantSession(Session):
         for source in froms:
             table = getattr(source, "__table__", source)
             if hasattr(table, "c") and "workspace_id" in table.c:
-                statement = statement.where(
-                    table.c.workspace_id == self.workspace_id
-                )
+                statement = statement.where(table.c.workspace_id == self.workspace_id)
         return statement
 
     def get(self, entity, ident, **kwargs):  # type: ignore[no-untyped-def]
@@ -60,17 +68,48 @@ class TenantSession(Session):
         return obj
 
 
+@event.listens_for(TenantSession, "do_orm_execute")
+def _scope_joins(state) -> None:
+    workspace_id = state.session.workspace_id
+    if workspace_id is None or not (state.is_select or state.is_update or state.is_delete):
+        return
+    # ORM criteria reach joined/aliased tables and relationship loads, unlike a FROM-only filter.
+    for mapper in SQLModel._sa_registry.mappers:
+        entity = mapper.class_
+        if hasattr(entity, "workspace_id"):
+            state.statement = state.statement.options(
+                with_loader_criteria(
+                    entity,
+                    entity.workspace_id == workspace_id,
+                    include_aliases=True,
+                )
+            )
+
+
 @event.listens_for(TenantSession, "before_flush")
 def _assign_workspace(
     session: TenantSession, _context, _instances
 ) -> None:  # pragma: no cover - exercised through routes
     workspace_id = session.workspace_id
     for obj in session.new:
+        if (
+            workspace_id is not None
+            and hasattr(obj, "workspace_id")
+            and obj.workspace_id
+            and obj.workspace_id != workspace_id
+        ):
+            raise RuntimeError("Cross-workspace insert rejected")
         if hasattr(obj, "workspace_id") and not obj.workspace_id:
             if workspace_id is None:
                 raise RuntimeError("Tenant-scoped insert requires a workspace")
             obj.workspace_id = workspace_id
     for obj in session.dirty:
+        if (
+            workspace_id is not None
+            and hasattr(obj, "workspace_id")
+            and get_history(obj, "workspace_id").has_changes()
+        ):
+            raise RuntimeError("Workspace reassignment rejected")
         if (
             workspace_id is not None
             and hasattr(obj, "workspace_id")
@@ -125,10 +164,9 @@ def init_db() -> None:
         SQLModel.metadata.create_all(engine)
         _create_vector_index(engine)
 
+    migrate_tool_secrets(engine)
+
     with Session(engine) as session:
         bootstrap_owner(session)
         if session.exec(select(User)).first() is None:
-            logger.info(
-                "No users exist yet. Create an account at /register "
-                "to start a workspace."
-            )
+            logger.info("No users exist yet. Create an account at /register to start a workspace.")

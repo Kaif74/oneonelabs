@@ -31,9 +31,9 @@ def _normalize(vector: list[float]) -> list[float]:
 def _fit(vector: list[float], dimensions: int) -> list[float]:
     if len(vector) == dimensions:
         return vector
-    if len(vector) > dimensions:
-        return vector[:dimensions]
-    return vector + [0.0] * (dimensions - len(vector))
+    raise EmbeddingProviderError(
+        f"Embedding dimension mismatch: expected {dimensions}, received {len(vector)}"
+    )
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -78,7 +78,9 @@ def embed_text(text: str) -> list[float]:
 def cosine_similarity(first: list[float], second: list[float]) -> float:
     if not first or not second:
         return 0.0
-    length = min(len(first), len(second))
+    if len(first) != len(second):
+        raise EmbeddingProviderError("Embedding dimension mismatch during retrieval")
+    length = len(first)
     dot = sum(first[index] * second[index] for index in range(length))
     first_norm = math.sqrt(sum(value * value for value in first[:length]))
     second_norm = math.sqrt(sum(value * value for value in second[:length]))

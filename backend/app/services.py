@@ -65,20 +65,11 @@ def default_setup(prompt: str = "", voice_id: str = "") -> dict:
 
 
 def unique_agent_id(session: Session, base: str) -> str:
-    candidate = slugify(base)
-    if session.get(Agent, candidate) is None:
-        return candidate
-    index = 2
-    while True:
-        suffix = f"-{index}"
-        candidate = f"{slugify(base)[: 64 - len(suffix)]}{suffix}"
-        if session.get(Agent, candidate) is None:
-            return candidate
-        index += 1
+    return f"{slugify(base)[:30]}-{uuid4().hex}"
 
 
 def unique_conversation_id() -> str:
-    return f"conv_{uuid4().hex[:10]}"
+    return f"conv_{uuid4().hex}"
 
 
 def campaign_call_filter(campaign_id: str):
@@ -109,7 +100,7 @@ def record_agent_version(
         select(func.max(AgentVersion.version)).where(AgentVersion.agent_id == agent.id)
     ).one()
     version = AgentVersion(
-        id=f"ver_{uuid4().hex[:12]}",
+        id=f"ver_{uuid4().hex}",
         agent_id=agent.id,
         version=(latest or 0) + 1,
         label=label[:120],

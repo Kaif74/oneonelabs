@@ -80,7 +80,7 @@ def create_integration(
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     integration = Integration(
-        id=f"int_{uuid4().hex[:12]}",
+        id=f"int_{uuid4().hex}",
         provider=payload.provider.strip().lower(),
         name=payload.name.strip(),
         config=payload.config,

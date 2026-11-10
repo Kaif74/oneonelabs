@@ -46,7 +46,7 @@ def evaluate_test(session: Session, test: AgentTest, agent: Agent) -> TestRun:
                 reply, events, _items = generate_reply(
                     session,
                     agent,
-                    f"eval_{uuid4().hex[:10]}",
+                    f"eval_{uuid4().hex}",
                     transcript,
                     citations,
                     time.perf_counter() - started,
@@ -132,7 +132,7 @@ def evaluate_test(session: Session, test: AgentTest, agent: Agent) -> TestRun:
         completed_at = utcnow()
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
         run = TestRun(
-            id=f"run_{uuid4().hex[:10]}",
+            id=f"run_{uuid4().hex}",
             test_id=test.id,
             agent_id=agent.id,
             status=status,
@@ -149,7 +149,7 @@ def evaluate_test(session: Session, test: AgentTest, agent: Agent) -> TestRun:
     except Exception as exc:  # noqa: BLE001 - a bad test must not break the suite
         completed_at = utcnow()
         run = TestRun(
-            id=f"run_{uuid4().hex[:10]}",
+            id=f"run_{uuid4().hex}",
             test_id=test.id,
             agent_id=agent.id,
             status="failed",

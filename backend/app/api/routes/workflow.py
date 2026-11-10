@@ -23,7 +23,7 @@ def _workflow_for(session: WorkspaceSessionDep, agent_id: str) -> AgentWorkflow:
     ).first()
     if workflow is None:
         workflow = AgentWorkflow(
-            id=f"wf_{uuid4().hex[:12]}", agent_id=agent_id, nodes=[], edges=[]
+            id=f"wf_{uuid4().hex}", agent_id=agent_id, nodes=[], edges=[]
         )
         session.add(workflow)
         session.commit()

@@ -12,7 +12,9 @@ from sqlmodel import Session
 from app.core.config import get_settings
 from app.models import Tool, ToolCall, utcnow
 from app.net import UrlPolicyError, ensure_allowed_url
+from app.provider_network import PublicProviderTransport
 from app.schemas import BUILTIN_TOOL_NAMES
+from app.tool_secrets import sensitive_header, unseal
 
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 MAX_RESPONSE_CHARS = 20_000
@@ -49,6 +51,10 @@ def validate_tool_config(tool: Tool) -> None:
     parsed = urlparse(tool.endpoint)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ToolConfigError("Webhook endpoints must be absolute http(s) URLs")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ToolConfigError("Webhook endpoints cannot contain URL credentials, query or fragment")
+    if parsed.scheme != "https" and not get_settings().allow_private_webhooks:
+        raise ToolConfigError("Webhook endpoints require HTTPS outside local development")
 
     if tool.auth_type in {"bearer", "api_key"} and not tool.auth_secret:
         raise ToolConfigError(f"auth_type '{tool.auth_type}' requires auth_secret")
@@ -103,14 +109,18 @@ def _prepare_request(
 
     url = _PATH_PARAM.sub(replace, tool.endpoint)
 
-    headers = dict(tool.headers)
+    headers = {
+        name: unseal(value) if sensitive_header(name) else value
+        for name, value in tool.headers.items()
+    }
+    secret = unseal(tool.auth_secret)
     auth: tuple[str, str] | None = None
     if tool.auth_type == "bearer":
-        headers["Authorization"] = f"Bearer {tool.auth_secret}"
+        headers["Authorization"] = f"Bearer {secret}"
     elif tool.auth_type == "api_key":
-        headers[tool.auth_header_name or "X-API-Key"] = tool.auth_secret
+        headers[tool.auth_header_name or "X-API-Key"] = secret
     elif tool.auth_type == "basic":
-        auth = (tool.auth_username, tool.auth_secret)
+        auth = (tool.auth_username, secret)
 
     params = remaining if tool.method in {"GET", "DELETE"} else None
     json_body = remaining if tool.method in {"POST", "PUT", "PATCH"} else None
@@ -234,6 +244,10 @@ def execute_tool(
             with httpx.Client(
                 timeout=tool.timeout_seconds,
                 follow_redirects=False,
+                trust_env=False,
+                transport=(
+                    None if get_settings().allow_private_webhooks else PublicProviderTransport()
+                ),
             ) as client:
                 response = client.request(
                     method,
@@ -257,10 +271,17 @@ def execute_tool(
             break
 
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    # Some webhook services echo authorization headers. Never persist or export known keys.
+    secrets = [value for name, value in headers.items() if sensitive_header(name) and value]
+    if tool.auth_secret:
+        secrets.append(unseal(tool.auth_secret))
+    for secret in secrets:
+        response_text = response_text.replace(secret, "[redacted]")
+        error = error.replace(secret, "[redacted]")
     response_json: Any | None = None
     if response is not None:
         try:
-            response_json = response.json()
+            response_json = json.loads(response_text)
         except ValueError:
             response_json = None
 

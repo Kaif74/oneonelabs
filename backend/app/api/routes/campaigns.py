@@ -457,7 +457,7 @@ def run_campaign(
             break
 
         call = Call(
-            id=f"call_{uuid4().hex[:10]}",
+            id=f"call_{uuid4().hex}",
             phone_number_id=number.id,
             agent_id=campaign.agent_id,
             direction="outbound",
@@ -607,7 +607,7 @@ def create_campaign(payload: CampaignCreate, session: WorkspaceSessionDep) -> Ca
     agent = validate_agent(session, payload.agent_id)
     validate_window(payload.calling_window_start, payload.calling_window_end)
 
-    campaign_id = payload.id or f"camp_{uuid4().hex[:10]}"
+    campaign_id = payload.id or f"camp_{uuid4().hex}"
     if session.get(OutboundCampaign, campaign_id) is not None:
         raise HTTPException(
             status_code=409, detail=f"Campaign '{campaign_id}' already exists"
@@ -772,7 +772,7 @@ def resume_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignR
 def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
     source = get_campaign_or_404(session, campaign_id)
     copy = OutboundCampaign(
-        id=f"camp_{uuid4().hex[:10]}",
+        id=f"camp_{uuid4().hex}",
         name=f"{source.name} (copy)"[:120],
         agent_id=source.agent_id,
         status="draft",
@@ -844,7 +844,7 @@ def dial_campaign(
 
     now = utcnow()
     call = Call(
-        id=f"call_{uuid4().hex[:10]}",
+        id=f"call_{uuid4().hex}",
         phone_number_id=number.id,
         agent_id=campaign.agent_id,
         direction="outbound",

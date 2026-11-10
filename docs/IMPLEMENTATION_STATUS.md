@@ -51,11 +51,17 @@ Versions screen separates restorable draft snapshots from published releases. Li
 require publication; previews freeze their starting draft. Credentials remain revocable
 references rather than secret copies. This does not complete licensing or calling acceptance.
 
+Scripted text evaluations now use the same pinned session execution path, with draft or
+published targets, persisted release/configuration identity, per-turn evidence and assertions.
+Business tools use explicit fixtures and lifecycle webhooks are suppressed during evaluation.
+Text timing excludes speech. Pipecat audio/RTVI integration, judges and simulated callers
+remain future work; see [evaluation details](EVALUATION_DESIGN.md).
+
 ## Remaining release gates
 
 | Milestone | Required work still outstanding |
 | --- | --- |
-| 2 — Execution | Separate voice workers; shared evaluation execution (legacy eval path still differs); validated workflow transitions; durable ingestion/index jobs; CPU multilingual-e5-base/versioned 768-dimensional indexes; full provider failure and cancellation qualification. Immutable releases and session pinning are implemented; knowledge is currently copied into the snapshot rather than stored as a shared versioned index. |
+| 2 — Execution | Separate voice workers; validated workflow transitions; durable ingestion/index jobs; CPU multilingual-e5-base/versioned 768-dimensional indexes; full provider failure and cancellation qualification. Shared scripted text evaluations, immutable releases and session pinning are implemented; knowledge is currently copied into the snapshot rather than stored as a shared versioned index. Audio evaluation remains unqualified. |
 | 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. |
 | 5 — Access passes | Separate purchase/activation service with private signing key; locally verified installation-bound 7/30-day entitlements; activation/replay/renewal/clock/restore tests; expiry stops admission and outbound dispatch while active calls finish and data/login/export remain; explicit campaign resume after renewal; receipts/support definition. |

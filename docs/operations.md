@@ -97,8 +97,24 @@ only source documents is not erasure of content already present in releases or t
 Drain existing sessions before this schema upgrade. Pre-upgrade sessions have no execution
 snapshot and cannot accept further turns; they can still be ended. Development-only legacy
 admission can be enabled with `ONEONE_ALLOW_UNPUBLISHED_AGENTS=true`; production always
-requires publication. Legacy evaluations still use their existing path; unified evaluation
-execution is a remaining milestone item.
+requires publication. Evaluations use pinned sessions; historical runs retain their
+`legacy` target/tool-mode markers and do not establish evidence for the new execution path.
+
+The Tests screen selects a frozen draft or published release. Evaluations use the configured
+LLM account and may incur provider charges. Business tools require explicit result fixtures;
+missing fixtures fail tool execution, and lifecycle webhooks are suppressed. Tool schemas
+and argument validation still apply. The local `end_call` control remains available without
+a fixture. Tool usage counters are not incremented by evaluations; tool-call evidence is
+persisted with the evaluation conversation. Fixtures are customer content: never paste keys
+or production credentials into them. A passing fixture test does not qualify a live integration.
+
+Single and batch runs default to a 120-second duration budget (maximum 300); batches share
+that budget and report skipped tests. Cancellation is cooperative: checks occur between
+turns/tool rounds and upstream LLM timeouts are bounded by the remaining budget. Database,
+retrieval and network read work can delay return beyond the requested duration. There is
+no durable evaluation queue yet. Text latency assertions exclude STT/TTS and carrier time;
+they cannot certify the voice latency or interruption targets. See
+[scripted evaluation interfaces](EVALUATION_DESIGN.md).
 
 Production requires `ONEONE_REDIS_URL`. Authentication, public traffic and ticket admission
 fail closed on Redis failure. Session turn locks prevent parallel execution for the same

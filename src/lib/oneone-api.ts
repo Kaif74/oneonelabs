@@ -367,6 +367,10 @@ interface ApiTestCheck {
 
 interface ApiTestRun {
   id: string;
+  release_id: string | null;
+  configuration_digest: string;
+  target: string;
+  tool_mode: string;
   test_id: string;
   test_name: string;
   agent_id: string;
@@ -989,6 +993,10 @@ function mapTestCheck(check: ApiTestCheck): TestCheck {
 function mapTestRun(run: ApiTestRun): TestRun {
   return {
     id: run.id,
+    releaseId: run.release_id,
+    configurationDigest: run.configuration_digest,
+    target: run.target,
+    toolMode: run.tool_mode,
     testId: run.test_id,
     testName: run.test_name,
     agentId: run.agent_id,
@@ -1862,6 +1870,8 @@ export async function getTestStats(agentId?: string): Promise<TestStats> {
 }
 
 export interface NewAgentTest {
+  toolFixtures?: Record<string, Record<string, unknown>>;
+  turnExpectations?: Record<string, unknown>[];
   id?: string;
   agentId: string;
   name: string;
@@ -1882,6 +1892,8 @@ export async function createAgentTest(input: NewAgentTest): Promise<AgentTest> {
     description: input.description ?? "",
     type: input.type.toLowerCase(),
     scenario: input.scenario,
+    tool_fixtures: input.toolFixtures ?? {},
+    turn_expectations: input.turnExpectations ?? [],
     success_criteria: input.successCriteria ?? [],
     forbidden_phrases: input.forbiddenPhrases ?? [],
     expected_tools: input.expectedTools ?? [],
@@ -1890,17 +1902,18 @@ export async function createAgentTest(input: NewAgentTest): Promise<AgentTest> {
   return mapTest(data);
 }
 
-export async function runAgentTest(testId: string): Promise<TestRun> {
+export async function runAgentTest(testId: string, target: "draft" | "published" = "draft"): Promise<TestRun> {
   const data = await apiSend<ApiTestRun>(
     `/tests/${encodeURIComponent(testId)}/run`,
     "POST",
-    {},
-    60_000
+    { target },
+    150_000
   );
   return mapTestRun(data);
 }
 
 export interface RunTestBatchInput {
+  target?: "draft" | "published";
   agentId?: string;
   type?: AgentTest["type"];
   onlyFailing?: boolean;
@@ -1915,15 +1928,17 @@ export async function runAgentTestBatch(
     passed: number;
     failed: number;
     took_ms: number;
+    skipped: number;
   }>(
     "/tests/run",
     "POST",
     {
       agent_id: input.agentId ?? null,
+      target: input.target ?? "draft",
       type: input.type ? input.type.toLowerCase() : null,
       only_failing: input.onlyFailing ?? true,
     },
-    120_000
+    150_000
   );
   return {
     runs: data.runs.map(mapTestRun),
@@ -1931,6 +1946,7 @@ export async function runAgentTestBatch(
     passed: data.passed,
     failed: data.failed,
     tookMs: data.took_ms,
+    skipped: data.skipped,
   };
 }
 

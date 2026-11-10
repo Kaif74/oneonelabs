@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import uuid4
@@ -17,6 +18,7 @@ from app.schemas import (
     TestRead,
     TestRunList,
     TestRunRead,
+    TestRunRequest,
     TestStats,
     TestStatus,
     TestType,
@@ -66,6 +68,8 @@ def test_payload(test: AgentTest, agents: dict[str, Agent]) -> dict[str, Any]:
         "forbidden_phrases": test.forbidden_phrases,
         "expected_tools": test.expected_tools,
         "enabled": test.enabled,
+        "turn_expectations": test.turn_expectations,
+        "tool_fixtures": test.tool_fixtures,
         "created_at": test.created_at,
         "updated_at": test.updated_at,
     }
@@ -97,9 +101,7 @@ def list_tests(
             )
         )
 
-    total = session.exec(
-        select(func.count()).select_from(AgentTest).where(*filters)
-    ).one()
+    total = session.exec(select(func.count()).select_from(AgentTest).where(*filters)).one()
     tests = session.exec(
         select(AgentTest)
         .where(*filters)
@@ -123,6 +125,7 @@ def create_test(payload: TestCreate, session: WorkspaceSessionDep) -> TestRead:
     scenario = clean_list(payload.scenario, 2000)
     if not scenario:
         raise HTTPException(status_code=422, detail="A test needs at least one caller turn")
+    _validate_expectations(payload.turn_expectations, len(scenario))
 
     test_id = payload.id or f"test_{uuid4().hex}"
     if session.get(AgentTest, test_id) is not None:
@@ -139,6 +142,8 @@ def create_test(payload: TestCreate, session: WorkspaceSessionDep) -> TestRead:
         forbidden_phrases=clean_list(payload.forbidden_phrases, 200),
         expected_tools=clean_list(payload.expected_tools, 64),
         enabled=payload.enabled,
+        turn_expectations=[item.model_dump() for item in payload.turn_expectations],
+        tool_fixtures={name: item.model_dump() for name, item in payload.tool_fixtures.items()},
     )
     session.add(test)
     session.commit()
@@ -167,14 +172,10 @@ def test_stats(
         failing=sum(1 for test in tests if test.status == "failed"),
         not_run=sum(1 for test in tests if test.status == "not_run"),
         runs_7d=len(runs),
-        avg_pass_rate=round(
-            sum(test.pass_rate for test in evaluated) / len(evaluated), 1
-        )
+        avg_pass_rate=round(sum(test.pass_rate for test in evaluated) / len(evaluated), 1)
         if evaluated
         else 0,
-        avg_latency_ms=round(sum(run.latency_ms for run in runs) / len(runs), 1)
-        if runs
-        else 0,
+        avg_latency_ms=round(sum(run.latency_ms for run in runs) / len(runs), 1) if runs else 0,
     )
 
 
@@ -195,9 +196,7 @@ def list_runs(
     if run_status is not None:
         filters.append(TestRun.status == run_status)
 
-    total = session.exec(
-        select(func.count()).select_from(TestRun).where(*filters)
-    ).one()
+    total = session.exec(select(func.count()).select_from(TestRun).where(*filters)).one()
     runs = session.exec(
         select(TestRun)
         .where(*filters)
@@ -212,11 +211,7 @@ def list_runs(
         test = tests.get(run.test_id)
         if test is None:
             continue
-        items.append(
-            TestRunRead(
-                **run_read_payload(run, test, agents.get(run.agent_id))
-            )
-        )
+        items.append(TestRunRead(**run_read_payload(run, test, agents.get(run.agent_id))))
     return TestRunList(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -232,22 +227,32 @@ def run_batch(payload: BatchRunRequest, session: WorkspaceSessionDep) -> BatchRu
         filters.append(AgentTest.status != "passed")
 
     tests = session.exec(
-        select(AgentTest)
-        .where(*filters)
-        .order_by(AgentTest.created_at.desc())
-        .limit(50)
+        select(AgentTest).where(*filters).order_by(AgentTest.created_at.desc()).limit(50)
     ).all()
 
     runs: list[TestRunRead] = []
     agents = agent_lookup(session)
+    options = {}
+    for test in tests:
+        if test.agent_id not in options:
+            options[test.agent_id] = _run_options(session, test.agent_id, payload)
+    budget_start = time.monotonic()
     for test in tests:
         agent = agents.get(test.agent_id)
         if agent is None:
             continue
-        run = evaluate_test(session, test, agent)
-        runs.append(
-            TestRunRead(**run_read_payload(run, test, agent))
+        remaining = payload.max_duration_seconds - (time.monotonic() - budget_start)
+        if remaining < 1:
+            break
+        run = evaluate_test(
+            session,
+            test,
+            agent,
+            options[test.agent_id].model_copy(
+                update={"max_duration_seconds": max(1, int(remaining))},
+            ),
         )
+        runs.append(TestRunRead(**run_read_payload(run, test, agent)))
 
     took_ms = round((datetime.now(UTC) - started).total_seconds() * 1000, 2)
     passed = sum(1 for run in runs if run.status == "passed")
@@ -257,6 +262,7 @@ def run_batch(payload: BatchRunRequest, session: WorkspaceSessionDep) -> BatchRu
         passed=passed,
         failed=len(runs) - passed,
         took_ms=took_ms,
+        skipped=len(tests) - len(runs),
     )
 
 
@@ -267,18 +273,23 @@ def get_test(test_id: str, session: WorkspaceSessionDep) -> TestRead:
 
 
 @router.patch("/{test_id}", response_model=TestRead)
-def update_test(
-    test_id: str, payload: TestUpdate, session: WorkspaceSessionDep
-) -> TestRead:
+def update_test(test_id: str, payload: TestUpdate, session: WorkspaceSessionDep) -> TestRead:
     test = get_test_or_404(session, test_id)
     data = payload.model_dump(exclude_unset=True)
+    expectations = data.get("turn_expectations", test.turn_expectations) or []
+    scenario = data.get("scenario", test.scenario) or []
+    _validate_expectations(expectations, len(clean_list(scenario)))
     for field, value in data.items():
+        if field == "turn_expectations":
+            test.turn_expectations = value or []
+            continue
+        if field == "tool_fixtures":
+            test.tool_fixtures = value or {}
+            continue
         if field in {"scenario", "success_criteria", "forbidden_phrases", "expected_tools"}:
             cleaned = clean_list(value)
             if field == "scenario" and not cleaned:
-                raise HTTPException(
-                    status_code=422, detail="A test needs at least one caller turn"
-                )
+                raise HTTPException(status_code=422, detail="A test needs at least one caller turn")
             setattr(test, field, cleaned)
         elif isinstance(value, str):
             setattr(test, field, value.strip())
@@ -303,13 +314,44 @@ def delete_test(test_id: str, session: WorkspaceSessionDep) -> Response:
 
 
 @router.post("/{test_id}/run", response_model=TestRunRead)
-def run_test(test_id: str, session: WorkspaceSessionDep) -> TestRunRead:
+def run_test(
+    test_id: str,
+    session: WorkspaceSessionDep,
+    payload: TestRunRequest | None = None,
+) -> TestRunRead:
     test = get_test_or_404(session, test_id)
     if not test.enabled:
         raise HTTPException(status_code=409, detail=f"Test '{test.name}' is disabled")
     agent = get_agent_or_422(session, test.agent_id)
-    run = evaluate_test(session, test, agent)
+    options = _run_options(session, agent.id, payload or TestRunRequest())
+    run = evaluate_test(session, test, agent, options)
     return TestRunRead(**run_read_payload(run, test, agent))
+
+
+def _validate_expectations(expectations, count):
+    for item in expectations:
+        turn = item["turn"] if isinstance(item, dict) else item.turn
+        if turn >= count:
+            raise HTTPException(422, "A turn expectation refers to a missing scenario turn")
+
+
+def _run_options(session, agent_id, options):
+    from app.publication import AgentPublication, AgentRelease
+
+    if options.target == "draft":
+        if options.release_id:
+            raise HTTPException(422, "A release ID requires the published target")
+        return options
+    release_id = options.release_id
+    if release_id is None:
+        pointer = session.get(AgentPublication, agent_id)
+        if pointer is None:
+            raise HTTPException(409, "Publish the agent before evaluating its published release")
+        release_id = pointer.release_id
+    release = session.get(AgentRelease, release_id)
+    if release is None or release.agent_id != agent_id:
+        raise HTTPException(404, "Published release not found for this agent")
+    return options.model_copy(update={"release_id": release_id})
 
 
 @router.get("/{test_id}/runs", response_model=TestRunList)
@@ -332,9 +374,7 @@ def list_test_runs(
     ).all()
     agent = session.get(Agent, test.agent_id)
     return TestRunList(
-        items=[
-            TestRunRead(**run_read_payload(run, test, agent)) for run in runs
-        ],
+        items=[TestRunRead(**run_read_payload(run, test, agent)) for run in runs],
         total=total,
         limit=limit,
         offset=offset,

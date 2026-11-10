@@ -10,6 +10,7 @@ import httpx
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
+from app.evaluation_policy import evaluation_policy
 from app.execution_config import current_config, execution_config
 from app.guardrails import evaluate_guardrails
 from app.knowledge import search_knowledge
@@ -238,7 +239,11 @@ def start_session(
     from app.publication import AgentPublication, AgentRelease, capture_config
 
     release = None
-    if not payload.preview:
+    if payload.release_id:
+        release = session.get(AgentRelease, payload.release_id)
+        if release is None or release.agent_id != agent.id:
+            raise RuntimeSessionError("Requested release is unavailable for this agent")
+    elif not payload.preview:
         pointer = session.get(AgentPublication, agent.id)
         release = session.get(AgentRelease, pointer.release_id) if pointer else None
         if pointer and (release is None or release.agent_id != agent.id):
@@ -552,6 +557,16 @@ def generate_reply(
     for _ in range(_MAX_TOOL_ROUNDS):
         if check_cancelled:
             check_cancelled()
+        policy = evaluation_policy.get()
+        if policy and policy.deadline is not None:
+            remaining = policy.deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeSessionError("Evaluation duration budget exceeded")
+            settings = settings.model_copy(
+                update={
+                    "llm_timeout_seconds": min(settings.llm_timeout_seconds, remaining),
+                }
+            )
         payload: dict[str, Any] = {
             "model": settings.llm_model,
             "messages": messages,
@@ -625,6 +640,7 @@ def generate_reply(
 def process_message(session, runtime, agent, text, on_delta=None, check_cancelled=None):
     with runtime_turn_lock(runtime.id):
         session.refresh(runtime)
+        agent = resolve_agent(session, runtime.agent_id)
         if not runtime.execution_snapshot:
             raise RuntimeSessionError(
                 "Legacy session has no pinned configuration; start a new session"

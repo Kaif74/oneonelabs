@@ -10,6 +10,7 @@ from jsonschema.exceptions import SchemaError, ValidationError
 from sqlmodel import Session
 
 from app.core.config import get_settings
+from app.evaluation_policy import evaluation_policy
 from app.models import Tool, ToolCall, utcnow
 from app.net import UrlPolicyError, ensure_allowed_url
 from app.provider_network import PublicProviderTransport
@@ -145,6 +146,11 @@ def _run_builtin(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool) -> ToolCall:
+    if evaluation_policy.get() is not None:
+        session.add(call)
+        session.commit()
+        session.refresh(call)
+        return call
     # Execution may use a detached immutable definition; only update the live row's counters.
     tool = session.get(Tool, tool.id)
     if tool is None:
@@ -190,6 +196,39 @@ def execute_tool(
     if tool.status == "disabled":
         raise ToolConfigError(f"Tool '{tool.name}' is disabled")
     validate_arguments(tool, arguments)
+
+    policy = evaluation_policy.get()
+    if policy is not None and (
+        tool.kind != "system" or tool.name != "end_call" or tool.name in policy.fixtures
+    ):
+        fixture = policy.fixtures.get(tool.name)
+        result = (
+            fixture["result"]
+            if fixture is not None
+            else {"error": "No evaluation tool fixture configured"}
+        )
+        success = fixture is not None and fixture["status"] == "success"
+        error = (
+            (fixture["error"] or "Evaluation tool fixture reported an error")
+            if fixture
+            else "No evaluation tool fixture configured"
+        )
+        call = ToolCall(
+            tool_id=tool.id,
+            tool_name=tool.name,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            status="success" if success else "error",
+            attempts=0,
+            latency_ms=0,
+            request_method="EVAL",
+            request_url="",
+            arguments=arguments,
+            response_json=result,
+            response_body=json.dumps(result),
+            error="" if success else error,
+        )
+        return _record_call(session, tool, call, success=success)
 
     if tool.kind == "system":
         started = time.perf_counter()

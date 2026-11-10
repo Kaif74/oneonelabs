@@ -443,6 +443,12 @@ class AgentTest(SQLModel, table=True):
     )
     expected_tools: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     enabled: bool = Field(default=True)
+    turn_expectations: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    tool_fixtures: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
     )
@@ -460,6 +466,17 @@ class TestRun(SQLModel, table=True):
     test_id: str = Field(foreign_key="agent_tests.id", index=True, max_length=64)
     agent_id: str = Field(foreign_key="agents.id", index=True, max_length=64)
     status: str = Field(default="passed", max_length=16, index=True)
+    runtime_session_id: str | None = Field(default=None, max_length=64)
+    release_id: str | None = Field(default=None, max_length=64)
+    configuration_digest: str = Field(default="", max_length=64)
+    target: str = Field(default="legacy", max_length=16)
+    tool_mode: str = Field(default="legacy", max_length=16)
+    test_snapshot: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    turn_events: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
     score: float = Field(default=0, ge=0, le=100)
     turns: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0, ge=0)

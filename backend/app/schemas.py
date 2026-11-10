@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -386,6 +386,7 @@ RuntimeProvider = Literal["openai-compatible"]
 
 class RuntimeSessionCreate(BaseModel):
     agent_id: str = Field(max_length=64)
+    release_id: str | None = Field(default=None, max_length=64)
     channel: Channel = "Web"
     user_name: str = Field(default="Anonymous", max_length=120)
     user_email: str = Field(default="", max_length=200)
@@ -481,9 +482,7 @@ CallStatus = Literal["in_progress", "completed", "missed", "voicemail", "failed"
 CarrierMode = Literal["live", "byok", "unconfigured"]
 
 PHONE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
-DEFAULT_CONSENT_MESSAGE = (
-    "This call may be recorded for quality and training purposes."
-)
+DEFAULT_CONSENT_MESSAGE = "This call may be recorded for quality and training purposes."
 
 
 class PhoneNumberCreate(BaseModel):
@@ -499,9 +498,7 @@ class PhoneNumberCreate(BaseModel):
     sip_username: str = Field(default="", max_length=120)
     sip_secret: str = Field(default="", max_length=4096)
     recording_enabled: bool = True
-    consent_message: str = Field(
-        default=DEFAULT_CONSENT_MESSAGE, max_length=500
-    )
+    consent_message: str = Field(default=DEFAULT_CONSENT_MESSAGE, max_length=500)
     carrier_config: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -640,6 +637,37 @@ TestRunStatus = Literal["passed", "failed", "error"]
 TEST_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 
 
+class ExpectedToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    arguments: dict[str, Any] | None = None
+    status: Literal["success", "error"] = "success"
+
+
+class TurnExpectation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turn: int = Field(ge=0, le=11)
+    text_contains: list[Annotated[str, Field(min_length=1, max_length=2000)]] = Field(
+        default_factory=list, max_length=10
+    )
+    tools: list[ExpectedToolCall] = Field(default_factory=list, max_length=8)
+    max_latency_ms: int | None = Field(default=None, ge=1, le=300000)
+
+
+class TestRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: Literal["draft", "published"] = "draft"
+    release_id: str | None = Field(default=None, max_length=64)
+    max_duration_seconds: int = Field(default=120, ge=1, le=300)
+
+
+class EvaluationToolFixture(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["success", "error"] = "success"
+    result: dict[str, Any] = Field(default_factory=dict)
+    error: str = Field(default="", max_length=2000)
+
+
 class TestCreate(BaseModel):
     id: str | None = Field(default=None, pattern=TEST_ID_PATTERN, max_length=64)
     agent_id: str = Field(min_length=1, max_length=64)
@@ -651,9 +679,13 @@ class TestCreate(BaseModel):
     forbidden_phrases: list[str] = Field(default_factory=list, max_length=20)
     expected_tools: list[str] = Field(default_factory=list, max_length=10)
     enabled: bool = True
+    turn_expectations: list[TurnExpectation] = Field(default_factory=list, max_length=24)
+    tool_fixtures: dict[str, EvaluationToolFixture] = Field(default_factory=dict, max_length=20)
 
 
 class TestUpdate(BaseModel):
+    turn_expectations: list[TurnExpectation] | None = Field(default=None, max_length=24)
+    tool_fixtures: dict[str, EvaluationToolFixture] | None = Field(default=None, max_length=20)
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=2000)
     type: TestType | None = None
@@ -691,6 +723,8 @@ class TestRead(BaseModel):
     forbidden_phrases: list[str]
     expected_tools: list[str]
     enabled: bool
+    turn_expectations: list[TurnExpectation] = Field(default_factory=list)
+    tool_fixtures: dict[str, EvaluationToolFixture] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 
@@ -704,6 +738,12 @@ class TestList(BaseModel):
 
 class TestRunRead(BaseModel):
     id: str
+    runtime_session_id: str | None = None
+    release_id: str | None = None
+    configuration_digest: str = ""
+    target: str = "legacy"
+    tool_mode: str = "legacy"
+    turn_events: list[dict[str, Any]] = Field(default_factory=list)
     test_id: str
     test_name: str
     agent_id: str
@@ -727,13 +767,14 @@ class TestRunList(BaseModel):
     offset: int
 
 
-class BatchRunRequest(BaseModel):
+class BatchRunRequest(TestRunRequest):
     agent_id: str | None = Field(default=None, max_length=64)
     type: TestType | None = None
     only_failing: bool = True
 
 
 class BatchRunResult(BaseModel):
+    skipped: int = 0
     runs: list[TestRunRead]
     total: int
     passed: int
@@ -751,9 +792,7 @@ class TestStats(BaseModel):
     avg_latency_ms: float
 
 
-ChannelKind = Literal[
-    "web", "phone", "whatsapp", "sms", "slack", "email", "telegram", "teams"
-]
+ChannelKind = Literal["web", "phone", "whatsapp", "sms", "slack", "email", "telegram", "teams"]
 ChannelDeploymentStatus = Literal["live", "setup", "paused"]
 
 CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -1250,6 +1289,7 @@ class WebhookSigningSecret(BaseModel):
 class WebhookTestResult(BaseModel):
     endpoint_id: str
     delivery: WebhookDeliveryRead
+
 
 class AuthUserRead(BaseModel):
     id: str

@@ -10,7 +10,17 @@ from sqlalchemy.orm import aliased
 from sqlmodel import Session, create_engine, select
 
 from app.core.db import TenantSession
-from app.models import Agent, Conversation, Workspace
+from app.models import (
+    Agent,
+    AgentTest,
+    Conversation,
+    Guardrail,
+    RuntimeSession,
+    Workspace,
+)
+from app.models import (
+    TestRun as EvaluationRun,
+)
 from app.publication import AgentRelease
 
 
@@ -102,4 +112,52 @@ def test_postgres_runtime_role_scopes_joins_aliases_counts_and_writes(pg_engine)
             session.commit()
             session.delete(session.get(Workspace, a))
             session.delete(session.get(Workspace, b))
+            session.commit()
+
+
+def test_postgres_evaluation_persists_shared_runtime_and_json_evidence(pg_engine):
+    from app.evals import evaluate_test
+
+    suffix = uuid4().hex
+    workspace_id, agent_id = f"ws_{suffix}", f"agent_{suffix}"
+    test_id, guardrail_id = f"test_{suffix}", f"guard_{suffix}"
+    with Session(pg_engine) as session:
+        session.add(Workspace(id=workspace_id, name="Evaluation", slug=workspace_id))
+        session.commit()
+        session.add(Agent(id=agent_id, workspace_id=workspace_id, name="Evaluation"))
+        session.commit()
+    try:
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            test = AgentTest(id=test_id, agent_id=agent_id, name="Blocked input", scenario=["pool"])
+            session.add(test)
+            session.add(
+                Guardrail(
+                    id=guardrail_id,
+                    agent_id=agent_id,
+                    name="No provider required",
+                    config={"phrases": ["pool"]},
+                )
+            )
+            session.commit()
+            run = evaluate_test(session, test, session.get(Agent, agent_id))
+            session.expire_all()
+            persisted = session.get(EvaluationRun, run.id)
+            assert persisted.status == "passed", persisted.error
+            assert persisted.tool_mode == "stubbed"
+            assert persisted.test_snapshot["scenario"] == ["pool"]
+            assert persisted.turn_events[0]["guardrails"]
+            assert len(persisted.configuration_digest) == 64
+            runtime = session.get(RuntimeSession, persisted.runtime_session_id)
+            assert runtime.status == "ended"
+            assert runtime.agent_id == agent_id
+            assert runtime.execution_snapshot["agent"]["name"] == "Evaluation"
+    finally:
+        with Session(pg_engine) as session:
+            for model in (EvaluationRun, RuntimeSession, Conversation, Guardrail, AgentTest):
+                for row in session.exec(select(model).where(model.workspace_id == workspace_id)):
+                    session.delete(row)
+                session.commit()
+            session.delete(session.get(Agent, agent_id))
+            session.commit()
+            session.delete(session.get(Workspace, workspace_id))
             session.commit()

@@ -129,22 +129,14 @@ def ensure_allowed_url(url: str) -> None:
             ip = ipaddress.ip_address(address[4][0])
         except ValueError:
             continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-        ):
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
             raise ValueError(
                 "Private and loopback webhook destinations are disabled in this environment"
             )
 
 
 def _signature(secret: str, timestamp: int, body: str) -> str:
-    digest = hmac.new(
-        secret.encode(), f"{timestamp}.{body}".encode(), hashlib.sha256
-    ).hexdigest()
+    digest = hmac.new(secret.encode(), f"{timestamp}.{body}".encode(), hashlib.sha256).hexdigest()
     return f"t={timestamp},v1={digest}"
 
 
@@ -263,9 +255,7 @@ def deliver_event(
             break
 
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
-    success = (
-        response is not None and status_code is not None and 200 <= status_code < 300
-    )
+    success = response is not None and status_code is not None and 200 <= status_code < 300
     if not success and not error:
         error = f"HTTP {status_code}" if status_code else "Request failed"
 
@@ -283,9 +273,11 @@ def deliver_event(
     )
 
 
-def emit_event(
-    session: Session, event: str, data: dict[str, Any]
-) -> list[WebhookDelivery]:
+def emit_event(session: Session, event: str, data: dict[str, Any]) -> list[WebhookDelivery]:
+    from app.evaluation_policy import evaluation_policy
+
+    if evaluation_policy.get() is not None:
+        return []
     if event not in EVENT_IDS:
         return []
     endpoints = session.exec(

@@ -99,6 +99,7 @@ export function TestsView({
   const [query, setQuery] = React.useState("");
   const [runningId, setRunningId] = React.useState<string | null>(null);
   const [batchRunning, setBatchRunning] = React.useState(false);
+  const [target, setTarget] = React.useState<"draft" | "published">("draft");
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [result, setResult] = React.useState<TestRun | null>(null);
   const [resultOpen, setResultOpen] = React.useState(false);
@@ -140,7 +141,7 @@ export function TestsView({
       description: "Replaying the scenario against the agent.",
     });
     try {
-      const run = await runAgentTest(test.id);
+      const run = await runAgentTest(test.id, target);
       setResult(run);
       setResultOpen(true);
       await refresh();
@@ -169,7 +170,7 @@ export function TestsView({
       description: agentId ? "Only this agent's suite" : "Across the workspace",
     });
     try {
-      const batch = await runAgentTestBatch({ agentId, onlyFailing: true });
+      const batch = await runAgentTestBatch({ agentId, onlyFailing: true, target });
       await refresh();
       if (batch.total === 0) {
         toast.success("Everything is passing", {
@@ -177,7 +178,7 @@ export function TestsView({
         });
         return;
       }
-      const description = `${batch.passed} passed · ${batch.failed} failed · ${latencyLabel(batch.tookMs)}`;
+      const description = `${batch.passed} passed · ${batch.failed} failed · ${batch.skipped} skipped · ${latencyLabel(batch.tookMs)}`;
       if (batch.failed > 0) {
         toast.error(`${batch.failed} of ${batch.total} tests failed`, { description });
       } else {
@@ -250,6 +251,14 @@ export function TestsView({
         }
       />
 
+      <div className="mb-4 space-y-2">
+        <label className="text-xs">Evaluation target
+          <select aria-label="Evaluation target" className="ml-2 rounded-md border border-border bg-surface p-2" disabled={busy} value={target} onChange={(event) => setTarget(event.target.value as "draft" | "published")}>
+            <option value="draft">Current draft</option><option value="published">Published release</option>
+          </select>
+        </label>
+        <p className="text-xs text-muted-foreground">Text evaluations use your LLM connection and incur its usage charges. Business tools use fixtures; outbound webhooks and speech services are skipped. A pass does not qualify real tool integrations or voice quality.</p>
+      </div>
       <div className="mb-5 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
         {[
           {
@@ -602,6 +611,8 @@ function AddTestDialog({
   const [criteria, setCriteria] = React.useState(defaults.criteria);
   const [forbidden, setForbidden] = React.useState(defaults.forbidden);
   const [tools, setTools] = React.useState(defaults.tools);
+  const [fixturesJson, setFixturesJson] = React.useState("{}");
+  const [expectationsJson, setExpectationsJson] = React.useState("[]");
   const [submitting, setSubmitting] = React.useState(false);
 
   const scenarioTurns = parseLines(scenario);
@@ -616,32 +627,47 @@ function AddTestDialog({
     setCriteria(defaults.criteria);
     setForbidden(defaults.forbidden);
     setTools(defaults.tools);
+    setFixturesJson("{}");
+    setExpectationsJson("[]");
     setSubmitting(false);
   }
 
   async function submit() {
     if (!canSubmit) return;
-    setSubmitting(true);
-    const test = await createAgentTest({
-      agentId: agent,
-      name: name.trim(),
-      description: description.trim(),
-      type,
-      scenario: scenarioTurns,
-      successCriteria: parseLines(criteria),
-      forbiddenPhrases: parseLines(forbidden),
-      expectedTools: parseList(tools),
-    });
-    setSubmitting(false);
-    if (!test) {
-      toast.error("Could not create test", {
-        description: "The API rejected the request. Check the scenario and agent.",
-      });
+    let toolFixtures: Record<string, Record<string, unknown>>;
+    let turnExpectations: Record<string, unknown>[];
+    try {
+      toolFixtures = JSON.parse(fixturesJson);
+      turnExpectations = JSON.parse(expectationsJson);
+      if (!toolFixtures || Array.isArray(toolFixtures) || typeof toolFixtures !== "object" || !Array.isArray(turnExpectations)) throw new Error("Invalid script");
+    } catch {
+      toast.error("Enter a JSON object for tool fixtures and a JSON array for turn expectations.");
       return;
     }
-    onCreate(test);
-    onOpenChange(false);
-    reset();
+    setSubmitting(true);
+    try {
+      const test = await createAgentTest({
+        agentId: agent,
+        name: name.trim(),
+        description: description.trim(),
+        type,
+        scenario: scenarioTurns,
+        successCriteria: parseLines(criteria),
+        forbiddenPhrases: parseLines(forbidden),
+        expectedTools: parseList(tools),
+        toolFixtures,
+        turnExpectations,
+      });
+      onCreate(test);
+      onOpenChange(false);
+      reset();
+    } catch (cause) {
+      toast.error("Could not create test", {
+        description: cause instanceof Error ? cause.message : "Check the scenario, fixtures and turn checks.",
+      });
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   return (
@@ -752,6 +778,15 @@ function AddTestDialog({
               placeholder="transfer_to_human, create_booking"
             />
           </Field>
+          <details className="space-y-3 text-xs">
+            <summary>Tool fixtures and turn checks</summary>
+            <Field label="Tool fixtures (JSON)" description="Fixture results keyed by tool name. Tools without fixtures fail explicitly. These do not call your business integration.">
+              <Textarea aria-label="Tool fixtures JSON" value={fixturesJson} onChange={(event) => setFixturesJson(event.target.value)} className="font-mono text-xs" placeholder={'{"check_availability":{"status":"success","result":{"available":true}}}'} />
+            </Field>
+            <Field label="Turn expectations (JSON)" description="Turns start at 0. Check text_contains, tools (name, arguments, status) and max_latency_ms. Timing measures text execution, not caller-to-audio latency.">
+              <Textarea aria-label="Turn expectations JSON" value={expectationsJson} onChange={(event) => setExpectationsJson(event.target.value)} className="font-mono text-xs" placeholder={'[{"turn":0,"text_contains":["available"],"max_latency_ms":2000}]'} />
+            </Field>
+          </details>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
@@ -807,6 +842,7 @@ function RunResultDialog({
               )}
             </DialogHeader>
             <DialogBody className="max-h-[65vh] space-y-4 overflow-y-auto">
+              <p className="break-all text-xs text-muted-foreground">Target: {run.target} · Tools: {run.toolMode} · {run.releaseId ?? "Draft snapshot"}{run.configurationDigest ? ` · Config ${run.configurationDigest.slice(0, 12)}` : ""}</p>
               <div className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-3">
                 {[
                   { label: "Score", value: `${run.score}%` },
@@ -827,7 +863,7 @@ function RunResultDialog({
                   <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
                   <div>
                     <div className="text-[11px] font-medium text-warning">
-                      Provider fallback
+                      Evaluation failure
                     </div>
                     <div className="mt-0.5 break-words text-[11px] text-muted-foreground">
                       {run.error}

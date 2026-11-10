@@ -123,19 +123,22 @@ def test_run_failing_transfer_scenario(
     assert body["status"] == "failed"
     assert body["test_name"] == "Out-of-hours transfer"
     assert body["turns"] == 1
-    assert body["score"] == 66.7
+    assert body["score"] == 33.3
     assert body["agent_name"] == "Hotel Reservation Agent"
     assert body["latency_ms"] >= 0
     checks = {check["label"]: check for check in body["checks"]}
-    assert checks["Tool: transfer_to_human"]["passed"] is True
+    assert checks["Tool: transfer_to_human"]["passed"] is False
     assert checks["Criteria: callback within 10 minutes"]["passed"] is False
     assert body["transcript"][1]["role"] == "user"
-    assert "connecting" in body["transcript"][2]["text"].lower()
+    assert any(turn["role"] == "tool" for turn in body["transcript"])
+    assert body["tool_mode"] == "stubbed"
+    assert body["runtime_session_id"]
+    assert len(body["configuration_digest"]) == 64
 
     test = client.get("/api/v1/tests/test_03").json()
     assert test["status"] == "failed"
     assert test["runs"] == 5
-    assert test["pass_rate"] == 73.3
+    assert test["pass_rate"] == 66.7
     assert test["last_run_at"] is not None
 
     runs = client.get("/api/v1/tests/test_03/runs").json()

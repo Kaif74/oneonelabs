@@ -207,6 +207,10 @@ export interface TestTranscriptTurn {
 
 export interface TestRun {
   id: string;
+  releaseId: string | null;
+  configurationDigest: string;
+  target: string;
+  toolMode: string;
   testId: string;
   testName: string;
   agentId: string;
@@ -233,6 +237,7 @@ export interface TestStats {
 }
 
 export interface TestBatchResult {
+  skipped: number;
   runs: TestRun[];
   total: number;
   passed: number;

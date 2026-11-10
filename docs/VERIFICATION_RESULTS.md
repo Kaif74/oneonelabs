@@ -1,5 +1,25 @@
 # Verification record — 2026-11-10
 
+## Shared evaluation checkpoint
+
+- Full backend suite: **185 passed**, including opt-in local PostgreSQL and Redis checks.
+  The suite completed with exit code 0; collection independently confirmed 185 cases.
+- Restricted PostgreSQL runtime-role coverage now includes persisted evaluation snapshots,
+  JSON guardrail/turn evidence, linked session configuration and ended-session state.
+- Evaluation regressions cover draft/published provider and prompt selection, release
+  digest identity, guardrails, stubbed tools and exact arguments, missing fixtures, webhook
+  suppression, context restoration, secret-safe failures, permissions, assertion validation
+  and early workflow termination. Existing full-batch regressions also pass.
+- New migration `a8c3e5f6b7d9`: upgrade → downgrade → upgrade passed on PostgreSQL and SQLite.
+- Python lint, frontend type check, production build and diff whitespace checks passed.
+- The PostgreSQL persistence check caught expired ORM objects serializing as empty
+  snapshots. Evaluation definitions and session agent rows now load before serialization.
+- The Tests dialog reports rejected script definitions and permits correction; it displays
+  target/configuration identity and explains fixture behavior and text-only timing.
+- No real provider/carrier/cloud usage. Speech quality, browser microphone/visual journeys,
+  Pipecat audio evaluation and concurrency certification remain pending. The existing
+  Starlette TestClient deprecation warning remains.
+
 ## Immutable publication checkpoint
 
 - Full deterministic backend run: **173 passed, 2 skipped** (the opt-in PostgreSQL/Redis

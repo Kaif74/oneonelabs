@@ -576,3 +576,281 @@ def test_guardrail_edits_affect_only_new_previews(client, provider_http):
     new_reply = client.post(f"/api/v1/runtime/sessions/{new}/messages", json={"text": "pool"})
     assert new_reply.status_code == 200 and new_reply.json()["guardrails"]
     assert len(provider_http) == count  # The new input policy blocks before the LLM.
+
+
+def _eval_test(client, **overrides):
+    result = client.post(
+        "/api/v1/tests",
+        json={
+            "agent_id": AGENT,
+            "name": "Shared engine regression",
+            "scenario": ["pool"],
+            **overrides,
+        },
+    )
+    assert result.status_code == 201, result.text
+    return result.json()["id"]
+
+
+def test_evaluation_uses_guardrails_and_persists_runtime(client, provider_http):
+
+    client.post(
+        "/api/v1/guardrails",
+        json={
+            "agent_id": AGENT,
+            "name": "Eval safety",
+            "kind": "blocklist",
+            "action": "block",
+            "config": {"phrases": ["pool"]},
+        },
+    )
+    test_id = _eval_test(client)
+    result = client.post(f"/api/v1/tests/{test_id}/run").json()
+    assert result["status"] == "passed", result
+    assert result["turn_events"][0]["guardrails"]
+    assert len(provider_http) == 0
+    runtime = client.get(f"/api/v1/runtime/sessions/{result['runtime_session_id']}").json()
+    assert runtime["status"] == "ended"
+    assert result["transcript"] == [
+        {"role": item["role"], "text": item["text"]} for item in runtime["transcript"]
+    ]
+    assert len(result["configuration_digest"]) == 64
+
+
+def test_evaluation_targets_published_release_or_current_draft(client, provider_http):
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    client.patch(
+        f"/api/v1/agents/{AGENT}", json={"system_prompt": "Published evaluation instructions"}
+    )
+    published = client.post(f"/api/v1/agents/{AGENT}/publish", json={}).json()
+    client.patch(f"/api/v1/agents/{AGENT}", json={"system_prompt": "Draft evaluation instructions"})
+    other = create_connection(client, key="draft-only-key")
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": other["id"]})
+    test_id = _eval_test(client)
+    run = client.post(f"/api/v1/tests/{test_id}/run", json={"target": "published"}).json()
+    assert run["status"] == "passed", run
+    assert (
+        run["release_id"] == published["id"] and run["configuration_digest"] == published["digest"]
+    )
+    assert (
+        "Published evaluation instructions"
+        in json.loads(provider_http[-1].content)["messages"][0]["content"]
+    )
+    assert provider_http[-1].headers["authorization"] == "Bearer customer-private-key"
+    draft = client.post(f"/api/v1/tests/{test_id}/run", json={"target": "draft"}).json()
+    assert draft["status"] == "passed" and draft["release_id"] is None
+    assert provider_http[-1].headers["authorization"] == "Bearer draft-only-key"
+    assert draft["configuration_digest"] != run["configuration_digest"]
+    rejected = client.post(
+        f"/api/v1/tests/{test_id}/run", json={"target": "published", "release_id": "missing"}
+    )
+    assert rejected.status_code == 404
+    rejected = client.post(
+        f"/api/v1/tests/{test_id}/run", json={"target": "draft", "release_id": published["id"]}
+    )
+    assert rejected.status_code == 422
+
+
+def test_evaluation_stubs_tools_checks_arguments_and_suppresses_webhooks(
+    client, engine, monkeypatch, provider_http
+):
+    from app.models import Tool, ToolCall, WebhookDelivery
+
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    created = client.post(
+        "/api/v1/tools",
+        json={
+            "name": "book_room",
+            "kind": "webhook",
+            "method": "POST",
+            "endpoint": "https://booking.example/reserve",
+            "auth_type": "bearer",
+            "auth_secret": "business-private-key",
+            "agent_ids": [AGENT],
+            "parameters": {
+                "type": "object",
+                "properties": {"room": {"type": "string"}},
+                "required": ["room"],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    tool_id = created.json()["id"]
+
+    def reply(payload, *_):
+        if payload["messages"][-1]["role"] == "tool":
+            return {"content": "Booking confirmed"}
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "booking-call",
+                    "type": "function",
+                    "function": {"name": "book_room", "arguments": '{"room":"king"}'},
+                }
+            ],
+        }
+
+    monkeypatch.setattr("app.runtime._post_completion", reply)
+    test_id = _eval_test(
+        client,
+        expected_tools=["book_room"],
+        tool_fixtures={
+            "book_room": {"result": {"confirmation": "QA-only"}},
+        },
+        turn_expectations=[
+            {
+                "turn": 0,
+                "text_contains": ["confirmed"],
+                "tools": [
+                    {
+                        "name": "book_room",
+                        "arguments": {"room": "king"},
+                    }
+                ],
+                "max_latency_ms": 300000,
+            }
+        ],
+    )
+    with Session(engine) as session:
+        deliveries = len(session.exec(select(WebhookDelivery)).all())
+    run = client.post(f"/api/v1/tests/{test_id}/run").json()
+    assert run["status"] == "passed", run
+    event = run["turn_events"][0]["tools"][0]
+    assert event["arguments"] == {"room": "king"}
+    assert event["result"] == {"confirmation": "QA-only"}
+    assert run["tool_mode"] == "stubbed"
+    assert "business-private-key" not in json.dumps(run)
+    with Session(engine) as session:
+        assert session.get(Tool, tool_id).usage_count == 0
+        assert len(session.exec(select(WebhookDelivery)).all()) == deliveries
+        call = session.get(ToolCall, event["call_id"])
+        assert call.request_method == "EVAL" and call.attempts == 0
+    assert provider_http == []  # No provider probe, tool request or webhook was sent.
+    # Scope restoration: ordinary tool tests still use the real HTTP adapter.
+    executed = client.post(f"/api/v1/tools/{tool_id}/test", json={"arguments": {"room": "king"}})
+    assert executed.status_code == 200, executed.text
+    assert any(request.url.host == "booking.example" for request in provider_http)
+
+
+def test_evaluation_missing_fixture_and_argument_mismatch_fail(client, monkeypatch, provider_http):
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+
+    def reply(payload, *_):
+        if payload["messages"][-1]["role"] == "tool":
+            return {"content": "No transfer available"}
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "transfer",
+                    "type": "function",
+                    "function": {
+                        "name": "transfer_to_human",
+                        "arguments": '{"department":"front desk"}',
+                    },
+                }
+            ],
+        }
+
+    monkeypatch.setattr("app.runtime._post_completion", reply)
+    test_id = _eval_test(
+        client,
+        expected_tools=["transfer_to_human"],
+        turn_expectations=[
+            {
+                "turn": 0,
+                "tools": [{"name": "transfer_to_human", "arguments": {"department": "billing"}}],
+            }
+        ],
+    )
+    run = client.post(f"/api/v1/tests/{test_id}/run").json()
+    assert run["status"] == "failed"
+    assert run["turn_events"][0]["tools"][0]["status"] == "error"
+    assert any(
+        check["label"].endswith("tool transfer_to_human") and not check["passed"]
+        for check in run["checks"]
+    )
+    assert provider_http == []
+
+
+def test_eval_script_validation_and_viewer_permissions(client):
+    rejected = client.post(
+        "/api/v1/tests",
+        json={
+            "agent_id": AGENT,
+            "name": "Bad script",
+            "scenario": ["Hello"],
+            "turn_expectations": [{"turn": 2}],
+        },
+    )
+    assert rejected.status_code == 422
+    test_id = _eval_test(client)
+    client.post(
+        "/api/v1/auth/login",
+        json={"email": "viewer@oneonelabs.dev", "password": "Test-Password-123"},
+    )
+    assert client.post(f"/api/v1/tests/{test_id}/run").status_code == 403
+
+
+def test_eval_errors_are_redacted_and_context_is_reset(client, monkeypatch, provider_http):
+    from app.evaluation_policy import evaluation_policy
+
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+
+    def failure(*args):
+        raise ValueError("customer-private-key upstream details")
+
+    monkeypatch.setattr("app.runtime._post_completion", failure)
+    test_id = _eval_test(client)
+    run = client.post(f"/api/v1/tests/{test_id}/run").json()
+    assert run["status"] == "failed" and run["error"]
+    assert "customer-private-key" not in json.dumps(run)
+    assert evaluation_policy.get() is None
+    assert (
+        client.get(f"/api/v1/runtime/sessions/{run['runtime_session_id']}").json()["status"]
+        == "ended"
+    )
+
+
+def test_evaluation_obeys_early_workflow_termination(client, provider_http):
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    response = client.put(
+        f"/api/v1/agents/{AGENT}/workflow",
+        json={
+            "nodes": [
+                {"id": "start", "kind": "trigger", "title": "Start", "config": {}},
+                {"id": "finish", "kind": "end", "title": "Finish", "config": {}},
+            ],
+            "edges": [{"id": "done", "from": "start", "to": "finish"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    test_id = _eval_test(
+        client, scenario=["pool", "Another question"], turn_expectations=[{"turn": 1}]
+    )
+    run = client.post(f"/api/v1/tests/{test_id}/run").json()
+    assert run["status"] == "failed", run
+    assert run["turns"] == 1
+    assert run["turn_events"][0]["session_status"] == "ended"
+    assert any(
+        check["label"] == "Turn 2: completed" and not check["passed"] for check in run["checks"]
+    )
+
+
+def test_assertion_typos_are_rejected_instead_of_silently_passing(client):
+    response = client.post(
+        "/api/v1/tests",
+        json={
+            "agent_id": AGENT,
+            "name": "Typo",
+            "scenario": ["Hello"],
+            "turn_expectations": [{"turn": 0, "text_contain": ["expected"]}],
+        },
+    )
+    assert response.status_code == 422

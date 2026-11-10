@@ -1,5 +1,10 @@
 -- Local disposable verification database only. Credentials are intentionally test-only.
-CREATE ROLE oneone_app LOGIN PASSWORD 'local-app-verification-only' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oneone_app') THEN
+        CREATE ROLE oneone_app LOGIN PASSWORD 'local-app-verification-only'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    END IF;
+END $$;
 GRANT CONNECT ON DATABASE oneone_test TO oneone_app;
 GRANT USAGE ON SCHEMA public TO oneone_app;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;

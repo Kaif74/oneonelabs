@@ -31,7 +31,8 @@ $env:ONEONE_TEST_REDIS_URL='redis://127.0.0.1:56379/0'
 uv run pytest tests/test_postgres_isolation.py tests/test_shared_limits.py -p no:cacheprovider
 ```
 
-Provision the test role once per disposable database. The test asserts the database name,
+Provision the test role after migrations finish; the provisioning script can be rerun
+to restore grants after rebuilding the disposable database. The test asserts the database name,
 runtime role, lack of superuser/schema rights, tenant joins/aliases, cross-tenant writes
 and concurrent Redis admission. Default deterministic runs skip external-service tests
 unless those explicit URLs are supplied. Repeat schema downgrade/upgrade only against

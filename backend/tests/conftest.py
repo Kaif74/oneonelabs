@@ -40,6 +40,7 @@ def isolated_settings(monkeypatch):
     monkeypatch.setenv("ONEONE_SECRET_KEY", "test-only-encryption-key-do-not-deploy")
     monkeypatch.setenv("ONEONE_REDIS_URL", "")
     monkeypatch.setenv("ONEONE_ENVIRONMENT", "development")
+    monkeypatch.setenv("ONEONE_ALLOW_UNPUBLISHED_AGENTS", "true")
     get_settings.cache_clear()
     from app.security import login_limiter
     login_limiter.clear()

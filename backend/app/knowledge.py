@@ -6,7 +6,8 @@ from collections import Counter
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
-from app.embeddings import cosine_similarity, embed_text, embed_texts
+from app.embeddings import EmbeddingProviderError, cosine_similarity, embed_text, embed_texts
+from app.execution_config import current_config
 from app.models import KnowledgeChunk, KnowledgeDocument, utcnow
 from app.schemas import KnowledgeSearchHit, KnowledgeSearchResponse
 
@@ -189,6 +190,9 @@ def search_knowledge(
     documents = session.exec(
         select(KnowledgeDocument).where(KnowledgeDocument.status == "indexed")
     ).all()
+    config = current_config.get()
+    if config is not None:
+        documents = [KnowledgeDocument(**row) for row in config["documents"]]
     if agent_id is not None:
         documents = [
             document
@@ -207,6 +211,8 @@ def search_knowledge(
     chunks = session.exec(
         select(KnowledgeChunk).where(KnowledgeChunk.document_id.in_(list(document_lookup.keys())))
     ).all()
+    if config is not None:
+        chunks = [KnowledgeChunk(**row) for row in config["chunks"]]
 
     if not chunks:
         return KnowledgeSearchResponse(
@@ -224,10 +230,20 @@ def search_knowledge(
 
     settings = get_settings()
     query_embedding: list[float] | None = None
+    if config is not None:
+        pinned = config["embedding"]
+        if not pinned["embedding_base_url"]:
+            settings = settings.model_copy(update={"embedding_base_url": "", "embedding_model": ""})
+        elif any(getattr(settings, key) != value for key, value in pinned.items()):
+            raise EmbeddingProviderError("Pinned embedding configuration is unavailable")
     semantic: dict[int, float] = {}
     if settings.embedding_configured:
         query_embedding = embed_text(query)
-    if query_embedding is not None and session.get_bind().dialect.name == "postgresql":
+    if (
+        query_embedding is not None
+        and config is None
+        and session.get_bind().dialect.name == "postgresql"
+    ):
         try:
             rows = session.exec(
                 select(

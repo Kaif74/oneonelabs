@@ -14,6 +14,7 @@ export interface RuntimeTranscriptItem {
 
 export interface RuntimeSession {
   id: string;
+  release_id: string | null;
   agent_id: string;
   agent_name: string;
   conversation_id: string;

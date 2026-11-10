@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { PublicationPanel } from "./publication-panel";
 
 function snapshotValue(snapshot: Record<string, unknown>, key: string): string {
   const value = snapshot[key];
@@ -131,7 +132,7 @@ export function VersionsView({
     <PageShell>
       <PageHeader
         title="Version Control"
-        description="Every agent change is stored as an immutable snapshot you can restore."
+        description="Manage draft snapshots and publish immutable configurations for live sessions."
         actions={
           <Button variant="primary" size="sm" onClick={() => setDialogOpen(true)}>
             <Plus className="size-3.5" /> Save snapshot
@@ -139,6 +140,7 @@ export function VersionsView({
         }
       />
 
+      <PublicationPanel agentId={agentId} />
       <div className="mb-5 flex flex-wrap items-center gap-3 rounded-xl border border-border bg-surface px-4 py-3">
         <span className="grid size-8 place-items-center rounded-lg bg-surface-strong">
           <GitBranch className="size-4 text-muted-foreground" />

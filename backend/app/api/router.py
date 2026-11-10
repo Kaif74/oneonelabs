@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app import provider_connections
+from app import provider_connections, publication
 from app.api.routes import (
     agents,
     analytics,
@@ -29,6 +29,7 @@ from app.api.routes import (
 
 api_router = APIRouter()
 api_router.include_router(provider_connections.router)
+api_router.include_router(publication.router)
 api_router.include_router(agents.router)
 api_router.include_router(analytics.router)
 api_router.include_router(auth.router)

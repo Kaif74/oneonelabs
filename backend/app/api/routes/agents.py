@@ -65,6 +65,15 @@ def _resolve_voice(voice_id: str | None, voice_name: str | None) -> tuple[str, s
 
 def _delete_agent_dependencies(session: Session, agent_id: str) -> None:
     from app.models import AgentConnection
+    from app.publication import AgentPublication, AgentRelease
+
+    pointer = session.get(AgentPublication, agent_id)
+    if pointer:
+        session.delete(pointer)
+    for release in session.exec(
+        select(AgentRelease).where(AgentRelease.agent_id == agent_id)
+    ).all():
+        session.delete(release)
 
     binding = session.get(AgentConnection, agent_id)
     if binding:
@@ -118,22 +127,16 @@ def _delete_agent_dependencies(session: Session, agent_id: str) -> None:
         select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)
     ).all():
         session.delete(workflow)
-    for guardrail in session.exec(
-        select(Guardrail).where(Guardrail.agent_id == agent_id)
-    ).all():
+    for guardrail in session.exec(select(Guardrail).where(Guardrail.agent_id == agent_id)).all():
         session.delete(guardrail)
-    for procedure in session.exec(
-        select(Procedure).where(Procedure.agent_id == agent_id)
-    ).all():
+    for procedure in session.exec(select(Procedure).where(Procedure.agent_id == agent_id)).all():
         session.delete(procedure)
     for analytics in session.exec(
         select(AnalyticsDaily).where(AnalyticsDaily.agent_id == agent_id)
     ).all():
         session.delete(analytics)
 
-    for number in session.exec(
-        select(PhoneNumber).where(PhoneNumber.agent_id == agent_id)
-    ).all():
+    for number in session.exec(select(PhoneNumber).where(PhoneNumber.agent_id == agent_id)).all():
         number.agent_id = None
         session.add(number)
     for deployment in session.exec(
@@ -208,9 +211,7 @@ def create_agent(
     session.add(agent)
     session.commit()
     session.refresh(agent)
-    record_agent_version(
-        session, agent, created_by=principal.user.id, label="Initial version"
-    )
+    record_agent_version(session, agent, created_by=principal.user.id, label="Initial version")
     return agent
 
 

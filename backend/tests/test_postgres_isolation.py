@@ -11,6 +11,7 @@ from sqlmodel import Session, create_engine, select
 
 from app.core.db import TenantSession
 from app.models import Agent, Conversation, Workspace
+from app.publication import AgentRelease
 
 
 @pytest.fixture
@@ -47,7 +48,27 @@ def test_postgres_runtime_role_scopes_joins_aliases_counts_and_writes(pg_engine)
         # An inconsistent legacy row must not expose another tenant through a join.
         session.add(Conversation(id=cid, workspace_id=a, agent_id=bid, agent_name="B"))
         session.commit()
+    with Session(pg_engine) as session:
+        session.add(
+            AgentRelease(
+                id=f"rel_{suffix}",
+                workspace_id=a,
+                agent_id=aid,
+                label="Frozen",
+                digest="0" * 64,
+                snapshot={},
+                created_by="test",
+            )
+        )
+        session.commit()
     try:
+        with pg_engine.connect() as connection:
+            with pytest.raises(DBAPIError, match="immutable"):
+                connection.execute(
+                    text("UPDATE agent_releases SET label = 'changed' WHERE id = :id"),
+                    {"id": f"rel_{suffix}"},
+                )
+            connection.rollback()
         with TenantSession(pg_engine, workspace_id=a) as session:
             assert session.get(Agent, bid) is None
             rows = session.exec(select(Agent).where(Agent.id.in_([aid, bid]))).all()
@@ -74,6 +95,7 @@ def test_postgres_runtime_role_scopes_joins_aliases_counts_and_writes(pg_engine)
                 connection.execute(text("CREATE TABLE forbidden_schema_change (id integer)"))
     finally:
         with Session(pg_engine) as session:
+            session.delete(session.get(AgentRelease, f"rel_{suffix}"))
             session.delete(session.get(Conversation, cid))
             session.delete(session.get(Agent, aid))
             session.delete(session.get(Agent, bid))

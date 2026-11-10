@@ -293,9 +293,7 @@ class KnowledgeChunk(SQLModel, table=True):
 
 class Tool(SQLModel, table=True):
     __tablename__ = "tools"
-    __table_args__ = (
-        UniqueConstraint("workspace_id", "name", name="uq_tools_workspace_name"),
-    )
+    __table_args__ = (UniqueConstraint("workspace_id", "name", name="uq_tools_workspace_name"),)
 
     id: str = Field(primary_key=True, max_length=64)
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
@@ -365,9 +363,7 @@ class PhoneNumber(SQLModel, table=True):
     label: str = Field(max_length=120)
     provider: str = Field(default="Twilio", max_length=16, index=True)
     region: str = Field(default="United States", max_length=80)
-    agent_id: str | None = Field(
-        default=None, foreign_key="agents.id", max_length=64, index=True
-    )
+    agent_id: str | None = Field(default=None, foreign_key="agents.id", max_length=64, index=True)
     status: str = Field(default="provisioning", max_length=16, index=True)
     inbound: int = Field(default=0, ge=0)
     monthly_cost: float = Field(default=0, ge=0)
@@ -396,9 +392,7 @@ class Call(SQLModel, table=True):
 
     id: str = Field(primary_key=True, max_length=64)
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
-    phone_number_id: str = Field(
-        foreign_key="phone_numbers.id", max_length=64, index=True
-    )
+    phone_number_id: str = Field(foreign_key="phone_numbers.id", max_length=64, index=True)
     agent_id: str | None = Field(default=None, max_length=64, index=True)
     direction: str = Field(default="inbound", max_length=8, index=True)
     from_number: str = Field(default="", max_length=40)
@@ -447,9 +441,7 @@ class AgentTest(SQLModel, table=True):
     forbidden_phrases: list[str] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False)
     )
-    expected_tools: list[str] = Field(
-        default_factory=list, sa_column=Column(JSON, nullable=False)
-    )
+    expected_tools: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     enabled: bool = Field(default=True)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
@@ -499,9 +491,7 @@ class ChannelDeployment(SQLModel, table=True):
     name: str = Field(max_length=80)
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
     status: str = Field(default="setup", max_length=16, index=True)
-    agent_id: str | None = Field(
-        default=None, foreign_key="agents.id", max_length=64, index=True
-    )
+    agent_id: str | None = Field(default=None, foreign_key="agents.id", max_length=64, index=True)
     conversations_24h: int = Field(default=0, ge=0)
     first_response_ms: int = Field(default=0, ge=0)
     live_since: datetime | None = Field(
@@ -510,12 +500,8 @@ class ChannelDeployment(SQLModel, table=True):
     uptime: float = Field(default=0, ge=0, le=100)
     error_rate: float = Field(default=0, ge=0, le=100)
     greeting: str = Field(default="", sa_column=Column(Text, nullable=False))
-    allowed_domains: list[str] = Field(
-        default_factory=list, sa_column=Column(JSON, nullable=False)
-    )
-    config: dict[str, Any] = Field(
-        default_factory=dict, sa_column=Column(JSON, nullable=False)
-    )
+    allowed_domains: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    config: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     last_event_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
@@ -566,15 +552,11 @@ class OutboundCampaign(SQLModel, table=True):
 
 class CampaignContact(SQLModel, table=True):
     __tablename__ = "campaign_contacts"
-    __table_args__ = (
-        UniqueConstraint("campaign_id", "phone", name="uq_campaign_contacts_phone"),
-    )
+    __table_args__ = (UniqueConstraint("campaign_id", "phone", name="uq_campaign_contacts_phone"),)
 
     id: int | None = Field(default=None, primary_key=True)
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
-    campaign_id: str = Field(
-        foreign_key="outbound_campaigns.id", max_length=64, index=True
-    )
+    campaign_id: str = Field(foreign_key="outbound_campaigns.id", max_length=64, index=True)
     phone: str = Field(max_length=40, index=True)
     name: str = Field(default="", max_length=120)
     status: str = Field(default="pending", max_length=16, index=True)
@@ -594,9 +576,7 @@ class CampaignContact(SQLModel, table=True):
 
 class DoNotCallEntry(SQLModel, table=True):
     __tablename__ = "do_not_call_entries"
-    __table_args__ = (
-        UniqueConstraint("workspace_id", "phone", name="uq_dnc_workspace_phone"),
-    )
+    __table_args__ = (UniqueConstraint("workspace_id", "phone", name="uq_dnc_workspace_phone"),)
 
     id: int | None = Field(default=None, primary_key=True)
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
@@ -673,9 +653,7 @@ class WebhookDelivery(SQLModel, table=True):
 
     id: int | None = Field(default=None, primary_key=True)
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
-    endpoint_id: str = Field(
-        foreign_key="webhook_endpoints.id", max_length=64, index=True
-    )
+    endpoint_id: str = Field(foreign_key="webhook_endpoints.id", max_length=64, index=True)
     event: str = Field(max_length=80, index=True)
     status: str = Field(default="failed", max_length=16, index=True)
     status_code: int | None = Field(default=None, ge=100, le=599)
@@ -703,6 +681,10 @@ class RuntimeSession(SQLModel, table=True):
     channel: str = Field(default="Web", max_length=16, index=True)
     status: str = Field(default="active", max_length=16, index=True)
     preview: bool = Field(default=False)
+    release_id: str | None = Field(default=None, max_length=64)
+    execution_snapshot: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
     user_name: str = Field(default="Anonymous", max_length=120)
     user_email: str = Field(default="", max_length=200)
     turn_count: int = Field(default=0, ge=0)
@@ -730,9 +712,7 @@ class Guardrail(SQLModel, table=True):
     name: str = Field(max_length=120)
     kind: str = Field(default="blocklist", max_length=24, index=True)
     action: str = Field(default="block", max_length=16)
-    config: dict[str, Any] = Field(
-        default_factory=dict, sa_column=Column(JSON, nullable=False)
-    )
+    config: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     enabled: bool = Field(default=True)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
@@ -775,9 +755,7 @@ class AgentVersion(SQLModel, table=True):
     agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
     version: int = Field(ge=1)
     label: str = Field(default="", max_length=120)
-    snapshot: dict[str, Any] = Field(
-        default_factory=dict, sa_column=Column(JSON, nullable=False)
-    )
+    snapshot: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     created_by: str = Field(default="", max_length=64)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
@@ -866,9 +844,7 @@ class Integration(SQLModel, table=True):
     provider: str = Field(max_length=64, index=True)
     name: str = Field(max_length=120)
     status: str = Field(default="disconnected", max_length=16, index=True)
-    config: dict[str, Any] = Field(
-        default_factory=dict, sa_column=Column(JSON, nullable=False)
-    )
+    config: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     credentials_encrypted: str = Field(default="", sa_column=Column(Text, nullable=False))
     last_synced_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)

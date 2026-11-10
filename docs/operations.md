@@ -74,6 +74,32 @@ that contain old plaintext credentials is part of the operator's retention polic
 
 ## Runtime limits and diagnostics
 
+### Publication and session configuration
+
+Owners/admins publish from the agent Versions screen or `POST /api/v1/agents/{id}/publish`.
+`GET /api/v1/agents/{id}/releases` returns release metadata and configuration digests.
+Publication requires a workspace LLM connection. Restoring an old draft snapshot does not
+change live behavior until that draft is published again. Publication does not itself
+activate a paused agent or configure a carrier/channel.
+
+New live sessions require a published release. Draft previews freeze configuration when
+they start, including prompts, provider IDs/model/voice, workflow, guardrails, procedures,
+tool definitions and attached knowledge chunks/vectors. Later edits or publication affect
+only later sessions. Release rows reject updates at the ORM and migrated database layers.
+Do not copy keys into release payloads. Existing connection/tool credentials are resolved
+by reference, allowing explicit rotation/revocation; removed or disabled dependencies fail
+closed. Knowledge snapshots currently have an 8 MB limit; shared immutable indexes remain
+planned. A changed embedding provider configuration fails instead of reinterpreting vectors.
+Deleting or reindexing draft knowledge leaves its published/session copy intact. Those
+copies are agent configuration and remain until the agent/configuration is deleted; deleting
+only source documents is not erasure of content already present in releases or transcripts.
+
+Drain existing sessions before this schema upgrade. Pre-upgrade sessions have no execution
+snapshot and cannot accept further turns; they can still be ended. Development-only legacy
+admission can be enabled with `ONEONE_ALLOW_UNPUBLISHED_AGENTS=true`; production always
+requires publication. Legacy evaluations still use their existing path; unified evaluation
+execution is a remaining milestone item.
+
 Production requires `ONEONE_REDIS_URL`. Authentication, public traffic and ticket admission
 fail closed on Redis failure. Session turn locks prevent parallel execution for the same
 runtime session; socket leases prevent two browser transports owning that session. Dev-only

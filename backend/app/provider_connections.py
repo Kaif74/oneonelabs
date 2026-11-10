@@ -12,6 +12,7 @@ from sqlmodel import select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.core.config import get_settings
+from app.execution_config import current_config
 from app.models import Agent, AgentConnection, ProviderConnection, ProviderEvent, utcnow
 from app.provider_network import PublicProviderTransport, public_address
 from app.security import decrypt_secret, encrypt_secret
@@ -228,12 +229,20 @@ def bind_connections(
 
 
 def runtime_connection(session, agent_id: str, kind: str) -> ProviderConnection | None:
+    pinned = current_config.get()
     binding = session.get(AgentConnection, agent_id)
     connection_id = getattr(binding, f"{kind}_connection_id", None)
+    if pinned is not None:
+        selected = pinned["providers"].get(kind)
+        connection_id = selected["id"] if selected else None
     if not connection_id:
         return None
     record = session.get(ProviderConnection, connection_id)
     if record is None or record.kind != kind or not record.credentials_encrypted:
         raise RuntimeError("Assigned provider connection is unavailable")
+    if pinned is not None:
+        record = record.model_copy(
+            update={key: selected[key] for key in ("endpoint", "model", "voice")}
+        )
     validate_endpoint(record.endpoint, record.kind)
     return record

@@ -73,8 +73,8 @@ generation cannot finalize a turn; an already-executed external tool is not reve
 Output guardrails intentionally defer text/speech until full-output validation.
 
 The speech adapter currently runs in the API process. The planned separate Pipecat
-voice-worker pool, immutable releases, per-call provider snapshots, durable jobs and
-licensing admission are not implemented. Interruption reconciliation of exactly what
+voice-worker pool, durable jobs and licensing admission are not implemented. Immutable
+releases and per-session configuration snapshots are implemented. Interruption reconciliation of exactly what
 was heard still needs real playback measurements; transcript text is not proof of audio
 delivery. Preview sockets have a 15-minute bound. Local audio requires explicit opt-in.
 

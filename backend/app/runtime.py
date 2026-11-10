@@ -10,6 +10,7 @@ import httpx
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
+from app.execution_config import current_config, execution_config
 from app.guardrails import evaluate_guardrails
 from app.knowledge import search_knowledge
 from app.limits import runtime_turn_lock
@@ -116,6 +117,9 @@ def _transcript_item(
 
 
 def _agent_guardrails(session: Session, agent_id: str) -> list[Guardrail]:
+    config = current_config.get()
+    if config is not None:
+        return [Guardrail(**item) for item in config["guardrails"]]
     return list(
         session.exec(
             select(Guardrail)
@@ -126,6 +130,9 @@ def _agent_guardrails(session: Session, agent_id: str) -> list[Guardrail]:
 
 
 def _agent_procedures(session: Session, agent_id: str) -> list[Procedure]:
+    config = current_config.get()
+    if config is not None:
+        return [Procedure(**item) for item in config["procedures"]]
     return list(
         session.exec(
             select(Procedure)
@@ -228,10 +235,28 @@ def start_session(
             "Agent is paused. Start a preview session or activate the agent first."
         )
 
+    from app.publication import AgentPublication, AgentRelease, capture_config
+
+    release = None
+    if not payload.preview:
+        pointer = session.get(AgentPublication, agent.id)
+        release = session.get(AgentRelease, pointer.release_id) if pointer else None
+        if pointer and (release is None or release.agent_id != agent.id):
+            raise RuntimeSessionError("Published release is unavailable")
+        settings = get_settings()
+        if not release and (settings.is_production or not settings.allow_unpublished_agents):
+            raise RuntimeSessionError("Publish this agent before admitting live sessions")
+    try:
+        snapshot = release.snapshot if release else capture_config(session, agent)
+    except ValueError as exc:
+        raise RuntimeSessionError(str(exc)) from exc
+    agent = Agent(**{**agent.model_dump(), **snapshot["agent"]})
+
     now = utcnow()
     end_user = _upsert_end_user(session, payload)
     conversation_id = unique_conversation_id()
-    workflow = load_workflow(session, agent.id)
+    with execution_config(snapshot):
+        workflow = load_workflow(session, agent.id)
     workflow_state = initial_state(workflow) if workflow is not None else {}
     transcript: list[dict[str, Any]] = []
     if agent.first_message.strip():
@@ -265,6 +290,8 @@ def start_session(
         channel=payload.channel,
         status="active",
         preview=payload.preview,
+        release_id=release.id if release else None,
+        execution_snapshot=snapshot,
         user_name=payload.user_name,
         user_email=payload.user_email,
         turn_count=0,
@@ -285,8 +312,9 @@ def session_payload(session: Session, runtime: RuntimeSession, agent: Agent) -> 
     transcript = conversation.transcript if conversation else []
     return RuntimeSessionRead(
         id=runtime.id,
+        release_id=runtime.release_id,
         agent_id=runtime.agent_id,
-        agent_name=agent.name,
+        agent_name=runtime.execution_snapshot.get("agent", {}).get("name", agent.name),
         conversation_id=runtime.conversation_id,
         channel=runtime.channel,
         status=runtime.status,
@@ -302,6 +330,11 @@ def session_payload(session: Session, runtime: RuntimeSession, agent: Agent) -> 
 
 
 def _available_tools(session: Session, agent_id: str) -> list[Tool]:
+    from app.publication import configured_tools
+
+    pinned = configured_tools(session)
+    if pinned is not None:
+        return pinned
     tools = session.exec(select(Tool).where(Tool.status != "disabled")).all()
     return [tool for tool in tools if not tool.agent_ids or agent_id in tool.agent_ids]
 
@@ -592,7 +625,13 @@ def generate_reply(
 def process_message(session, runtime, agent, text, on_delta=None, check_cancelled=None):
     with runtime_turn_lock(runtime.id):
         session.refresh(runtime)
-        return _process_message(session, runtime, agent, text, on_delta, check_cancelled)
+        if not runtime.execution_snapshot:
+            raise RuntimeSessionError(
+                "Legacy session has no pinned configuration; start a new session"
+            )
+        agent = Agent(**{**agent.model_dump(), **runtime.execution_snapshot["agent"]})
+        with execution_config(runtime.execution_snapshot):
+            return _process_message(session, runtime, agent, text, on_delta, check_cancelled)
 
 
 def _process_message(

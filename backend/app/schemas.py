@@ -402,6 +402,7 @@ class RuntimeEndRequest(BaseModel):
 
 class RuntimeSessionSummary(BaseModel):
     id: str
+    release_id: str | None = None
     agent_id: str
     agent_name: str
     conversation_id: str

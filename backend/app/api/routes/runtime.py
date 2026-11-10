@@ -60,7 +60,7 @@ def summary_payload(runtime: RuntimeSession, agent: Agent) -> RuntimeSessionSumm
     return RuntimeSessionSummary(
         id=runtime.id,
         agent_id=runtime.agent_id,
-        agent_name=agent.name,
+        agent_name=runtime.execution_snapshot.get("agent", {}).get("name", agent.name),
         conversation_id=runtime.conversation_id,
         channel=runtime.channel,
         status=runtime.status,

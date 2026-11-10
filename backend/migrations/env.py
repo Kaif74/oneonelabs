@@ -5,6 +5,7 @@ from sqlmodel import SQLModel
 
 from alembic import context
 from app import models  # noqa: F401 - register all tables on the metadata
+from app import publication  # noqa: F401 - register release tables
 from app.core.config import get_settings
 
 config = context.config

@@ -9,6 +9,7 @@ from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
 from app.core.db import TenantSession
+from app.execution_config import execution_config
 from app.provider_connections import runtime_connection
 from app.provider_network import public_address
 from app.runtime import end_session, resolve_agent, resolve_runtime, session_payload
@@ -19,9 +20,10 @@ from app.security import decrypt_secret
 def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
     with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
-        if runtime_connection(session, runtime.agent_id, "llm") is None:
-            raise ValueError("Assign an LLM connection before starting a voice preview")
-        record = runtime_connection(session, runtime.agent_id, "speech")
+        with execution_config(runtime.execution_snapshot):
+            if runtime_connection(session, runtime.agent_id, "llm") is None:
+                raise ValueError("Assign an LLM connection before starting a voice preview")
+            record = runtime_connection(session, runtime.agent_id, "speech")
         if record is None:
             return None
         return {"key": decrypt_secret(record.credentials_encrypted), "voice": record.voice}

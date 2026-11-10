@@ -145,6 +145,10 @@ def _run_builtin(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool) -> ToolCall:
+    # Execution may use a detached immutable definition; only update the live row's counters.
+    tool = session.get(Tool, tool.id)
+    if tool is None:
+        raise ToolConfigError("Pinned tool no longer exists")
     tool.usage_count += 1
     if not success:
         tool.error_count += 1

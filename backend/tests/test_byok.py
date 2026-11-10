@@ -444,3 +444,135 @@ def test_tool_secret_migration_is_idempotent(client, engine):
             "legacy-private-key"
             not in conn.execute(text("SELECT auth_secret FROM tools")).scalars().all()
         )
+
+
+def test_published_release_pins_prompts_knowledge_and_connections(client, engine, provider_http):
+    from app.core.config import get_settings
+    from app.publication import AgentRelease
+
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    client.patch(
+        f"/api/v1/agents/{AGENT}", json={"system_prompt": "Original published instructions"}
+    )
+    published = client.post(f"/api/v1/agents/{AGENT}/publish", json={"label": "First release"})
+    assert published.status_code == 201, published.text
+    release_id = published.json()["id"]
+    live = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT}).json()
+    assert live["release_id"] == release_id
+    preview_id = start(client)
+    client.patch(f"/api/v1/agents/{AGENT}", json={"system_prompt": "New draft instructions"})
+    other = create_connection(client, key="other-customer-key")
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": other["id"]})
+    second = client.post(f"/api/v1/agents/{AGENT}/publish", json={"label": "Second release"}).json()
+    assert second["id"] != release_id
+    for session_id in (live["id"], preview_id):
+        reply = client.post(
+            f"/api/v1/runtime/sessions/{session_id}/messages",
+            json={"text": "When does the pool close?"},
+        )
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["citations"]
+        request = provider_http[-1]
+        assert request.headers["authorization"] == "Bearer customer-private-key"
+        assert (
+            "Original published instructions"
+            in json.loads(request.content)["messages"][0]["content"]
+        )
+    new_live = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT}).json()
+    assert new_live["release_id"] == second["id"]
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{new_live['id']}/messages", json={"text": "pool"}
+    )
+    assert reply.status_code == 200
+    assert provider_http[-1].headers["authorization"] == "Bearer other-customer-key"
+    # Release content has connection IDs and immutable provider metadata, never secret envelopes.
+    with Session(engine) as session:
+        frozen = session.get(AgentRelease, release_id)
+        serialized = json.dumps(frozen.snapshot)
+        assert (
+            "customer-private-key" not in serialized and "credentials_encrypted" not in serialized
+        )
+        frozen.label = "mutated"
+        with pytest.raises(RuntimeError, match="immutable"):
+            session.commit()
+        session.rollback()
+    assert get_settings().allow_unpublished_agents  # Compatibility opt-in is test-only.
+
+
+def test_live_sessions_require_publication_and_publish_is_admin_only(
+    client, monkeypatch, provider_http
+):
+    from app.core.config import get_settings
+
+    settings = get_settings().model_copy(update={"allow_unpublished_agents": False})
+    monkeypatch.setattr("app.runtime.get_settings", lambda: settings)
+    blocked = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT})
+    assert blocked.status_code == 409
+    assert "Publish" in blocked.json()["detail"]
+    assert start(client)
+    assert client.post(f"/api/v1/agents/{AGENT}/publish", json={}).status_code == 409
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    release = client.post(f"/api/v1/agents/{AGENT}/publish", json={}).json()
+    client.post(
+        "/api/v1/auth/login",
+        json={"email": "viewer@oneonelabs.dev", "password": "Test-Password-123"},
+    )
+    assert client.post(f"/api/v1/agents/{AGENT}/publish", json={}).status_code == 403
+    client.post(
+        "/api/v1/auth/login", json={"email": "inni@oneonelabs.dev", "password": "Test-Password-123"}
+    )
+    client.post("/api/v1/auth/workspace", json={"workspace_id": "ws_acme"})
+    assert client.get(f"/api/v1/agents/{AGENT}/releases").status_code == 404
+    assert release["id"]
+
+
+def test_pinned_knowledge_survives_reindex_and_tools_do_not_overwrite_draft(
+    client, engine, provider_http
+):
+    from app.models import KnowledgeChunk, Tool
+
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    session_id = start(client)
+    with Session(engine) as session:
+        for chunk in session.exec(select(KnowledgeChunk)).all():
+            session.delete(chunk)
+        tool = session.exec(select(Tool).where(Tool.name == "end_call")).one()
+        tool.description = "New draft tool description"
+        session.add(tool)
+        session.commit()
+    reply = client.post(f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "pool"})
+    assert reply.status_code == 200 and reply.json()["citations"]
+    reply = client.post(f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "goodbye"})
+    assert reply.status_code == 200 and reply.json()["tool_calls"]
+    with Session(engine) as session:
+        assert (
+            session.exec(select(Tool).where(Tool.name == "end_call")).one().description
+            == "New draft tool description"
+        )
+
+
+def test_guardrail_edits_affect_only_new_previews(client, provider_http):
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+    old = start(client)
+    rule = client.post(
+        "/api/v1/guardrails",
+        json={
+            "agent_id": AGENT,
+            "name": "New pool restriction",
+            "kind": "blocklist",
+            "action": "block",
+            "config": {"phrases": ["pool"]},
+        },
+    )
+    assert rule.status_code == 201, rule.text
+    new = start(client)
+    old_reply = client.post(f"/api/v1/runtime/sessions/{old}/messages", json={"text": "pool"})
+    assert old_reply.status_code == 200 and old_reply.json()["citations"]
+    count = len(provider_http)
+    new_reply = client.post(f"/api/v1/runtime/sessions/{new}/messages", json={"text": "pool"})
+    assert new_reply.status_code == 200 and new_reply.json()["guardrails"]
+    assert len(provider_http) == count  # The new input policy blocks before the LLM.

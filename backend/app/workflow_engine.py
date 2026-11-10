@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlmodel import Session, select
 
+from app.execution_config import current_config
 from app.models import AgentWorkflow
 
 _MAX_VISITED = 100
@@ -27,9 +28,11 @@ class WorkflowTurn:
 
 
 def load_workflow(session: Session, agent_id: str) -> AgentWorkflow | None:
-    workflow = session.exec(
-        select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)
-    ).first()
+    config = current_config.get()
+    if config is not None:
+        item = config["workflow"]
+        return AgentWorkflow(**item) if item and item["nodes"] else None
+    workflow = session.exec(select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)).first()
     if workflow is None or not workflow.nodes:
         return None
     return workflow
@@ -49,9 +52,7 @@ def _edges(workflow: AgentWorkflow) -> list[dict[str, Any]]:
 
 def _outgoing(workflow: AgentWorkflow, node_id: str) -> list[dict[str, Any]]:
     return [
-        edge
-        for edge in _edges(workflow)
-        if str(edge.get("from", "")) == node_id and edge.get("to")
+        edge for edge in _edges(workflow) if str(edge.get("from", "")) == node_id and edge.get("to")
     ]
 
 
@@ -108,9 +109,7 @@ def _node_instruction(node: dict[str, Any]) -> str:
             parts.append(f"Required: {required}.")
     elif kind == "logic":
         condition = _config_text(node, "condition", "intents", "required")
-        parts.append(
-            "Decision point. Follow the branch that matches the caller's intent."
-        )
+        parts.append("Decision point. Follow the branch that matches the caller's intent.")
         if condition:
             parts.append(f"Branch on: {condition}.")
     elif kind == "transfer":
@@ -132,9 +131,7 @@ def _node_instruction(node: dict[str, Any]) -> str:
     return " ".join(parts).strip()
 
 
-def _next_node_id(
-    workflow: AgentWorkflow, node: dict[str, Any], user_text: str
-) -> str | None:
+def _next_node_id(workflow: AgentWorkflow, node: dict[str, Any], user_text: str) -> str | None:
     node_id = str(node.get("id", ""))
     outgoing = _outgoing(workflow, node_id)
     if not outgoing:
@@ -160,9 +157,7 @@ def initial_state(workflow: AgentWorkflow) -> dict[str, Any]:
     return {"node_id": node_id, "visited": [node_id], "ended": False}
 
 
-def prepare_turn(
-    workflow: AgentWorkflow, state: dict[str, Any], user_text: str
-) -> WorkflowTurn:
+def prepare_turn(workflow: AgentWorkflow, state: dict[str, Any], user_text: str) -> WorkflowTurn:
     nodes = _node_index(workflow)
     if not nodes:
         return WorkflowTurn(guidance="", state=dict(state or {}), terminal=False)
@@ -203,9 +198,7 @@ def prepare_turn(
     return WorkflowTurn(guidance=guidance, state=state, terminal=terminal)
 
 
-def advance_state(
-    workflow: AgentWorkflow, state: dict[str, Any], user_text: str
-) -> dict[str, Any]:
+def advance_state(workflow: AgentWorkflow, state: dict[str, Any], user_text: str) -> dict[str, Any]:
     nodes = _node_index(workflow)
     state = dict(state or {})
     node_id = str(state.get("active_node_id") or state.get("node_id") or "")

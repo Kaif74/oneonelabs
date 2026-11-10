@@ -1,5 +1,21 @@
 # Verification record — 2026-11-10
 
+## Immutable publication checkpoint
+
+- Full deterministic backend run: **173 passed, 2 skipped** (the opt-in PostgreSQL/Redis
+  cases were then run separately against the local services).
+- Additional guardrail edit/pinning regression: **1 passed**.
+- Local PostgreSQL/Redis checks: **4 passed**, including raw SQL rejection of published
+  release updates under the restricted application role.
+- New migration `f7b2d4e5a6c8`: upgrade → downgrade → upgrade passed on PostgreSQL and SQLite.
+- Frontend type check, production build and Python lint passed.
+- Publication tests cover admin/tenant boundaries, live admission without a release,
+  active-session prompt/provider pinning across republication, preserved knowledge after
+  source changes, tool draft preservation, and secret-free release references.
+- No real provider/carrier/cloud usage. Visual browser qualification remains pending.
+
+The earlier foundation verification record follows.
+
 Implementation checkpoints: `fc0f051` (restored UI), `8f8f451` (BYOK foundation),
 `6ee5c72` (capability, cost and redistribution records).
 

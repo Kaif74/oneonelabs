@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     redis_url: str = ""
     provider_allowed_hosts: list[str] = ["api.openai.com", "api.deepgram.com"]
     allow_installation_llm: bool = False
+    allow_unpublished_agents: bool = False
 
     llm_base_url: str = ""
     llm_api_key: str = ""

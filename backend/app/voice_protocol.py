@@ -161,8 +161,8 @@ def parse_message(raw: str) -> VoiceMessage:
         raise VoiceProtocolError("Control frame too large")
     try:
         return _MESSAGE_ADAPTER.validate_json(raw)
-    except ValidationError as exc:
-        raise VoiceProtocolError("Invalid voice protocol message") from exc
+    except ValidationError:
+        raise VoiceProtocolError("Invalid voice protocol message") from None
 
 
 def encode_audio(generation: int, pcm: bytes) -> bytes:

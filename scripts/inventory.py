@@ -136,11 +136,12 @@ bom = {
 (OUTPUT / "sbom.cdx.json").write_text(
     json.dumps(bom, indent=2) + "\n", encoding="utf-8"
 )
+notice_text = "\n".join(line.rstrip() for line in "\n".join(notices).splitlines()) + "\n"
 (OUTPUT / "THIRD_PARTY_NOTICES.txt").write_text(
     "OneOne Labs third-party notices collected from installed packages.\n"
     "See inventory-review.json for uncollected notices. "
     "Container and model obligations remain separate.\n"
-    + "\n".join(notices),
+    + notice_text,
     encoding="utf-8",
 )
 review = {

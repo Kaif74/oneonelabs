@@ -1,5 +1,6 @@
 import asyncio
 import time
+import traceback
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -105,6 +106,10 @@ def test_protocol_rejects_oversized_invalid_and_stale_frames():
             encode_audio(1, pcm)
     with pytest.raises(VoiceProtocolError):
         parse_message('{"type":"ping","generation":1,"extra":true}')
+    invalid_frame = '{"type":"ping","generation":1,"extra":"customer-private-key"}'
+    with pytest.raises(VoiceProtocolError) as caught:
+        parse_message(invalid_frame)
+    assert "customer-private-key" not in "".join(traceback.format_exception(caught.value))
 
 
 def test_assignment_signature_expiry_binding_and_replay():

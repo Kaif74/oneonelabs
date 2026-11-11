@@ -1,5 +1,35 @@
 # Verification record — 2026-11-11
 
+## Dedicated voice workers checkpoint — 2026-11-11
+
+- Full backend regression run with local PostgreSQL/Redis enabled completed with
+  **261 passed**, zero failures/skips. The final worker-focused run completed with
+  **22 passed**, including the HTTP end ownership-release regression added after the
+  full run. An earlier combined worker/PostgreSQL/Redis run completed with **29 passed**.
+- The Linux harness ran a real gateway and two one-slot workers through public signup,
+  encrypted BYOK binding, publication, one-use audio tickets, PCM framing, retrieval,
+  a local HTTP tool, workflow completion and persisted transcripts. Both workers owned
+  simultaneous audio sessions. Excess admission was rejected.
+- Interruption prevented a cancelled turn from committing. A SIGTERM drain kept the
+  assignment alive beyond its original five-second test lease, then completed on end.
+  Killing the other worker during a turn ended its session and preserved committed data.
+- Three successful fixture samples measured 428/1515/1044 ms for the complete scripted
+  conversation and 15/28/24 ms for interruption acknowledgement. Sampled worker containers
+  used roughly 118–129 MiB and around 1% CPU at the sampling instant. These measurements
+  use deterministic provider adapters and describe individual runs. Statistical percentiles,
+  two-hour/ten-call qualification and real English/Hindi remain open.
+- Migration `d2f8b0c4e6a3` upgrade/downgrade/upgrade passed on SQLite and PostgreSQL.
+  Restricted-role PostgreSQL coverage rejects a stale assignment's transcript commit.
+- Frontend type checking/production build, Python lint, Docker worker-image build,
+  Compose configuration and whitespace checks passed. The offline dependency inventory
+  and installed notices were regenerated with the locked audio extra installed.
+- A final malformed-frame regression verified that validation tracebacks redact raw
+  control input. Updated Compose configuration passes the same lease/heartbeat settings
+  to gateway and workers.
+- Provider inference, carrier and cloud usage remained zero. Commands and the deterministic
+  harness are documented in `VERIFICATION.md`; worker startup, secrets, limits, drain,
+  upgrade and recovery instructions are in `operations.md`.
+
 ## Validated workflow transitions checkpoint — 2026-11-11
 
 - Focused workflow suite: **24 passed**. Full deterministic backend suite: **230 passed,

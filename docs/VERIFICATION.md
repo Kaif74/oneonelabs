@@ -109,6 +109,38 @@ completed job with one installed index. Stop Redis during submission to confirm 
 returns the accepted job and the recovery loop publishes it after Redis returns. Never run
 these checks against customer data or a customer database.
 
+## Dedicated voice workers
+
+Install the locked audio extra for worker tests with `uv sync --frozen --extra audio`
+inside `backend`. `tests/test_voice_workers.py` covers protocol construction/framing,
+assignment signatures/replay, ownership loss, fenced commits, HTTP ownership enforcement,
+disconnect cleanup, backpressure, lease recovery, readiness, draining and Pipecat runtime
+execution. Restricted-role PostgreSQL tests reject stale transcript writes, and Redis
+tests exercise concurrent pool/workspace/installation limits and generation-safe release.
+
+With the disposable services migrated and provisioned as described above, run the
+multi-process harness from the repository root.
+
+```powershell
+docker build --load --build-arg INSTALL_AUDIO=true -t oneone-voice-review:local backend
+$env:ONEONE_DATABASE_URL='postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test'
+$env:ONEONE_REDIS_URL='redis://127.0.0.1:56379/0'
+backend/.venv/Scripts/python.exe scripts/smoke_voice_workers.py
+```
+
+The harness starts an actual gateway and two Linux voice workers, mounting the
+database-restricted `tests/voice_worker_fixture.py` provider adapters. It exercises
+signup, BYOK binding, ingestion, publication, ticket-authenticated PCM, a real local
+HTTP tool, retrieval, workflow completion, interruption, capacity rejection, SIGTERM
+draining and killing a worker during a turn. It verifies persisted results and cleans
+up its own containers and workspace. It refuses any database except `oneone_test`
+under `oneone_app` and uses the local test Redis. Fake provider keys are intentional.
+
+The fixture emits simulated transcriptions and audio and measures one deterministic
+conversation at a time across two open audio sessions. The printed timings and sampled
+container resource usage describe that local run. English/Hindi voice quality, production
+latency, ten concurrent calls and a two-hour soak remain acceptance work.
+
 ## What deterministic tests establish
 
 The BYOK tests exercise encrypted storage, masked read/export/validation responses,

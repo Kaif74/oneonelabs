@@ -131,6 +131,10 @@ services:
       ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS: ${ONEONE_KNOWLEDGE_RECOVERY_INTERVAL_SECONDS:-30}
       ONEONE_ALLOW_PRIVATE_WEBHOOKS: ${ONEONE_ALLOW_PRIVATE_WEBHOOKS:-false}
       ONEONE_AUDIO_ENABLED: ${ONEONE_AUDIO_ENABLED:-true}
+      ONEONE_VOICE_WORKER_ENABLED: "true"
+      ONEONE_VOICE_WORKER_SECRET: ${ONEONE_VOICE_WORKER_SECRET:?Set ONEONE_VOICE_WORKER_SECRET in .env}
+      ONEONE_VOICE_WORKSPACE_MAX_SESSIONS: ${ONEONE_VOICE_WORKSPACE_MAX_SESSIONS:-2}
+      ONEONE_VOICE_INSTALLATION_MAX_SESSIONS: ${ONEONE_VOICE_INSTALLATION_MAX_SESSIONS:-10}
     volumes:
       - knowledge_storage:/app/knowledge-storage
     healthcheck:
@@ -215,6 +219,68 @@ services:
     environment: *knowledge-environment
     volumes:
       - knowledge_storage:/app/knowledge-storage
+
+  voice-worker-a: &voice-worker
+    build:
+      context: ./backend
+      args:
+        INSTALL_AUDIO: "true"
+    entrypoint: []
+    command: ["python", "-m", "app.voice_worker"]
+    restart: unless-stopped
+    stop_grace_period: 180s
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: &voice-environment
+      ONEONE_ENVIRONMENT: production
+      ONEONE_DATABASE_URL: postgresql+psycopg://oneone_app:${ONEONE_APP_DB_PASSWORD:?Set ONEONE_APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-oneone}
+      ONEONE_SECRET_KEY: ${ONEONE_SECRET_KEY:?Set ONEONE_SECRET_KEY in .env}
+      ONEONE_REDIS_URL: redis://redis:6379/0
+      ONEONE_VOICE_WORKER_SECRET: ${ONEONE_VOICE_WORKER_SECRET:?Set ONEONE_VOICE_WORKER_SECRET in .env}
+      ONEONE_VOICE_WORKER_ID: voice-worker-a
+      ONEONE_VOICE_WORKER_ADVERTISE_URL: ws://voice-worker-a:8100/internal/voice
+      ONEONE_VOICE_WORKER_MAX_SESSIONS: ${ONEONE_VOICE_WORKER_MAX_SESSIONS:-2}
+      ONEONE_VOICE_OWNERSHIP_LEASE_SECONDS: ${ONEONE_VOICE_OWNERSHIP_LEASE_SECONDS:-20}
+      ONEONE_VOICE_WORKER_HEARTBEAT_SECONDS: ${ONEONE_VOICE_WORKER_HEARTBEAT_SECONDS:-5}
+      ONEONE_VOICE_WORKER_DRAIN_SECONDS: ${ONEONE_VOICE_WORKER_DRAIN_SECONDS:-30}
+      ONEONE_PROVIDER_ALLOWED_HOSTS: '${ONEONE_PROVIDER_ALLOWED_HOSTS:-["api.openai.com","api.deepgram.com"]}'
+      ONEONE_ALLOW_PRIVATE_WEBHOOKS: ${ONEONE_ALLOW_PRIVATE_WEBHOOKS:-false}
+      ONEONE_EMBEDDING_BASE_URL: ${ONEONE_EMBEDDING_BASE_URL:-}
+      ONEONE_EMBEDDING_API_KEY: ${ONEONE_EMBEDDING_API_KEY:-}
+      ONEONE_EMBEDDING_MODEL: ${ONEONE_EMBEDDING_MODEL:-}
+      ONEONE_EMBEDDING_DIMENSIONS: ${ONEONE_EMBEDDING_DIMENSIONS:-768}
+      ONEONE_EMBEDDING_TIMEOUT_SECONDS: ${ONEONE_EMBEDDING_TIMEOUT_SECONDS:-20}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 40s
+      retries: 5
+
+  voice-worker-b:
+    <<: *voice-worker
+    environment:
+      <<: *voice-environment
+      ONEONE_VOICE_WORKER_ID: voice-worker-b
+      ONEONE_VOICE_WORKER_ADVERTISE_URL: ws://voice-worker-b:8100/internal/voice
+
+  voice-recovery:
+    build:
+      context: ./backend
+    entrypoint: []
+    command: ["python", "-m", "app.voice_recovery", "--loop"]
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment: *voice-environment
+    healthcheck:
+      disable: true
 
   frontend:
     build:

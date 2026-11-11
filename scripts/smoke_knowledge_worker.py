@@ -18,9 +18,6 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from sqlalchemy import text
-from sqlmodel import Session, select
-
 from app.core.config import get_settings
 from app.core.db import TenantSession, get_engine
 from app.knowledge_jobs import create_job, delete_document_records, recover_jobs
@@ -33,6 +30,8 @@ from app.models import (
     utcnow,
 )
 from app.storage import clear_storage_cache, get_storage
+from sqlalchemy import text
+from sqlmodel import Session, select
 
 
 def docker(*args):

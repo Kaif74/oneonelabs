@@ -252,6 +252,60 @@ workspace-scoped API routes, not public management endpoints. This work does not
 versioned shared indexes or download a multilingual embedding model; retrieval still uses the
 configured embedding provider (or the lexical fallback) and rejects dimension mismatches.
 
+## Voice workers
+
+The normal `/api/v1/runtime/sessions/{id}/audio` endpoint keeps browser authentication,
+origin/role checks and one-use tickets at the API. Compose enables worker routing. The
+gateway relays PCM and typed control messages over a private authenticated WebSocket.
+Workers resolve pinned provider references and decrypt credentials using the installation
+encryption key. Set `ONEONE_VOICE_WORKER_SECRET` to an independent random service key
+shared by the gateway and workers. Worker management ports stay inside the Compose network.
+
+The worker runs Deepgram's streaming adapters and a Pipecat 1.14 pipeline for each
+finalized caller turn. The pipeline invokes the shared runtime and returns incremental
+events for synthesis. This preserves publication, knowledge, tools, guardrails and the
+versioned workflow contract. Local single-process audio remains a development option.
+
+Redis atomically assigns an owner and enforces configured worker/workspace/installation
+capacity. The default Compose pool has two workers with two slots each, a workspace cap
+of two and an installation ceiling of ten. Effective capacity is the minimum of those
+limits and available worker slots. Two simultaneous fixture sessions have been exercised
+in the container smoke test. Publish higher sizing after load qualification.
+
+Workers renew ownership every five seconds with a twenty-second lease by default. The
+lease must exceed three heartbeat intervals. Output checks the current owner. Turn
+finalization locks and checks the persisted assignment generation before committing.
+Generation floors survive Redis counter resets. HTTP text messages for an assigned voice
+session must use its voice connection. A replaced worker cannot finalize a newer assignment.
+
+Apply migration `d2f8b0c4e6a3` before starting this version. Drain active voice sessions
+before schema changes or worker-image upgrades. The updated services use these commands.
+
+```sh
+docker compose up -d --build backend voice-worker-a voice-worker-b voice-recovery
+docker compose logs -f voice-worker-a voice-worker-b voice-recovery
+docker compose stop -t 180 voice-worker-a
+```
+
+The drain-aware `python -m app.voice_worker` command stops new admission on SIGTERM,
+keeps heartbeats running and lets active sessions finish until the drain deadline
+(default thirty seconds). It then cancels outstanding work and persists an ended state.
+Compose allows 180 seconds for draining and bounded provider/transport cleanup.
+Authenticated `POST /internal/drain` starts the same drain operation. Use the service key
+as a bearer token on that private endpoint and `/capacity`. `/healthz` checks database
+and Redis and returns 503 on failure. `/readyz` additionally checks capacity/drain state.
+
+Worker or gateway loss ends affected sessions when finalization is reachable. The recovery
+service checks expired persisted deadlines every thirty seconds and finalizes abandoned
+sessions once Redis and PostgreSQL are available. It rechecks the generation, deadline and
+live ownership under the row lock. It preserves committed transcripts and records the
+failure outcome. Customers start a fresh session after failure. Business tool effects
+can precede a disconnect, so recovery does not replay turns or tool calls.
+
+The worker path has deterministic multi-process checks. Real English/Hindi speech quality,
+public-network interruption/latency and the ten-call soak remain release gates. See
+`VERIFICATION.md` for the disposable test harness and measured fixture results.
+
 ## Carrier restrictions
 
 Existing carrier/media code is partial and not a supported public calling deployment.

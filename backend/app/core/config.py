@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -89,6 +89,31 @@ class Settings(BaseSettings):
     vad_silence_ms: int = 700
     vad_min_speech_ms: int = 250
     vad_max_utterance_ms: int = 20000
+
+    # Dedicated voice workers. The worker boundary is disabled by default so
+    # existing single-process preview and local-audio development keep working.
+    voice_worker_enabled: bool = False
+    voice_worker_secret: str = ""
+    voice_worker_id: str = ""
+    voice_worker_advertise_url: str = ""
+    voice_worker_max_sessions: int = Field(default=2, ge=1, le=100)
+    voice_workspace_max_sessions: int = Field(default=2, ge=1, le=100)
+    voice_installation_max_sessions: int = Field(default=10, ge=1, le=1000)
+    voice_ownership_lease_seconds: int = Field(default=20, ge=5, le=300)
+    voice_worker_heartbeat_seconds: int = Field(default=5, ge=1, le=60)
+    voice_worker_drain_seconds: int = Field(default=30, ge=0, le=600)
+    voice_worker_connect_timeout_seconds: float = Field(default=5, ge=0.5, le=60)
+    voice_worker_idle_timeout_seconds: int = Field(default=900, ge=30, le=3600)
+    voice_worker_frame_bytes: int = Field(default=32_000, ge=320, le=32_000)
+    voice_worker_queue_size: int = Field(default=32, ge=2, le=256)
+    voice_worker_retries: int = Field(default=2, ge=0, le=5)
+    voice_reaper_interval_seconds: int = Field(default=30, ge=5, le=300)
+
+    @model_validator(mode="after")
+    def _voice_lease_timing(self):
+        if self.voice_worker_heartbeat_seconds * 3 >= self.voice_ownership_lease_seconds:
+            raise ValueError("Voice ownership lease must exceed three heartbeat intervals")
+        return self
 
     @field_validator("environment")
     @classmethod

@@ -1,0 +1,676 @@
+"""Dedicated BYOK voice worker service.
+
+Run with::
+
+    uvicorn app.voice_worker:app --host 0.0.0.0 --port 8100
+
+The worker is private: the gateway authenticates the browser, admits the session
+against shared capacity, then opens an authenticated WebSocket carrying the
+typed ``oneone.voice.v1`` protocol. Provider keys are resolved and decrypted only
+inside this process.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+import socket
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from app.core.config import get_settings
+from app.core.db import TenantSession, get_engine
+from app.deepgram_audio import speech_config, stream_deepgram
+from app.limits import redis_client
+from app.runtime import resolve_agent, resolve_runtime
+from app.runtime_stream import TurnCancelled
+from app.voice_auth import VoiceAuthError, verify_assignment
+from app.voice_ownership import finish_assignment, lock_assignment, renew_deadline
+from app.voice_protocol import (
+    VOICE_PROTOCOL,
+    End,
+    Interrupt,
+    Ping,
+    SessionAccepted,
+    SessionStart,
+    UserMessage,
+    VoiceError,
+    VoiceProtocolError,
+    command_payload,
+    decode_audio,
+    encode_audio,
+    event_to_message,
+    parse_message,
+)
+from app.voice_registry import (
+    VoiceRegistryUnavailable,
+    consume_assignment_proof,
+    register_worker,
+    release_voice_session,
+    renew_voice_session,
+    unregister_worker,
+    verify_voice_session,
+)
+
+logger = logging.getLogger("oneone.voice_worker")
+
+
+class OwnershipGuard:
+    """Cheap local lease check used before every event, audio chunk and commit."""
+
+    def __init__(self, lease_until: float, session_id: str, worker_id: str, generation: int):
+        self.lease_until = lease_until
+        self.session_id = session_id
+        self.worker_id = worker_id
+        self.generation = generation
+        self.lost = False
+
+    def __call__(self) -> None:
+        try:
+            owned = not self.lost and verify_voice_session(
+                self.session_id, self.worker_id, self.generation
+            )
+        except VoiceRegistryUnavailable:
+            owned = False
+        if not owned or time.time() >= self.lease_until:
+            self.lost = True
+            raise TurnCancelled("Voice ownership lost")
+
+    def check_commit(self, session, runtime):
+        if runtime.id != self.session_id:
+            raise TurnCancelled("Voice session does not match assignment")
+        lock_assignment(session, runtime, self.worker_id, self.generation)
+        self()
+
+    def extend(self, lease_until: float) -> None:
+        self.lease_until = max(self.lease_until, lease_until)
+
+    def mark_lost(self) -> None:
+        self.lost = True
+
+
+class InternalVoiceIO:
+    """Adapter that frames browser-shaped events/audio for the private hop."""
+
+    def __init__(
+        self,
+        websocket: WebSocket,
+        *,
+        generation: int,
+        guard: OwnershipGuard,
+    ):
+        self.websocket = websocket
+        self.generation = generation
+        self.guard = guard
+
+    async def send_json(self, event: dict) -> None:
+        await asyncio.to_thread(self.guard)
+        message = event_to_message(event, generation=self.generation)
+        await asyncio.wait_for(self.websocket.send_text(message.model_dump_json()), timeout=5)
+
+    async def send_bytes(self, data: bytes) -> None:
+        await asyncio.to_thread(self.guard)
+        await asyncio.wait_for(
+            self.websocket.send_bytes(encode_audio(self.generation, data)), timeout=5
+        )
+
+    async def receive(self) -> dict:
+        while True:
+            message = await asyncio.wait_for(self.websocket.receive(), timeout=120)
+            if message["type"] == "websocket.disconnect":
+                return message
+            if message.get("bytes") is not None:
+                generation, pcm = decode_audio(message["bytes"])
+                if generation != self.generation:
+                    raise VoiceProtocolError("Stale audio generation")
+                return {"type": "websocket.receive", "bytes": pcm}
+            raw = message.get("text") or ""
+            parsed = parse_message(raw)
+            if parsed.generation != self.generation:
+                raise VoiceProtocolError("Stale control generation")
+            if isinstance(parsed, (UserMessage, Interrupt, End, Ping)):
+                return {"type": "websocket.receive", "text": command_payload(parsed)}
+            raise VoiceProtocolError("Unexpected worker control message")
+
+    async def close(self) -> None:
+        try:
+            await self.websocket.close()
+        except RuntimeError:
+            pass
+
+
+@dataclass
+class ActiveVoice:
+    session_id: str
+    workspace_id: str
+    generation: int
+    guard: OwnershipGuard
+    task: asyncio.Task | None = None
+    drain_requested: bool = False
+
+
+class VoiceWorkerState:
+    def __init__(self, engine):
+        settings = get_settings()
+        self.engine = engine
+        self.worker_id = settings.voice_worker_id or f"{socket.gethostname()}:{os.getpid()}"
+        self.url = settings.voice_worker_advertise_url or ("ws://127.0.0.1:8100/internal/voice")
+        self.capacity = settings.voice_worker_max_sessions
+        self.lease_seconds = settings.voice_ownership_lease_seconds
+        self.heartbeat_seconds = settings.voice_worker_heartbeat_seconds
+        self.drain_seconds = settings.voice_worker_drain_seconds
+        self.draining = False
+        self.registry_error = ""
+        self.active: dict[str, ActiveVoice] = {}
+        self._lock = asyncio.Lock()
+        self._heartbeat_task: asyncio.Task | None = None
+        self._drain_task: asyncio.Task | None = None
+        self._stopping = asyncio.Event()
+
+    async def start(self) -> None:
+        if not get_settings().redis_url or not get_settings().voice_worker_secret:
+            raise RuntimeError("Voice workers require Redis and a service secret")
+        from app.voice_pipeline import pipecat_turn_events  # noqa: F401
+
+        await self._register()
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        logger.info(
+            "voice worker started worker_id=%s capacity=%s advertise=%s",
+            self.worker_id,
+            self.capacity,
+            self.url,
+        )
+
+    async def _register(self) -> None:
+        await asyncio.to_thread(
+            register_worker,
+            self.worker_id,
+            self.url,
+            self.capacity,
+            draining=self.draining,
+            ttl_seconds=max(self.heartbeat_seconds * 4, self.lease_seconds + 5),
+        )
+        self.registry_error = ""
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                await self._register()
+                for item in list(self.active.values()):
+                    renewed = await asyncio.to_thread(
+                        renew_voice_session,
+                        item.session_id,
+                        self.worker_id,
+                        item.generation,
+                        lease_seconds=self.lease_seconds,
+                    )
+                    if renewed:
+                        renewed = await asyncio.to_thread(
+                            renew_deadline,
+                            self.engine,
+                            item.session_id,
+                            item.workspace_id,
+                            self.worker_id,
+                            item.generation,
+                            self.lease_seconds,
+                        )
+                    if renewed:
+                        item.guard.extend(time.time() + self.lease_seconds)
+                    else:
+                        item.guard.mark_lost()
+                        if item.task and not item.task.done():
+                            item.task.cancel()
+            except VoiceRegistryUnavailable as exc:
+                self.registry_error = str(exc)
+                logger.error(
+                    "voice worker registry unavailable worker_id=%s error=%s",
+                    self.worker_id,
+                    exc,
+                )
+                # Fail closed: without a renewable ownership lease, stale output
+                # and stale commits are no longer safe.
+                for item in list(self.active.values()):
+                    item.guard.mark_lost()
+                    if item.task and not item.task.done():
+                        item.task.cancel()
+            except Exception:  # noqa: BLE001 - heartbeat must not kill the worker
+                self.registry_error = "heartbeat failed"
+                logger.exception("voice worker heartbeat failed worker_id=%s", self.worker_id)
+                for item in list(self.active.values()):
+                    item.guard.mark_lost()
+                    if item.task and not item.task.done():
+                        item.task.cancel()
+            try:
+                await asyncio.wait_for(
+                    self._stopping.wait(), timeout=max(1, self.heartbeat_seconds)
+                )
+            except TimeoutError:
+                pass
+
+    def start_drain(self):
+        self.draining = True
+        if self._drain_task is None:
+            self._drain_task = asyncio.create_task(self._drain_active())
+        return self._drain_task
+
+    async def _drain_active(self):
+        self.draining = True
+        try:
+            await self._register()
+        except VoiceRegistryUnavailable:
+            pass
+        deadline = time.monotonic() + max(0, self.drain_seconds)
+        while self.active and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        for item in list(self.active.values()):
+            item.drain_requested = True
+            if item.task and not item.task.done():
+                item.task.cancel()
+        await asyncio.gather(
+            *(item.task for item in list(self.active.values()) if item.task),
+            return_exceptions=True,
+        )
+
+    async def shutdown(self) -> None:
+        await self.start_drain()
+        self._stopping.set()
+        if self._heartbeat_task:
+            self._heartbeat_task.cancel()
+            await asyncio.gather(self._heartbeat_task, return_exceptions=True)
+        for item in list(self.active.values()):
+            await asyncio.to_thread(
+                release_voice_session,
+                item.session_id,
+                self.worker_id,
+                item.generation,
+            )
+        try:
+            await asyncio.to_thread(unregister_worker, self.worker_id)
+        except VoiceRegistryUnavailable:
+            pass
+        logger.info("voice worker stopped worker_id=%s", self.worker_id)
+
+    async def admit(self, item: ActiveVoice) -> bool:
+        async with self._lock:
+            if self.draining or self.registry_error:
+                return False
+            if item.session_id in self.active:
+                return False
+            if len(self.active) >= self.capacity:
+                return False
+            self.active[item.session_id] = item
+            return True
+
+    async def finish(self, session_id: str) -> None:
+        async with self._lock:
+            self.active.pop(session_id, None)
+
+    def capacity_payload(self) -> dict[str, Any]:
+        return {
+            "worker_id": self.worker_id,
+            "capacity": self.capacity,
+            "active": len(self.active),
+            "draining": self.draining,
+            "ready": self.ready,
+            "registry_error": self.registry_error,
+            "url": self.url,
+        }
+
+    @property
+    def ready(self) -> bool:
+        return not self.draining and not self.registry_error and len(self.active) < self.capacity
+
+
+def _worker_auth(request: Request | WebSocket) -> bool:
+    secret = get_settings().voice_worker_secret
+    if not secret:
+        return False
+    authorization = request.headers.get("authorization", "")
+    return hmac.compare_digest(authorization, f"Bearer {secret}")
+
+
+def _load_runtime(engine, session_id: str, workspace_id: str, worker_id: str, generation: int):
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        runtime = resolve_runtime(session, session_id)
+        if runtime.workspace_id != workspace_id:
+            raise LookupError("Voice session is outside this workspace")
+        if runtime.status != "active":
+            raise LookupError("Voice session has ended")
+        if runtime.voice_worker_id != worker_id or runtime.voice_generation != generation:
+            raise LookupError("Voice assignment is stale")
+        resolve_agent(session, runtime.agent_id)
+        return runtime.id
+
+
+async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
+    settings = get_settings()
+    if not _worker_auth(websocket):
+        await websocket.close(code=4401)
+        return
+    offered = websocket.scope.get("subprotocols", [])
+    if VOICE_PROTOCOL not in offered:
+        await websocket.close(code=4400)
+        return
+    await websocket.accept(subprotocol=VOICE_PROTOCOL)
+
+    generation = 0
+    guard: OwnershipGuard | None = None
+    active: ActiveVoice | None = None
+    io: InternalVoiceIO | None = None
+    final_outcome = "Voice preview ended"
+    try:
+        try:
+            start_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+            start = parse_message(start_raw)
+        except (TimeoutError, VoiceProtocolError, WebSocketDisconnect):
+            await websocket.close(code=4400)
+            return
+        if not isinstance(start, SessionStart):
+            await websocket.close(code=4400)
+            return
+        proof = websocket.headers.get("x-oneone-voice-proof", "")
+        try:
+            claims = verify_assignment(
+                settings.voice_worker_secret,
+                proof,
+                worker_id=state.worker_id,
+            )
+        except VoiceAuthError:
+            await websocket.close(code=4403)
+            return
+        if (
+            claims.session_id != start.session_id
+            or claims.workspace_id != start.workspace_id
+            or claims.generation != start.generation
+        ):
+            await websocket.close(code=4403)
+            return
+        generation = claims.generation
+        try:
+            consumed = await asyncio.to_thread(
+                consume_assignment_proof,
+                claims.jti,
+                ttl_seconds=90,
+            )
+            owned = await asyncio.to_thread(
+                verify_voice_session,
+                claims.session_id,
+                state.worker_id,
+                claims.generation,
+            )
+        except VoiceRegistryUnavailable:
+            await websocket.close(code=1013)
+            return
+        if not consumed or not owned:
+            await websocket.close(code=4403)
+            return
+        try:
+            await asyncio.to_thread(
+                _load_runtime,
+                state.engine,
+                claims.session_id,
+                claims.workspace_id,
+                state.worker_id,
+                claims.generation,
+            )
+        except LookupError:
+            await asyncio.to_thread(
+                release_voice_session,
+                claims.session_id,
+                state.worker_id,
+                claims.generation,
+            )
+            await websocket.close(code=4404)
+            return
+
+        guard = OwnershipGuard(
+            time.time() + state.lease_seconds, claims.session_id, state.worker_id, claims.generation
+        )
+        active = ActiveVoice(
+            session_id=claims.session_id,
+            workspace_id=claims.workspace_id,
+            generation=claims.generation,
+            guard=guard,
+            task=asyncio.current_task(),
+        )
+        if not await state.admit(active):
+            await asyncio.to_thread(
+                release_voice_session,
+                claims.session_id,
+                state.worker_id,
+                claims.generation,
+            )
+            await websocket.send_text(
+                VoiceError(
+                    generation=generation,
+                    detail="Voice worker is at capacity",
+                ).model_dump_json()
+            )
+            await websocket.close(code=4429)
+            return
+        try:
+            config = await asyncio.to_thread(
+                speech_config,
+                state.engine,
+                claims.session_id,
+                claims.workspace_id,
+            )
+        except (ValueError, RuntimeError, LookupError):
+            config = None
+        if config is None:
+            await asyncio.to_thread(
+                release_voice_session,
+                claims.session_id,
+                state.worker_id,
+                claims.generation,
+            )
+            await state.finish(claims.session_id)
+            await websocket.send_text(
+                VoiceError(
+                    generation=generation,
+                    detail="Assigned speech connection is unavailable",
+                ).model_dump_json()
+            )
+            await websocket.close(code=4403)
+            return
+
+        await websocket.send_text(
+            SessionAccepted(
+                generation=generation,
+                worker_id=state.worker_id,
+                capacity=state.capacity,
+                active=len(state.active),
+            ).model_dump_json()
+        )
+        io = InternalVoiceIO(websocket, generation=generation, guard=guard)
+        from app.voice_pipeline import pipecat_turn_events
+
+        close = await stream_deepgram(
+            io,
+            state.engine,
+            claims.session_id,
+            claims.workspace_id,
+            config,
+            guard=guard,
+            worker_id=state.worker_id,
+            turn_runner=pipecat_turn_events,
+        )
+        if close.reason == "ended":
+            final_outcome = close.outcome or "Voice preview ended"
+        elif close.reason == "disconnected":
+            final_outcome = "Voice gateway disconnected"
+        elif close.reason == "timeout":
+            final_outcome = "Voice session timed out"
+        elif close.reason == "error":
+            final_outcome = "Voice provider unavailable"
+        elif active.drain_requested:
+            final_outcome = "Voice worker drained"
+        else:
+            final_outcome = "Voice ownership lost"
+    except asyncio.CancelledError:
+        if active is not None and active.drain_requested:
+            final_outcome = "Voice worker drained"
+        else:
+            final_outcome = "Voice worker cancelled"
+        raise
+    except Exception:  # noqa: BLE001 - keep the worker alive
+        logger.exception(
+            "voice worker session failed worker_id=%s session_id=%s",
+            state.worker_id,
+            active.session_id if active else "unknown",
+        )
+        final_outcome = "Voice worker failed"
+    finally:
+        if active is not None:
+            still_owned = False
+            if guard is not None and not guard.lost:
+                try:
+                    still_owned = await asyncio.to_thread(
+                        verify_voice_session,
+                        active.session_id,
+                        state.worker_id,
+                        active.generation,
+                    )
+                except VoiceRegistryUnavailable:
+                    still_owned = False
+            if still_owned:
+                try:
+                    payload = await asyncio.to_thread(
+                        finish_assignment,
+                        state.engine,
+                        active.session_id,
+                        active.workspace_id,
+                        state.worker_id,
+                        active.generation,
+                        final_outcome,
+                    )
+                    if payload is not None and io is not None:
+                        await io.send_json({"type": "session.ended", "session": payload})
+                except Exception:  # noqa: BLE001 - cleanup is best effort
+                    logger.exception(
+                        "voice worker finalization failed worker_id=%s session_id=%s",
+                        state.worker_id,
+                        active.session_id,
+                    )
+            try:
+                await asyncio.to_thread(
+                    release_voice_session,
+                    active.session_id,
+                    state.worker_id,
+                    active.generation,
+                )
+            except VoiceRegistryUnavailable:
+                pass
+            await state.finish(active.session_id)
+        if io is not None:
+            await io.close()
+        else:
+            try:
+                await websocket.close()
+            except RuntimeError:
+                pass
+
+
+def create_voice_worker_app(engine=None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        state = VoiceWorkerState(app.state.engine)
+        app.state.voice = state
+        await state.start()
+        try:
+            yield
+        finally:
+            await state.shutdown()
+
+    app = FastAPI(
+        title="OneOne Voice Worker",
+        version="1.0.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.engine = engine or get_engine()
+
+    @app.get("/healthz")
+    def healthz():
+        try:
+            with app.state.engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+            redis_client(get_settings().redis_url).ping()
+        except Exception:  # noqa: BLE001 - health response only
+            return JSONResponse(status_code=503, content={"status": "unhealthy"})
+        return {"status": "ok", "database": "ok", "worker_id": app.state.voice.worker_id}
+
+    @app.get("/readyz")
+    def readyz():
+        state = app.state.voice
+        if not state.ready or isinstance(healthz(), JSONResponse):
+            raise HTTPException(503, "Voice worker is not ready")
+        return state.capacity_payload()
+
+    @app.get("/capacity")
+    def capacity(request: Request):
+        if not _worker_auth(request):
+            raise HTTPException(401, "Unauthorized")
+        return app.state.voice.capacity_payload()
+
+    @app.post("/internal/drain")
+    async def drain(request: Request):
+        if not _worker_auth(request):
+            raise HTTPException(401, "Unauthorized")
+        state = app.state.voice
+        state.start_drain()
+        return state.capacity_payload()
+
+    @app.websocket("/internal/voice")
+    async def voice_socket(websocket: WebSocket):
+        await _voice_socket(websocket, app.state.voice)
+
+    return app
+
+
+app = create_voice_worker_app()
+
+
+def main():
+    import uvicorn
+
+    class DrainingServer(uvicorn.Server):
+        drain_task = None
+
+        def handle_exit(self, sig, frame):
+            if self.drain_task is not None:
+                super().handle_exit(sig, frame)
+                return
+
+            async def drain_then_exit():
+                if hasattr(app.state, "voice"):
+                    await app.state.voice.start_drain()
+                super(DrainingServer, self).handle_exit(sig, frame)
+
+            self.drain_task = asyncio.create_task(drain_then_exit())
+
+    DrainingServer(
+        uvicorn.Config(
+            app,
+            host="0.0.0.0",
+            port=8100,
+            timeout_graceful_shutdown=130,
+            ws_max_size=128_000,
+            ws_max_queue=get_settings().voice_worker_queue_size,
+            access_log=False,
+        )
+    ).run()
+
+
+if __name__ == "__main__":
+    main()

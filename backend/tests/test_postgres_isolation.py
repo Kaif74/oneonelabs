@@ -320,3 +320,57 @@ def test_postgres_evaluation_persists_shared_runtime_and_json_evidence(pg_engine
             session.commit()
             session.delete(session.get(Workspace, workspace_id))
             session.commit()
+
+
+def test_postgres_voice_generation_fences_stale_writes(pg_engine):
+    from app.runtime import _finalize_turn
+    from app.voice_ownership import VoiceOwnershipLost
+    from app.voice_worker import OwnershipGuard
+
+    suffix = uuid4().hex
+    workspace_id, agent_id = f"ws_{suffix}", f"agent_{suffix}"
+    conversation_id, runtime_id = f"conv_{suffix}", f"rt_{suffix}"
+    with Session(pg_engine) as session:
+        session.add(Workspace(id=workspace_id, name="Voice fence", slug=workspace_id))
+        session.commit()
+    try:
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            session.add(Agent(id=agent_id, name="Voice fence"))
+            session.commit()
+            session.add(
+                Conversation(id=conversation_id, agent_id=agent_id, agent_name="Voice fence")
+            )
+            session.commit()
+            session.add(
+                RuntimeSession(
+                    id=runtime_id,
+                    agent_id=agent_id,
+                    conversation_id=conversation_id,
+                    voice_worker_id="new-worker",
+                    voice_generation=2,
+                )
+            )
+            session.commit()
+            runtime = session.get(RuntimeSession, runtime_id)
+            session.info["voice_fence"] = OwnershipGuard(9999999999, runtime_id, "old-worker", 1)
+            with pytest.raises(VoiceOwnershipLost):
+                _finalize_turn(
+                    session,
+                    runtime,
+                    session.get(Conversation, conversation_id),
+                    [{"role": "agent", "text": "stale"}],
+                    utcnow(),
+                    terminal=False,
+                )
+            session.rollback()
+            assert session.get(RuntimeSession, runtime_id).turn_count == 0
+            assert session.get(Conversation, conversation_id).transcript == []
+    finally:
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            for model in (RuntimeSession, Conversation, Agent):
+                for row in session.exec(select(model)).all():
+                    session.delete(row)
+                session.commit()
+        with Session(pg_engine) as session:
+            session.delete(session.get(Workspace, workspace_id))
+            session.commit()

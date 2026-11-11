@@ -10,7 +10,10 @@ WORKDIR /app
 COPY --from=ghcr.io/astral-sh/uv:0.9.5 /uv /uvx /bin/
 
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+ARG INSTALL_AUDIO=false
+RUN if [ "$INSTALL_AUDIO" = "true" ]; then \
+      uv sync --frozen --no-dev --no-install-project --extra audio; \
+    else uv sync --frozen --no-dev --no-install-project; fi
 
 COPY app ./app
 COPY migrations ./migrations

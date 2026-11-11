@@ -77,6 +77,15 @@ and back up the database and storage together. See [operating notes](../docs/ope
 
 ## Runtime protocol
 
+Compose routes browser audio through private `voice-worker-a` and `voice-worker-b`
+services. Set an independent random `ONEONE_VOICE_WORKER_SECRET` in `.env`, then apply
+`alembic upgrade head` before starting the updated services. The worker image builds
+with `INSTALL_AUDIO=true` and the locked `audio` dependency extra (Pipecat 1.14).
+Development outside Compose can run `uv run --extra audio python -m app.voice_worker`
+with Redis, the service secret, a unique worker ID and an advertised private WebSocket URL.
+Enable gateway routing with `ONEONE_VOICE_WORKER_ENABLED=true` in that environment.
+Run `python -m app.voice_recovery --loop` for abandoned-session cleanup.
+
 Create `POST /runtime/sessions` with `agent_id` and `preview: true`. Then obtain
 `POST /runtime/sessions/{id}/connection-ticket?transport=stream` (or `audio`). The ticket
 is valid for 60 seconds, one use, this authentication session and this transport.
@@ -108,9 +117,9 @@ length, arguments, audio input rate, queues and timeouts are bounded. A cancelle
 generation cannot finalize a turn; an already-executed external tool is not reversible.
 Output guardrails intentionally defer text/speech until full-output validation.
 
-The speech adapter currently runs in the API process. The planned separate Pipecat
-voice-worker pool, durable jobs and licensing admission are not implemented. Immutable
-releases and per-session configuration snapshots are implemented. Interruption reconciliation of exactly what
+Voice workers and durable knowledge jobs are described above. Licensing admission
+remains to be implemented. Immutable releases and per-session configuration snapshots
+are implemented. Interruption reconciliation of exactly what
 was heard still needs real playback measurements; transcript text is not proof of audio
 delivery. Preview sockets have a 15-minute bound. Local audio requires explicit opt-in.
 

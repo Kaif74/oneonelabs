@@ -451,6 +451,7 @@ class RuntimeSessionSummary(BaseModel):
 
 class RuntimeSessionRead(RuntimeSessionSummary):
     transcript: list[TranscriptItem]
+    workflow_state: dict[str, Any] = Field(default_factory=dict)
 
 
 class RuntimeSessionList(BaseModel):
@@ -489,6 +490,7 @@ class RuntimeReply(BaseModel):
     provider_error: str | None
     took_ms: float
     session_status: RuntimeSessionStatus
+    workflow_state: dict[str, Any] = Field(default_factory=dict)
 
 
 class RuntimeStatus(BaseModel):
@@ -1555,16 +1557,27 @@ class AgentVersionList(BaseModel):
     total: int
 
 
+class WorkflowValidationIssueRead(BaseModel):
+    severity: Literal["error", "warning"]
+    code: str
+    message: str
+    node_id: str | None = None
+    edge_id: str | None = None
+
+
 class AgentWorkflowRead(BaseModel):
     id: str
     agent_id: str
+    schema_version: int = 1
     nodes: list[dict[str, Any]]
     edges: list[dict[str, Any]]
+    validation_issues: list[WorkflowValidationIssueRead] = Field(default_factory=list)
     updated_by: str
     updated_at: datetime
 
 
 class AgentWorkflowUpdate(BaseModel):
+    schema_version: Literal[2] = 2
     nodes: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
     edges: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
 

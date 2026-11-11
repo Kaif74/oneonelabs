@@ -500,6 +500,65 @@ def test_published_release_pins_prompts_knowledge_and_connections(client, engine
     assert get_settings().allow_unpublished_agents  # Compatibility opt-in is test-only.
 
 
+def test_workflow_edits_do_not_change_pinned_release_or_started_preview(
+    client, provider_http
+):
+    connection = create_connection(client)
+    client.put(f"{BASE}/agents/{AGENT}", json={"llm_connection_id": connection["id"]})
+
+    def workflow(instruction: str) -> dict:
+        return {
+            "nodes": [
+                {"id": "start", "kind": "trigger", "title": "Start", "config": {}},
+                {
+                    "id": "collect",
+                    "kind": "agent",
+                    "title": "Collect",
+                    "config": {"instructions": instruction},
+                },
+                {"id": "close", "kind": "end", "title": "Close", "config": {}},
+            ],
+            "edges": [
+                {"id": "e1", "from": "start", "to": "collect"},
+                {"id": "e2", "from": "collect", "to": "close"},
+            ],
+        }
+
+    published_workflow = client.put(
+        f"/api/v1/agents/{AGENT}/workflow", json=workflow("Published workflow instructions.")
+    )
+    assert published_workflow.status_code == 200, published_workflow.text
+    published = client.post(f"/api/v1/agents/{AGENT}/publish", json={"label": "Workflow A"})
+    assert published.status_code == 201, published.text
+    live = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT}).json()
+    preview_id = start(client)
+
+    edited_workflow = client.put(
+        f"/api/v1/agents/{AGENT}/workflow", json=workflow("Edited workflow instructions.")
+    )
+    assert edited_workflow.status_code == 200, edited_workflow.text
+    second = client.post(f"/api/v1/agents/{AGENT}/publish", json={"label": "Workflow B"})
+    assert second.status_code == 201, second.text
+
+    for session_id in (live["id"], preview_id):
+        reply = client.post(
+            f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "hello"}
+        )
+        assert reply.status_code == 200, reply.text
+        system = json.loads(provider_http[-1].content)["messages"][0]["content"]
+        assert "Published workflow instructions." in system
+        assert "Edited workflow instructions." not in system
+
+    edited_preview = start(client)
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{edited_preview}/messages", json={"text": "hello"}
+    )
+    assert reply.status_code == 200, reply.text
+    system = json.loads(provider_http[-1].content)["messages"][0]["content"]
+    assert "Edited workflow instructions." in system
+    assert "Published workflow instructions." not in system
+
+
 def test_live_sessions_require_publication_and_publish_is_admin_only(
     client, monkeypatch, provider_http
 ):

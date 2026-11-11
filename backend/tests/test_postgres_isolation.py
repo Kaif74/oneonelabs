@@ -15,6 +15,7 @@ from app.knowledge_jobs import claim_job, process_job
 from app.models import (
     Agent,
     AgentTest,
+    AgentWorkflow,
     Conversation,
     Guardrail,
     KnowledgeChunk,
@@ -118,6 +119,73 @@ def test_postgres_runtime_role_scopes_joins_aliases_counts_and_writes(pg_engine)
             session.commit()
             session.delete(session.get(Workspace, a))
             session.delete(session.get(Workspace, b))
+            session.commit()
+
+
+def test_postgres_workflow_schema_version_persists_under_runtime_role(pg_engine):
+    suffix = uuid4().hex
+    workspace_id, other_workspace = f"ws_wf_{suffix}", f"ws_wf_other_{suffix}"
+    agent_id, workflow_id = f"agent_wf_{suffix}", f"wf_{suffix}"
+    with Session(pg_engine) as session:
+        session.add_all(
+            [
+                Workspace(id=workspace_id, name="Workflow", slug=workspace_id),
+                Workspace(id=other_workspace, name="Other", slug=other_workspace),
+            ]
+        )
+        session.commit()
+        session.add(Agent(id=agent_id, workspace_id=workspace_id, name="Workflow"))
+        session.commit()
+    try:
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            session.add(
+                AgentWorkflow(
+                    id=workflow_id,
+                    workspace_id=workspace_id,
+                    agent_id=agent_id,
+                    schema_version=2,
+                    nodes=[
+                        {"id": "start", "kind": "trigger", "title": "Start", "config": {}},
+                        {
+                            "id": "collect",
+                            "kind": "agent",
+                            "title": "Collect",
+                            "config": {
+                                "completion": {
+                                    "type": "caller_text",
+                                    "operator": "contains",
+                                    "value": "Friday",
+                                }
+                            },
+                        },
+                    ],
+                    edges=[{"id": "e1", "from": "start", "to": "collect"}],
+                    updated_by="test",
+                )
+            )
+            session.commit()
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            stored = session.get(AgentWorkflow, workflow_id)
+            assert stored.schema_version == 2
+            assert stored.nodes[1]["config"]["completion"]["value"] == "Friday"
+            stored.schema_version = 2
+            stored.edges = [{"id": "e2", "from": "start", "to": "collect", "priority": 1}]
+            session.add(stored)
+            session.commit()
+        with TenantSession(pg_engine, workspace_id=other_workspace) as session:
+            assert session.get(AgentWorkflow, workflow_id) is None
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            assert session.get(AgentWorkflow, workflow_id).edges[0]["priority"] == 1
+    finally:
+        with Session(pg_engine) as session:
+            workflow = session.get(AgentWorkflow, workflow_id)
+            if workflow is not None:
+                session.delete(workflow)
+                session.commit()
+            session.delete(session.get(Agent, agent_id))
+            session.commit()
+            session.delete(session.get(Workspace, workspace_id))
+            session.delete(session.get(Workspace, other_workspace))
             session.commit()
 
 

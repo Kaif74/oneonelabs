@@ -133,10 +133,16 @@ def test_agent_workflow_is_created_on_first_read(client: TestClient) -> None:
 
     updated = client.put(
         "/api/v1/agents/hotel-reservation-agent/workflow",
-        json={"nodes": [{"id": "start"}], "edges": []},
+        json={
+            "nodes": [
+                {"id": "start", "kind": "trigger", "title": "Start", "config": {}}
+            ],
+            "edges": [],
+        },
     )
     assert updated.status_code == 200
-    assert updated.json()["nodes"] == [{"id": "start"}]
+    assert updated.json()["nodes"][0]["id"] == "start"
+    assert updated.json()["schema_version"] == 2
 
 
 def test_delete_agent_cascades_conversations(client: TestClient) -> None:

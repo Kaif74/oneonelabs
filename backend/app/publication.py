@@ -106,6 +106,23 @@ def capture_config(session, agent):
             else None
         )
     workflows = rows(AgentWorkflow, select(AgentWorkflow).where(AgentWorkflow.agent_id == agent.id))
+    workflow_data = workflows[0] if workflows else None
+    if workflow_data:
+        from app.workflow_engine import (
+            WorkflowContractError,
+            WorkflowValidationError,
+            assert_workflow_executable,
+        )
+
+        try:
+            assert_workflow_executable(
+                workflow_data["nodes"],
+                workflow_data["edges"],
+                schema_version=int(workflow_data.get("schema_version", 1) or 1),
+                available_tools={tool["name"] for tool in tool_data},
+            )
+        except (WorkflowContractError, WorkflowValidationError) as exc:
+            raise ValueError(f"Workflow is invalid: {exc}") from exc
     snapshot = {
         "embedding": {
             key: getattr(get_settings(), key)
@@ -131,7 +148,7 @@ def capture_config(session, agent):
             .where(Procedure.agent_id == agent.id, Procedure.enabled.is_(True))
             .order_by(Procedure.position, Procedure.created_at, Procedure.id),
         ),
-        "workflow": workflows[0] if workflows else None,
+        "workflow": workflow_data,
         "documents": [
             {"id": row.id, "name": row.name, "agent_ids": row.agent_ids, "status": row.status}
             for row in documents

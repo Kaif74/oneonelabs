@@ -37,7 +37,7 @@ from app.schemas import (
 )
 from app.security import decrypt_secret
 from app.services import unique_conversation_id
-from app.tools import execute_tool
+from app.tools import ToolArgumentError, ToolConfigError, execute_tool
 from app.workflow_engine import (
     advance_state,
     initial_state,
@@ -331,6 +331,7 @@ def session_payload(session: Session, runtime: RuntimeSession, agent: Agent) -> 
         updated_at=runtime.updated_at,
         ended_at=runtime.ended_at,
         transcript=transcript,
+        workflow_state=json.loads(json.dumps(runtime.workflow_state)),
     )
 
 
@@ -623,7 +624,19 @@ def generate_reply(
                 continue
             if check_cancelled:
                 check_cancelled()
-            event, item = _run_tool(session, tool, agent, conversation_id, arguments, elapsed)
+            try:
+                event, item = _run_tool(
+                    session, tool, agent, conversation_id, arguments, elapsed
+                )
+            except (ToolArgumentError, ToolConfigError) as exc:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps({"error": str(exc)}),
+                    }
+                )
+                continue
             events.append(event)
             tool_items.append(item)
             messages.append(
@@ -687,13 +700,14 @@ def _process_message(
         if workflow is not None
         else None
     )
-    terminal = turn.terminal if turn is not None else False
+    terminal = bool(turn.terminal) if turn is not None else False
 
     if input_outcome.blocked:
         reply_text = input_outcome.text
         citations: list[KnowledgeSearchHit] = []
         tool_events: list[RuntimeToolEvent] = []
         tool_items: list[dict[str, Any]] = []
+        terminal = False
     else:
         instructions: list[str] = []
         procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
@@ -727,10 +741,16 @@ def _process_message(
         reply_text = output_outcome.text
         if output_outcome.blocked:
             citations = []
+            terminal = False
 
-        if turn is not None:
-            runtime.workflow_state = advance_state(workflow, turn.state, input_outcome.text)
-            terminal = terminal or bool(runtime.workflow_state.get("ended"))
+        if turn is not None and not output_outcome.blocked:
+            runtime.workflow_state = advance_state(
+                workflow,
+                turn.state,
+                input_outcome.text,
+                tool_events=tool_events,
+            )
+            terminal = bool(runtime.workflow_state.get("ended"))
 
     if any(event.name == "end_call" and event.status == "success" for event in tool_events):
         terminal = True
@@ -763,6 +783,7 @@ def _process_message(
         provider_error=None,
         took_ms=round((time.perf_counter() - started) * 1000, 2),
         session_status=runtime.status,
+        workflow_state=json.loads(json.dumps(runtime.workflow_state)),
     )
 
 

@@ -20,18 +20,46 @@ import {
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { WorkflowEdge, WorkflowNode, WorkflowNodeKind } from "@/lib/types";
+import type {
+  CallerTextOperator,
+  Tool,
+  ToolResultCondition,
+  ToolValueOperator,
+  WorkflowCondition,
+  WorkflowEdge,
+  WorkflowNode,
+  WorkflowNodeKind,
+  WorkflowValidationIssue,
+} from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, Input, Textarea } from "@/components/ui/input";
-import { getAgentWorkflow, updateAgentWorkflow } from "@/lib/oneone-api";
+import { getAgentWorkflow, listTools, updateAgentWorkflow } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
 
 const NODE_WIDTH = 200;
 const NODE_HEIGHT = 74;
+
+const CALLER_TEXT_OPERATORS: CallerTextOperator[] = [
+  "contains",
+  "equals",
+  "starts_with",
+  "ends_with",
+];
+
+const TOOL_OPERATORS: ToolValueOperator[] = [
+  "equals",
+  "not_equals",
+  "contains",
+  "greater_than",
+  "greater_or_equal",
+  "less_than",
+  "less_or_equal",
+  "exists",
+];
 
 const kindStyles: Record<
   WorkflowNodeKind,
@@ -111,9 +139,295 @@ function nextNodePosition(nodes: WorkflowNode[]) {
   return { x: 80, y: maxY + 130 };
 }
 
+function readCondition(value: unknown): WorkflowCondition | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (raw.type === "always") return { type: "always" };
+  if (raw.type === "caller_text" && typeof raw.value === "string") {
+    return {
+      type: "caller_text",
+      operator: CALLER_TEXT_OPERATORS.includes(raw.operator as CallerTextOperator)
+        ? (raw.operator as CallerTextOperator)
+        : "contains",
+      value: raw.value,
+      case_sensitive: raw.case_sensitive === true,
+    };
+  }
+  if (raw.type === "tool_result" && typeof raw.tool === "string") {
+    return {
+      type: "tool_result",
+      tool: raw.tool,
+      status: raw.status === "success" || raw.status === "error" ? raw.status : null,
+      field: typeof raw.field === "string" ? raw.field : null,
+      operator: TOOL_OPERATORS.includes(raw.operator as ToolValueOperator)
+        ? (raw.operator as ToolValueOperator)
+        : "equals",
+      value:
+        typeof raw.value === "string" ||
+        typeof raw.value === "number" ||
+        typeof raw.value === "boolean"
+          ? raw.value
+          : null,
+    };
+  }
+  return null;
+}
+
+function parseLiteral(raw: string): string | number | boolean | null {
+  const value = raw.trim();
+  if (value === "") return null;
+  if (value === "true") return true;
+  if (value === "false") return false;
+  if (value === "null") return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value);
+  return raw;
+}
+
+function literalText(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+function conditionSummary(condition: WorkflowCondition | null | undefined): string {
+  if (!condition) return "Fallback";
+  if (condition.type === "always") return "Always";
+  if (condition.type === "caller_text") {
+    return `Text ${condition.operator.replaceAll("_", " ")} "${condition.value}"`;
+  }
+  const parts = [`${condition.tool}`];
+  if (condition.status) parts.push(condition.status);
+  if (condition.field) parts.push(condition.field);
+  parts.push(condition.operator.replaceAll("_", " "));
+  if (condition.operator !== "exists") parts.push(literalText(condition.value));
+  return parts.join(" ");
+}
+
+function edgeDisplayLabel(edge: WorkflowEdge): string {
+  const label = edge.label?.trim() || conditionSummary(edge.condition);
+  return label.length > 24 ? `${label.slice(0, 23)}…` : label;
+}
+
+function NativeSelect({
+  className,
+  children,
+  ...props
+}: React.ComponentProps<"select">) {
+  return (
+    <select
+      className={cn(
+        "h-8 w-full rounded-lg border border-border bg-surface px-2 text-xs text-foreground outline-none transition focus:border-border-strong focus:ring-2 focus:ring-[#e9e8e3] disabled:cursor-not-allowed disabled:opacity-50",
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </select>
+  );
+}
+
+type ConditionType = "default" | WorkflowCondition["type"];
+
+function ConditionEditor({
+  value,
+  onChange,
+  tools,
+  allowed,
+  defaultTool,
+  label = "Condition",
+}: {
+  value: WorkflowCondition | null;
+  onChange: (condition: WorkflowCondition | null) => void;
+  tools: Tool[];
+  allowed: Array<Exclude<WorkflowCondition["type"], "always"> | "always">;
+  defaultTool?: string;
+  label?: string;
+}) {
+  const current: ConditionType = value?.type ?? "default";
+
+  function changeType(type: ConditionType) {
+    if (type === "default") {
+      onChange(null);
+      return;
+    }
+    if (type === "always") {
+      onChange({ type: "always" });
+      return;
+    }
+    if (type === "caller_text") {
+      onChange({ type: "caller_text", operator: "contains", value: "" });
+      return;
+    }
+    const tool = defaultTool || tools[0]?.name || "";
+    onChange({
+      type: "tool_result",
+      tool,
+      status: "success",
+      field: null,
+      operator: "equals",
+      value: null,
+    });
+  }
+
+  function updateToolResult(patch: Partial<ToolResultCondition>) {
+    if (value?.type !== "tool_result") return;
+    onChange({ ...value, ...patch });
+  }
+
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-surface-subtle/50 p-2.5">
+      <Field label={label}>
+        <NativeSelect value={current} onChange={(event) => changeType(event.target.value as ConditionType)}>
+          <option value="default">Default</option>
+          {allowed.includes("always") ? <option value="always">Always</option> : null}
+          {allowed.includes("caller_text") ? (
+            <option value="caller_text">Caller text</option>
+          ) : null}
+          {allowed.includes("tool_result") ? (
+            <option value="tool_result">Tool result</option>
+          ) : null}
+        </NativeSelect>
+      </Field>
+
+      {value?.type === "caller_text" ? (
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Operator">
+              <NativeSelect
+                value={value.operator}
+                onChange={(event) =>
+                  onChange({
+                    ...value,
+                    operator: event.target.value as CallerTextOperator,
+                  })
+                }
+              >
+                {CALLER_TEXT_OPERATORS.map((operator) => (
+                  <option key={operator} value={operator}>
+                    {operator.replaceAll("_", " ")}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+            <Field label="Value">
+              <Input
+                value={value.value}
+                onChange={(event) => onChange({ ...value, value: event.target.value })}
+                className="h-8 text-xs"
+                placeholder="e.g. Friday"
+              />
+            </Field>
+          </div>
+          <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={value.case_sensitive === true}
+              onChange={(event) =>
+                onChange({ ...value, case_sensitive: event.target.checked })
+              }
+            />
+            Case sensitive
+          </label>
+        </>
+      ) : null}
+
+      {value?.type === "tool_result" ? (
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Tool">
+              <NativeSelect
+                value={value.tool || defaultTool || ""}
+                onChange={(event) => updateToolResult({ tool: event.target.value })}
+              >
+                <option value="">Select a tool</option>
+                {tools.map((tool) => (
+                  <option key={tool.id} value={tool.name}>
+                    {tool.name}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+            <Field label="Status">
+              <NativeSelect
+                value={value.status ?? ""}
+                onChange={(event) =>
+                  updateToolResult({
+                    status:
+                      event.target.value === "success" || event.target.value === "error"
+                        ? event.target.value
+                        : null,
+                  })
+                }
+              >
+                <option value="">Any status</option>
+                <option value="success">Success</option>
+                <option value="error">Error</option>
+              </NativeSelect>
+            </Field>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Result field" hint="dotted path">
+              <Input
+                value={value.field ?? ""}
+                onChange={(event) =>
+                  updateToolResult({ field: event.target.value || null })
+                }
+                className="h-8 text-xs"
+                placeholder="e.g. booking.status"
+              />
+            </Field>
+            <Field label="Operator">
+              <NativeSelect
+                value={value.operator}
+                onChange={(event) =>
+                  updateToolResult({
+                    operator: event.target.value as ToolValueOperator,
+                  })
+                }
+              >
+                {TOOL_OPERATORS.map((operator) => (
+                  <option key={operator} value={operator}>
+                    {operator.replaceAll("_", " ")}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+          </div>
+          {value.operator !== "exists" ? (
+            <Field label="Value" hint="true, 42, text or null">
+              <Input
+                value={literalText(value.value)}
+                onChange={(event) =>
+                  updateToolResult({ value: parseLiteral(event.target.value) })
+                }
+                className="h-8 text-xs"
+                placeholder="Typed literal"
+              />
+            </Field>
+          ) : null}
+        </>
+      ) : null}
+
+      {value?.type === "always" ? (
+        <p className="text-[11px] text-muted-foreground">
+          This branch matches after higher-priority conditioned branches.
+        </p>
+      ) : null}
+      {!value ? (
+        <p className="text-[11px] text-muted-foreground">
+          Uses the default: agent/transfer advances automatically; a tool advances on its
+          current-turn success; an edge is the fallback branch.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function WorkflowView({ agentId }: { agentId?: string }) {
   const [nodes, setNodes] = React.useState<WorkflowNode[]>([]);
   const [edges, setEdges] = React.useState<WorkflowEdge[]>([]);
+  const [schemaVersion, setSchemaVersion] = React.useState(1);
+  const [issues, setIssues] = React.useState<WorkflowValidationIssue[]>([]);
+  const [tools, setTools] = React.useState<Tool[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [saved, setSaved] = React.useState(true);
   const [loading, setLoading] = React.useState(true);
@@ -130,6 +444,8 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
       const workflow = await getAgentWorkflow(agentId);
       setNodes(workflow.nodes);
       setEdges(workflow.edges);
+      setSchemaVersion(workflow.schemaVersion);
+      setIssues(workflow.validationIssues);
       setSelectedId(workflow.nodes[0]?.id ?? null);
       setSaved(true);
       setError(null);
@@ -144,18 +460,94 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     void refresh();
   }, [refresh]);
 
+  React.useEffect(() => {
+    if (!agentId) return;
+    let active = true;
+    void listTools(agentId)
+      .then((items) => {
+        if (active) setTools(items);
+      })
+      .catch(() => {
+        // Tool selection stays empty; validation surfaces unavailable references on save.
+      });
+    return () => {
+      active = false;
+    };
+  }, [agentId]);
+
   const selected = nodes.find((node) => node.id === selectedId) ?? nodes[0] ?? null;
   const nodeById = Object.fromEntries(nodes.map((node) => [node.id, node]));
+  const outgoing = selected ? edges.filter((edge) => edge.from === selected.id) : [];
 
-  function updateConfig(key: string, value: string) {
+  function updateConfig(key: string, value: unknown) {
     if (!selected) return;
     setNodes((current) =>
-      current.map((node) =>
-        node.id === selected.id
-          ? { ...node, config: { ...node.config, [key]: value } }
-          : node
-      )
+      current.map((node) => {
+        if (node.id !== selected.id) return node;
+        const config = { ...node.config };
+        if (value === undefined) {
+          delete config[key];
+        } else {
+          config[key] = value;
+        }
+        return { ...node, config };
+      })
     );
+    setSaved(false);
+  }
+
+  function updateSelected(patch: Partial<WorkflowNode>) {
+    if (!selected) return;
+    setNodes((current) =>
+      current.map((node) => (node.id === selected.id ? { ...node, ...patch } : node))
+    );
+    setSaved(false);
+  }
+
+  function updateTool(name: string) {
+    if (!selected) return;
+    const completion = readCondition(selected.config.completion);
+    setNodes((current) =>
+      current.map((node) => {
+        if (node.id !== selected.id) return node;
+        const config: Record<string, unknown> = { ...node.config, tool: name };
+        if (completion?.type === "tool_result") {
+          config.completion = { ...completion, tool: name };
+        }
+        return { ...node, config };
+      })
+    );
+    setSaved(false);
+  }
+
+  function updateEdge(edgeId: string, patch: Partial<WorkflowEdge>) {
+    setEdges((current) =>
+      current.map((edge) => (edge.id === edgeId ? { ...edge, ...patch } : edge))
+    );
+    setSaved(false);
+  }
+
+  function addEdge() {
+    if (!selected) return;
+    const target = nodes.find((node) => node.id !== selected.id);
+    if (!target) {
+      toast.error("Add another node before creating a branch.");
+      return;
+    }
+    const edge: WorkflowEdge = {
+      id: `edge_${Math.random().toString(36).slice(2, 8)}`,
+      from: selected.id,
+      to: target.id,
+      label: "",
+      priority: outgoing.length,
+      condition: null,
+    };
+    setEdges((current) => [...current, edge]);
+    setSaved(false);
+  }
+
+  function removeEdge(edgeId: string) {
+    setEdges((current) => current.filter((edge) => edge.id !== edgeId));
     setSaved(false);
   }
 
@@ -166,12 +558,24 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
       const workflow = await updateAgentWorkflow(agentId, nodes, edges);
       setNodes(workflow.nodes);
       setEdges(workflow.edges);
+      setSchemaVersion(workflow.schemaVersion);
+      setIssues(workflow.validationIssues);
       setSaved(true);
-      toast.success("Workflow saved");
+      setError(null);
+      const errors = workflow.validationIssues.filter(
+        (issue) => issue.severity === "error"
+      );
+      if (errors.length) {
+        toast.warning("Workflow saved with validation errors", {
+          description: errors[0].message,
+        });
+      } else {
+        toast.success("Workflow saved");
+      }
     } catch (cause) {
-      toast.error("Could not save the workflow", {
-        description: cause instanceof Error ? cause.message : "Check the API connection.",
-      });
+      const message = cause instanceof Error ? cause.message : "Check the API connection.";
+      setError(message);
+      toast.error("Could not save the workflow", { description: message });
     } finally {
       setSaving(false);
     }
@@ -219,13 +623,25 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     setSaved(false);
   }
 
+  const completion = selected ? readCondition(selected.config.completion) : null;
+  const advancedEntries = selected
+    ? Object.entries(selected.config).filter(
+        ([key]) =>
+          key !== "completion" && !(selected.kind === "tool" && key === "tool")
+      )
+    : [];
+  const errorCount = issues.filter((issue) => issue.severity === "error").length;
+
   return (
     <PageShell>
       <PageHeader
         title="Workflow"
-        description="Design deterministic call flows with branching, tools, and human handoffs."
+        description="Design deterministic call flows with validated conditions, branches, tools, and human handoffs."
         actions={
           <>
+            <Badge variant={errorCount ? "danger" : "outline"}>
+              {errorCount ? `${errorCount} error${errorCount === 1 ? "" : "s"}` : `Contract v${schemaVersion}`}
+            </Badge>
             <Button variant="secondary" size="sm" asChild>
               <Link href={agentId ? `/agents/${agentId}/versions` : "/agents"}>
                 <History className="size-3.5" /> Version history
@@ -255,6 +671,49 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
             Retry
           </Button>
         </div>
+      ) : null}
+
+      {issues.length ? (
+        <Card className="mb-5">
+          <CardHeader className="pb-2">
+            <div>
+              <CardTitle>Validation</CardTitle>
+              <CardDescription>
+                Drafts stay editable. Publishing or starting a session is blocked while any
+                error remains.
+              </CardDescription>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {issues.map((issue, index) => (
+              <div
+                key={`${issue.code}-${issue.nodeId ?? issue.edgeId ?? index}`}
+                className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle/40 px-2.5 py-2"
+              >
+                <Badge variant={issue.severity === "error" ? "danger" : "warning"}>
+                  {issue.severity}
+                </Badge>
+                <div className="min-w-0 flex-1">
+                  <p className="text-[11px] text-foreground">{issue.message}</p>
+                  <p className="mt-0.5 font-mono text-[9px] text-subtle-foreground">
+                    {issue.code}
+                    {issue.nodeId ? ` · node ${issue.nodeId}` : ""}
+                    {issue.edgeId ? ` · edge ${issue.edgeId}` : ""}
+                  </p>
+                </div>
+                {issue.nodeId && nodeById[issue.nodeId] ? (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setSelectedId(issue.nodeId ?? null)}
+                  >
+                    Select
+                  </Button>
+                ) : null}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
       ) : null}
 
       {loading ? (
@@ -336,6 +795,8 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                       const target = nodeById[edge.to];
                       if (!source || !target) return null;
                       const path = edgePath(source, target);
+                      const label = edgeDisplayLabel(edge);
+                      const width = Math.max(44, Math.min(140, label.length * 5 + 10));
                       return (
                         <g key={edge.id}>
                           <path
@@ -345,12 +806,12 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                             strokeWidth="1.5"
                             markerEnd="url(#workflow-arrow)"
                           />
-                          {edge.label ? (
+                          {label ? (
                             <g>
                               <rect
-                                x={path.labelX - 22}
+                                x={path.labelX - width / 2}
                                 y={path.labelY - 8}
-                                width="44"
+                                width={width}
                                 height="16"
                                 rx="4"
                                 fill="#fff"
@@ -363,7 +824,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                                 fontSize="9"
                                 fill="#71716d"
                               >
-                                {edge.label}
+                                {label}
                               </text>
                             </g>
                           ) : null}
@@ -446,56 +907,81 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                     <Field label="Title">
                       <Input
                         value={selected.title}
-                        onChange={(event) => {
-                          setNodes((current) =>
-                            current.map((node) =>
-                              node.id === selected.id
-                                ? { ...node, title: event.target.value }
-                                : node
-                            )
-                          );
-                          setSaved(false);
-                        }}
+                        onChange={(event) => updateSelected({ title: event.target.value })}
                         className="h-8 text-xs"
                       />
                     </Field>
                     <Field label="Subtitle">
                       <Input
                         value={selected.subtitle}
-                        onChange={(event) => {
-                          setNodes((current) =>
-                            current.map((node) =>
-                              node.id === selected.id
-                                ? { ...node, subtitle: event.target.value }
-                                : node
-                            )
-                          );
-                          setSaved(false);
-                        }}
+                        onChange={(event) => updateSelected({ subtitle: event.target.value })}
                         className="h-8 text-xs"
                       />
                     </Field>
+
+                    {selected.kind === "tool" ? (
+                      <Field label="Tool" hint="selected tool for this step">
+                        <NativeSelect
+                          value={String(selected.config.tool ?? "")}
+                          onChange={(event) => updateTool(event.target.value)}
+                        >
+                          <option value="">Select a tool</option>
+                          {tools.map((tool) => (
+                            <option key={tool.id} value={tool.name}>
+                              {tool.name}
+                            </option>
+                          ))}
+                        </NativeSelect>
+                      </Field>
+                    ) : null}
+
+                    {selected.kind === "agent" ||
+                    selected.kind === "transfer" ||
+                    selected.kind === "tool" ? (
+                      <ConditionEditor
+                        label="Completion"
+                        value={completion}
+                        onChange={(condition) => updateConfig("completion", condition ?? undefined)}
+                        tools={tools}
+                        allowed={
+                          selected.kind === "tool"
+                            ? ["always", "tool_result"]
+                            : ["always", "caller_text"]
+                        }
+                        defaultTool={
+                          selected.kind === "tool"
+                            ? String(selected.config.tool ?? "")
+                            : undefined
+                        }
+                      />
+                    ) : null}
+
                     <div className="border-t border-border pt-3">
                       <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
                         Configuration
                       </div>
                       <div className="space-y-2.5">
-                        {Object.entries(selected.config).length === 0 ? (
+                        {advancedEntries.length === 0 ? (
                           <p className="text-[11px] text-muted-foreground">
-                            No configuration values on this node.
+                            No additional configuration values on this node.
                           </p>
                         ) : null}
-                        {Object.entries(selected.config).map(([key, value]) => (
+                        {advancedEntries.map(([key, value]) => (
                           <Field key={key} label={key.replaceAll("_", " ")}>
-                            {key === "message" || key === "intents" || key === "required" ? (
+                            {key === "message" ||
+                            key === "intents" ||
+                            key === "required" ||
+                            key === "instructions" ||
+                            key === "prompt" ||
+                            key === "description" ? (
                               <Textarea
-                                value={value}
+                                value={typeof value === "string" ? value : JSON.stringify(value)}
                                 onChange={(event) => updateConfig(key, event.target.value)}
                                 className="min-h-14 text-[11px]"
                               />
                             ) : (
                               <Input
-                                value={value}
+                                value={typeof value === "string" ? value : JSON.stringify(value)}
                                 onChange={(event) => updateConfig(key, event.target.value)}
                                 className="h-8 text-xs"
                               />
@@ -504,6 +990,92 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                         ))}
                       </div>
                     </div>
+
+                    <div className="border-t border-border pt-3">
+                      <div className="mb-2 flex items-center justify-between">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
+                          Branches
+                        </div>
+                        <Button variant="secondary" size="xs" onClick={addEdge}>
+                          <Plus className="size-3" /> Add branch
+                        </Button>
+                      </div>
+                      <div className="space-y-2.5">
+                        {outgoing.length === 0 ? (
+                          <p className="text-[11px] text-muted-foreground">
+                            No outgoing branch. The step waits after completion until a branch is
+                            added.
+                          </p>
+                        ) : null}
+                        {outgoing.map((edge) => (
+                          <div
+                            key={edge.id}
+                            className="space-y-2 rounded-lg border border-border p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <Badge variant="outline">{edge.id}</Badge>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                className="text-danger hover:bg-danger-soft hover:text-danger"
+                                onClick={() => removeEdge(edge.id)}
+                              >
+                                Remove
+                              </Button>
+                            </div>
+                            <Field label="Target">
+                              <NativeSelect
+                                value={edge.to}
+                                onChange={(event) =>
+                                  updateEdge(edge.id, { to: event.target.value })
+                                }
+                              >
+                                {nodes
+                                  .filter((node) => node.id !== selected.id)
+                                  .map((node) => (
+                                    <option key={node.id} value={node.id}>
+                                      {node.title} ({node.id})
+                                    </option>
+                                  ))}
+                              </NativeSelect>
+                            </Field>
+                            <div className="grid grid-cols-2 gap-2">
+                              <Field label="Label">
+                                <Input
+                                  value={edge.label ?? ""}
+                                  onChange={(event) =>
+                                    updateEdge(edge.id, { label: event.target.value })
+                                  }
+                                  className="h-8 text-xs"
+                                  placeholder="Optional"
+                                />
+                              </Field>
+                              <Field label="Priority">
+                                <Input
+                                  type="number"
+                                  value={edge.priority}
+                                  onChange={(event) =>
+                                    updateEdge(edge.id, {
+                                      priority: Number(event.target.value) || 0,
+                                    })
+                                  }
+                                  className="h-8 text-xs"
+                                />
+                              </Field>
+                            </div>
+                            <ConditionEditor
+                              value={edge.condition ?? null}
+                              onChange={(condition) =>
+                                updateEdge(edge.id, { condition })
+                              }
+                              tools={tools}
+                              allowed={["always", "caller_text", "tool_result"]}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
                     <div className="flex gap-2 border-t border-border pt-3">
                       <Button
                         variant="secondary"

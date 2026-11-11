@@ -12,6 +12,33 @@ export interface RuntimeTranscriptItem {
   latency_ms?: number | null;
 }
 
+export interface RuntimeWorkflowTransition {
+  turn: number;
+  from: string;
+  to: string;
+  reason: string;
+  automatic: boolean;
+  tool_call_id: number | null;
+  condition: unknown;
+}
+
+export interface RuntimeWorkflowState {
+  schema_version?: number;
+  node_id?: string;
+  visited?: string[];
+  ended?: boolean;
+  turn?: number;
+  transition_count?: number;
+  turn_automatic_count?: number;
+  transitions?: RuntimeWorkflowTransition[];
+  waiting_reason?: string;
+  limit_reached?: string;
+  limit_detail?: string;
+  last_transition?: RuntimeWorkflowTransition;
+  last_waiting?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface RuntimeSession {
   id: string;
   release_id: string | null;
@@ -28,6 +55,7 @@ export interface RuntimeSession {
   updated_at: string;
   ended_at: string | null;
   transcript: RuntimeTranscriptItem[];
+  workflow_state: RuntimeWorkflowState;
 }
 
 export interface RuntimeCitation {
@@ -68,6 +96,7 @@ export interface RuntimeReply {
   provider_error: string | null;
   took_ms: number;
   session_status: RuntimeSessionStatus;
+  workflow_state: RuntimeWorkflowState;
 }
 
 export type RuntimeEvent =

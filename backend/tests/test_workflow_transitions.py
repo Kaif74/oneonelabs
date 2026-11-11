@@ -14,7 +14,12 @@ from app.publication import AgentRelease, capture_config
 from app.runtime import RuntimeProviderError, process_message
 from app.runtime_stream import TurnCancelled
 from app.seed import DEMO_WORKSPACE_ID
-from app.workflow_engine import validate_workflow_graph
+from app.workflow_engine import (
+    advance_state,
+    prepare_turn,
+    validate_workflow_graph,
+    workflow_closing_guidance,
+)
 
 BASE = "/api/v1"
 AGENT = "hotel-reservation-agent"
@@ -159,8 +164,13 @@ def test_tool_success_advances_from_current_turn_evidence(
     ]
     _save(client, nodes, edges)
 
+    closing_prompts = []
+
     def reply(payload, *_):
         if payload["messages"][-1]["role"] == "tool":
+            if "Close the conversation politely" in payload["messages"][0]["content"]:
+                assert "tools" not in payload
+                closing_prompts.append(payload["messages"][0]["content"])
             return {"content": "The room is available."}
         return {
             "content": "",
@@ -192,6 +202,71 @@ def test_tool_success_advances_from_current_turn_evidence(
     transition = event["workflow_state"]["transitions"][-1]
     assert transition["from"] == "check" and transition["to"] == "close"
     assert transition["tool_call_id"] == event["tools"][0]["call_id"]
+    assert len(closing_prompts) == 1
+
+
+@pytest.mark.parametrize("completion", [None, {"type": "always"}])
+def test_tool_step_requires_evidence_from_selected_tool(completion) -> None:
+    nodes, edges = _simple_workflow()
+    nodes[1].update(
+        kind="tool",
+        config={"tool": "check_availability", "completion": completion},
+    )
+    edges.insert(
+        1,
+        {
+            "id": "caller_branch",
+            "from": "collect",
+            "to": "close",
+            "priority": 0,
+            "condition": {"type": "caller_text", "operator": "contains", "value": "Friday"},
+        },
+    )
+    workflow = AgentWorkflow(agent_id=AGENT, schema_version=2, nodes=nodes, edges=edges)
+    turn = prepare_turn(workflow, {}, "Friday")
+
+    for events in ([], [{"name": "another_tool", "status": "success"}]):
+        state = advance_state(workflow, turn.state, "Friday", tool_events=events)
+        assert state["node_id"] == "collect"
+        assert state["waiting_reason"] == "completion_not_satisfied"
+
+    state = advance_state(
+        workflow,
+        turn.state,
+        "Friday",
+        tool_events=[{"name": "check_availability", "status": "success"}],
+    )
+    assert state["ended"] is True
+
+
+def test_closing_guidance_follows_the_precise_tool_result() -> None:
+    nodes, edges = _simple_workflow()
+    nodes.append({"id": "followup", "kind": "agent", "title": "Follow up"})
+    edges.append(
+        {
+            "id": "tool_branch",
+            "from": "collect",
+            "to": "followup",
+            "priority": 0,
+            "condition": {
+                "type": "tool_result",
+                "tool": "check_availability",
+                "field": "id",
+                "operator": "equals",
+                "value": 9007199254740993,
+            },
+        }
+    )
+    workflow = AgentWorkflow(agent_id=AGENT, schema_version=2, nodes=nodes, edges=edges)
+    turn = prepare_turn(workflow, {}, "Friday")
+    assert turn.resolve_closing_after_tools
+    assert "Goodbye." not in turn.guidance
+
+    result = {"name": "check_availability", "status": "success", "result": {}}
+    result["result"] = {"id": 9007199254740993}
+    assert not workflow_closing_guidance(workflow, turn.state, "Friday", [result])
+    result["result"] = {"id": 9007199254740992}
+    assert "Goodbye." in workflow_closing_guidance(workflow, turn.state, "Friday", [result])
 
 
 def test_tool_error_takes_explicit_failure_branch(

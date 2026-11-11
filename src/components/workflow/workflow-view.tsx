@@ -179,7 +179,13 @@ function parseLiteral(raw: string): string | number | boolean | null {
   if (value === "true") return true;
   if (value === "false") return false;
   if (value === "null") return null;
-  if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value);
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed === "string") return parsed;
+    if (typeof parsed === "number" && Number.isFinite(parsed)) return parsed;
+  } catch {
+    // Unquoted text is also accepted as a string.
+  }
   return raw;
 }
 
@@ -243,6 +249,7 @@ function ConditionEditor({
   label?: string;
 }) {
   const current: ConditionType = value?.type ?? "default";
+  const [literalDraft, setLiteralDraft] = React.useState<string | null>(null);
 
   function changeType(type: ConditionType) {
     if (type === "default") {
@@ -393,12 +400,15 @@ function ConditionEditor({
             </Field>
           </div>
           {value.operator !== "exists" ? (
-            <Field label="Value" hint="true, 42, text or null">
+            <Field label="Value" hint={'Use quotes for text like "true" or "00123"'}>
               <Input
-                value={literalText(value.value)}
-                onChange={(event) =>
-                  updateToolResult({ value: parseLiteral(event.target.value) })
-                }
+                value={literalDraft ?? JSON.stringify(value.value)}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  setLiteralDraft(raw);
+                  updateToolResult({ value: parseLiteral(raw) });
+                }}
+                onBlur={() => setLiteralDraft(null)}
                 className="h-8 text-xs"
                 placeholder="Typed literal"
               />
@@ -939,6 +949,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                     selected.kind === "transfer" ||
                     selected.kind === "tool" ? (
                       <ConditionEditor
+                        key={selected.id}
                         label="Completion"
                         value={completion}
                         onChange={(condition) => updateConfig("completion", condition ?? undefined)}

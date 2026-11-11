@@ -138,6 +138,7 @@ class WorkflowTurn:
     guidance: str
     state: dict[str, Any]
     terminal: bool
+    resolve_closing_after_tools: bool = False
 
 
 @dataclass
@@ -332,7 +333,10 @@ def _node_instruction(node: WorkflowNodeModel) -> str:
         tool_name = _config_text(node, "tool", "name") or title
         parts.append(f"Use the {tool_name} tool when it is needed for this step.")
         completion = _node_completion(node) or _default_completion(node)
-        parts.append(f"Complete this step only when {_condition_description(completion)}.")
+        if isinstance(completion, AlwaysCondition):
+            parts.append(f"Complete this step only after {tool_name} runs in this turn.")
+        else:
+            parts.append(f"Complete this step only when {_condition_description(completion)}.")
     elif node.kind == "logic":
         condition = _config_text(node, "condition", "intents", "required")
         parts.append("Decision point. Follow the branch that matches the caller's intent.")
@@ -409,8 +413,6 @@ def _typed_equals(actual: Any, expected: Any) -> bool:
         return actual is None and expected is None
     if not _same_type(actual, expected):
         return False
-    if isinstance(actual, (int, float)) and not isinstance(actual, bool):
-        return float(actual) == float(expected)
     return actual == expected
 
 
@@ -563,6 +565,31 @@ def _choose_edge(
         if evaluation.passed:
             return edge, evaluation
     return None, None
+
+
+def _transition_depends_on_tools(
+    node: WorkflowNodeModel,
+    nodes: dict[str, WorkflowNodeModel],
+    edges: list[WorkflowEdgeModel],
+) -> bool:
+    if node.kind == "tool":
+        return True
+    if node.kind == "end":
+        return False
+    pending = [node.id]
+    visited: set[str] = set()
+    while pending:
+        node_id = pending.pop()
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        for _, edge in _outgoing(edges, node_id):
+            if isinstance(edge.condition, ToolResultCondition):
+                return True
+            target = nodes.get(edge.to)
+            if target is not None and target.kind in {"trigger", "logic"}:
+                pending.append(target.id)
+    return False
 
 
 def _append_transition(
@@ -721,20 +748,6 @@ def _prepare_turn_v2(
     node = nodes.get(str(state.get("node_id") or "")) or node
     guidance = _node_instruction(node)
 
-    # Include the closing line in the same reply when an agent/transfer step's
-    # completion and branch are already known from caller text. The transition
-    # is still committed only after a successful, unblocked reply.
-    if node.kind in {"agent", "transfer"} and not state.get("ended"):
-        completion = _node_completion(node) or _default_completion(node)
-        evaluation = evaluate_condition(completion, user_text=user_text, tool_events=[])
-        if evaluation.passed:
-            edge, _ = _choose_edge(edges, node.id, user_text=user_text, tool_events=[])
-            next_node = nodes.get(edge.to) if edge is not None else None
-            if next_node is not None and next_node.kind == "end":
-                closing = _node_instruction(next_node)
-                if closing:
-                    guidance = f"{guidance}\n{closing}".strip()
-
     if node.kind == "end":
         state["ended"] = True
         state["waiting_reason"] = ""
@@ -743,10 +756,16 @@ def _prepare_turn_v2(
     else:
         state["waiting_reason"] = "awaiting_caller"
     state["active_node_id"] = node.id
+    resolve_closing_after_tools = _transition_depends_on_tools(node, nodes, edges)
+    if node.kind in {"agent", "transfer"} and not resolve_closing_after_tools:
+        closing = workflow_closing_guidance(workflow, state, user_text, [])
+        if closing:
+            guidance = f"{guidance}\n{closing}".strip()
     return WorkflowTurn(
         guidance=guidance,
         state=state,
         terminal=bool(state.get("ended")),
+        resolve_closing_after_tools=resolve_closing_after_tools,
     )
 
 
@@ -790,19 +809,24 @@ def _advance_state_v2(
 
     tool_events = tool_events or []
     completion = _node_completion(node) or _default_completion(node)
+    tool_name = _config_text(node, "tool", "name")
+    if node.kind == "tool" and isinstance(completion, AlwaysCondition):
+        completion = ToolResultCondition(type="tool_result", tool=tool_name)
     evaluation = evaluate_condition(completion, user_text=user_text, tool_events=tool_events)
     if not evaluation.passed:
         # A failed tool step may take an explicitly configured error branch.
         # An unconditional fallback is not an error branch and must not advance.
         if node.kind == "tool":
+            error_edges = [
+                edge for _, edge in _outgoing(edges, node.id)
+                if isinstance(edge.condition, ToolResultCondition)
+                and edge.condition.tool == tool_name
+                and edge.condition.status == "error"
+            ]
             edge, branch = _choose_edge(
-                edges, node.id, user_text=user_text, tool_events=tool_events
+                error_edges, node.id, user_text=user_text, tool_events=tool_events
             )
-            if (
-                edge is not None
-                and branch is not None
-                and not isinstance(branch.matched, AlwaysCondition)
-            ):
+            if edge is not None and branch is not None:
                 if _append_transition(
                     state,
                     source=node.id,
@@ -870,6 +894,25 @@ def _advance_state_v2(
         state["ended"] = nodes[str(state["node_id"])].kind == "end"
     state.pop("active_node_id", None)
     return state
+
+
+def workflow_closing_guidance(
+    workflow: AgentWorkflow,
+    state: dict[str, Any],
+    user_text: str,
+    tool_events: list[Any],
+) -> str:
+    resolved = _advance_state_v2(workflow, state, user_text, tool_events=tool_events)
+    if not resolved.get("ended") or resolved.get("limit_reached"):
+        return ""
+    return next(
+        (
+            _node_instruction(WorkflowNodeModel.model_validate(node))
+            for node in workflow.nodes
+            if node.get("id") == resolved.get("node_id") and node.get("kind") == "end"
+        ),
+        "",
+    )
 
 
 # --- Legacy version 1 behaviour -------------------------------------------------

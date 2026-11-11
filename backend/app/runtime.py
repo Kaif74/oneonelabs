@@ -37,12 +37,13 @@ from app.schemas import (
 )
 from app.security import decrypt_secret
 from app.services import unique_conversation_id
-from app.tools import execute_tool
+from app.tools import ToolArgumentError, ToolConfigError, execute_tool
 from app.workflow_engine import (
     advance_state,
     initial_state,
     load_workflow,
     prepare_turn,
+    workflow_closing_guidance,
     workflow_prompt,
 )
 
@@ -331,6 +332,7 @@ def session_payload(session: Session, runtime: RuntimeSession, agent: Agent) -> 
         updated_at=runtime.updated_at,
         ended_at=runtime.ended_at,
         transcript=transcript,
+        workflow_state=json.loads(json.dumps(runtime.workflow_state)),
     )
 
 
@@ -524,6 +526,7 @@ def generate_reply(
     instructions: list[str] | None = None,
     on_delta: Callable[[str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
+    closing_guidance: Callable[[list[RuntimeToolEvent]], str] | None = None,
 ) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
     settings = get_settings()
     from app.provider_connections import runtime_connection
@@ -582,6 +585,17 @@ def generate_reply(
         if len(tool_calls) > 8:
             raise RuntimeProviderError("Too many tool calls in one turn")
         if not tool_calls:
+            closing = closing_guidance(events) if closing_guidance else ""
+            if closing:
+                if check_cancelled:
+                    check_cancelled()
+                # The tool sequence is complete. Keep it fixed while composing the closing reply.
+                payload.pop("tools", None)
+                payload.pop("tool_choice", None)
+                messages[0]["content"] += f"\n\n{closing}"
+                message = _post_completion(payload, settings)
+                if message.get("tool_calls"):
+                    raise RuntimeProviderError("LLM provider requested a tool during closing")
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise RuntimeProviderError("LLM provider returned an empty reply")
@@ -623,7 +637,19 @@ def generate_reply(
                 continue
             if check_cancelled:
                 check_cancelled()
-            event, item = _run_tool(session, tool, agent, conversation_id, arguments, elapsed)
+            try:
+                event, item = _run_tool(
+                    session, tool, agent, conversation_id, arguments, elapsed
+                )
+            except (ToolArgumentError, ToolConfigError) as exc:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps({"error": str(exc)}),
+                    }
+                )
+                continue
             events.append(event)
             tool_items.append(item)
             messages.append(
@@ -687,13 +713,14 @@ def _process_message(
         if workflow is not None
         else None
     )
-    terminal = turn.terminal if turn is not None else False
+    terminal = bool(turn.terminal) if turn is not None else False
 
     if input_outcome.blocked:
         reply_text = input_outcome.text
         citations: list[KnowledgeSearchHit] = []
         tool_events: list[RuntimeToolEvent] = []
         tool_items: list[dict[str, Any]] = []
+        terminal = False
     else:
         instructions: list[str] = []
         procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
@@ -707,6 +734,12 @@ def _process_message(
         citations = search_knowledge(
             session, input_outcome.text, agent_id=agent.id, top_k=3
         ).results
+        closing_guidance = None
+        if turn is not None and turn.resolve_closing_after_tools:
+            def closing_guidance(events: list[RuntimeToolEvent]) -> str:
+                return workflow_closing_guidance(workflow, turn.state, input_outcome.text, events)
+
+            live_delta = None
         reply_text, tool_events, tool_items = generate_reply(
             session,
             agent,
@@ -717,6 +750,7 @@ def _process_message(
             instructions,
             live_delta,
             check_cancelled,
+            closing_guidance,
         )
 
         transcript.extend(tool_items)
@@ -727,10 +761,16 @@ def _process_message(
         reply_text = output_outcome.text
         if output_outcome.blocked:
             citations = []
+            terminal = False
 
-        if turn is not None:
-            runtime.workflow_state = advance_state(workflow, turn.state, input_outcome.text)
-            terminal = terminal or bool(runtime.workflow_state.get("ended"))
+        if turn is not None and not output_outcome.blocked:
+            runtime.workflow_state = advance_state(
+                workflow,
+                turn.state,
+                input_outcome.text,
+                tool_events=tool_events,
+            )
+            terminal = bool(runtime.workflow_state.get("ended"))
 
     if any(event.name == "end_call" and event.status == "success" for event in tool_events):
         terminal = True
@@ -738,7 +778,7 @@ def _process_message(
     assistant_item = _transcript_item("agent", reply_text, elapsed)
     if check_cancelled:
         check_cancelled()
-    if on_delta and (rules or input_outcome.blocked):
+    if on_delta and (live_delta is None or input_outcome.blocked):
         on_delta(reply_text)
     transcript.append(assistant_item)
 
@@ -763,6 +803,7 @@ def _process_message(
         provider_error=None,
         took_ms=round((time.perf_counter() - started) * 1000, 2),
         session_status=runtime.status,
+        workflow_state=json.loads(json.dumps(runtime.workflow_state)),
     )
 
 

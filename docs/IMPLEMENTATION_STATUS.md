@@ -1,4 +1,4 @@
-# Implementation status — 2026-11-10
+# Implementation status — 2026-11-11
 
 This is a development baseline and the first BYOK browser-runtime foundation. No release
 or cloud/provider/carrier certification is claimed. The product boundaries are Linux
@@ -57,11 +57,41 @@ Business tools use explicit fixtures and lifecycle webhooks are suppressed durin
 Text timing excludes speech. Pipecat audio/RTVI integration, judges and simulated callers
 remain future work; see [evaluation details](EVALUATION_DESIGN.md).
 
+## Validated workflow transitions
+
+Agent workflows now have a typed, versioned contract. `schema_version` 1 keeps the original
+turn-by-turn guidance behaviour; version 2 adds explicit step completion, deterministic
+branches, current-turn tool evidence, bounded cycles and transition evidence. The editor
+saves version 2, exposes conditions/completion/branches/tool selection, and surfaces
+validation issues. Drafts remain editable while structural errors exist; publication and
+session admission reject any `error` issue.
+
+Conditions are data only (`caller_text`, `tool_result`, `always`), with typed literal
+comparisons and dotted result paths. No arbitrary code or expression evaluation is accepted.
+Tool conditions inspect only the matching current-turn execution/result. Edges sort by
+priority, then conditioned edges before a fallback, then declaration order. Bounds are 25
+automatic transitions per turn, 200 transitions per session, 50 retained evidence entries
+and 100 visited nodes.
+
+The runtime persists `workflow_state` only after a successful, unblocked turn. Provider
+errors, cancellation and input/output guardrail blocking preserve the prior step so the
+caller can retry. A successful `end_call` still ends the session. Runtime replies, session
+reads and evaluation turn evidence expose the same bounded state, including transition
+history, waiting reasons and limit diagnostics.
+
+This work covers deterministic text/runtime behaviour. It does not qualify English/Hindi
+speech, audio interruption, carrier transfer or telephony latency. A PostgreSQL
+restricted-role regression for workflow persistence exists but was not executed in this
+environment because neither a Docker daemon nor a local PostgreSQL server was available;
+SQLite migration up/down/up and the deterministic backend suite passed. The frontend
+typecheck and production build passed; the repository has no lint script or ESLint
+dependency, so `npm run lint` could not be run.
+
 ## Remaining release gates
 
 | Milestone | Required work still outstanding |
 | --- | --- |
-| 2 — Execution | Separate voice workers; validated workflow transitions; CPU multilingual-e5-base/shared versioned 768-dimensional indexes; full provider failure and cancellation qualification. Durable ingestion jobs, shared scripted text evaluations, immutable releases and session pinning are implemented; knowledge is currently copied into the snapshot rather than stored as a shared versioned index. Worker restart/duplicate-delivery smoke checks pass locally; audio and production capacity remain unqualified. |
+| 2 — Execution | Separate voice workers; CPU multilingual-e5-base/shared versioned 768-dimensional indexes; full provider failure and cancellation qualification. Validated workflow transitions, durable ingestion jobs, shared scripted text evaluations, immutable releases and session pinning are implemented; knowledge is currently copied into the snapshot rather than stored as a shared versioned index. Workflow semantics are tested deterministically in text only; PostgreSQL runtime-role workflow persistence was not executed here, and audio/production capacity remain unqualified. |
 | 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. |
 | 5 — Access passes | Separate purchase/activation service with private signing key; locally verified installation-bound 7/30-day entitlements; activation/replay/renewal/clock/restore tests; expiry stops admission and outbound dispatch while active calls finish and data/login/export remain; explicit campaign resume after renewal; receipts/support definition. |

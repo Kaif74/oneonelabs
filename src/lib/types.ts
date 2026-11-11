@@ -707,6 +707,48 @@ export interface WebhookTestResult {
 
 export type WorkflowNodeKind = "trigger" | "agent" | "tool" | "logic" | "transfer" | "end";
 
+export type CallerTextOperator = "contains" | "equals" | "starts_with" | "ends_with";
+
+export type ToolValueOperator =
+  | "equals"
+  | "not_equals"
+  | "contains"
+  | "greater_than"
+  | "greater_or_equal"
+  | "less_than"
+  | "less_or_equal"
+  | "exists";
+
+export interface CallerTextCondition {
+  type: "caller_text";
+  operator: CallerTextOperator;
+  value: string;
+  case_sensitive?: boolean;
+}
+
+export interface ToolResultCondition {
+  type: "tool_result";
+  tool: string;
+  status?: "success" | "error" | null;
+  field?: string | null;
+  operator: ToolValueOperator;
+  value?: string | number | boolean | null;
+}
+
+export interface AlwaysCondition {
+  type: "always";
+}
+
+export type WorkflowCondition = CallerTextCondition | ToolResultCondition | AlwaysCondition;
+
+export interface WorkflowValidationIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  nodeId?: string | null;
+  edgeId?: string | null;
+}
+
 export interface WorkflowNode {
   id: string;
   kind: WorkflowNodeKind;
@@ -714,7 +756,7 @@ export interface WorkflowNode {
   subtitle: string;
   x: number;
   y: number;
-  config: Record<string, string>;
+  config: Record<string, unknown>;
 }
 
 export interface WorkflowEdge {
@@ -722,6 +764,8 @@ export interface WorkflowEdge {
   from: string;
   to: string;
   label?: string;
+  priority: number;
+  condition?: WorkflowCondition | null;
 }
 
 export type DataPurgeScope =

@@ -74,6 +74,56 @@ that contain old plaintext credentials is part of the operator's retention polic
 
 ## Runtime limits and diagnostics
 
+### Workflow contracts and transitions
+
+Workflow documents are versioned. Existing rows migrate as `schema_version=1` and keep the
+original turn-by-turn behavior; new workflows and saves from the editor use version 2.
+Pinned releases and started sessions keep the version captured in their execution snapshot,
+so editing or republishing a draft does not change a live session or an older release.
+Unversioned pinned snapshots are treated as version 1. To adopt version 2 semantics for a
+published agent, save the workflow in the editor and publish a new release.
+
+Version 2 semantics:
+
+- A trigger or logic node resolves its outgoing branch before the model reply. Branches
+  sort by ascending `priority`, then conditioned edges before an unconditional/`always`
+  fallback, then declaration order. The first match wins.
+- Agent and transfer steps wait for their `completion` condition. The default is `always`,
+  which advances after a successful turn. Tool steps wait for the current turn's tool
+  call and default to `status=success` for the selected tool.
+- Tool conditions inspect only tool events from the current turn. Status-only conditions
+  are supported. Result fields use dotted paths and typed comparisons; there is no code,
+  template or expression evaluation. When a tool is called more than once in a turn, the
+  last matching call is evaluated.
+- A failed tool step may advance only through an explicitly conditioned branch (for
+  example `status=error`). An unconditional fallback is not taken on failure. A missing
+  call, missing field or type mismatch leaves the step waiting.
+- An end node terminates the session only after a satisfied transition reaches it. A
+  successful `end_call` still terminates independently.
+- Bounds: 25 automatic transitions per turn, 200 transitions per session, 50 retained
+  transition-evidence entries and 100 visited nodes. Hitting a bound records
+  `limit_reached`/`limit_detail` in state and stops automatic advancement.
+- State persists only when a turn finalizes successfully and is not blocked. Provider
+  errors, cancellation and input/output guardrail blocks leave the previous step intact so
+  the caller can retry. `waiting_reason` and `last_waiting` explain waiting steps.
+
+`GET /api/v1/agents/{id}/workflow` returns `schema_version` and `validation_issues`.
+`PUT` requires an owner/admin, normalizes the document, upgrades it to version 2 and
+returns 422 for malformed typed conditions. Structural graph errors (duplicate or dangling
+ids, invalid entry/end wiring, missing or unavailable tools, mismatched tool conditions,
+invalid completion types) are saved and returned as issues so drafts remain editable;
+publication and session admission reject any `error` issue with 409. Warnings (legacy graph,
+no trigger, logic without fallback) do not block. Runtime replies and
+`GET /api/v1/runtime/sessions/{id}` include `workflow_state`; evaluation turn evidence
+includes the same state. Transition evidence contains turn, source/target, reason
+(`automatic`, `condition`, `fallback`), automatic flag, tool call id and the matched
+condition.
+
+This section covers deterministic text behavior only. It does not establish English/Hindi
+speech recognition, audio interruption, carrier transfer or telephony timing. The
+PostgreSQL runtime-role workflow regression is opt-in; run it with the verification Compose
+project before a release.
+
 ### Publication and session configuration
 
 Owners/admins publish from the agent Versions screen or `POST /api/v1/agents/{id}/publish`.

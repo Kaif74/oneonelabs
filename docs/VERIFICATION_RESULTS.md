@@ -1,4 +1,24 @@
-# Verification record — 2026-11-10
+# Verification record — 2026-11-11
+
+## Validated workflow transitions checkpoint — 2026-11-11
+
+- Focused workflow suite: **24 passed**. Full deterministic backend suite: **230 passed,
+  5 skipped**. The skips are the opt-in PostgreSQL/Redis tests; no PostgreSQL workflow
+  execution was possible because this environment has neither a Docker daemon nor a local
+  PostgreSQL server. A restricted-role workflow persistence regression is included and
+  remains unexecuted here.
+- SQLite migration `c1e7a9b3d5f2` upgrade → downgrade → upgrade passed. A pre-existing
+  workflow row received `schema_version=1` after upgrade and survived the round trip.
+- Python lint passed. Frontend `npm run typecheck` and the production build passed. The
+  repository has no lint script or ESLint dependency, so frontend lint could not be run.
+- Regressions cover caller-text completion, current-turn tool success/error/missing/
+  unrelated/earlier calls, invalid tool arguments, branch priority/fallback, turn and
+  session transition bounds, provider errors, input/output guardrail blocking, cancellation,
+  legacy release pinning, empty workflows, admin writes and structured save/reload.
+- Evidence is exposed through runtime replies, session reads and evaluation turn events.
+  All checks use deterministic adapters. No paid provider, carrier or cloud usage occurred.
+  English/Hindi speech, audio interruption, carrier transfer and telephony qualification
+  remain unverified.
 
 ## Durable knowledge ingestion review checkpoint
 

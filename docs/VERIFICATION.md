@@ -12,6 +12,26 @@ uv run pytest -p no:cacheprovider
 uv run ruff check app tests ../scripts
 ```
 
+Workflow transition checks and the SQLite migration round trip:
+
+```powershell
+cd backend
+uv run pytest tests/test_workflow_transitions.py -p no:cacheprovider
+$env:ONEONE_DATABASE_URL='sqlite:///./workflow-migration-verification.db'
+uv run alembic upgrade head
+uv run alembic downgrade b9d4f6a7c8e1
+uv run alembic upgrade head
+Remove-Item workflow-migration-verification.db
+```
+
+The focused suite covers step completion, tool success/failure/missing calls/invalid
+arguments, branch priority and fallback, bounded cycles, guardrail and provider-error
+preservation, cancellation, legacy pinning, empty workflows and validation. It uses
+deterministic provider/tool adapters and does not exercise speech or carrier paths. The
+PostgreSQL workflow persistence regression runs with the opt-in commands below and is
+skipped when `ONEONE_TEST_DATABASE_URL` is unset. This repository has no frontend lint
+script or ESLint dependency; run typecheck/build and do not report lint as passed.
+
 ## PostgreSQL and Redis
 
 The verification Compose project uses disposable PostgreSQL tmpfs and localhost-only test

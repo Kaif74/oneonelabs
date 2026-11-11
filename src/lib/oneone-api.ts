@@ -55,9 +55,11 @@ import type {
   WebhookEventInfo,
   WebhookStats,
   WebhookTestResult,
+  WorkflowCondition,
   WorkflowEdge,
   WorkflowNode,
   WorkflowNodeKind,
+  WorkflowValidationIssue,
   WorkspaceAnalytics,
 } from "./types";
 
@@ -772,11 +774,21 @@ interface ApiVersion {
   created_at: string;
 }
 
+interface ApiWorkflowValidationIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  node_id: string | null;
+  edge_id: string | null;
+}
+
 interface ApiWorkflow {
   id: string;
   agent_id: string;
+  schema_version: number;
   nodes: Array<Record<string, unknown>>;
   edges: Array<Record<string, unknown>>;
+  validation_issues: ApiWorkflowValidationIssue[];
   updated_by: string;
   updated_at: string;
 }
@@ -1511,12 +1523,7 @@ function mapVersion(version: ApiVersion): Version {
 function mapWorkflowNode(raw: Record<string, unknown>): WorkflowNode {
   const config =
     raw.config && typeof raw.config === "object" && !Array.isArray(raw.config)
-      ? Object.fromEntries(
-          Object.entries(raw.config as Record<string, unknown>).map(([key, value]) => [
-            key,
-            typeof value === "string" ? value : JSON.stringify(value),
-          ])
-        )
+      ? { ...(raw.config as Record<string, unknown>) }
       : {};
   return {
     id: typeof raw.id === "string" ? raw.id : `node_${Math.random().toString(36).slice(2, 10)}`,
@@ -1529,12 +1536,72 @@ function mapWorkflowNode(raw: Record<string, unknown>): WorkflowNode {
   };
 }
 
+function mapWorkflowCondition(raw: unknown): WorkflowCondition | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (value.type === "always") return { type: "always" };
+  if (value.type === "caller_text" && typeof value.value === "string") {
+    return {
+      type: "caller_text",
+      operator: oneOf(
+        ["contains", "equals", "starts_with", "ends_with"] as const,
+        String(value.operator ?? "contains"),
+        "contains"
+      ),
+      value: value.value,
+      case_sensitive: value.case_sensitive === true,
+    };
+  }
+  if (value.type === "tool_result" && typeof value.tool === "string") {
+    return {
+      type: "tool_result",
+      tool: value.tool,
+      status:
+        value.status === "success" || value.status === "error" ? value.status : null,
+      field: typeof value.field === "string" ? value.field : null,
+      operator: oneOf(
+        [
+          "equals",
+          "not_equals",
+          "contains",
+          "greater_than",
+          "greater_or_equal",
+          "less_than",
+          "less_or_equal",
+          "exists",
+        ] as const,
+        String(value.operator ?? "equals"),
+        "equals"
+      ),
+      value:
+        typeof value.value === "string" ||
+        typeof value.value === "number" ||
+        typeof value.value === "boolean"
+          ? value.value
+          : null,
+    };
+  }
+  return null;
+}
+
+function mapWorkflowValidationIssue(raw: ApiWorkflowValidationIssue): WorkflowValidationIssue {
+  return {
+    severity: raw.severity,
+    code: raw.code,
+    message: raw.message,
+    nodeId: raw.node_id,
+    edgeId: raw.edge_id,
+  };
+}
+
 function mapWorkflowEdge(raw: Record<string, unknown>): WorkflowEdge {
   return {
     id: typeof raw.id === "string" ? raw.id : `edge_${Math.random().toString(36).slice(2, 10)}`,
     from: typeof raw.from === "string" ? raw.from : "",
     to: typeof raw.to === "string" ? raw.to : "",
     ...(typeof raw.label === "string" && raw.label ? { label: raw.label } : {}),
+    priority: typeof raw.priority === "number" ? raw.priority : 0,
+    condition: mapWorkflowCondition(raw.condition),
   };
 }
 
@@ -2794,8 +2861,10 @@ export async function restoreAgentVersion(
 export interface Workflow {
   id: string;
   agentId: string;
+  schemaVersion: number;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
+  validationIssues: WorkflowValidationIssue[];
   updatedBy: string;
   updatedAt: string;
 }
@@ -2804,8 +2873,10 @@ function mapWorkflow(workflow: ApiWorkflow): Workflow {
   return {
     id: workflow.id,
     agentId: workflow.agent_id,
+    schemaVersion: workflow.schema_version,
     nodes: workflow.nodes.map(mapWorkflowNode),
     edges: workflow.edges.map(mapWorkflowEdge),
+    validationIssues: (workflow.validation_issues ?? []).map(mapWorkflowValidationIssue),
     updatedBy: workflow.updated_by,
     updatedAt: ensureUtc(workflow.updated_at),
   };
@@ -2826,7 +2897,7 @@ export async function updateAgentWorkflow(
   const data = await apiSend<ApiWorkflow>(
     `/agents/${encodeURIComponent(agentId)}/workflow`,
     "PUT",
-    { nodes, edges }
+    { schema_version: 2, nodes, edges }
   );
   return mapWorkflow(data);
 }

@@ -46,6 +46,7 @@ TERMINAL_CALL_STATUSES = frozenset({"completed", "missed", "voicemail", "failed"
 
 CLOSE_INVALID_PROTOCOL = 4400
 CLOSE_AUDIO_UNAVAILABLE = 4403
+CLOSE_FORBIDDEN = 4403
 CLOSE_UNKNOWN_TARGET = 4404
 CLOSE_CONFLICT = 4409
 CLOSE_PIPELINE_FAILED = 1011
@@ -206,13 +207,6 @@ def resolve_media_stream_target(
             "Twilio start event is missing start.streamSid",
             close_code=CLOSE_INVALID_PROTOCOL,
         )
-    if account_sid and settings.twilio_configured:
-        if account_sid != settings.twilio_account_sid:
-            raise MediaStreamRejected(
-                "Twilio account SID does not match this deployment",
-                close_code=CLOSE_CONFLICT,
-            )
-
     call_id = _custom_parameter(custom_parameters, "call_id")
     session_id = _custom_parameter(custom_parameters, "session_id")
     if not session_id:
@@ -647,6 +641,17 @@ async def run_twilio_media_stream(websocket: WebSocket, engine: Engine) -> None:
     """Serve one Twilio Media Streams WebSocket connection."""
     settings = get_settings()
     await websocket.accept()
+
+    if (
+        not settings.telephony_legacy_media_enabled
+        or not settings.telephony_media_token.strip()
+    ):
+        await _send_error(
+            websocket,
+            "Legacy Twilio media is disabled; use the dedicated voice-worker pipeline.",
+        )
+        await _close(websocket, CLOSE_FORBIDDEN)
+        return
 
     if not audio_available(settings):
         await _send_error(

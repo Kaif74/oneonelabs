@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text, update
+from sqlalchemy import delete, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, create_engine, select
@@ -16,11 +16,14 @@ from app.models import (
     Agent,
     AgentTest,
     AgentWorkflow,
+    CarrierConnection,
+    CarrierNumber,
     Conversation,
     Guardrail,
     KnowledgeChunk,
     KnowledgeDocument,
     KnowledgeJob,
+    PhoneNumber,
     RuntimeSession,
     Workspace,
     utcnow,
@@ -373,4 +376,129 @@ def test_postgres_voice_generation_fences_stale_writes(pg_engine):
                 session.commit()
         with Session(pg_engine) as session:
             session.delete(session.get(Workspace, workspace_id))
+            session.commit()
+
+
+def test_postgres_carrier_tables_are_workspace_scoped(pg_engine):
+    suffix = uuid4().hex
+    a, b = f"ws_carrier_a_{suffix}", f"ws_carrier_b_{suffix}"
+    conn_a, conn_b = f"conn_a_{suffix}", f"conn_b_{suffix}"
+    num_a, num_b = f"num_a_{suffix}", f"num_b_{suffix}"
+    phone_a, phone_b = f"phone_a_{suffix}", f"phone_b_{suffix}"
+
+    # Plain sessions model trusted bootstrap/migration work: both tenants are
+    # provisioned directly, so the restricted-role scoping is what is under test.
+    with Session(pg_engine) as session:
+        session.add_all([Workspace(id=a, name="A", slug=a), Workspace(id=b, name="B", slug=b)])
+        session.commit()
+        session.add_all(
+            [
+                PhoneNumber(id=phone_a, workspace_id=a, number=f"+1555{suffix[:8]}", label="A"),
+                PhoneNumber(id=phone_b, workspace_id=b, number=f"+1556{suffix[:8]}", label="B"),
+            ]
+        )
+        session.commit()
+        session.add_all(
+            [
+                CarrierConnection(
+                    id=conn_a,
+                    workspace_id=a,
+                    name="A carrier",
+                    account_ref=f"AC_a_{suffix}",
+                ),
+                CarrierConnection(
+                    id=conn_b,
+                    workspace_id=b,
+                    name="B carrier",
+                    account_ref=f"AC_b_{suffix}",
+                ),
+            ]
+        )
+        session.commit()
+        session.add_all(
+            [
+                CarrierNumber(
+                    id=num_a,
+                    workspace_id=a,
+                    carrier_connection_id=conn_a,
+                    phone_number_id=phone_a,
+                    account_sid=f"AC_a_{suffix}",
+                    number_sid=f"PN_a_{suffix}",
+                    normalized_number=f"+1555{suffix[:8]}",
+                ),
+                CarrierNumber(
+                    id=num_b,
+                    workspace_id=b,
+                    carrier_connection_id=conn_b,
+                    phone_number_id=phone_b,
+                    account_sid=f"AC_b_{suffix}",
+                    number_sid=f"PN_b_{suffix}",
+                    normalized_number=f"+1556{suffix[:8]}",
+                ),
+            ]
+        )
+        session.commit()
+
+    try:
+        with TenantSession(pg_engine, workspace_id=a) as session:
+            # Reads of the other tenant are invisible, by identity and by query.
+            assert session.get(CarrierConnection, conn_b) is None
+            assert session.get(CarrierNumber, num_b) is None
+            assert [
+                row.id
+                for row in session.exec(
+                    select(CarrierConnection).where(
+                        CarrierConnection.id.in_([conn_a, conn_b])
+                    )
+                )
+            ] == [conn_a]
+            assert [
+                row.id
+                for row in session.exec(
+                    select(CarrierNumber).where(CarrierNumber.id.in_([num_a, num_b]))
+                )
+            ] == [num_a]
+
+            # A cross-workspace UPDATE/DELETE statement is scoped away entirely.
+            changed = session.execute(
+                update(CarrierConnection)
+                .where(CarrierConnection.id == conn_b)
+                .values(name="stolen")
+            )
+            assert changed.rowcount == 0
+            removed = session.execute(
+                delete(CarrierNumber).where(CarrierNumber.id == num_b)
+            )
+            assert removed.rowcount == 0
+
+            # Reassigning our own row's workspace is rejected before it reaches SQL.
+            stolen = session.get(CarrierConnection, conn_a)
+            stolen.workspace_id = b
+            with pytest.raises(RuntimeError, match="Workspace reassignment rejected"):
+                session.flush()
+            session.rollback()
+
+        # Neither the update nor the delete escaped its tenant.
+        with Session(pg_engine) as session:
+            assert session.get(CarrierConnection, conn_b).name == "B carrier"
+            assert session.get(CarrierNumber, num_b) is not None
+    finally:
+        with Session(pg_engine) as session:
+            for row in session.exec(
+                select(CarrierNumber).where(CarrierNumber.workspace_id.in_([a, b]))
+            ):
+                session.delete(row)
+            session.commit()
+            for row in session.exec(
+                select(CarrierConnection).where(CarrierConnection.workspace_id.in_([a, b]))
+            ):
+                session.delete(row)
+            session.commit()
+            for row in session.exec(
+                select(PhoneNumber).where(PhoneNumber.workspace_id.in_([a, b]))
+            ):
+                session.delete(row)
+            session.commit()
+            session.delete(session.get(Workspace, a))
+            session.delete(session.get(Workspace, b))
             session.commit()

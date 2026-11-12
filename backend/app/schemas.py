@@ -666,6 +666,7 @@ class CallRead(BaseModel):
     recording_url: str
     conversation_id: str | None
     provider_call_id: str = ""
+    carrier_request_state: str = "none"
     started_at: datetime
     ended_at: datetime | None
     created_at: datetime

@@ -429,6 +429,64 @@ The worker path has deterministic multi-process checks. Real English/Hindi speec
 public-network interruption/latency and the ten-call soak remain release gates. See
 `VERIFICATION.md` for the disposable test harness and measured fixture results.
 
+## Twilio workspace accounts and call control
+
+Twilio calling uses workspace-owned accounts. Owners/admins create, list, rename, test,
+rotate and revoke them under `/api/v1/telephony/carriers/twilio` (`POST`/`GET` for the
+collection and `/twilio/{connection_id}` with `/test`, `/rotate`, `/revoke` for the
+per-account actions). Credentials are encrypted at rest with `ONEONE_SECRET_KEY` and are
+never returned by read APIs; responses expose only whether credentials exist and the last
+redacted error. An account is `connected` only after a successful probe against the Twilio
+REST API. Revoking an account clears its credentials and marks its verified numbers revoked;
+create a new account rather than reusing a revoked one, and drain any in-flight carrier
+sockets separately at the provider.
+
+A number becomes routable only after ownership is verified through the Twilio REST API.
+`POST .../twilio/{connection_id}/numbers` registers and verifies a number,
+`.../numbers/{registration_id}/verify` re-verifies, and `.../numbers/{registration_id}/revoke`
+stops routing. Verification confirms the account owns the number and that voice is enabled;
+a failure fails the registration closed and nothing is trusted from the stored number
+record. Connect a workspace account and verify a number before enabling inbound or outbound
+calling.
+
+Set `ONEONE_TELEPHONY_PUBLIC_BASE_URL` to the exact externally visible base URL Twilio calls
+(for example `https://app.example.com`). It is authoritative for reconstructing the signed
+callback URL; `ONEONE_TELEPHONY_WEBHOOK_BASE_URL` remains a compatibility alias. The
+signature is computed over this configured public URL, and forwarded headers
+(`X-Forwarded-*`) are never trusted, so the proxy must forward the original path and any
+query string unchanged. In production an unset public base URL makes callbacks fail closed
+rather than infer the internal host.
+
+`POST /api/v1/telephony/twilio/inbound` verifies the Twilio signature, resolves a verified
+workspace number, and creates at most one call per signed delivery (idempotent, deduplicated
+by call SID). Routing requires an existing, non-paused agent with a published release;
+otherwise the response is a configured human-destination `Dial` or the spoken fallback in
+`ONEONE_TELEPHONY_UNAVAILABLE_MESSAGE`. `POST /api/v1/telephony/twilio/status` verifies the
+signature and account, deduplicates deliveries, and applies a state machine whose terminal
+states are absorbing: late or out-of-order events are recorded but never reopen an ended
+call. Outbound calls persist the call row before the carrier dial so an early callback can
+reconcile; a dial timeout with no response is recorded as `carrier_request_state="ambiguous"`
+and must not be redialed automatically.
+
+To migrate an older installation that used installation-level Twilio credentials, set
+`ONEONE_TWILIO_ACCOUNT_SID`/`ONEONE_TWILIO_AUTH_TOKEN` and temporarily set
+`ONEONE_ALLOW_INSTALLATION_TWILIO=true`, then call
+`POST /api/v1/telephony/carriers/twilio/import-installation`. Only existing Twilio numbers
+whose configured account SID matches the installation account are considered, and ownership
+is still verified through Twilio. Turn the flag back off after importing.
+
+Known limitation: a Twilio account SID is currently unique across the whole installation,
+so a workspace that registers an SID prevents any other workspace from registering the same
+SID. Treat account SIDs as installation-scoped secret identifiers, and recover a
+mis-registered SID through operator-level database access until per-workspace account
+ownership is implemented.
+
+The legacy Twilio Media Streams WebSocket is a private development path, not the production
+carrier-audio path. It stays disabled unless `ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED=true`
+and a non-empty `ONEONE_TELEPHONY_MEDIA_TOKEN` are both set; enabling the flag without a
+token fails startup. Carrier audio is not qualified: real Twilio network verification, live
+number-ownership checks and end-to-end audio remain unverified because no live Twilio account
+is available in CI.
 ## Licensing
 
 The pass licensing service is separate from the customer installation. See
@@ -477,10 +535,11 @@ do not co-locate it with the customer database.
 ## Carrier restrictions
 
 Existing carrier/media code is partial and not a supported public calling deployment.
-The public Caddy route rejects the legacy media WebSocket with 503. Configure the legacy
-media token if exercising its private development route; browser
-tickets do not authorize carrier streams. Do not expose carrier routes for customer calling
-until signature/session authorization, inbound admission, callback deduplication, transfer,
-recording consent and license-expiry routing pass Milestone 3/5 acceptance. New campaigns
-default to unconfirmed consent, including the creation UI. Consent evidence and durable
-dispatch remain release blockers.
+Twilio callbacks now verify request signatures, resolve only verified workspace numbers and
+deduplicate deliveries, but the legacy media WebSocket remains disabled by default. The
+public Caddy route rejects that legacy media WebSocket with 503; browser tickets do not
+authorize carrier streams. Do not expose carrier routes for customer calling until transfer,
+recording consent and license-expiry routing pass Milestone 3/5 acceptance, and until live
+Twilio verification and carrier-audio qualification complete. New campaigns default to
+unconfirmed consent, including the creation UI. Consent evidence and durable dispatch remain
+release blockers.

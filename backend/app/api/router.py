@@ -6,6 +6,7 @@ from app.api.routes import (
     analytics,
     auth,
     campaigns,
+    carrier_accounts,
     channels,
     conversations,
     data,
@@ -35,6 +36,7 @@ api_router.include_router(agents.router)
 api_router.include_router(analytics.router)
 api_router.include_router(auth.router)
 api_router.include_router(campaigns.router)
+api_router.include_router(carrier_accounts.router)
 api_router.include_router(channels.router)
 api_router.include_router(conversations.router)
 api_router.include_router(data.router)

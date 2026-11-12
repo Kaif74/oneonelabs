@@ -45,3 +45,9 @@ __pycache__/
 # private knowledge upload storage
 /backend/knowledge-storage/
 /knowledge-storage/
+
+# local encrypted backups, recovery keys and restore staging
+/backups/
+/backup-secrets/
+/restore-secrets/
+/restore-storage/

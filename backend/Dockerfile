@@ -9,6 +9,23 @@ WORKDIR /app
 
 COPY --from=ghcr.io/astral-sh/uv:0.9.5 /uv /uvx /bin/
 
+# The backup command deliberately shells out to PostgreSQL's own client tools,
+# so the released application image can create and restore custom-format dumps.
+# The Compose database is PostgreSQL 16, so install the matching major from the
+# PostgreSQL APT repository; newer clients can emit settings an older server
+# cannot replay.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates gnupg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg \
+    && . /etc/os-release \
+    && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] http://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-16 \
+    && apt-get purge -y --auto-remove curl gnupg \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml uv.lock README.md ./
 ARG INSTALL_AUDIO=false
 RUN if [ "$INSTALL_AUDIO" = "true" ]; then \

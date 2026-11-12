@@ -284,6 +284,37 @@ services:
     healthcheck:
       disable: true
 
+  # One-off operator tooling; it is not started by a normal `docker compose up`.
+  # Create a backup from the live installation or restore into a *fresh*
+  # target project. The service uses the database owner role because pg_dump
+  # and pg_restore need read access (and restore needs schema creation rights).
+  backup:
+    profiles: ["backup"]
+    build:
+      context: ./backend
+    image: ${ONEONE_BACKEND_IMAGE:-oneone-backend:local}
+    entrypoint: []
+    command: ["python", "-m", "app.backup", "--help"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ONEONE_ENVIRONMENT: ${ONEONE_ENVIRONMENT:-production}
+      ONEONE_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-oneone}:${POSTGRES_PASSWORD:-oneone}@db:5432/${POSTGRES_DB:-oneone}
+      ONEONE_SECRET_KEY: ${ONEONE_SECRET_KEY:-}
+      ONEONE_KNOWLEDGE_STORAGE_DIR: /app/knowledge-storage
+      ONEONE_BACKUP_DIR: /backups
+      ONEONE_BACKUP_RETENTION: ${ONEONE_BACKUP_RETENTION:-7}
+      ONEONE_LOG_LEVEL: ${ONEONE_LOG_LEVEL:-INFO}
+    volumes:
+      - knowledge_storage:/app/knowledge-storage
+      - ${ONEONE_BACKUP_HOST_DIR:-./backups}:/backups
+      - ${ONEONE_BACKUP_SECRETS_HOST_DIR:-./backup-secrets}:/backup-secrets:ro
+      - ${ONEONE_BACKUP_RESTORE_HOST_DIR:-./restore-secrets}:/restore-secrets
+    healthcheck:
+      disable: true
+
   frontend:
     build:
       context: .

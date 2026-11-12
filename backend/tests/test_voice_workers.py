@@ -266,7 +266,7 @@ def test_slow_consumer_reaches_bounded_backpressure_and_finalizes(client, engine
                 admission.generation,
                 get_settings().model_copy(update={"voice_worker_queue_size": 2}),
             ),
-            timeout=8,
+            timeout=30,
         )
 
     asyncio.run(run())

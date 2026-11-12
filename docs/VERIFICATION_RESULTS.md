@@ -33,12 +33,14 @@
   the pinned cache. Deterministic version and pinning coverage is in
   `backend/tests/test_knowledge_indexes.py` and the new
   `backend/tests/test_knowledge_version_pinning.py`.
-- The full backend regression passed with **272 passed, 7 skipped**. Ruff passed for
+- The full backend regression passed with **274 passed, 7 skipped**. Ruff passed for
   `backend/app`, `backend/tests` and `scripts`. Frontend `npm run typecheck` and the
   production build passed. Migration `a4d8e2f6b1c9` passed SQLite upgrade/downgrade/upgrade;
   the five new index tables, both immutability triggers and the three new identity/reference
   columns were present after the round trip. The legal inventory was regenerated and now
-  includes `onnxruntime` and `tokenizers`.
+  includes `onnxruntime` and `tokenizers`. The pre-existing voice slow-consumer backpressure
+  test flaked under full-suite load while passing in isolation; its internal `wait_for` guard
+  was widened from 8 s to 30 s, after which the complete suite passed.
 
 ## Dedicated voice workers checkpoint — 2026-11-11
 

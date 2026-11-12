@@ -1,4 +1,29 @@
-# Verification record — 2026-11-11
+# Verification record - 2026-11-11
+
+## Licensing foundation checkpoint - 2026-11-12
+
+Branch `feature/license-foundation` starts from the verified voice-worker baseline
+`a19bbf4` (`feature/voice-workers` is not merged into `main`; the dependency is recorded
+in the pull request).
+
+| Check | Result |
+| --- | --- |
+| Licensing service suite (SQLite) | 71 collected, 0 failed, 3 skipped: 2 PostgreSQL-gated tests and the POSIX keyring-permission test on Windows. |
+| Licensing service suite with PostgreSQL | 71 collected, 0 failed, 1 skipped: PostgreSQL migration up/down/up and PostgreSQL advisory-lock concurrency passed. |
+| Licensing lint | `uv run ruff check .` passed. |
+| Contract parity | `backend/app/licensing/contract.py` and `licensing/license_service/contract.py` are byte-identical; a failing test enforces this. |
+| Backend suite | 284 collected, 0 failed, 9 skipped. The only change to existing tests is that the optional `pipecat` voice-worker test now skips when the `audio` extra is not installed instead of erroring. |
+| Backend lint | `uv run ruff check app tests ../scripts` passed. |
+| Customer migration (SQLite) | Upgrade head, downgrade to `d2f8b0c4e6a3`, upgrade head passed; both licensing tables are created and removed. |
+| Customer migration (PostgreSQL + pgvector) | Same upgrade/downgrade/upgrade passed against pgvector/pgvector:pg16. |
+| End-to-end smoke (`scripts/license_smoke.py`) | Passed against real uvicorn processes: licensing service health and migration, exact 7-day activation expiry, local verification while the service was stopped, fail-closed renewal during the outage, exact one-time active renewal, renewal replay returning the original entitlement, and installation-identity rotation. |
+| Frontend | `npm run typecheck` and `npm run build` passed; no frontend files changed. |
+
+Limitations: no checkout, merchant, price, receipt, or subscription code; no runtime
+admission enforcement yet; no real provider/carrier/cloud acceptance. Clock detection is
+commercial enforcement with documented host-administrator limits, not a hardware trust
+anchor. See `LICENSING.md`.
+
 
 ## Dedicated voice workers checkpoint — 2026-11-11
 

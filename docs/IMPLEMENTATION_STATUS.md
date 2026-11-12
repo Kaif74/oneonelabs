@@ -90,13 +90,42 @@ SQLite migration up/down/up and the deterministic backend suite passed. The fron
 typecheck and production build passed; the repository has no lint script or ESLint
 dependency, so `npm run lint` could not be run.
 
+## Installation diagnostics (partial)
+
+A local operator command now diagnoses an installation and produces a redacted support
+archive:
+
+```powershell
+docker compose exec backend python -m app.diagnostics check
+docker compose exec backend python -m app.diagnostics check --json
+docker compose exec backend python -m app.diagnostics bundle --output-dir /tmp/oneone-support
+```
+
+It reports application/build identity, schema/Alembic compatibility, bounded database and
+Redis connectivity, configured knowledge-storage accessibility, voice-worker registered
+capacity/draining/heartbeat freshness, knowledge queue and durable-job lease health,
+required service-secret presence, and ownership-timing/capacity consistency. Each check has
+a stable identifier, status (`healthy`/`failed`/`unavailable`/`unconfigured`), duration,
+dependency list, and remediation where applicable. Checks are read-only and time-bounded;
+one failed dependency does not remove other results. External provider connectivity is a
+separate, opt-in DNS/TCP-only probe; there are no authenticated or paid requests.
+
+The support archive uses an explicit field allowlist and a manifest describing format,
+sections, tool version, collection time, limits, and omitted information. It excludes
+provider credentials, session/activation tokens, signing keys, database/Redis connection
+strings, customer prompts/transcripts/recordings, uploaded sources, raw environment dumps,
+and unstructured logs. Optional logs must be bounded structured JSONL. See
+[installation diagnostics](DIAGNOSTICS.md). This completes the diagnostic slice of
+Milestone 4; signed versioned images, the installer/CloudFormation path, the protected
+setup wizard, licensing, and off-host encrypted backup/restore remain outstanding.
+
 ## Remaining release gates
 
 | Milestone | Required work still outstanding |
 | --- | --- |
 | 2 — Execution | CPU multilingual-e5-base/shared versioned 768-dimensional indexes; real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations and immutable publication/session pinning are implemented. Knowledge is copied into snapshots. Two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Real English/Hindi and ten-call qualification remain open. |
 | 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
-| 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. |
+| 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. Redacted local diagnostics and support bundles are implemented (see [installation diagnostics](DIAGNOSTICS.md)); versioned signed images, the installer/CloudFormation path, the setup wizard, licensing, and encrypted off-host backup/restore remain. |
 | 5 — Access passes | Separate purchase/activation service with private signing key; locally verified installation-bound 7/30-day entitlements; activation/replay/renewal/clock/restore tests; expiry stops admission and outbound dispatch while active calls finish and data/login/export remain; explicit campaign resume after renewal; receipts/support definition. |
 
 Live checkout requires merchant eligibility, selected gateway and owner-approved prices.

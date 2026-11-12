@@ -1,5 +1,58 @@
 # Verification record — 2026-11-11
 
+## Installation diagnostics checkpoint — 2026-11-12
+
+- Focused diagnostics suite: **25 passed** (`backend/tests/test_diagnostics.py`),
+  covering status classification, dependency links, bounded per-check deadlines,
+  database/Redis outages, uninitialized and mismatched schema, missing storage, voice
+  draining/stale/no-worker states, knowledge queue/expired-lease states, optional
+  integration classification, configuration-load failure, secret/credential-URL
+  redaction, missing-file SQLite safety, and support-bundle
+  manifest/allowlist/log/write-failure behavior.
+- Full deterministic backend suite with the diagnostics suite included: **280 passed,
+  7 skipped**. The skips are the opt-in PostgreSQL/Redis cases.
+- Real disposable PostgreSQL 16.14 + Redis 7.4.9 (separate project ports 55436/56391,
+  database `oneone_test`, runtime role `oneone_app`): migration chain applied through
+  `d2f8b0c4e6a3`; `tests/test_postgres_isolation.py` + `tests/test_shared_limits.py`:
+  **9 passed**.
+- Healthy production-like report against that stack (two seeded workers): **9 healthy,
+  1 unconfigured, 0 failed, 0 unavailable** in 0.93s. The unconfigured result is the
+  optional integration check (no provider/email/carrier configured).
+- Redis outage: **6 healthy, 3 unavailable** (`REDIS-001`, `VOICE-001`, `KNOWLEDGE-001`)
+  with the database/storage results still present; report duration 2.67s.
+- PostgreSQL outage: **3 unavailable** (`DB-001`, `SCHEMA-001`, `KNOWLEDGE-001`) while
+  Redis/storage/application results remained; report duration 3.26s.
+- Schema mismatch (`old-revision` vs head) and missing storage each produced one
+  `failed` check with remediation while other checks stayed available.
+- Voice states: all-draining → `failed`; stale heartbeats → `failed`; no registered
+  workers → `unavailable`.
+- Knowledge state: an expired running-job lease → `failed` with recovery remediation.
+- Invalid configuration (lease 10s vs heartbeat 5s): `CONFIG-002` failed and every
+  config-dependent check reported `unavailable`/`blocked_by=CONFIG-002` without hanging.
+- `--external` added the optional TCP-only `EXTERNAL-001` check (default reports contain
+  10 checks; no authenticated or billable request). The default run never contacts
+  providers.
+- Redacted support bundle: 7,753 bytes for the healthy report; manifest format
+  `oneone.support-bundle`/version 1 with section list, per-entry SHA-256, limits and
+  omitted-information list; all archive entries decompressed and checked for seeded
+  secret values, the runtime database password, and a credential-bearing connection
+  string — none present. `config.json` contained only the explicit allowlist
+  (no `database_url`).
+- Container check: `docker build` of the backend image with build-identity args passed;
+  `python -m app.diagnostics check` and `bundle` ran inside the image against the
+  disposable services and produced the archive. The container intentionally reported
+  `VOICE-001` failed for stale seeded heartbeats.
+- Python lint: `ruff check app tests` passed. `ruff check ../scripts` reports one
+  pre-existing `I001` in `scripts/smoke_knowledge_worker.py` at baseline `a19bbf4`
+  (knowledge-ingestion-owned file, not modified by this slice).
+- Compose validation: `docker compose --env-file .env.example config --quiet` and
+  `docker compose --env-file .env.example -f docker-compose.test.yml config --quiet`
+  both passed.
+- Sample synthetic reports were generated from the real disposable stack and are
+  checked in at `docs/diagnostics/sample-healthy-report.json` and
+  `docs/diagnostics/sample-degraded-report.json`.
+- No paid provider, carrier, cloud, or infrastructure usage occurred.
+
 ## Dedicated voice workers checkpoint — 2026-11-11
 
 - Full backend regression run with local PostgreSQL/Redis enabled completed with

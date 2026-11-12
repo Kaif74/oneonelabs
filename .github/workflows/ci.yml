@@ -58,6 +58,112 @@ jobs:
           ONEONE_DATABASE_URL: sqlite://
         run: uv run pytest -q
 
+  licensing:
+    name: Licensing service lint and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: licensing
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: licensing/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: uv run ruff check .
+
+      - name: Pytest
+        env:
+          ONEONE_LICENSE_ENVIRONMENT: test
+          ONEONE_LICENSE_ADMIN_TOKEN: ci-only-licensing-admin-token-000000
+          ONEONE_LICENSE_DATABASE_URL: sqlite://
+        run: uv run pytest -q
+
+  licensing-postgres-migrations:
+    name: Licensing Postgres migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: licensing
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: oneone_licensing
+          POSTGRES_USER: oneone
+          POSTGRES_PASSWORD: oneone_licensing_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oneone -d oneone_licensing"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      ONEONE_LICENSE_ENVIRONMENT: test
+      ONEONE_LICENSE_ADMIN_TOKEN: ci-only-licensing-admin-token-000000
+      ONEONE_LICENSE_DATABASE_URL: postgresql+psycopg://oneone:oneone_licensing_password@127.0.0.1:5432/oneone_licensing
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: licensing/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Upgrade, downgrade and upgrade
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade -1
+          uv run alembic upgrade head
+
+      - name: Verify migrated schema
+        run: |
+          uv run python - <<'PY'
+          import os
+
+          from sqlalchemy import create_engine, inspect
+
+          engine = create_engine(os.environ["ONEONE_LICENSE_DATABASE_URL"])
+          tables = set(inspect(engine).get_table_names())
+          required = {
+              "licensing_passes",
+              "licensing_entitlements",
+              "license_installations",
+              "license_idempotency",
+          }
+          missing = required - tables
+          assert not missing, f"missing licensing tables: {sorted(missing)}"
+          print(f"licensing migration ok: tables={len(tables)}")
+          PY
+
   postgres-migrations:
     name: Postgres migrations (pgvector)
     runs-on: ubuntu-latest
@@ -106,6 +212,13 @@ jobs:
       - name: Apply Alembic migrations
         run: uv run alembic upgrade head
 
+      # Exercise the licensing migration's downgrade and re-upgrade before the
+      # schema assertions. d2f8b0c4e6a3 is the verified pre-licensing head.
+      - name: Licensing migration downgrade and re-upgrade
+        run: |
+          uv run alembic downgrade d2f8b0c4e6a3
+          uv run alembic upgrade head
+
       - name: Show current Alembic revision
         run: uv run alembic current
 
@@ -142,6 +255,8 @@ jobs:
               "agents",
               "auth_sessions",
               "knowledge_chunks",
+              "app_license_identity",
+              "app_license_entitlements",
           }
           missing = required_tables - tables
           assert not missing, f"missing tables after migration: {sorted(missing)}"

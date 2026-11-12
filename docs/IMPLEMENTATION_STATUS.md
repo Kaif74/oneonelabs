@@ -42,8 +42,11 @@ subscriptions or infrastructure were purchased.
       session results; real HTTP/WebSocket proxy handshake tested.
 - [ ] Browser visual/microphone journey: the browser automation host is disconnected.
 - [ ] Real bounded English/Hindi conversation, code-switching/noise and interruption timing.
-- [ ] Full audit of all legacy carrier/media/storage paths. Carrier media and callbacks remain
-      pilot-only; they are not covered by browser-ticket certification.
+- [x] Workspace-owned Twilio accounts (create/list/rename/test/rotate/revoke) with encrypted
+      credentials, number ownership verified through the Twilio REST API, signature-verified
+      inbound/status callbacks, deduplicated deliveries and an absorbing call state machine.
+- [ ] Full audit of all legacy carrier/media/storage paths. Carrier media remains a disabled
+      pilot path and is not covered by browser-ticket certification.
 
 Compose runs a private voice-worker pool. The gateway authenticates browser audio and
 relays bounded frames to an assigned worker. Pipecat 1.14 orchestrates finalized
@@ -95,7 +98,7 @@ dependency, so `npm run lint` could not be run.
 | Milestone | Required work still outstanding |
 | --- | --- |
 | 2 — Execution | CPU multilingual-e5-base/shared versioned 768-dimensional indexes; real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations and immutable publication/session pinning are implemented. Knowledge is copied into snapshots. Two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Real English/Hindi and ten-call qualification remain open. |
-| 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
+| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); session-specific carrier-media authorization and carrier-audio qualification; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. |
 | 5 — Access passes | Separate purchase/activation service with private signing key; locally verified installation-bound 7/30-day entitlements; activation/replay/renewal/clock/restore tests; expiry stops admission and outbound dispatch while active calls finish and data/login/export remain; explicit campaign resume after renewal; receipts/support definition. |
 

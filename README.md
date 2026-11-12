@@ -21,13 +21,16 @@ available at `/register`; every account creates a separate workspace.
 | Speech preview | Private CPU workers run Nova-3/Flux streaming and Pipecat transcription-to-runtime turns. Signed assignments, Redis capacity/leases, database generation fencing, interruption, drain and abandoned-session recovery are implemented. Two-worker deterministic container checks pass. Real English/Hindi quality, latency and ten-call capacity remain to be qualified. |
 | Knowledge | Durable Celery ingestion jobs, private uploads, recovery/retries and UI job status; Unicode-aware lexical retrieval and optional external embeddings. Failed rebuilds preserve the installed index. Mismatched dimensions fail. CPU e5/shared versioned indexes remain planned. |
 | Tools and data | Tool schemas/execution history, encrypted auth/header secrets, idempotent legacy migration, exports and retention. Real human transfer remains unavailable. |
+| Encrypted backup/restore | Versioned age-encrypted archive (`python -m app.backup`, Compose `backup` service) of the PostgreSQL dump, private storage tree and installation key; verified restore into a fresh database/storage target with credential and release-identity checks. Local only; AWS S3 delivery and cloud qualification pending. See [backup and restoration](docs/BACKUP_RESTORE.md). |
 | Shared limits | Atomic Redis admission for authentication/public traffic/tickets; shared per-session turn locks. Production fails closed if Redis is missing. Local memory is development-only. |
 | Portable deployment | Source-development Compose with Caddy, PostgreSQL/pgvector, restricted runtime DB role and Redis. API/DB/Redis have no published ports. Production images, installer and AWS qualification remain planned. |
 | Telephony and campaigns | Existing partial Twilio/Telnyx dialing/callback code. Twilio media still requires an external gateway. Campaign consent defaults to false. Durable dispatch, recording lifecycle and full calling acceptance are pending. |
-| Licensing, setup wizard, AWS, S3 recordings/backups | Not implemented. No pass-expiry enforcement or release-entitlement claims. |
+| Licensing, setup wizard, AWS, S3 recordings/off-host backups | Not implemented. No pass-expiry enforcement or release-entitlement claims. Encrypted local backups exist; S3 delivery and instance-role qualification do not. |
 
 See [implementation status and release gates](docs/IMPLEMENTATION_STATUS.md),
-[security and operator notes](docs/operations.md), [usage costs](docs/USAGE_COSTS.md), and
+[security and operator notes](docs/operations.md),
+[encrypted backup and restoration](docs/BACKUP_RESTORE.md),
+[usage costs](docs/USAGE_COSTS.md), and
 [redistribution review](docs/legal/README.md).
 
 ## Local development

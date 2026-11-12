@@ -47,8 +47,10 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO on
 
 Substitute the actual database name and migration owner. Default privileges belong to the
 role executing `ALTER DEFAULT PRIVILEGES`, so run it as the migration owner. Do not remove
-an existing database volume to trigger initialization. This is a manual development upgrade;
-the planned automated backup/restore/upgrade workflow is not yet available.
+an existing database volume to trigger initialization. This is a manual development upgrade.
+The encrypted local backup/restore workflow is documented in
+[encrypted backup and restoration](BACKUP_RESTORE.md); automated off-host delivery and
+cloud upgrade acceptance are still pending.
 
 ## Secret migration and recovery
 
@@ -186,7 +188,11 @@ environment files, authorization headers or customer content in diagnostics.
 
 `/healthz` checks the database; it does not establish provider readiness. `/metrics` is
 process-local and private through Caddy; set `ONEONE_METRICS_TOKEN` for direct scraping.
-No off-host backup or diagnostic-bundle automation is yet implemented.
+Encrypted local backup/restore tooling is available through `python -m app.backup` and the
+Compose `backup` service; it supports PostgreSQL custom-format dumps, the private knowledge
+storage tree and the installation encryption key. AWS S3 off-host delivery, instance-role
+qualification and diagnostic-bundle automation remain unimplemented. See
+[encrypted backup and restoration](BACKUP_RESTORE.md).
 
 ## Knowledge ingestion jobs
 

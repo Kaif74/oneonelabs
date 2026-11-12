@@ -28,6 +28,11 @@ RUN apt-get update \
 
 COPY pyproject.toml uv.lock README.md ./
 ARG INSTALL_AUDIO=false
+# Optional release identity reported by `python -m app.diagnostics`.
+ARG ONEONE_BUILD_VERSION=""
+ARG ONEONE_BUILD_COMMIT=""
+ENV ONEONE_BUILD_VERSION=${ONEONE_BUILD_VERSION} \
+    ONEONE_BUILD_COMMIT=${ONEONE_BUILD_COMMIT}
 RUN if [ "$INSTALL_AUDIO" = "true" ]; then \
       uv sync --frozen --no-dev --no-install-project --extra audio; \
     else uv sync --frozen --no-dev --no-install-project; fi

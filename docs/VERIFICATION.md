@@ -205,3 +205,39 @@ The browser automation host was unavailable during this implementation. Visual U
 microphone permission/playback checks remain pending. Real provider credentials/credit
 and the separately approved AWS/carrier budget are also unavailable. Follow the release
 checklist in `IMPLEMENTATION_STATUS.md`; build/test success does not constitute certification.
+
+## Installation diagnostics
+
+`backend/tests/test_diagnostics.py` covers the report contract, status classification,
+dependency relationships, bounded per-check deadlines, schema mismatch/uninitialized
+schema, database and Redis outages, missing storage, voice draining/stale/no-worker states,
+knowledge queue/lease states, optional integration classification, configuration-load
+failure, redaction of seeded secrets and credential-bearing URLs, and support-bundle
+allowlisting/manifest/log handling/write-failure cleanup.
+
+```powershell
+cd backend
+uv run pytest tests/test_diagnostics.py -p no:cacheprovider
+uv run ruff check app tests ../scripts
+```
+
+For a real installation report, use the disposable PostgreSQL/Redis services described in
+the section above (or the running Compose installation), then run:
+
+```powershell
+cd backend
+$env:ONEONE_DATABASE_URL='postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:<port>/oneone_test'
+$env:ONEONE_REDIS_URL='redis://127.0.0.1:<redis-port>/0'
+$env:ONEONE_VOICE_WORKER_ENABLED='true'
+$env:ONEONE_VOICE_WORKER_SECRET='local-verification-only-voice-secret'
+uv run python -m app.diagnostics check
+uv run python -m app.diagnostics check --json
+uv run python -m app.diagnostics bundle --output-dir .\support-bundles
+```
+
+Inspect the archive with a zip tool and confirm the manifest allowlist, the absence of all
+seeded secret values (including inside exception text and credential URLs), and the size
+bound. Stop the database/Redis services and repeat `check` to confirm bounded `unavailable`
+results; do not run these checks against customer data. `KNOWLEDGE-001` performs a bounded
+Celery liveness ping, so a running `knowledge-worker` (or the Compose stack) is required for
+it to report `healthy`; otherwise it reports `unavailable`.

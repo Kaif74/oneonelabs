@@ -20,9 +20,10 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# Python (the frontend image does not need the backend; backend has its own
-# .dockerignore and Dockerfile context)
+# Python (the frontend image does not need the backend or the licensing
+# service; each has its own .dockerignore and Dockerfile context)
 backend
+licensing
 .venv
 venv
 __pycache__

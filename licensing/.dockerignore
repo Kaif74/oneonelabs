@@ -1,0 +1,14 @@
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+tests
+.env
+*.db
+*.sqlite3
+.license-keys
+*.keyring.json
+private-keys.json
+.git
+.gitignore

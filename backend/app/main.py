@@ -14,6 +14,7 @@ from sqlalchemy.engine import Engine
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.router import api_router, embed_router, meta_router
+from app.api.routes.license import LicenseApiError
 from app.core.config import get_settings
 from app.core.db import get_engine, init_db
 from app.embeddings import (
@@ -206,6 +207,14 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
     app.include_router(meta_router)
     app.include_router(embed_router)
     app.include_router(api_router, prefix=settings.api_prefix)
+
+    @app.exception_handler(LicenseApiError)
+    async def _license_error(_request: Request, exc: LicenseApiError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail, "code": exc.code},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.exception_handler(EmbeddingUnavailableError)
     async def _embedding_unavailable(_request: Request, exc: EmbeddingUnavailableError):

@@ -22,6 +22,7 @@ from app.backup.errors import (
     BackupError,
     CompatibilityError,
     IntegrityError,
+    RestoreError,
     RetentionError,
 )
 from app.backup.manifest import build_manifest
@@ -377,6 +378,20 @@ def test_verify_restored_counts_credentials_without_exposing_them(tmp_path: Path
     bad_key = "different-installation-secret-key-value"
     failed = _verify_restored(url, bad_key, storage, manifest)
     assert failed["credentials"]["failed"] == 3
+
+    missing_manifest = _manifest("d2f8b0c4e6a3", "2026-11-12T00:00:00Z")
+    missing_manifest["verification"] = {
+        "counts": {},
+        "releases": [],
+        "release_count_total": 0,
+        "storage": {
+            "file_count": 1,
+            "total_bytes": 5,
+            "sample": [{"path": "absent.txt", "size": 5, "sha256": "0" * 64}],
+        },
+    }
+    with pytest.raises(RestoreError):
+        _verify_restored(url, key, storage, missing_manifest)
 
 
 def test_archive_name_is_retention_owned_pattern() -> None:

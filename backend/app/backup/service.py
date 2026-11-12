@@ -807,11 +807,15 @@ def _verify_restored(
     }
     expected_storage = (manifest.get("verification") or {}).get("storage") or {}
     expected_sample = {item["path"]: item for item in expected_storage.get("sample", [])}
-    for item in inventory.sample:
-        if item.path in expected_sample:
-            result["storage"]["sample_checked"] += 1
-            if expected_sample[item.path]["sha256"] != item.sha256:
-                result["storage"]["sample_failed"] += 1
+    observed_sample = {item.path: item for item in inventory.sample}
+    for path, expected in expected_sample.items():
+        observed = observed_sample.get(path)
+        if observed is None:
+            result["storage"]["sample_failed"] += 1
+            continue
+        result["storage"]["sample_checked"] += 1
+        if expected["sha256"] != observed.sha256:
+            result["storage"]["sample_failed"] += 1
     if expected_storage.get("file_count") is not None:
         if int(expected_storage["file_count"]) != inventory.file_count:
             raise RestoreError(

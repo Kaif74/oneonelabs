@@ -125,7 +125,7 @@ def test_campaign_dial_logs_call_and_updates_progress(
 
     monkeypatch.setattr(
         "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, agent_id=None: DialResult(
+        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
             provider_call_id="CA_campaign_test",
             from_number=number.number,
             to_number=to_number,
@@ -179,7 +179,7 @@ def test_campaign_dial_requires_consent_and_dnc(client: TestClient, monkeypatch)
     calls: list[str] = []
     monkeypatch.setattr(
         "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, agent_id=None: calls.append(to_number),
+        lambda number, to_number, **kwargs: calls.append(to_number),
     )
 
     client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
@@ -332,7 +332,7 @@ def test_campaign_run_dials_eligible_contacts(client: TestClient, monkeypatch) -
     )
     dialed_numbers: list[str] = []
 
-    def fake_dial(number, to_number, agent_id=None):
+    def fake_dial(number, to_number, agent_id=None, credentials=None, call_id=None):
         dialed_numbers.append(to_number)
         return DialResult(
             provider_call_id=f"CA_run_{len(dialed_numbers)}",
@@ -427,7 +427,7 @@ def test_campaign_run_stops_at_max_attempts(client: TestClient, monkeypatch) -> 
     monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
     monkeypatch.setattr(
         "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, agent_id=None: DialResult(
+        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
             provider_call_id="CA_max_attempts",
             from_number=number.number,
             to_number=to_number,

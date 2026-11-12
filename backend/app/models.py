@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, BigInteger, Column, DateTime, Index, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Index, Text, UniqueConstraint, text
 from sqlmodel import Field, SQLModel
 
 EMBEDDING_DIMENSIONS = 768
@@ -410,6 +410,149 @@ class ToolCall(SQLModel, table=True):
     )
 
 
+class CarrierConnection(SQLModel, table=True):
+    """Workspace-owned carrier account.
+
+    ``account_ref`` is the carrier account identity (Twilio Account SID). It is
+    globally unique so an inbound account cannot be claimed by two workspaces.
+    The auth token is encrypted with the installation secret key and is never
+    returned through an API contract.
+    """
+
+    __tablename__ = "carrier_connections"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider", "account_ref", name="uq_carrier_connections_provider_account"
+        ),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    provider: str = Field(default="Twilio", max_length=16, index=True)
+    name: str = Field(max_length=120)
+    account_ref: str = Field(max_length=64)
+    credentials_encrypted: str = Field(default="", sa_column=Column(Text, nullable=False))
+    status: str = Field(default="untested", max_length=16, index=True)
+    account_friendly_name: str = Field(default="", max_length=200)
+    last_error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    verified_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_by: str = Field(default="", max_length=64)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class CarrierCredentialEvent(SQLModel, table=True):
+    """Redacted audit trail for carrier credential and registration changes."""
+
+    __tablename__ = "carrier_credential_events"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    connection_id: str = Field(max_length=64, index=True)
+    actor_id: str = Field(default="", max_length=64)
+    action: str = Field(max_length=40, index=True)
+    detail: str = Field(default="", max_length=240)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class CarrierNumber(SQLModel, table=True):
+    """Verified carrier destination ownership.
+
+    A row is created only after the carrier API confirms that the account owns
+    the number and that the number supports voice. Inbound call routing resolves
+    this table, not editable phone-number display metadata.
+    """
+
+    __tablename__ = "carrier_numbers"
+    __table_args__ = (
+        Index(
+            "uq_carrier_numbers_provider_number_verified",
+            "provider",
+            "normalized_number",
+            unique=True,
+            sqlite_where=text("status = 'verified'"),
+            postgresql_where=text("status = 'verified'"),
+        ),
+        Index(
+            "uq_carrier_numbers_provider_sid_verified",
+            "provider",
+            "number_sid",
+            unique=True,
+            sqlite_where=text("status = 'verified'"),
+            postgresql_where=text("status = 'verified'"),
+        ),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    carrier_connection_id: str = Field(
+        foreign_key="carrier_connections.id", max_length=64, index=True
+    )
+    phone_number_id: str = Field(foreign_key="phone_numbers.id", max_length=64, index=True)
+    provider: str = Field(default="Twilio", max_length=16, index=True)
+    account_sid: str = Field(max_length=64, index=True)
+    number_sid: str = Field(max_length=64)
+    normalized_number: str = Field(max_length=32, index=True)
+    status: str = Field(default="verified", max_length=16, index=True)
+    capabilities: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    verified_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class CarrierEvent(SQLModel, table=True):
+    """Durable normalized carrier delivery.
+
+    ``event_key`` is the documented deduplication identity. A repeated delivery
+    of the same carrier event hashes to the same key and is ignored; the unique
+    constraint is the concurrency-safe arbiter.
+    """
+
+    __tablename__ = "carrier_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "event_key", name="uq_carrier_events_provider_event_key"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    carrier_connection_id: str | None = Field(default=None, max_length=64, index=True)
+    provider: str = Field(default="Twilio", max_length=16, index=True)
+    account_sid: str = Field(max_length=64, index=True)
+    event_type: str = Field(max_length=24, index=True)
+    event_key: str = Field(max_length=64)
+    call_sid: str = Field(default="", max_length=120, index=True)
+    call_id: str | None = Field(default=None, max_length=64, index=True)
+    call_status: str = Field(default="", max_length=32)
+    normalized: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    occurred_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    received_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class PhoneNumber(SQLModel, table=True):
     __tablename__ = "phone_numbers"
     __table_args__ = (
@@ -448,6 +591,15 @@ class PhoneNumber(SQLModel, table=True):
 
 class Call(SQLModel, table=True):
     __tablename__ = "calls"
+    __table_args__ = (
+        Index(
+            "uq_calls_provider_call_id",
+            "provider_call_id",
+            unique=True,
+            sqlite_where=text("provider_call_id != ''"),
+            postgresql_where=text("provider_call_id != ''"),
+        ),
+    )
 
     id: str = Field(primary_key=True, max_length=64)
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
@@ -465,6 +617,14 @@ class Call(SQLModel, table=True):
     recording_url: str = Field(default="", sa_column=Column(Text, nullable=False))
     conversation_id: str | None = Field(default=None, max_length=64, index=True)
     provider_call_id: str = Field(default="", max_length=120, index=True)
+    carrier_account_sid: str = Field(default="", max_length=64, index=True)
+    carrier_request_state: str = Field(default="none", max_length=16, index=True)
+    carrier_requested_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_carrier_event_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     started_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, index=True),

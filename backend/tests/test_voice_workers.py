@@ -369,6 +369,7 @@ def test_drain_keeps_heartbeat_running_until_active_work_finishes(engine, monkey
 
 
 def test_pipecat_turn_persists_shared_runtime_result(client, engine, llm_server, monkeypatch):
+    pytest.importorskip("pipecat", reason="install the backend 'audio' extra to run this test")
     from app.voice_pipeline import pipecat_turn_events
 
     def reply(payload, settings, on_delta=None):

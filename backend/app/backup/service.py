@@ -179,6 +179,11 @@ def _read_passphrase(passphrase_file: Path | None, *, creating: bool) -> str:
         path = Path(passphrase_file).expanduser()
         if not path.is_file():
             raise BackupError("Recovery passphrase file does not exist")
+        if not artifacts_module.mode_is_private(path):
+            raise BackupError(
+                "Recovery passphrase file must not be accessible by group or others "
+                "(expected mode 0600)"
+            )
         try:
             raw = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -417,7 +422,6 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
     server = server_info(database_url)
     revision = migration_revision(database_url)
     version = _application_version()
-    verification = _database_evidence(database_url)
     started = time.monotonic()
 
     staging = backup_dir / f".oneone-backup-{uuid4().hex}.tmp"
@@ -432,6 +436,8 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
                 "The database migration revision changed during capture; stop all writers "
                 "and retry the backup"
             )
+        # Capture evidence from the same settled database state as the dump.
+        verification = _database_evidence(database_url)
 
         tree_tar = staging / "knowledge-storage.tar.gz"
         tree = artifacts_module.create_tree_archive(storage_dir, tree_tar)
@@ -963,7 +969,7 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
             ensure_fresh_target(database_url)
             knowledge_artifact = reader.artifact("knowledge-storage")
             artifacts_module.ensure_free_space(
-                storage_dir.parent, int(knowledge_artifact.get("uncompressed_size") or 0)
+                storage_dir, int(knowledge_artifact.get("uncompressed_size") or 0)
             )
 
             dump_path = restore_root / "database.dump"

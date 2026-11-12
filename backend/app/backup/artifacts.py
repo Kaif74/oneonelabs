@@ -85,16 +85,33 @@ def _iter_source_files(root: Path) -> Iterator[tuple[Path, str]]:
         )
     if not root.is_dir():
         raise ArtifactError("Configured storage path is not a directory")
-    for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
-        relative = path.relative_to(root).as_posix()
-        _validate_source_name(relative)
-        if path.is_symlink():
-            raise ArtifactError("Storage contains a symbolic link; refusing to back it up")
-        if path.is_dir():
-            continue
-        if not path.is_file():
-            raise ArtifactError("Storage contains a non-regular file; refusing to back it up")
-        yield path, relative
+    # Walk without following links: pathlib.rglob would descend into a symlink
+    # loop before the link could be rejected.
+    count = 0
+    for current, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        current_path = Path(current)
+        for name in dirs:
+            if (current_path / name).is_symlink():
+                raise ArtifactError(
+                    "Storage contains a symbolic link; refusing to back it up"
+                )
+        for name in sorted(files):
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            _validate_source_name(relative)
+            if path.is_symlink():
+                raise ArtifactError(
+                    "Storage contains a symbolic link; refusing to back it up"
+                )
+            if not path.is_file():
+                raise ArtifactError(
+                    "Storage contains a non-regular file; refusing to back it up"
+                )
+            count += 1
+            if count > _MAX_FILE_COUNT:
+                raise ArtifactError("Storage contains too many files for a backup artifact")
+            yield path, relative
 
 
 def create_tree_archive(source_dir: str | Path, destination: str | Path) -> TreeInfo:
@@ -125,6 +142,7 @@ def create_tree_archive(source_dir: str | Path, destination: str | Path) -> Tree
     except OSError as exc:
         target.unlink(missing_ok=True)
         raise ArtifactError("Could not create the storage archive") from exc
+    os.chmod(target, 0o600)
     return TreeInfo(file_count=len(files), total_bytes=total)
 
 
@@ -358,6 +376,8 @@ def write_private_file(destination: str | Path, data: bytes) -> Path:
 def mode_is_private(path: str | Path) -> bool:
     """Best-effort check used for passphrase-file diagnostics on POSIX."""
 
+    if os.name == "nt":  # Windows has no POSIX mode bits
+        return True
     try:
         mode = stat.S_IMODE(Path(path).stat().st_mode)
     except OSError:

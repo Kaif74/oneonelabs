@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tarfile
 from pathlib import Path
 from uuid import uuid4
 
@@ -137,6 +139,7 @@ def _make_archive(
 def _passphrase_file(tmp_path: Path) -> Path:
     path = tmp_path / "passphrase"
     path.write_text(PASSPHRASE + "\n", encoding="utf-8")
+    path.chmod(0o600)
     return path
 
 
@@ -282,7 +285,14 @@ def test_restore_rejects_unknown_migration_revision(tmp_path: Path) -> None:
     assert not storage.exists() or not any(storage.iterdir())
 
 
-def test_restore_rejects_older_revision_without_upgrade(tmp_path: Path) -> None:
+def test_restore_rejects_older_revision_without_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.backup import service as service_module
+
+    monkeypatch.setattr(
+        service_module, "_alembic_head", lambda: ("d2f8b0c4e6a3", {"c1e7a9b3d5f2"})
+    )
     archive = _make_archive(tmp_path, revision="c1e7a9b3d5f2")
     database_url_file = tmp_path / "database-url"
     database_url_file.write_text(
@@ -312,6 +322,9 @@ def test_restore_quarantines_and_writes_secret_key(
 
     from app.backup import service as service_module
 
+    monkeypatch.setattr(
+        service_module, "_alembic_head", lambda: ("d2f8b0c4e6a3", {"d2f8b0c4e6a3"})
+    )
     monkeypatch.setattr(service_module, "ensure_fresh_target", lambda _url: None)
     monkeypatch.setattr(
         service_module.database_module, "list_dump", lambda *a, **k: {"entries": 1}
@@ -427,3 +440,56 @@ def test_cli_preflight_returns_not_ready_exit_code(
 def test_archive_name_is_retention_owned_pattern() -> None:
     name = service._archive_name("2026-11-12T05:12:34Z")
     assert re.match(r"^oneone-backup-\d{8}T\d{6}Z-[0-9a-f]{8}\.oneone$", name)
+
+
+def _write_tar_member(path: Path, member_name: str, payload: bytes = b"pwned") -> Path:
+    import io
+
+    with tarfile.open(path, "w:gz") as archive:
+        info = tarfile.TarInfo(name=member_name)
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    return path
+
+
+@pytest.mark.parametrize(
+    "member_name",
+    ["../escape.txt", "/absolute.txt", "nested/../../escape.txt", "..\\windows.txt"],
+)
+def test_extract_tree_archive_rejects_path_traversal(
+    tmp_path: Path, member_name: str
+) -> None:
+    archive = _write_tar_member(tmp_path / "evil.tar.gz", member_name)
+    destination = tmp_path / "dest"
+    destination.mkdir()
+    with pytest.raises(ArtifactError):
+        artifacts_module.extract_tree_archive(archive, destination)
+    assert not (tmp_path / "escape.txt").exists()
+    assert not (tmp_path / "absolute.txt").exists()
+    assert not (tmp_path / "windows.txt").exists()
+
+
+def test_capture_rejects_symlinks_without_walking_them(tmp_path: Path) -> None:
+    source = tmp_path / "storage"
+    source.mkdir()
+    (source / "real.txt").write_text("data", encoding="utf-8")
+    try:
+        (source / "loop").symlink_to(source, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links are not available in this environment")
+    with pytest.raises(ArtifactError):
+        artifacts_module.create_tree_archive(source, tmp_path / "tree.tar.gz")
+
+
+def test_passphrase_file_requires_private_mode(tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits are not available on Windows")
+    from app.backup.service import _read_passphrase
+
+    path = tmp_path / "passphrase"
+    path.write_text(PASSPHRASE + "\n", encoding="utf-8")
+    path.chmod(0o644)
+    with pytest.raises(BackupError):
+        _read_passphrase(path, creating=True)
+    path.chmod(0o600)
+    assert _read_passphrase(path, creating=True) == PASSPHRASE

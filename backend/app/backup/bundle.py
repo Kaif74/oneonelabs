@@ -131,6 +131,7 @@ def create_bundle(
         target.unlink(missing_ok=True)
         raise BundleError("Could not write the backup bundle") from exc
 
+    os.chmod(target, 0o600)
     return BundleResult(
         manifest=final_manifest,
         sha256=hasher.hexdigest(),

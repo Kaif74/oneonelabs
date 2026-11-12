@@ -159,6 +159,39 @@ conversation at a time across two open audio sessions. The printed timings and s
 container resource usage describe that local run. English/Hindi voice quality, production
 latency, ten concurrent calls and a two-hour soak remain acceptance work.
 
+## Encrypted backup and restoration
+
+`tests/test_backup_format.py` covers the versioned bundle/container round trip, wrong
+passphrase, header tamper, payload tamper, truncation boundaries, unsupported container and
+manifest versions, missing/duplicate/unsafe artifacts, hash and size mismatch, trailing
+bytes, Unicode/space paths and a multi-megabyte payload.
+`tests/test_backup_database.py` covers PostgreSQL URL parsing/redaction, `PGPASSFILE`
+handling, client/server version gates, dump failure cleanup, dump validation, empty-target
+checks and post-restore quarantine on SQLite. `tests/test_backup_service.py` covers public
+and authenticated inspect, full verification, retention ownership, insufficient storage,
+compatibility rejection and credential-decryption counting.
+
+```powershell
+cd backend
+uv run pytest tests/test_backup_format.py tests/test_backup_database.py tests/test_backup_service.py -p no:cacheprovider
+uv run ruff check app tests ../scripts
+```
+
+The container end-to-end check uses disposable, uniquely named PostgreSQL containers and
+local filesystem state only:
+
+```powershell
+docker build --load -t oneone-backup-review:local backend
+backend/.venv/Scripts/python.exe scripts/smoke_backup_restore.py
+```
+
+It creates and verifies an encrypted archive, exercises wrong credentials, truncation and
+tampering, restores into a fresh target and proves login, agent configuration,
+published-release identity, knowledge retrieval, conversation history, stored-file
+integrity and encrypted provider-credential usability. It prints measured sizes and
+durations; pass `--keep` to inspect the disposable containers. Neither path calls a real
+provider or cloud service.
+
 ## What deterministic tests establish
 
 The BYOK tests exercise encrypted storage, masked read/export/validation responses,

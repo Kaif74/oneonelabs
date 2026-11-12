@@ -46,6 +46,11 @@ __pycache__/
 /backend/knowledge-storage/
 /knowledge-storage/
 
+# local encrypted backups, recovery keys and restore staging
+/backups/
+/backup-secrets/
+/restore-secrets/
+/restore-storage/
 # licensing private material — never commit signing keys or local service state
 /licensing/.license-keys/
 /licensing/.env

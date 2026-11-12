@@ -42,6 +42,42 @@
   test flaked under full-suite load while passing in isolation; its internal `wait_for` guard
   was widened from 8 s to 30 s, after which the complete suite passed.
 
+## Encrypted backup/restore checkpoint — 2026-11-12
+
+Base revision `a19bbf4` (`feature/voice-workers`, unmerged at the time). The backup branch
+was created from that commit because it is the latest reviewed work containing the
+voice-worker implementation.
+
+- Focused backup suites: **51 passed** (`test_backup_format.py` 20,
+  `test_backup_database.py` 17, `test_backup_service.py` 14). Python lint passed for
+  `app`, `tests` and the new acceptance script.
+- Disposable PostgreSQL 16 acceptance (`scripts/smoke_backup_restore.py`) passed end to end:
+  archived **150,036 bytes** from a **144,116-byte** custom dump; backup took **6.5 s** and
+  restore into the fresh target took **9.0 s** for the fixture (one 44-byte stored file).
+  Repeated runs on the same host measured roughly 4.5–7.7 s / 9.0–14.8 s for backup /
+  restore; these are single local fixture samples, not statistical percentiles.
+- Verified: wrong passphrase rejected (exit 3); half-truncated and byte-tampered archives
+  rejected (exit 4); archive verification produced **395 dump TOC entries**; migration
+  revision matched dynamically; restored API login, agent configuration, published-release
+  identity, conversation history and knowledge retrieval passed; encrypted provider
+  credential decrypted only with the restored key and was not printed. The passphrase,
+  application key and provider plaintext were confirmed absent from tool output, the
+  archive bytes and retained staging paths.
+- Quarantine verified in the restored database: one active runtime session ended, one
+  queued knowledge job failed, one in-progress call interrupted, one running campaign
+  paused; dialing contact marked interrupted.
+- Full backend regression with the locked `audio` extra installed: **306 passed, 7 skipped**
+  in 652.2 s. The skips are the opt-in PostgreSQL/Redis environment cases; the Pipecat
+  voice-worker test passes with `pipecat-ai` present. Without the extra, that one test
+  fails on its optional import, which is the pre-existing optional-dependency behavior.
+- Compose configuration validated with the `backup` profile enabled, and the operator
+  command path exercised through the real service (`docker compose -p <unique> --profile
+  backup run --rm --no-deps backup --version` and `... backup inspect --help`) before the
+  disposable project was removed. The released backend image now installs PostgreSQL client
+  16 to match the Compose PostgreSQL 16 server; a client/server major mismatch is rejected
+  with a clear compatibility error.
+- No real provider, carrier or cloud usage. AWS S3 delivery and cloud restore acceptance
+  remain open.
 ## Workspace Twilio call-control checkpoint — 2026-11-12
 
 - Base commit `a19bbf4` (the reviewed voice-worker merge on top of `8d5b2ab`); branch

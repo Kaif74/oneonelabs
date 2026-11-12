@@ -1,0 +1,358 @@
+"""Tests for PostgreSQL capture/restore primitives and post-restore quarantine."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine, text
+
+from app.backup import database
+from app.backup.errors import (
+    BackupError,
+    CompatibilityError,
+    DatabaseToolError,
+    RestoreError,
+)
+from app.backup.quarantine import quarantine_restored_database
+
+URL = "postgresql+psycopg://oneone:local-secret@127.0.0.1:55432/oneone_test"
+PASSWORD = "local-secret"
+
+
+def test_parse_postgres_url_decodes_password_and_query() -> None:
+    info = database.parse_postgres_url(
+        "postgresql+psycopg://user:p%40ss%3Aword@db.example.com:6543/oneone?sslmode=require"
+    )
+    assert info.username == "user"
+    assert info.password == "p@ss:word"
+    assert info.database == "oneone"
+    assert info.port == 6543
+    assert info.sslmode == "require"
+    assert PASSWORD not in repr(info)
+    assert "p@ss:word" not in repr(info)
+
+
+def test_plain_postgresql_scheme_is_normalized_to_psycopg() -> None:
+    assert database.normalize_database_url(
+        "postgresql://oneone:secret@db:5432/oneone"
+    ).startswith("postgresql+psycopg://")
+    assert database.normalize_database_url("sqlite:///./oneone.db") == "sqlite:///./oneone.db"
+    info = database.parse_postgres_url("postgresql://oneone:secret@db:5432/oneone")
+    assert info.database == "oneone"
+    assert info.username == "oneone"
+
+
+def test_parse_postgres_url_rejects_non_postgres() -> None:
+    with pytest.raises(CompatibilityError):
+        database.parse_postgres_url("sqlite:///./oneone.db")
+    with pytest.raises(CompatibilityError):
+        database.parse_postgres_url("postgresql+psycopg://")
+
+
+def test_redact_hides_credentials() -> None:
+    assert PASSWORD not in database.redact(
+        "connection failed for postgresql://oneone:local-secret@db:5432/oneone"
+    )
+
+
+def test_pgpass_escaping() -> None:
+    info = database.parse_postgres_url(
+        "postgresql+psycopg://u%5Cser:p%3Aass%5Cword@db:5432/oneone"
+    )
+    entry = database._pgpass_entry(info)
+    assert entry is not None
+    assert entry.endswith("\n")
+    assert "p\\:ass\\\\word" in entry
+
+
+def test_major_version_parser() -> None:
+    assert database._major("pg_dump (PostgreSQL) 17.2") == 17
+    assert database._major("pg_dump (PostgreSQL) 16.14 (Debian)") == 16
+    with pytest.raises(DatabaseToolError):
+        database._major("not a version")
+
+
+def test_connection_args_never_include_password() -> None:
+    info = database.parse_postgres_url(URL)
+    args = database._connection_args(info)
+    joined = " ".join(args)
+    assert PASSWORD not in joined
+    assert "://" not in joined
+    assert "--dbname=oneone_test" in args
+
+
+def _fake_completed(returncode: int = 0, stdout: str = "", stderr: str = "") -> SimpleNamespace:
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_dump_database_uses_pgpass_and_excludes_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        database,
+        "server_info",
+        lambda _url: database.ServerInfo("16.14", 160_014, "oneone_test", "oneone", "UTF8"),
+    )
+    monkeypatch.setattr(database, "_version_line", lambda _binary: "pg_dump (PostgreSQL) 16.15")
+    captured: dict[str, object] = {}
+
+    def fake_run(args, **kwargs):  # type: ignore[no-untyped-def]
+        captured["args"] = args
+        captured["env"] = kwargs.get("env", {})
+        file_arg = next(arg for arg in args if str(arg).startswith("--file="))
+        Path(str(file_arg).split("=", 1)[1]).write_bytes(b"PGDMPcustom")
+        return _fake_completed()
+
+    monkeypatch.setattr(database.subprocess, "run", fake_run)
+    destination = tmp_path / "dump"
+    info = database.dump_database(URL, destination, pg_dump="pg_dump")
+    assert info.size_bytes == len(b"PGDMPcustom")
+    args_text = " ".join(str(arg) for arg in captured["args"])
+    assert PASSWORD not in args_text
+    assert "://" not in args_text
+    assert captured["env"].get("PGPASSFILE")
+    assert destination.read_bytes() == b"PGDMPcustom"
+
+
+def test_dump_database_reports_compatibility_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        database,
+        "server_info",
+        lambda _url: database.ServerInfo("16.14", 160_014, "oneone_test", "oneone", "UTF8"),
+    )
+    monkeypatch.setattr(database, "_version_line", lambda _binary: "pg_dump (PostgreSQL) 15.8")
+    with pytest.raises(CompatibilityError):
+        database.dump_database(URL, tmp_path / "dump", pg_dump="pg_dump")
+
+
+def test_dump_database_cleans_up_and_redacts_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        database,
+        "server_info",
+        lambda _url: database.ServerInfo("16.14", 160_014, "oneone_test", "oneone", "UTF8"),
+    )
+    monkeypatch.setattr(database, "_version_line", lambda _binary: "pg_dump (PostgreSQL) 16.15")
+
+    def fake_run(args, **kwargs):  # type: ignore[no-untyped-def]
+        return _fake_completed(1, stderr=f"password {PASSWORD} rejected")
+
+    monkeypatch.setattr(database.subprocess, "run", fake_run)
+    destination = tmp_path / "dump"
+    with pytest.raises(DatabaseToolError) as error:
+        database.dump_database(URL, destination, pg_dump="pg_dump")
+    assert PASSWORD not in str(error.value)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".*.oneone-part"))
+
+
+def test_list_dump_validates_magic_and_reports_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "dump"
+    dump.write_bytes(b"PGDMP" + b"x" * 100)
+    monkeypatch.setattr(database, "_version_line", lambda _binary: "pg_restore (PostgreSQL) 16.15")
+    monkeypatch.setattr(
+        database.subprocess,
+        "run",
+        lambda *a, **k: _fake_completed(0, stdout="; header\n1; 0 1 TABLE public users\n"),
+    )
+    result = database.list_dump(dump, pg_restore="pg_restore")
+    assert result["entries"] == 2
+    bad = tmp_path / "bad"
+    bad.write_bytes(b"nope")
+    with pytest.raises(DatabaseToolError):
+        database.list_dump(bad)
+
+
+def test_restore_database_requires_empty_target_and_reruns_no_migrations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "dump"
+    dump.write_bytes(b"PGDMP" + b"x" * 100)
+    monkeypatch.setattr(database, "list_dump", lambda *a, **k: {"entries": 1})
+    monkeypatch.setattr(database, "ensure_fresh_target", lambda _url: None)
+    monkeypatch.setattr(database, "migration_revision", lambda _url: "d2f8b0c4e6a3")
+    monkeypatch.setattr(
+        database,
+        "server_info",
+        lambda _url: database.ServerInfo("16.14", 160_014, "oneone_test", "oneone", "UTF8"),
+    )
+    monkeypatch.setattr(
+        database, "_version_line", lambda _binary: "pg_restore (PostgreSQL) 16.15"
+    )
+    captured: dict[str, object] = {}
+
+    def fake_run(args, **kwargs):  # type: ignore[no-untyped-def]
+        captured["args"] = args
+        return _fake_completed(0)
+
+    monkeypatch.setattr(database.subprocess, "run", fake_run)
+    info = database.restore_database(
+        URL, dump, expected_revision="d2f8b0c4e6a3", pg_restore="pg_restore"
+    )
+    assert info.revision == "d2f8b0c4e6a3"
+    args_text = " ".join(str(arg) for arg in captured["args"])
+    assert PASSWORD not in args_text
+    assert "--single-transaction" in args_text
+    assert "--exit-on-error" in args_text
+
+
+def test_restore_database_revision_mismatch_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "dump"
+    dump.write_bytes(b"PGDMP" + b"x" * 100)
+    monkeypatch.setattr(database, "list_dump", lambda *a, **k: {"entries": 1})
+    monkeypatch.setattr(database, "ensure_fresh_target", lambda _url: None)
+    monkeypatch.setattr(database, "migration_revision", lambda _url: "c1e7a9b3d5f2")
+    monkeypatch.setattr(
+        database,
+        "server_info",
+        lambda _url: database.ServerInfo("16.14", 160_014, "oneone_test", "oneone", "UTF8"),
+    )
+    monkeypatch.setattr(
+        database, "_version_line", lambda _binary: "pg_restore (PostgreSQL) 16.15"
+    )
+    monkeypatch.setattr(database.subprocess, "run", lambda *a, **k: _fake_completed(0))
+    with pytest.raises(RestoreError) as error:
+        database.restore_database(
+            URL, dump, expected_revision="d2f8b0c4e6a3", pg_restore="pg_restore"
+        )
+    assert "c1e7a9b3d5f2" in str(error.value)
+
+
+def test_grant_runtime_role_rejects_unsafe_identifier() -> None:
+    with pytest.raises(BackupError):
+        database.grant_runtime_role(URL, "oneone_app; DROP TABLE users")
+
+
+def _sqlite_url(tmp_path: Path) -> str:
+    return f"sqlite:///{(tmp_path / 'quarantine.db').as_posix()}"
+
+
+def _seed_quarantine_fixture(url: str) -> None:
+    engine = create_engine(url)
+    statements = [
+        "CREATE TABLE runtime_sessions (id TEXT PRIMARY KEY, status TEXT, ended_at TEXT, "
+        "conversation_id TEXT, updated_at TEXT, voice_worker_id TEXT, voice_lease_until TEXT)",
+        "CREATE TABLE knowledge_jobs (id TEXT PRIMARY KEY, status TEXT, error TEXT, "
+        "claim_token TEXT, locked_by TEXT, lease_expires_at TEXT, dispatched_at TEXT, "
+        "finished_at TEXT, updated_at TEXT)",
+        "CREATE TABLE calls (id TEXT PRIMARY KEY, status TEXT, ended_at TEXT, outcome TEXT)",
+        "CREATE TABLE outbound_campaigns (id TEXT PRIMARY KEY, status TEXT, updated_at TEXT)",
+        "CREATE TABLE campaign_contacts (id TEXT PRIMARY KEY, status TEXT, last_call_id TEXT)",
+        "CREATE TABLE conversations (id TEXT PRIMARY KEY, outcome TEXT, updated_at TEXT)",
+    ]
+    with engine.begin() as connection:
+        for statement in statements:
+            connection.execute(text(statement))
+        connection.execute(
+            text(
+                "INSERT INTO runtime_sessions VALUES "
+                "('rs_1','active',NULL,'conv_1',NULL,'voice-worker-a',NULL),"
+                "('rs_2','ended','2026-01-01T00:00:00Z','conv_2',NULL,NULL,NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_jobs VALUES "
+                "('job_1','queued','','tok','w',NULL,NULL,NULL,NULL),"
+                "('job_2','running','','tok','w','2026-01-01T00:00:00Z',NULL,NULL,NULL),"
+                "('job_3','completed','',NULL,NULL,NULL,NULL,NULL,NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO calls VALUES "
+                "('call_1','in_progress',NULL,'Dialing'),"
+                "('call_2','completed',NULL,'Completed')"
+            )
+        )
+        connection.execute(text("INSERT INTO outbound_campaigns VALUES ('camp_1','running',NULL)"))
+        connection.execute(
+            text(
+                "INSERT INTO campaign_contacts VALUES "
+                "('cc_1','dialed','call_1'),('cc_2','pending',NULL),('cc_3','completed','call_2')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO conversations VALUES "
+                "('conv_1','In progress',NULL),('conv_2','Completed',NULL)"
+            )
+        )
+    engine.dispose()
+
+
+def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
+    url = _sqlite_url(tmp_path)
+    _seed_quarantine_fixture(url)
+    counts = quarantine_restored_database(url)
+    assert counts["runtime_sessions"] == 1
+    assert counts["knowledge_jobs"] == 2
+    assert counts["calls"] == 1
+    assert counts["outbound_campaigns"] == 1
+    assert counts["campaign_contacts"] == 1
+    assert counts["conversations"] == 1
+
+    engine = create_engine(url)
+    with engine.connect() as connection:
+        sessions = connection.execute(
+            text("SELECT id, status, ended_at, voice_worker_id FROM runtime_sessions ORDER BY id")
+        ).all()
+        assert sessions[0][1] == "ended" and sessions[0][2] is not None
+        assert sessions[0][3] is None
+        jobs = connection.execute(
+            text("SELECT status, error, claim_token FROM knowledge_jobs ORDER BY id")
+        ).all()
+        assert [row[0] for row in jobs] == ["failed", "failed", "completed"]
+        assert jobs[0][2] is None
+        assert "Interrupted by backup restore" in jobs[0][1]
+        calls = connection.execute(text("SELECT status, outcome FROM calls ORDER BY id")).all()
+        assert calls[0] == ("interrupted", "Interrupted by restore")
+        assert calls[1] == ("completed", "Completed")
+        contacts = connection.execute(
+            text("SELECT status FROM campaign_contacts ORDER BY id")
+        ).all()
+        assert [row[0] for row in contacts] == ["interrupted", "pending", "completed"]
+        assert connection.execute(
+            text("SELECT status FROM outbound_campaigns WHERE id = 'camp_1'")
+        ).scalar() == "paused"
+        assert connection.execute(
+            text("SELECT outcome FROM conversations WHERE id = 'conv_1'")
+        ).scalar() == "Interrupted by restore"
+    engine.dispose()
+
+    second = quarantine_restored_database(url)
+    assert second["runtime_sessions"] == 0
+    assert second["calls"] == 0
+    assert second["knowledge_jobs"] == 0
+
+
+def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
+    url = _sqlite_url(tmp_path)
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE users (id TEXT PRIMARY KEY)"))
+    engine.dispose()
+    counts = quarantine_restored_database(url)
+    assert counts == {
+        "runtime_sessions": 0,
+        "knowledge_jobs": 0,
+        "calls": 0,
+        "campaign_contacts": 0,
+        "outbound_campaigns": 0,
+        "conversations": 0,
+    }
+
+
+def test_subprocess_import_is_used_for_clients() -> None:
+    assert subprocess is database.subprocess
+    assert callable(database._pg_binary)

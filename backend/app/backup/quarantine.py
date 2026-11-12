@@ -1,0 +1,187 @@
+"""Post-restore quarantine for captured in-flight work.
+
+A backup cannot capture Redis leases, carrier sockets or provider streaming
+state.  Restoring database rows that still say ``active`` would let runtime or
+knowledge recovery machinery pick up work that was already partly executed.
+This module marks those rows as interrupted inside one transaction so no
+captured in-flight turn, indexing job or outbound dial can be replayed
+automatically.  Operators can review and explicitly retry the work afterwards.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from sqlalchemy import bindparam, create_engine, inspect, text
+from sqlalchemy.engine import Engine
+
+from app.backup.errors import DatabaseToolError
+
+_RESTORE_ERROR = "Interrupted by backup restore; review and retry manually"
+_RESTORE_OUTCOME = "Interrupted by restore"
+
+
+def _tables(engine: Engine) -> set[str]:
+    return set(inspect(engine).get_table_names())
+
+
+def _columns(engine: Engine, table: str) -> set[str]:
+    return {column["name"] for column in inspect(engine).get_columns(table)}
+
+
+def quarantine_restored_database(
+    database_url: str, *, now: datetime | None = None
+) -> dict[str, int]:
+    """Neutralize captured in-flight state; returns affected row counts."""
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    timestamp = now or datetime.now(UTC)
+    counts = {
+        "runtime_sessions": 0,
+        "knowledge_jobs": 0,
+        "calls": 0,
+        "campaign_contacts": 0,
+        "outbound_campaigns": 0,
+        "conversations": 0,
+    }
+    try:
+        tables = _tables(engine)
+        columns = {table: _columns(engine, table) for table in tables}
+        with engine.begin() as connection:
+            conversation_ids: list[str] = []
+            if "runtime_sessions" in tables and "status" in columns["runtime_sessions"]:
+                if "conversation_id" in columns["runtime_sessions"]:
+                    conversation_ids = [
+                        str(row[0])
+                        for row in connection.execute(
+                            text(
+                                "SELECT conversation_id FROM runtime_sessions "
+                                "WHERE status = 'active' AND conversation_id IS NOT NULL"
+                            )
+                        ).all()
+                    ]
+                assignments = ["status = 'ended'"]
+                if "ended_at" in columns["runtime_sessions"]:
+                    assignments.append("ended_at = COALESCE(ended_at, :now)")
+                if "updated_at" in columns["runtime_sessions"]:
+                    assignments.append("updated_at = :now")
+                if "voice_worker_id" in columns["runtime_sessions"]:
+                    assignments.append("voice_worker_id = NULL")
+                if "voice_lease_until" in columns["runtime_sessions"]:
+                    assignments.append("voice_lease_until = NULL")
+                where = "status = 'active'"
+                result = connection.execute(
+                    text(
+                        f"UPDATE runtime_sessions SET {', '.join(assignments)} WHERE {where}"
+                    ),
+                    {"now": timestamp},
+                )
+                counts["runtime_sessions"] = int(result.rowcount or 0)
+
+            if "knowledge_jobs" in tables and "status" in columns["knowledge_jobs"]:
+                assignments = ["status = 'failed'"]
+                params: dict[str, object] = {"now": timestamp, "error": _RESTORE_ERROR}
+                if "error" in columns["knowledge_jobs"]:
+                    assignments.append("error = :error")
+                if "finished_at" in columns["knowledge_jobs"]:
+                    assignments.append("finished_at = COALESCE(finished_at, :now)")
+                if "updated_at" in columns["knowledge_jobs"]:
+                    assignments.append("updated_at = :now")
+                for clear in ("claim_token", "locked_by", "lease_expires_at", "dispatched_at"):
+                    if clear in columns["knowledge_jobs"]:
+                        assignments.append(f"{clear} = NULL")
+                result = connection.execute(
+                    text(
+                        "UPDATE knowledge_jobs SET "
+                        + ", ".join(assignments)
+                        + " WHERE status IN ('queued', 'running')"
+                    ),
+                    params,
+                )
+                counts["knowledge_jobs"] = int(result.rowcount or 0)
+
+            interrupted_call_ids: list[str] = []
+            if "calls" in tables and {"status", "ended_at"} <= columns["calls"]:
+                if "id" in columns["calls"]:
+                    interrupted_call_ids = [
+                        str(row[0])
+                        for row in connection.execute(
+                            text("SELECT id FROM calls WHERE status = 'in_progress'")
+                        ).all()
+                    ]
+                assignments = ["status = 'interrupted'", "ended_at = COALESCE(ended_at, :now)"]
+                if "outcome" in columns["calls"]:
+                    assignments.append(
+                        "outcome = CASE WHEN outcome IS NULL OR outcome = '' "
+                        "OR outcome = 'Dialing' THEN :outcome ELSE outcome END"
+                    )
+                result = connection.execute(
+                    text(
+                        "UPDATE calls SET "
+                        + ", ".join(assignments)
+                        + " WHERE status = 'in_progress'"
+                    ),
+                    {"now": timestamp, "outcome": _RESTORE_OUTCOME},
+                )
+                counts["calls"] = int(result.rowcount or 0)
+
+            if interrupted_call_ids and "campaign_contacts" in tables and {
+                "status",
+                "last_call_id",
+            } <= columns["campaign_contacts"]:
+                result = connection.execute(
+                    text(
+                        "UPDATE campaign_contacts SET status = 'interrupted' "
+                        "WHERE status IN ('dialed', 'in_progress') "
+                        "AND last_call_id IN :call_ids"
+                    ).bindparams(bindparam("call_ids", expanding=True)),
+                    {"call_ids": interrupted_call_ids},
+                )
+                counts["campaign_contacts"] = int(result.rowcount or 0)
+            if "campaign_contacts" in tables and "status" in columns["campaign_contacts"]:
+                result = connection.execute(
+                    text(
+                        "UPDATE campaign_contacts SET status = 'interrupted' "
+                        "WHERE status = 'in_progress'"
+                    )
+                )
+                counts["campaign_contacts"] += int(result.rowcount or 0)
+
+            if "outbound_campaigns" in tables and "status" in columns["outbound_campaigns"]:
+                assignments = ["status = 'paused'"]
+                if "updated_at" in columns["outbound_campaigns"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE outbound_campaigns SET "
+                        + ", ".join(assignments)
+                        + " WHERE status = 'running'"
+                    ),
+                    {"now": timestamp},
+                )
+                counts["outbound_campaigns"] = int(result.rowcount or 0)
+
+            if conversation_ids and "conversations" in tables and {
+                "outcome",
+            } <= columns["conversations"]:
+                assignments = ["outcome = :outcome"]
+                if "updated_at" in columns["conversations"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE conversations SET "
+                        + ", ".join(assignments)
+                        + " WHERE id IN :conversation_ids AND outcome = 'In progress'"
+                    ).bindparams(bindparam("conversation_ids", expanding=True)),
+                    {
+                        "conversation_ids": conversation_ids,
+                        "outcome": _RESTORE_OUTCOME,
+                        "now": timestamp,
+                    },
+                )
+                counts["conversations"] = int(result.rowcount or 0)
+    except Exception as exc:  # noqa: BLE001
+        raise DatabaseToolError(f"Post-restore quarantine failed: {exc}") from exc
+    finally:
+        engine.dispose()
+    return counts

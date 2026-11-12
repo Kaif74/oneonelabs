@@ -106,10 +106,16 @@ class InternalVoiceIO:
         *,
         generation: int,
         guard: OwnershipGuard,
+        idle_timeout_seconds: float | None = None,
     ):
         self.websocket = websocket
         self.generation = generation
         self.guard = guard
+        self.idle_timeout_seconds = (
+            idle_timeout_seconds
+            if idle_timeout_seconds is not None
+            else get_settings().voice_worker_idle_timeout_seconds
+        )
 
     async def send_json(self, event: dict) -> None:
         await asyncio.to_thread(self.guard)
@@ -124,7 +130,9 @@ class InternalVoiceIO:
 
     async def receive(self) -> dict:
         while True:
-            message = await asyncio.wait_for(self.websocket.receive(), timeout=120)
+            message = await asyncio.wait_for(
+                self.websocket.receive(), timeout=self.idle_timeout_seconds
+            )
             if message["type"] == "websocket.disconnect":
                 return message
             if message.get("bytes") is not None:
@@ -204,30 +212,6 @@ class VoiceWorkerState:
         while not self._stopping.is_set():
             try:
                 await self._register()
-                for item in list(self.active.values()):
-                    renewed = await asyncio.to_thread(
-                        renew_voice_session,
-                        item.session_id,
-                        self.worker_id,
-                        item.generation,
-                        lease_seconds=self.lease_seconds,
-                    )
-                    if renewed:
-                        renewed = await asyncio.to_thread(
-                            renew_deadline,
-                            self.engine,
-                            item.session_id,
-                            item.workspace_id,
-                            self.worker_id,
-                            item.generation,
-                            self.lease_seconds,
-                        )
-                    if renewed:
-                        item.guard.extend(time.time() + self.lease_seconds)
-                    else:
-                        item.guard.mark_lost()
-                        if item.task and not item.task.done():
-                            item.task.cancel()
             except VoiceRegistryUnavailable as exc:
                 self.registry_error = str(exc)
                 logger.error(
@@ -235,25 +219,73 @@ class VoiceWorkerState:
                     self.worker_id,
                     exc,
                 )
-                # Fail closed: without a renewable ownership lease, stale output
+                # Fail closed: without a renewable registry lease, stale output
                 # and stale commits are no longer safe.
-                for item in list(self.active.values()):
-                    item.guard.mark_lost()
-                    if item.task and not item.task.done():
-                        item.task.cancel()
+                self._fail_active("registry unavailable")
             except Exception:  # noqa: BLE001 - heartbeat must not kill the worker
                 self.registry_error = "heartbeat failed"
                 logger.exception("voice worker heartbeat failed worker_id=%s", self.worker_id)
+                self._fail_active("heartbeat failed")
+            else:
+                # The registry is healthy; a failure renewing one session must
+                # never tear down the other live calls on this worker.
+                self.registry_error = ""
                 for item in list(self.active.values()):
-                    item.guard.mark_lost()
-                    if item.task and not item.task.done():
-                        item.task.cancel()
-            try:
-                await asyncio.wait_for(
-                    self._stopping.wait(), timeout=max(1, self.heartbeat_seconds)
+                    await self._renew_active(item)
+            await self._wait_heartbeat()
+
+    async def _renew_active(self, item: ActiveVoice) -> None:
+        try:
+            renewed = await asyncio.to_thread(
+                renew_voice_session,
+                item.session_id,
+                self.worker_id,
+                item.generation,
+                lease_seconds=self.lease_seconds,
+            )
+            if renewed:
+                renewed = await asyncio.to_thread(
+                    renew_deadline,
+                    self.engine,
+                    item.session_id,
+                    item.workspace_id,
+                    self.worker_id,
+                    item.generation,
+                    self.lease_seconds,
                 )
-            except TimeoutError:
-                pass
+        except Exception:  # noqa: BLE001 - isolate one session from the rest
+            logger.exception(
+                "voice worker session renewal failed session_id=%s worker_id=%s",
+                item.session_id,
+                self.worker_id,
+            )
+            renewed = False
+        if renewed:
+            item.guard.extend(time.time() + self.lease_seconds)
+            return
+        item.guard.mark_lost()
+        if item.task and not item.task.done():
+            item.task.cancel()
+
+    def _fail_active(self, reason: str) -> None:
+        for item in list(self.active.values()):
+            logger.warning(
+                "voice worker cancelling session session_id=%s worker_id=%s reason=%s",
+                item.session_id,
+                self.worker_id,
+                reason,
+            )
+            item.guard.mark_lost()
+            if item.task and not item.task.done():
+                item.task.cancel()
+
+    async def _wait_heartbeat(self) -> None:
+        try:
+            await asyncio.wait_for(
+                self._stopping.wait(), timeout=max(1, self.heartbeat_seconds)
+            )
+        except TimeoutError:
+            pass
 
     def start_drain(self):
         self.draining = True
@@ -490,7 +522,12 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 active=len(state.active),
             ).model_dump_json()
         )
-        io = InternalVoiceIO(websocket, generation=generation, guard=guard)
+        io = InternalVoiceIO(
+            websocket,
+            generation=generation,
+            guard=guard,
+            idle_timeout_seconds=settings.voice_worker_idle_timeout_seconds,
+        )
         from app.voice_pipeline import pipecat_turn_events
 
         close = await stream_deepgram(
@@ -502,6 +539,7 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             guard=guard,
             worker_id=state.worker_id,
             turn_runner=pipecat_turn_events,
+            idle_timeout_seconds=settings.voice_worker_idle_timeout_seconds,
         )
         if close.reason == "ended":
             final_outcome = close.outcome or "Voice preview ended"
@@ -582,6 +620,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
 def create_voice_worker_app(engine=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from app.core.config import get_settings
+        from app.embeddings import warm_embedding_model
+
+        if get_settings().embedding_warmup and warm_embedding_model():
+            logger.info("Local embedding model loaded in voice worker")
         state = VoiceWorkerState(app.state.engine)
         app.state.voice = state
         await state.start()

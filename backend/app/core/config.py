@@ -65,11 +65,32 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30
     llm_max_tokens: int = 500
 
+    # Embedding providers: "" auto-detects, or local | endpoint | lexical.
+    embedding_provider: str = ""
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = ""
+    embedding_model_revision: str = ""
     embedding_dimensions: int = 768
     embedding_timeout_seconds: float = 20
+    embedding_local_model_path: str = ""
+    embedding_local_model_file: str = "model_quantized.onnx"
+    embedding_local_tokenizer_file: str = "tokenizer.json"
+    embedding_artifact: str = ""
+    embedding_artifact_revision: str = ""
+    embedding_artifact_sha256: str = ""
+    embedding_tokenizer_sha256: str = ""
+    embedding_query_prefix: str = ""
+    embedding_passage_prefix: str = ""
+    embedding_batch_size: int = Field(default=16, ge=1, le=128)
+    embedding_max_tokens: int = Field(default=512, ge=8, le=512)
+    embedding_threads: int = Field(default=0, ge=0, le=64)
+    embedding_local_timeout_seconds: float = Field(default=120, ge=1, le=3600)
+    embedding_verify_artifacts: bool = True
+    embedding_warmup: bool = True
+    knowledge_index_retention_days: int = Field(default=30, ge=1, le=3650)
+    knowledge_index_build_max_attempts: int = Field(default=3, ge=1, le=10)
+    knowledge_index_build_lease_seconds: int = Field(default=900, ge=60, le=7200)
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
@@ -186,7 +207,17 @@ class Settings(BaseSettings):
 
     @property
     def embedding_configured(self) -> bool:
-        return bool(self.embedding_base_url and self.embedding_model)
+        provider = self.embedding_provider.strip().lower()
+        if provider == "lexical":
+            return False
+        if provider == "local":
+            return bool(self.embedding_local_model_path)
+        if provider == "endpoint":
+            return bool(self.embedding_base_url and self.embedding_model)
+        return bool(
+            self.embedding_local_model_path
+            or (self.embedding_base_url and self.embedding_model)
+        )
 
     @property
     def email_configured(self) -> bool:

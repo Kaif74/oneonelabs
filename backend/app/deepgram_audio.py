@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
+from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
 from app.provider_connections import runtime_connection
@@ -109,6 +110,7 @@ async def stream_deepgram(
     guard=None,
     worker_id: str | None = None,
     turn_runner=None,
+    idle_timeout_seconds: float | None = None,
 ) -> VoiceClose:
     """Run one Deepgram speech session.
 
@@ -128,6 +130,11 @@ async def stream_deepgram(
     terminal_reply = asyncio.Event()
     audio_drained = asyncio.Event()
     run_events = turn_runner or turn_events
+    receive_timeout = (
+        idle_timeout_seconds
+        if idle_timeout_seconds is not None
+        else get_settings().voice_worker_idle_timeout_seconds
+    )
 
     def check_guard():
         if guard is not None:
@@ -218,7 +225,9 @@ async def stream_deepgram(
                 started = time.monotonic()
                 audio_bytes = 0
                 while True:
-                    message = await asyncio.wait_for(io.receive(), timeout=120)
+                    message = await asyncio.wait_for(
+                        io.receive(), timeout=receive_timeout
+                    )
                     if message["type"] == "websocket.disconnect":
                         close_reason = "disconnected"
                         return

@@ -1,3 +1,4 @@
+import logging
 import math
 import re
 import time
@@ -6,17 +7,29 @@ from dataclasses import dataclass
 
 from sqlmodel import Session, select
 
-from app.core.config import get_settings
 from app.embeddings import (
     EmbeddingDimensionMismatchError,
+    EmbeddingIdentity,
     EmbeddingProviderError,
     cosine_similarity,
+    current_embedding_identity,
     embed_text,
     embed_texts,
+    lexical_identity,
 )
 from app.execution_config import current_config
-from app.models import EMBEDDING_DIMENSIONS, KnowledgeChunk, KnowledgeDocument, utcnow
+from app.models import (
+    EMBEDDING_DIMENSIONS,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeIndexChunk,
+    KnowledgeIndexDocument,
+    KnowledgeIndexVersion,
+    utcnow,
+)
 from app.schemas import KnowledgeSearchHit, KnowledgeSearchResponse
+
+logger = logging.getLogger("oneone.knowledge")
 
 
 class NoIndexableTextError(ValueError):
@@ -29,13 +42,16 @@ class IndexBuild:
     pieces: list[str]
     vectors: list[list[float] | None]
     tokens: list[int]
+    identity: EmbeddingIdentity | None = None
 
     @property
     def total_tokens(self) -> int:
         return sum(self.tokens)
 
-_TARGET_CHARS = 900
-_OVERLAP_CHARS = 120
+CHUNK_TARGET_CHARS = 900
+CHUNK_OVERLAP_CHARS = 120
+_TARGET_CHARS = CHUNK_TARGET_CHARS
+_OVERLAP_CHARS = CHUNK_OVERLAP_CHARS
 _TOKEN_RE = re.compile(r"[^\W_][\w'\u0900-\u097f-]*", re.UNICODE)
 
 _STOPWORDS = {
@@ -168,15 +184,17 @@ def build_index(content: str) -> IndexBuild:
     if not pieces:
         raise NoIndexableTextError("The document contains no indexable text")
 
-    settings = get_settings()
-    if settings.embedding_configured:
-        if settings.embedding_dimensions != EMBEDDING_DIMENSIONS:
+    identity = current_embedding_identity()
+    if identity.has_vectors:
+        if identity.dimensions != EMBEDDING_DIMENSIONS:
             raise EmbeddingDimensionMismatchError(
                 "Configured embedding dimensions "
-                f"{settings.embedding_dimensions} do not match the "
+                f"{identity.dimensions} do not match the "
                 f"{EMBEDDING_DIMENSIONS}-dimension knowledge index"
             )
-        vectors: list[list[float] | None] = list(embed_texts(pieces))
+        vectors: list[list[float] | None] = list(
+            embed_texts(pieces, kind="passage", identity=identity)
+        )
         for vector in vectors:
             if vector is None or len(vector) != EMBEDDING_DIMENSIONS:
                 received = 0 if vector is None else len(vector)
@@ -192,6 +210,7 @@ def build_index(content: str) -> IndexBuild:
         pieces=pieces,
         vectors=vectors,
         tokens=[estimate_tokens(piece) for piece in pieces],
+        identity=identity,
     )
 
 
@@ -224,6 +243,7 @@ def install_index(
     document.chunks_count = len(build.pieces)
     document.tokens_count = build.total_tokens
     document.size_bytes = len(build.text.encode("utf-8"))
+    document.embedding_identity = build.identity.as_dict() if build.identity else None
     document.status = "indexed"
     document.updated_at = utcnow()
     session.add(document)
@@ -238,6 +258,149 @@ def reindex_document(session: Session, document: KnowledgeDocument) -> Knowledge
     return install_index(session, document, build)
 
 
+def _empty_response(
+    query: str, started: float, version_id: str | None = None
+) -> KnowledgeSearchResponse:
+    return KnowledgeSearchResponse(
+        query=query,
+        results=[],
+        took_ms=round((time.perf_counter() - started) * 1000, 2),
+        knowledge_index_version_id=version_id,
+    )
+
+
+def _legacy_embedding_identity(config: dict) -> EmbeddingIdentity:
+    pinned = config.get("embedding") or {}
+    # Only trust the structured identity when it actually carries a provider.
+    # Older schema-1 snapshots stored the legacy base-URL key set instead, which
+    # ``from_dict`` would turn into an empty, vector-less identity.
+    if pinned.get("provider"):
+        parsed = EmbeddingIdentity.from_dict(pinned)
+        if parsed is not None:
+            return parsed
+    if pinned.get("embedding_base_url") and pinned.get("embedding_model"):
+        return EmbeddingIdentity(
+            provider="endpoint",
+            model=str(pinned["embedding_model"]),
+            revision=str(pinned.get("embedding_model_revision") or ""),
+            dimensions=int(pinned.get("embedding_dimensions") or EMBEDDING_DIMENSIONS),
+            endpoint=str(pinned["embedding_base_url"]).rstrip("/"),
+            normalize=True,
+            pooling="provider",
+        )
+    return lexical_identity()
+
+
+def _version_identity(version: KnowledgeIndexVersion) -> EmbeddingIdentity:
+    return EmbeddingIdentity(
+        provider=version.provider,
+        model=version.model,
+        revision=version.model_revision,
+        dimensions=version.dimensions,
+        endpoint=version.endpoint,
+        artifact=version.artifact,
+        artifact_revision=version.artifact_revision,
+        artifact_sha256=version.artifact_sha256,
+        query_prefix=version.query_prefix,
+        passage_prefix=version.passage_prefix,
+        normalize=version.normalize,
+        pooling=version.pooling,
+    )
+
+
+def _pinned_version(
+    session: Session, version_id: str
+) -> KnowledgeIndexVersion:
+    version = session.get(KnowledgeIndexVersion, version_id)
+    workspace_id = getattr(session, "workspace_id", None)
+    if (
+        version is None
+        or version.status != "ready"
+        or (workspace_id is not None and version.workspace_id != workspace_id)
+    ):
+        raise EmbeddingProviderError(
+            f"Pinned knowledge index version '{version_id}' is unavailable or not ready"
+        )
+    return version
+
+
+def _version_records(
+    session: Session,
+    version: KnowledgeIndexVersion,
+    agent_id: str | None,
+) -> tuple[list[KnowledgeDocument], list[KnowledgeChunk]]:
+    rows = session.exec(
+        select(KnowledgeIndexDocument).where(
+            KnowledgeIndexDocument.version_id == version.id
+        )
+    ).all()
+    if agent_id is not None:
+        rows = [
+            row
+            for row in rows
+            if not row.agent_ids or agent_id in row.agent_ids
+        ]
+    documents = [
+        KnowledgeDocument(
+            id=row.source_document_id,
+            workspace_id=row.workspace_id,
+            name=row.name,
+            type=row.type,
+            content="",
+            size_bytes=row.size_bytes,
+            chunks_count=row.chunks_count,
+            tokens_count=row.tokens_count,
+            status="indexed",
+            revision=row.source_revision,
+            agent_ids=list(row.agent_ids),
+        )
+        for row in rows
+    ]
+    if not documents:
+        return documents, []
+    document_ids = [document.id for document in documents]
+    chunk_rows = session.exec(
+        select(KnowledgeIndexChunk).where(
+            KnowledgeIndexChunk.version_id == version.id,
+            KnowledgeIndexChunk.source_document_id.in_(document_ids),
+        )
+    ).all()
+    chunks = [
+        KnowledgeChunk(
+            id=row.id,
+            workspace_id=row.workspace_id,
+            document_id=row.source_document_id,
+            ordinal=row.ordinal,
+            text=row.text,
+            tokens=row.tokens,
+            embedding=list(map(float, row.embedding)) if row.embedding is not None else None,
+        )
+        for row in chunk_rows
+    ]
+    return documents, chunks
+
+
+def _compatible_live_chunk_ids(
+    documents: list[KnowledgeDocument],
+    chunks: list[KnowledgeChunk],
+    identity: EmbeddingIdentity,
+) -> set[int]:
+    """Only score vectors produced by a compatible model in the mutable draft index."""
+
+    document_identities = {
+        document.id: EmbeddingIdentity.from_dict(document.embedding_identity)
+        for document in documents
+    }
+    compatible: set[int] = set()
+    for chunk in chunks:
+        if chunk.embedding is None:
+            continue
+        pinned = document_identities.get(chunk.document_id)
+        if pinned is None or pinned.compatibility_key() == identity.compatibility_key():
+            compatible.add(chunk.id or 0)
+    return compatible
+
+
 def search_knowledge(
     session: Session,
     query: str,
@@ -247,40 +410,57 @@ def search_knowledge(
 ) -> KnowledgeSearchResponse:
     started = time.perf_counter()
     query_terms = set(tokenize(query))
-
-    documents = session.exec(
-        select(KnowledgeDocument).where(KnowledgeDocument.status == "indexed")
-    ).all()
     config = current_config.get()
-    if config is not None:
-        documents = [KnowledgeDocument(**row) for row in config["documents"]]
-    if agent_id is not None:
+    version: KnowledgeIndexVersion | None = None
+    version_id: str | None = None
+
+    if config is not None and config.get("knowledge_index_version_id"):
+        version_id = str(config["knowledge_index_version_id"])
+        version = _pinned_version(session, version_id)
+        documents, chunks = _version_records(session, version, agent_id)
+        identity = _version_identity(version)
+    elif config is not None:
+        if int(config.get("schema", 1) or 1) >= 2:
+            raise EmbeddingProviderError(
+                "Pinned knowledge index reference is missing from the execution snapshot"
+            )
         documents = [
-            document
-            for document in documents
-            if not document.agent_ids or agent_id in document.agent_ids
+            KnowledgeDocument(**row) for row in (config.get("documents") or [])
         ]
+        chunks = [KnowledgeChunk(**row) for row in (config.get("chunks") or [])]
+        if agent_id is not None:
+            documents = [
+                document
+                for document in documents
+                if not document.agent_ids or agent_id in document.agent_ids
+            ]
+        identity = _legacy_embedding_identity(config)
+    else:
+        documents = session.exec(
+            select(KnowledgeDocument).where(KnowledgeDocument.status == "indexed")
+        ).all()
+        if agent_id is not None:
+            documents = [
+                document
+                for document in documents
+                if not document.agent_ids or agent_id in document.agent_ids
+            ]
+        identity = current_embedding_identity()
 
     if not query_terms or not documents:
-        return KnowledgeSearchResponse(
-            query=query,
-            results=[],
-            took_ms=round((time.perf_counter() - started) * 1000, 2),
-        )
+        return _empty_response(query, started, version_id)
 
     document_lookup = {document.id: document for document in documents}
-    chunks = session.exec(
-        select(KnowledgeChunk).where(KnowledgeChunk.document_id.in_(list(document_lookup.keys())))
-    ).all()
-    if config is not None:
-        chunks = [KnowledgeChunk(**row) for row in config["chunks"]]
-
+    if version is None and config is None:
+        chunks = session.exec(
+            select(KnowledgeChunk).where(
+                KnowledgeChunk.document_id.in_(list(document_lookup.keys()))
+            )
+        ).all()
+    elif config is not None and version is None:
+        chunks = [chunk for chunk in chunks if chunk.document_id in document_lookup]
     if not chunks:
-        return KnowledgeSearchResponse(
-            query=query,
-            results=[],
-            took_ms=round((time.perf_counter() - started) * 1000, 2),
-        )
+        return _empty_response(query, started, version_id)
 
     token_counts = {chunk.id: Counter(tokenize(chunk.text)) for chunk in chunks}
     document_frequency: Counter[str] = Counter()
@@ -289,42 +469,63 @@ def search_knowledge(
             if counts.get(term):
                 document_frequency[term] += 1
 
-    settings = get_settings()
     query_embedding: list[float] | None = None
-    if config is not None:
-        pinned = config["embedding"]
-        if not pinned["embedding_base_url"]:
-            settings = settings.model_copy(update={"embedding_base_url": "", "embedding_model": ""})
-        elif any(getattr(settings, key) != value for key, value in pinned.items()):
-            raise EmbeddingProviderError("Pinned embedding configuration is unavailable")
+    if identity.has_vectors:
+        query_embedding = embed_text(query, kind="query", identity=identity)
+
     semantic: dict[int, float] = {}
-    if settings.embedding_configured:
-        query_embedding = embed_text(query)
+    allowed_live_ids: set[int] | None = None
+    if config is None and query_embedding is not None:
+        allowed_live_ids = _compatible_live_chunk_ids(documents, chunks, identity)
     if (
         query_embedding is not None
-        and config is None
         and session.get_bind().dialect.name == "postgresql"
     ):
         try:
-            rows = session.exec(
-                select(
-                    KnowledgeChunk.id,
-                    KnowledgeChunk.embedding.cosine_distance(query_embedding),
-                )
-                .where(KnowledgeChunk.document_id.in_(list(document_lookup.keys())))
-                .order_by(KnowledgeChunk.embedding.cosine_distance(query_embedding))
-                .limit(max(top_k * 8, 40))
-            ).all()
-            for chunk_id, distance in rows:
-                if chunk_id is not None:
-                    semantic[chunk_id] = max(0.0, 1.0 - float(distance))
-        except Exception:  # pragma: no cover - falls back to in-process scoring
+            if version is not None:
+                distance = KnowledgeIndexChunk.embedding.cosine_distance(query_embedding)
+                rows = session.exec(
+                    select(KnowledgeIndexChunk.id, distance)
+                    .where(
+                        KnowledgeIndexChunk.version_id == version.id,
+                        KnowledgeIndexChunk.source_document_id.in_(
+                            list(document_lookup.keys())
+                        ),
+                    )
+                    .order_by(distance)
+                    .limit(max(top_k * 8, 40))
+                ).all()
+            elif config is None:
+                distance = KnowledgeChunk.embedding.cosine_distance(query_embedding)
+                rows = session.exec(
+                    select(KnowledgeChunk.id, distance)
+                    .where(
+                        KnowledgeChunk.document_id.in_(list(document_lookup.keys()))
+                    )
+                    .order_by(distance)
+                    .limit(max(top_k * 8, 40))
+                ).all()
+            else:
+                rows = []
+            for chunk_id, distance_value in rows:
+                if chunk_id is not None and distance_value is not None:
+                    semantic[chunk_id] = max(0.0, 1.0 - float(distance_value))
+        except Exception as exc:  # pragma: no cover - falls back to in-process scoring
+            logger.warning("Vector search fell back to in-process scoring: %s", exc)
             semantic = {}
-    elif query_embedding is not None:
+    if query_embedding is not None and not semantic:
         for chunk in chunks:
+            if allowed_live_ids is not None and (chunk.id or 0) not in allowed_live_ids:
+                continue
             semantic[chunk.id or 0] = max(
                 0.0, cosine_similarity(query_embedding, chunk.embedding or [])
             )
+    elif query_embedding is not None and allowed_live_ids is not None:
+        semantic = {
+            chunk_id: score
+            for chunk_id, score in semantic.items()
+            if chunk_id in allowed_live_ids
+        }
 
     total_chunks = len(chunks)
     scored: list[tuple[float, KnowledgeChunk]] = []
@@ -347,7 +548,7 @@ def search_knowledge(
         similarity = semantic.get(chunk.id or 0, 0.0)
         score = lexical * (1.0 + 0.2 * similarity)
         if lexical <= 0:
-            if not settings.embedding_configured or similarity < 0.35:
+            if not identity.has_vectors or similarity < 0.35:
                 continue
             score = similarity
         scored.append((score, chunk))
@@ -369,4 +570,5 @@ def search_knowledge(
         query=query,
         results=results,
         took_ms=round((time.perf_counter() - started) * 1000, 2),
+        knowledge_index_version_id=version_id,
     )

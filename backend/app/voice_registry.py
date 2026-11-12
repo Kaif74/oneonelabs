@@ -79,6 +79,10 @@ local lease_until = now + lease
 redis.call('ZADD', 'oneone:voice:worker:' .. best_id .. ':sessions', lease_until, session_id)
 redis.call('ZADD', workspace_key, lease_until, session_id)
 redis.call('ZADD', installation_key, lease_until, session_id)
+local membership_ttl = lease * 2
+redis.call('PEXPIRE', 'oneone:voice:worker:' .. best_id .. ':sessions', membership_ttl)
+redis.call('PEXPIRE', workspace_key, membership_ttl)
+redis.call('PEXPIRE', installation_key, membership_ttl)
 redis.call(
   'HSET', session_key,
   'worker_id', best_id,
@@ -106,6 +110,9 @@ redis.call('PEXPIRE', session_key, lease)
 redis.call('ZADD', 'oneone:voice:worker:' .. worker_id .. ':sessions', lease_until, ARGV[5])
 redis.call('ZADD', 'oneone:voice:workspace:' .. data[2] .. ':sessions', lease_until, ARGV[5])
 redis.call('ZADD', 'oneone:voice:installation:sessions', lease_until, ARGV[5])
+redis.call('PEXPIRE', 'oneone:voice:worker:' .. worker_id .. ':sessions', lease * 2)
+redis.call('PEXPIRE', 'oneone:voice:workspace:' .. data[2] .. ':sessions', lease * 2)
+redis.call('PEXPIRE', 'oneone:voice:installation:sessions', lease * 2)
 return 1
 """
 

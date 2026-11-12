@@ -63,6 +63,7 @@ def renew_deadline(engine, session_id, workspace_id, worker_id, generation, seco
                 RuntimeSession.id == session_id,
                 RuntimeSession.voice_worker_id == worker_id,
                 RuntimeSession.voice_generation == generation,
+                RuntimeSession.status == "active",
             )
             .values(voice_lease_until=utcnow() + timedelta(seconds=seconds))
         )

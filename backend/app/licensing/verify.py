@@ -219,7 +219,7 @@ def evaluate_entitlement(
         verified = verify_entitlement(signed_entitlement, public_keys)
     except EntitlementError as exc:
         return _invalid(exc.reason, last_observed=last_observed, tolerance=tolerance)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return _invalid("unsupported_key", last_observed=last_observed, tolerance=tolerance)
 
     release_eligible = verified.release == required_release or verified.release == "*"

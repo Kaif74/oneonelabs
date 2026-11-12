@@ -33,6 +33,22 @@ def get_current_entitlement(
     return session.get(LicenseEntitlement, current.current_entitlement_id)
 
 
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _is_stale_replay(
+    current: LicenseEntitlement | None, incoming: LicenseEntitlement
+) -> bool:
+    """True when the bound entitlement already expires at least as late."""
+
+    return (
+        current is not None
+        and current.id != incoming.id
+        and _as_utc(current.expires_at) >= _as_utc(incoming.expires_at)
+    )
+
+
 def persist_entitlement(
     session: Session,
     verified: VerifiedEntitlement,
@@ -71,9 +87,18 @@ def persist_entitlement(
             )
             session.add(row)
             session.flush()
-        identity.current_entitlement_id = row.id
+        current = (
+            session.get(LicenseEntitlement, identity.current_entitlement_id)
+            if identity.current_entitlement_id
+            else None
+        )
         identity.updated_at = received
-        session.commit()
+        if _is_stale_replay(current, row):
+            # A replayed older entitlement must never move the pointer backwards.
+            session.commit()
+        else:
+            identity.current_entitlement_id = row.id
+            session.commit()
     except IntegrityError:
         session.rollback()
         row = session.get(LicenseEntitlement, verified.entitlement_id)
@@ -82,8 +107,14 @@ def persist_entitlement(
         identity = session.get(AppLicenseIdentity, identity.id)
         if identity is None:
             raise
-        identity.current_entitlement_id = row.id
+        current = (
+            session.get(LicenseEntitlement, identity.current_entitlement_id)
+            if identity.current_entitlement_id
+            else None
+        )
         identity.updated_at = received
+        if not _is_stale_replay(current, row):
+            identity.current_entitlement_id = row.id
         session.commit()
     except Exception:
         session.rollback()

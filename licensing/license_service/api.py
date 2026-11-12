@@ -87,9 +87,17 @@ class RateLimiter:
         if self.limit <= 0:
             return True
         now = time.monotonic()
+        cutoff = now - self.window
         with self._lock:
+            if len(self._hits) > 4096:
+                # Bound the table so spoofed/rotating client keys cannot grow it
+                # without limit.
+                self._hits = {
+                    existing: hits
+                    for existing, hits in self._hits.items()
+                    if hits and hits[-1] >= cutoff
+                }
             hits = self._hits.setdefault(key, deque())
-            cutoff = now - self.window
             while hits and hits[0] < cutoff:
                 hits.popleft()
             if len(hits) >= self.limit:

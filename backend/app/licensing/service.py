@@ -236,7 +236,7 @@ def _verify_remote_entitlement(
         verified = verify_entitlement(remote.signed_entitlement, keys)
     except EntitlementError as exc:
         raise _verification_failure(exc.reason) from None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         raise _verification_failure("unsupported_key") from None
     if verified.installation_id != identity.installation_id:
         raise _verification_failure("installation_mismatch")

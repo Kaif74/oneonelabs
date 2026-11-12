@@ -593,6 +593,44 @@ def test_evaluate_local_license_is_read_only(engine):
         assert session.exec(select(LicenseEntitlement)).all() == []
 
 
+def test_replaying_older_entitlement_does_not_move_pointer(engine):
+    from app.licensing.contract import VerifiedEntitlement
+    from app.licensing.store import persist_entitlement
+
+    def verified(entitlement_id: str, days: int) -> VerifiedEntitlement:
+        return VerifiedEntitlement(
+            entitlement_id=entitlement_id,
+            installation_id="inst_test",
+            pass_id=f"pass_{entitlement_id}",
+            key_id=KID,
+            issued_at=NOW,
+            not_before=NOW,
+            expires_at=NOW + timedelta(days=days),
+            days=days,
+            release=RELEASE,
+            issuer="oneone-licensing",
+            version=1,
+            renewed_from=None,
+            raw="raw",
+        )
+
+    with Session(engine) as session:
+        identity = AppLicenseIdentity(installation_id="inst_test")
+        session.add(identity)
+        session.commit()
+        newer = persist_entitlement(session, verified("ent_new", 30), identity)
+        # Replaying the older pass (lost response retried after renewal) must not
+        # move the installation pointer backwards.
+        persist_entitlement(session, verified("ent_old", 7), identity)
+        session.refresh(identity)
+        assert identity.current_entitlement_id == newer.id
+
+    with Session(engine) as session:
+        stored = session.get(AppLicenseIdentity, "installation")
+        assert stored is not None
+        assert stored.current_entitlement_id == "ent_new"
+
+
 def test_activation_token_shape_is_validated(client, licensing):
     response = client.post("/api/v1/license/activate", json={"token": "   "})
     assert response.status_code == 422

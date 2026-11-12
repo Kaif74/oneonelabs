@@ -42,7 +42,9 @@ def _exercise(monkeypatch, url: str) -> None:
     get_settings.cache_clear()
     try:
         config = _config()
-        assert LICENSE_TABLES <= _table_names(url) or True  # fresh database is fine
+        assert not (LICENSE_TABLES & _table_names(url)), (
+            "fresh database unexpectedly already has licensing tables"
+        )
         command.upgrade(config, "head")
         assert LICENSE_TABLES <= _table_names(url)
         command.downgrade(config, PRE_LICENSE_REVISION)

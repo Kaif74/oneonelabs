@@ -93,6 +93,10 @@ class Settings(BaseSettings):
             return self
         if not self.admin_token.strip():
             raise ValueError("production requires ONEONE_LICENSE_ADMIN_TOKEN")
+        if len(self.admin_token.strip()) < 32:
+            raise ValueError(
+                "production requires ONEONE_LICENSE_ADMIN_TOKEN of at least 32 characters"
+            )
         if not self.signing_keyring_file:
             raise ValueError("production requires ONEONE_LICENSE_SIGNING_KEYRING_FILE")
         if is_sqlite_url(self.database_url):

@@ -438,6 +438,12 @@ To migrate an older installation that used installation-level Twilio credentials
 whose configured account SID matches the installation account are considered, and ownership
 is still verified through Twilio. Turn the flag back off after importing.
 
+Known limitation: a Twilio account SID is currently unique across the whole installation,
+so a workspace that registers an SID prevents any other workspace from registering the same
+SID. Treat account SIDs as installation-scoped secret identifiers, and recover a
+mis-registered SID through operator-level database access until per-workspace account
+ownership is implemented.
+
 The legacy Twilio Media Streams WebSocket is a private development path, not the production
 carrier-audio path. It stays disabled unless `ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED=true`
 and a non-empty `ONEONE_TELEPHONY_MEDIA_TOKEN` are both set; enabling the flag without a

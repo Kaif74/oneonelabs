@@ -1270,6 +1270,64 @@ class Issue(SQLModel, table=True):
     )
 
 
+class AppLicenseIdentity(SQLModel, table=True):
+    """Singleton installation identity and local license observation state.
+
+    License state is installation-global, not workspace-scoped. The row key is
+    always ``"installation"``; the generated ``installation_id`` is a separate,
+    unique identity used in signed entitlements.
+    """
+
+    __tablename__ = "app_license_identity"
+
+    id: str = Field(default="installation", primary_key=True, max_length=32)
+    installation_id: str = Field(max_length=64, unique=True, index=True)
+    current_entitlement_id: str | None = Field(default=None, max_length=64)
+    last_observed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    clock_anomaly_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    rotated_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    previous_installation_id: str | None = Field(default=None, max_length=64)
+
+
+class LicenseEntitlement(SQLModel, table=True):
+    """A locally stored, signed entitlement and its parsed metadata."""
+
+    __tablename__ = "app_license_entitlements"
+
+    id: str = Field(primary_key=True, max_length=64)
+    installation_id: str = Field(max_length=64, index=True)
+    pass_id: str = Field(max_length=64)
+    key_id: str = Field(max_length=64)
+    days: int
+    release: str = Field(max_length=64)
+    signed_entitlement: str = Field(sa_column=Column(Text, nullable=False))
+    issued_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    not_before: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+    )
+    received_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    renewed_from: str | None = Field(default=None, max_length=64)
+
+
 class Integration(SQLModel, table=True):
     __tablename__ = "integrations"
 

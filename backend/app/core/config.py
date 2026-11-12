@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     app_name: str = "OneOne Labs API"
     environment: str = "development"
     api_prefix: str = "/api/v1"
+    # Optional identity supplied by the release pipeline; reported by diagnostics.
+    build_version: str = ""
+    build_commit: str = ""
     database_url: str = "sqlite:///./oneone.db"
     frontend_url: str = "http://localhost:3000"
     cors_origins: list[str] = []
@@ -112,6 +115,17 @@ class Settings(BaseSettings):
     telephony_legacy_media_enabled: bool = False
     twilio_request_timeout_seconds: float = Field(default=10, ge=1, le=60)
 
+    # Customer-side license verification. Remote calls are disabled when the
+    # service URL is empty; local verification keeps working during outages.
+    license_service_url: str = ""
+    license_public_keys: dict[str, str] = {}
+    license_public_keys_file: str = ""
+    license_required_release: str = "oneone-1"
+    license_clock_tolerance_seconds: int = Field(default=300, ge=0, le=3600)
+    license_http_timeout_seconds: float = Field(default=10, ge=1, le=60)
+    license_dev_mode: bool = False
+    license_admin_emails: list[str] = []
+
     audio_enabled: bool = True
     allow_local_audio: bool = False
     audio_sample_rate: int = 16000
@@ -156,6 +170,37 @@ class Settings(BaseSettings):
                 "ONEONE_TELEPHONY_MEDIA_TOKEN"
             )
         return self
+
+    @model_validator(mode="after")
+    def _license_dev_mode_not_production(self):
+        if self.is_production and self.license_dev_mode:
+            raise ValueError("ONEONE_LICENSE_DEV_MODE is not allowed in production")
+        if self.is_production and self.license_service_url.startswith("http://"):
+            raise ValueError(
+                "ONEONE_LICENSE_SERVICE_URL must use https in production"
+            )
+        return self
+
+    @field_validator("license_service_url")
+    @classmethod
+    def _normalize_license_service_url(cls, value: str) -> str:
+        url = (value or "").strip().rstrip("/")
+        if url and not (url.startswith("http://") or url.startswith("https://")):
+            raise ValueError("ONEONE_LICENSE_SERVICE_URL must be an http(s) URL")
+        return url
+
+    @field_validator("license_required_release")
+    @classmethod
+    def _validate_license_release(cls, value: str) -> str:
+        release = (value or "").strip()
+        if not release:
+            raise ValueError("ONEONE_LICENSE_REQUIRED_RELEASE must not be empty")
+        return release
+
+    @field_validator("license_admin_emails")
+    @classmethod
+    def _normalize_license_admin_emails(cls, value: list[str]) -> list[str]:
+        return sorted({email.strip().lower() for email in (value or []) if email and email.strip()})
 
     @field_validator("environment")
     @classmethod

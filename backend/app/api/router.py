@@ -15,6 +15,7 @@ from app.api.routes import (
     integrations,
     issues,
     knowledge,
+    license,
     meta,
     procedures,
     public,
@@ -44,6 +45,7 @@ api_router.include_router(guardrails.router)
 api_router.include_router(integrations.router)
 api_router.include_router(issues.router)
 api_router.include_router(knowledge.router)
+api_router.include_router(license.router)
 api_router.include_router(procedures.router)
 api_router.include_router(public.router)
 api_router.include_router(runtime.router)

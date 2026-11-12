@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b6f3a9c1d4e7"
-down_revision = "a4d8e2f6b1c9"
+down_revision = "c8f1a2b3d4e5"
 branch_labels = None
 depends_on = None
 

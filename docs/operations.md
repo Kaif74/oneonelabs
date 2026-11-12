@@ -189,7 +189,37 @@ environment files, authorization headers or customer content in diagnostics.
 
 `/healthz` checks the database; it does not establish provider readiness. `/metrics` is
 process-local and private through Caddy; set `ONEONE_METRICS_TOKEN` for direct scraping.
-No off-host backup or diagnostic-bundle automation is yet implemented.
+A local installation-diagnostics command and redacted support-bundle generator are
+available for operators; off-host backup automation is still not implemented.
+
+### Installation diagnostics and support bundles
+
+Run bounded, read-only diagnostics inside the backend environment:
+
+```powershell
+docker compose exec backend python -m app.diagnostics check
+docker compose exec backend python -m app.diagnostics check --json
+docker compose exec backend python -m app.diagnostics bundle --output-dir /tmp/oneone-support
+docker compose cp backend:/tmp/oneone-support/oneone-support-<timestamp>.zip .
+```
+
+The command reuses the same database probe shape as `/healthz`, the Alembic revision
+state, the shared Redis voice-worker registry, durable knowledge-job leases, and the
+private knowledge storage root. It reports stable check identifiers, per-check duration, status
+(`healthy`/`failed`/`unavailable`/`unconfigured`), dependencies, and an actionable
+remediation. Checks are read-only: they do not apply migrations, create provider resources,
+or write customer data. Each check is time-bounded and a failed dependency does not block
+the rest of the report. Optional external provider connectivity is excluded unless
+`--external` is passed, and then it performs DNS/TCP checks only, never an authenticated or
+billable request.
+
+Support archives contain an explicit allowlist of diagnostic fields and selected
+non-sensitive configuration, plus a manifest. Credentials, session/activation tokens,
+signing keys, database/Redis connection strings, customer prompts/transcripts/recordings,
+uploaded sources, raw environment dumps, and unstructured logs are excluded. See
+[installation diagnostics](DIAGNOSTICS.md) for the report contract, field allowlist,
+structured-log format, and interpretation of common failures. Review any archive before
+sharing it; redaction is best-effort.
 
 ## Knowledge ingestion jobs
 
@@ -450,6 +480,50 @@ and a non-empty `ONEONE_TELEPHONY_MEDIA_TOKEN` are both set; enabling the flag w
 token fails startup. Carrier audio is not qualified: real Twilio network verification, live
 number-ownership checks and end-to-end audio remain unverified because no live Twilio account
 is available in CI.
+## Licensing
+
+The pass licensing service is separate from the customer installation. See
+[LICENSING.md](LICENSING.md) for the signed format, activation/renewal
+semantics, clock policy, and the future admission hook.
+
+### Key custody
+
+* Generate the signing keyring once with
+  `python -m license_service.cli keygen --kid <id> --out-dir <private-dir>`.
+* Store `private-keys.json` in the operator's secret manager or an encrypted
+  volume with mode `0600`. Never commit it, bake it into an image, or place it
+  on the customer host.
+* Distribute only `public-keys.json` to customer installations. Pin it as a
+  read-only file outside the application directory and record its digest.
+* Keep a second copy of the keyring in the same encrypted backup system as the
+  licensing database. Losing both makes future issuance impossible; already
+  installed entitlements still verify until expiry.
+* Rotate by publishing the new public key first, then switching
+  `ONEONE_LICENSE_ACTIVE_KID`, then retiring the old public key only after all
+  old entitlements expire.
+
+### Backups and restore order
+
+Back up the licensing service database, the signing keyring, and the customer
+database. Restore the licensing service and keyring first, then the customer
+database; previously issued entitlements verify offline regardless of service
+availability.
+
+### Revocation and recovery
+
+`revoke-pass` stops future activation and renewal. It cannot reach an
+entitlement already installed on a disconnected customer host; that expires
+normally. If a customer loses its database, rotate the installation identity
+and issue a replacement pass. Activation tokens are stored hashed, so the
+original token cannot be recovered.
+
+### Monitoring
+
+Alert on `/healthz` failures, `clock_anomaly` status responses, repeated
+`invalid_token`/`installation_mismatch` activation errors, and passes nearing
+expiry. Do not log activation tokens, admin bearer tokens, private keys, or
+token hashes. The licensing service is a separate single-purpose deployment;
+do not co-locate it with the customer database.
 
 ## Carrier restrictions
 

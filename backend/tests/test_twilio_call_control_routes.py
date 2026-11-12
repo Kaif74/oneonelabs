@@ -167,6 +167,28 @@ def test_twilio_account_number_lifecycle(client: TestClient, engine, monkeypatch
     assert {"created", "verified", "number_verified", "rotated", "revoked"} <= actions
     assert TOKEN not in str(events)
 
+    # A revoked account must produce a clean 403 on inbound, not a 500.
+    revoked_inbound = client.post(
+        "/api/v1/telephony/twilio/inbound",
+        data={
+            "AccountSid": ACCOUNT_SID,
+            "CallSid": "CA_revoked_account",
+            "From": "+14155550001",
+            "To": "+14155550138",
+            "Direction": "inbound",
+        },
+    )
+    assert revoked_inbound.status_code == 403, revoked_inbound.text
+
+    # The same SID must be re-registerable after revocation instead of locking
+    # the workspace out forever.
+    reregistered = client.post(
+        "/api/v1/telephony/carriers/twilio",
+        json={"name": "Primary again", "account_sid": ACCOUNT_SID, "auth_token": TOKEN},
+    )
+    assert reregistered.status_code == 201, reregistered.text
+    assert reregistered.json()["status"] == "connected"
+
 
 def test_twilio_inbound_is_signed_idempotent_and_falls_back(
     client: TestClient, engine, monkeypatch

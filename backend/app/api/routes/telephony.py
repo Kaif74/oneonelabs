@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket, status
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
@@ -397,7 +398,13 @@ def record_call(session: Session, payload: CallCreate) -> Call:
         number.updated_at = utcnow()
         session.add(number)
     session.add(call)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail="A call with this provider call id already exists"
+        ) from exc
     session.refresh(call)
     return call
 
@@ -667,7 +674,12 @@ async def _twilio_form(request: Request) -> dict[str, str]:
 
 def _twilio_account(engine, account_sid: str):
     with Session(engine) as session:
-        return resolve_carrier_account(session, account_sid)
+        try:
+            return resolve_carrier_account(session, account_sid)
+        except CarrierAuthenticationError:
+            # Revoked or incomplete credentials are a clean 403, not a 500 that
+            # makes Twilio retry the webhook forever.
+            return None
 
 
 def _require_valid_twilio_signature(

@@ -263,8 +263,17 @@ def create_twilio_connection(
     account_sid = payload.account_sid.strip().upper()
     if not valid_twilio_account_sid(account_sid):
         raise HTTPException(422, "Twilio account SID is invalid")
-    if _find_connection_anywhere(session, account_sid) is not None:
-        raise HTTPException(409, "This Twilio account is already registered")
+    existing = _find_connection_anywhere(session, account_sid)
+    if existing is not None:
+        if existing.status == "revoked" and existing.workspace_id == getattr(
+            session, "workspace_id", None
+        ):
+            # Reclaim this workspace's own revoked row so the account can be
+            # registered again instead of being locked out forever.
+            session.delete(existing)
+            session.flush()
+        else:
+            raise HTTPException(409, "This Twilio account is already registered")
     try:
         encrypted = encrypt_secret(payload.auth_token.get_secret_value())
     except RuntimeError as exc:
@@ -704,6 +713,16 @@ def import_installation_twilio(
             session.rollback()
             failed += 1
             errors.append(f"{number.id}: Twilio verification failed")
+            existing = session.get(CarrierConnection, existing.id)
+            if existing is None:
+                raise HTTPException(
+                    409, "Twilio connection import was rolled back"
+                ) from None
+            continue
+        except IntegrityError:
+            session.rollback()
+            failed += 1
+            errors.append(f"{number.id}: number is already verified elsewhere")
             existing = session.get(CarrierConnection, existing.id)
             if existing is None:
                 raise HTTPException(

@@ -89,15 +89,16 @@ Status meanings:
 | `REDIS-001` | redis | `PING` and optional `INFO server`. Production without Redis is `failed`; development without Redis is `unconfigured`. | — |
 | `STORAGE-001` | storage | Knowledge storage root exists, is a directory, and is readable/writable/executable for the service user; reports free space. Does not create a probe file. | — |
 | `VOICE-001` | voice | Registered worker count, capacity, active counts, draining state, and heartbeat freshness from the shared Redis registry. | `CONFIG-001`, `CONFIG-002`, `REDIS-001` |
-| `KNOWLEDGE-001` | knowledge | `knowledge` queue depth plus durable job counts, oldest queued age, and expired leases. | `DB-001`, `SCHEMA-001`, `REDIS-001` |
-| `EXTERNAL-001` | external | Optional `--external` DNS + TCP 443 reachability of allowlisted provider hosts. No HTTP request, credential, or billable call. | `CONFIG-001` |
+| `KNOWLEDGE-001` | knowledge | Bounded Celery liveness ping plus `knowledge` queue depth, durable job counts, oldest queued age, and expired leases. | `DB-001`, `SCHEMA-001`, `REDIS-001` |
+| `EXTERNAL-001` | external | Optional `--external` DNS + TCP 443 reachability of allowlisted provider hosts within a bounded budget. No HTTP request, credential, or billable call. | `CONFIG-001` |
 
 Voice readiness is read from the same Redis keys used by
 `app.voice_registry.list_workers`, but the diagnostic does not remove stale
 registrations; it reports them so the operator sees the stale heartbeat instead
-of losing the worker from the response. Knowledge worker readiness is inferred
-from queue depth and durable job leases because the knowledge worker container
-health check is intentionally disabled.
+of losing the worker from the response. Knowledge worker liveness is probed with
+a bounded Celery ping (the CLI supplies it); queue depth and durable job leases
+are reported alongside, and callers that do not supply a ping fall back to
+queue/lease evidence.
 
 ## Common failures and remediation
 
@@ -167,6 +168,8 @@ are never copied.
 - Every check has an explicit per-check timeout (`--timeout`, default 3s,
   maximum 30s) and a bounded collection deadline. A dependency that hangs
   produces an `unavailable` result instead of blocking the command.
+- The optional external probe stops after a bounded budget even if an
+  individual DNS lookup is slow; the command still returns at its deadline.
 - At most `--concurrency` checks run at once (default 4, maximum 8).
 - A failed dependency still leaves every other result in the report.
 - Checks never write customer records, never apply migrations, never create

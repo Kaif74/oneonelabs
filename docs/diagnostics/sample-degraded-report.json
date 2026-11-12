@@ -12,7 +12,7 @@
         "python": "3.13.12",
         "version": "0.1.0"
       },
-      "duration_ms": 77.119,
+      "duration_ms": 97.6,
       "id": "APP-001",
       "status": "healthy",
       "summary": "oneone-backend 0.1.0 (build commit not provided)",
@@ -31,7 +31,7 @@
         "voice_worker_enabled": true,
         "voice_worker_secret_present": true
       },
-      "duration_ms": 0.036,
+      "duration_ms": 0.061,
       "id": "CONFIG-001",
       "status": "healthy",
       "summary": "Required service secrets and Redis settings are present.",
@@ -51,7 +51,7 @@
         "voice_worker_max_sessions": 2,
         "voice_workspace_max_sessions": 2
       },
-      "duration_ms": 0.055,
+      "duration_ms": 0.06,
       "id": "CONFIG-002",
       "status": "healthy",
       "summary": "Ownership timing is consistent (lease 20s, heartbeat 5s); workspace cap 2 <= installation cap 10.",
@@ -72,7 +72,7 @@
         "twilio_auth_token_present": false,
         "twilio_sid_present": false
       },
-      "duration_ms": 0.027,
+      "duration_ms": 0.051,
       "id": "INTEGRATIONS-001",
       "status": "unconfigured",
       "summary": "No optional LLM, embedding, email, or carrier integration is configured.",
@@ -84,7 +84,7 @@
         "backend": "postgresql",
         "server_version": "16.14 (Debian 16.14-1.pgdg12+1)"
       },
-      "duration_ms": 868.537,
+      "duration_ms": 1524.424,
       "id": "DB-001",
       "status": "healthy",
       "summary": "Database connection succeeded (postgresql 16.14 (Debian 16.14-1.pgdg12+1)).",
@@ -105,7 +105,7 @@
         "pending": true,
         "revision_count": 12
       },
-      "duration_ms": 877.828,
+      "duration_ms": 1534.013,
       "id": "SCHEMA-001",
       "remediation": "Back up the database, stop API/worker writes, and run the migration service for this image. Do not serve traffic against a mismatched schema.",
       "status": "failed",
@@ -118,7 +118,7 @@
         "configured": true,
         "server_version": "7.4.9"
       },
-      "duration_ms": 47.061,
+      "duration_ms": 57.204,
       "id": "REDIS-001",
       "status": "healthy",
       "summary": "Redis connection succeeded. (version 7.4.9)",
@@ -136,7 +136,7 @@
         "readable": false,
         "writable": false
       },
-      "duration_ms": 0.584,
+      "duration_ms": 0.914,
       "id": "STORAGE-001",
       "remediation": "Create the configured directory, or start Compose so the private knowledge_storage volume is mounted. Checks do not create files.",
       "status": "failed",
@@ -163,7 +163,7 @@
         "workers": [],
         "workers_truncated": false
       },
-      "duration_ms": 2.853,
+      "duration_ms": 4.511,
       "id": "VOICE-001",
       "remediation": "Start the voice-worker services and verify they can reach Redis; then re-run this check.",
       "status": "unavailable",
@@ -179,6 +179,7 @@
       ],
       "details": {
         "availability_signal": "queue-depth-and-job-leases",
+        "celery_workers_responding": null,
         "completed_jobs": 0,
         "dispatch_grace_seconds": 30,
         "expired_leases": 0,
@@ -189,18 +190,20 @@
         "queue_name": "knowledge",
         "queued_jobs": 0,
         "running_jobs": 0,
-        "running_jobs_sampled": 0
+        "running_jobs_sampled": 0,
+        "worker_liveness": "celery-ping-timeout"
       },
-      "duration_ms": 861.448,
+      "duration_ms": 2954.212,
       "id": "KNOWLEDGE-001",
-      "status": "healthy",
-      "summary": "Knowledge queue depth 0; jobs queued 0, running 0, failed 0; no expired leases.",
+      "remediation": "Re-run with a larger --timeout, and check that knowledge-worker can reach the Redis broker.",
+      "status": "unavailable",
+      "summary": "Knowledge worker liveness ping did not finish within the check budget.",
       "title": "Knowledge worker and queue readiness"
     }
   ],
-  "duration_ms": 929.092,
+  "duration_ms": 3038.453,
   "environment": "production",
-  "generated_at": "2026-11-12T11:24:05.062243Z",
+  "generated_at": "2026-11-12T12:05:17.585818Z",
   "installation": {
     "application": "oneone-backend",
     "build_commit": null,
@@ -221,7 +224,7 @@
     "Local, read-only checks only; no paid provider requests, carrier calls, or resource creation.",
     "Schema checks read the migration revision and never apply migrations.",
     "Optional provider TCP connectivity is excluded unless --external is passed; it does not authenticate or prove account, quota, or model access.",
-    "Knowledge worker availability is inferred from queue depth and durable job leases because its container health check is intentionally disabled.",
+    "Knowledge worker liveness is probed with a bounded Celery ping by the CLI; queue depth and durable job leases are reported alongside it, and callers without a ping fall back to queue and lease evidence.",
     "Voice worker readiness is read from the shared Redis registry; development without Redis uses a process-local registry."
   ],
   "overall_status": "degraded",
@@ -242,9 +245,9 @@
   "schema_version": "oneone.diagnostics/1",
   "summary": {
     "failed": 2,
-    "healthy": 6,
+    "healthy": 5,
     "total": 10,
-    "unavailable": 1,
+    "unavailable": 2,
     "unconfigured": 1
   },
   "tool_version": "0.1.0"

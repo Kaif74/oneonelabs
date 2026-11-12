@@ -175,7 +175,23 @@ def _bounded_entry(name: str, data: bytes) -> bytes:
     return data
 
 
-def _safe_logs(path: Path) -> tuple[bytes, dict[str, Any]]:
+def _safe_log_code(redactor: SecretRedactor, value: str) -> str | None:
+    """Return a validated code value, redacting anything secret-shaped.
+
+    Structured logs deliberately carry only short machine codes. If a value
+    looks like a credential (or changes under redaction), it becomes
+    ``[REDACTED]`` instead of being written or dropped.
+    """
+
+    cleaned = redactor.redact(value, max_length=64)
+    if cleaned != value:
+        return "[REDACTED]"
+    if not _CODE.fullmatch(value):
+        return None
+    return value
+
+
+def _safe_logs(path: Path, redactor: SecretRedactor) -> tuple[bytes, dict[str, Any]]:
     stats = {"included_lines": 0, "skipped_lines": 0, "truncated": False}
     try:
         size = path.stat().st_size
@@ -210,7 +226,8 @@ def _safe_logs(path: Path) -> tuple[bytes, dict[str, Any]]:
         timestamp = item.get("timestamp", item.get("ts"))
         if timestamp is not None:
             value = str(timestamp)
-            if not _TIMESTAMP.fullmatch(value):
+            cleaned = redactor.redact(value, max_length=40)
+            if cleaned != value or not _TIMESTAMP.fullmatch(value):
                 stats["skipped_lines"] += 1
                 continue
             safe["timestamp"] = value
@@ -218,11 +235,11 @@ def _safe_logs(path: Path) -> tuple[bytes, dict[str, Any]]:
         for key in ("event", "component", "code", "check"):
             if key not in item:
                 continue
-            value = str(item[key])
-            if not _CODE.fullmatch(value):
+            sanitized = _safe_log_code(redactor, str(item[key]))
+            if sanitized is None:
                 valid = False
                 break
-            safe[key] = value
+            safe[key] = sanitized
         if not valid:
             stats["skipped_lines"] += 1
             continue
@@ -302,7 +319,7 @@ def build_bundle_entries(
     }
     log_stats: dict[str, Any] = {"included": False}
     if logs_path is not None:
-        logs_data, stats = _safe_logs(logs_path)
+        logs_data, stats = _safe_logs(logs_path, active_redactor)
         entries["logs.jsonl"] = _bounded_entry("logs.jsonl", logs_data)
         log_stats = {"included": True, **stats}
 
@@ -397,8 +414,10 @@ def write_support_bundle(
         destination_dir = Path(output_dir)
         destination = destination_dir / _timestamp_name(report.generated_at)
     try:
+        existed = destination_dir.exists()
         destination_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _set_mode(destination_dir, 0o700)
+        if not existed:
+            _set_mode(destination_dir, 0o700)
     except OSError as exc:
         raise BundleError("The support-bundle output directory could not be created") from exc
     if destination.exists() and output is None:

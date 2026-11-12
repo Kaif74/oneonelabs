@@ -430,6 +430,35 @@ def test_knowledge_queue_and_expired_leases(migrated_engine, tmp_path):
     assert "without completing dispatch" in knowledge.summary
 
 
+def test_knowledge_worker_liveness_probe(tmp_path, migrated_engine):
+    settings = _settings(tmp_path, redis_url="redis://redis:6379/0")
+    no_worker = run_diagnostics(
+        settings=settings,
+        engine=migrated_engine,
+        redis_factory=lambda _url: FakeRedis(),
+        migrations_dir=MIGRATIONS_DIR,
+        clock=lambda: FIXED_NOW,
+        celery_ping=lambda _timeout: None,
+    )
+    knowledge = _check(no_worker, "KNOWLEDGE-001")
+    assert knowledge.status == "unavailable"
+    assert "Celery liveness ping" in knowledge.summary
+    assert knowledge.details["celery_workers_responding"] == 0
+
+    responding = run_diagnostics(
+        settings=settings,
+        engine=migrated_engine,
+        redis_factory=lambda _url: FakeRedis(),
+        migrations_dir=MIGRATIONS_DIR,
+        clock=lambda: FIXED_NOW,
+        celery_ping=lambda _timeout: {"worker@host": {"ok": "pong"}},
+    )
+    knowledge = _check(responding, "KNOWLEDGE-001")
+    assert knowledge.status == "healthy"
+    assert knowledge.details["celery_workers_responding"] == 1
+    assert "responding" in knowledge.summary
+
+
 def test_knowledge_worker_stopped_is_unavailable(migrated_engine, tmp_path):
     now = FIXED_NOW
     with Session(migrated_engine) as session:
@@ -681,6 +710,7 @@ def test_support_bundle_accepts_only_safe_structured_logs(migrated_engine, tmp_p
                 '{"level":"ERROR","message":"postgresql://u:password@host/db"}',
                 "not-json",
                 '{"level":"INFO","event":"worker.ready","component":"voice"}',
+                '{"level":"ERROR","event":"auth.failed","code":"sk-proj-abc123secret456"}',
             ]
         ),
         encoding="utf-8",
@@ -695,11 +725,13 @@ def test_support_bundle_accepts_only_safe_structured_logs(migrated_engine, tmp_p
     with zipfile.ZipFile(artifact.path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert manifest["logs"]["included"] is True
-        assert manifest["logs"]["included_lines"] == 2
+        assert manifest["logs"]["included_lines"] == 3
         assert manifest["logs"]["skipped_lines"] == 2
         content = archive.read("logs.jsonl").decode()
         assert "db.connect.failed" in content
         assert "worker.ready" in content
+        assert "sk-proj" not in content
+        assert "[REDACTED]" in content
         assert "password" not in content
         assert "not-json" not in content
 

@@ -37,8 +37,9 @@ LIMITATIONS: tuple[str, ...] = (
     "Schema checks read the migration revision and never apply migrations.",
     "Optional provider TCP connectivity is excluded unless --external is passed; it does not "
     "authenticate or prove account, quota, or model access.",
-    "Knowledge worker availability is inferred from queue depth and durable job leases because "
-    "its container health check is intentionally disabled.",
+    "Knowledge worker liveness is probed with a bounded Celery ping by the CLI; queue depth "
+    "and durable job leases are reported alongside it, and callers without a ping fall back "
+    "to queue and lease evidence.",
     "Voice worker readiness is read from the shared Redis registry; development without Redis "
     "uses a process-local registry.",
 )
@@ -223,47 +224,51 @@ def _configuration_failure_report(
         redactor=redactor,
     )
     error = redactor.redact(f"{type(exc).__name__}: {exc}")
-    checks: list[CheckResult] = [
-        CheckResult(
-            id="APP-001",
-            component="application",
-            title="Application and build identity",
-            status="healthy",
-            duration_ms=0.0,
-            summary=f"{identity['application']} {identity['version']}",
-            details=identity,
-        ),
-        CheckResult(
-            id="CONFIG-002",
-            component="configuration",
-            title="Ownership timing and capacity relationships",
-            status="failed",
-            duration_ms=0.0,
-            summary="Configuration could not be loaded; the application would not start.",
-            remediation=(
-                "Fix the invalid ONEONE_* setting reported in the error, then re-run "
-                "python -m app.diagnostics check."
-            ),
-            details={"configuration_loaded": False},
-            error=error,
-        ),
-    ]
+    checks: list[CheckResult] = []
     for spec in default_checks():
-        if spec.id in {"APP-001", "CONFIG-002"}:
-            continue
-        checks.append(
-            CheckResult(
-                id=spec.id,
-                component=spec.component,
-                title=spec.title,
-                status="unavailable",
-                duration_ms=0.0,
-                summary="Not run because installation configuration could not be loaded.",
-                remediation="Fix the configuration error above, then re-run diagnostics.",
-                depends_on=("CONFIG-002",),
-                details={"blocked_by": "CONFIG-002"},
+        if spec.id == "APP-001":
+            checks.append(
+                CheckResult(
+                    id="APP-001",
+                    component="application",
+                    title="Application and build identity",
+                    status="healthy",
+                    duration_ms=0.0,
+                    summary=f"{identity['application']} {identity['version']}",
+                    details=identity,
+                )
             )
-        )
+        elif spec.id == "CONFIG-002":
+            checks.append(
+                CheckResult(
+                    id="CONFIG-002",
+                    component="configuration",
+                    title="Ownership timing and capacity relationships",
+                    status="failed",
+                    duration_ms=0.0,
+                    summary="Configuration could not be loaded; the application would not start.",
+                    remediation=(
+                        "Fix the invalid ONEONE_* setting reported in the error, then re-run "
+                        "python -m app.diagnostics check."
+                    ),
+                    details={"configuration_loaded": False},
+                    error=error,
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    id=spec.id,
+                    component=spec.component,
+                    title=spec.title,
+                    status="unavailable",
+                    duration_ms=0.0,
+                    summary="Not run because installation configuration could not be loaded.",
+                    remediation="Fix the configuration error above, then re-run diagnostics.",
+                    depends_on=("CONFIG-002",),
+                    details={"blocked_by": "CONFIG-002"},
+                )
+            )
     return DiagnosticReport(
         environment=str(identity.get("environment") or "unknown"),
         duration_ms=(time.monotonic() - started) * 1000,
@@ -284,6 +289,7 @@ def run_diagnostics(
     include_external: bool = False,
     engine=None,
     redis_factory: Callable[[str], Any] = redis_client,
+    celery_ping: Callable[[float], Any] | None = None,
     migrations_dir: Path | None = None,
     redactor: SecretRedactor | None = None,
     clock: Callable[[], datetime] | None = None,
@@ -319,6 +325,7 @@ def run_diagnostics(
         include_external=include_external,
         engine=engine,
         redis_factory=redis_factory,
+        celery_ping=celery_ping,
         migrations_dir=migrations_dir
         or (Path(__file__).resolve().parents[2] / "migrations"),
         now=clock,

@@ -11,6 +11,7 @@ import math
 import os
 import shutil
 import socket
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -68,6 +69,7 @@ class DiagnosticContext:
     include_external: bool = False
     engine: Engine | None = None
     redis_factory: Callable[[str], Any] = redis_client
+    celery_ping: Callable[[float], Any] | None = None
     migrations_dir: Path = field(
         default_factory=lambda: Path(__file__).resolve().parents[2] / "migrations"
     )
@@ -665,6 +667,8 @@ def _voice_workers(ctx: DiagnosticContext) -> tuple[list[dict[str, Any]], bool]:
             )
         return workers, truncated
 
+    return [], False
+
 
 def check_voice_workers(ctx: DiagnosticContext) -> ProbeResult:
     settings = ctx.settings
@@ -804,6 +808,7 @@ def _age_seconds(value: Any, now: datetime) -> float | None:
 
 
 def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
+    probe_started = time.monotonic()
     settings = ctx.settings
     if not settings.redis_url:
         return ProbeResult(
@@ -825,6 +830,23 @@ def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
             remediation="Verify Redis connectivity before checking knowledge-worker readiness.",
             details={"queue_configured": True},
         )
+
+    ping_state: dict[str, Any] = {}
+    ping_thread: threading.Thread | None = None
+    if ctx.celery_ping is not None:
+
+        def _ping() -> None:
+            try:
+                ping_state["reply"] = ctx.celery_ping(
+                    min(1.0, max(0.3, ctx.timeout / 2.0))
+                )
+            except BaseException as exc:  # noqa: BLE001 - reported after the join
+                ping_state["error"] = exc
+
+        ping_thread = threading.Thread(
+            target=_ping, name="oneone-diag-celery-ping", daemon=True
+        )
+        ping_thread.start()
 
     from app.models import KnowledgeJob
 
@@ -856,7 +878,11 @@ def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
                 )
             ).one()
             running_rows = session.exec(
-                select(KnowledgeJob).where(KnowledgeJob.status == "running").limit(200)
+                select(KnowledgeJob)
+                .where(KnowledgeJob.status == "running")
+                .order_by(KnowledgeJob.lease_expires_at.is_(None).desc())
+                .order_by(KnowledgeJob.lease_expires_at.asc())
+                .limit(200)
             ).all()
     except Exception as exc:  # noqa: BLE001 - classified for operator output
         return _exception_result(
@@ -882,6 +908,36 @@ def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
     )
     oldest_age = _age_seconds(oldest, now)
     grace = max(1, int(settings.knowledge_dispatch_grace_seconds))
+
+    workers_responding: int | None = None
+    liveness = "not_probed"
+    if ping_thread is not None:
+        liveness = "celery-ping"
+        remaining = max(
+            0.05, ctx.timeout - (time.monotonic() - probe_started) - 0.05
+        )
+        ping_thread.join(remaining)
+        if ping_thread.is_alive():
+            liveness = "celery-ping-timeout"
+        elif "error" in ping_state:
+            return _exception_result(
+                ctx,
+                ping_state["error"],
+                failure_summary="Knowledge worker liveness probe failed.",
+                remediation=(
+                    "Check knowledge-worker logs and that the worker can reach Redis and "
+                    "the database."
+                ),
+                details={
+                    "queue_configured": True,
+                    "queue_depth": queue_depth,
+                    "worker_liveness": liveness,
+                },
+            )
+        else:
+            reply = ping_state.get("reply")
+            workers_responding = len(reply) if isinstance(reply, dict) else 0
+
     details = {
         "queue_configured": True,
         "queue_name": QUEUE_NAME,
@@ -894,6 +950,8 @@ def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
         "oldest_queued_age_seconds": oldest_age,
         "dispatch_grace_seconds": grace,
         "availability_signal": "queue-depth-and-job-leases",
+        "worker_liveness": liveness,
+        "celery_workers_responding": workers_responding,
         "running_jobs_sampled": len(running_rows),
     }
     if expired:
@@ -922,7 +980,33 @@ def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
             ),
             details=details,
         )
-    if queue_depth and not running and queued and queue_depth >= queued:
+    if liveness == "celery-ping-timeout":
+        return ProbeResult(
+            status="unavailable",
+            summary="Knowledge worker liveness ping did not finish within the check budget.",
+            remediation=(
+                "Re-run with a larger --timeout, and check that knowledge-worker can reach "
+                "the Redis broker."
+            ),
+            details=details,
+        )
+    if liveness == "celery-ping" and workers_responding == 0:
+        return ProbeResult(
+            status="unavailable",
+            summary="No knowledge worker responded to the Celery liveness ping.",
+            remediation=(
+                "Start knowledge-worker, then confirm the queue is consumed and jobs move "
+                "to running."
+            ),
+            details=details,
+        )
+    if (
+        liveness != "celery-ping"
+        and queue_depth
+        and not running
+        and queued
+        and queue_depth >= queued
+    ):
         return ProbeResult(
             status="unavailable",
             summary=(
@@ -935,14 +1019,17 @@ def check_knowledge_workers(ctx: DiagnosticContext) -> ProbeResult:
             ),
             details=details,
         )
-    return ProbeResult(
-        status="healthy",
-        summary=(
+    if workers_responding:
+        summary = (
+            f"{workers_responding} knowledge worker(s) responding; queue depth "
+            f"{queue_depth}; jobs queued {queued}, running {running}, failed {failed}."
+        )
+    else:
+        summary = (
             f"Knowledge queue depth {queue_depth}; jobs queued {queued}, running {running}, "
-            f"failed {failed}; no expired leases."
-        ),
-        details=details,
-    )
+            f"failed {failed}; no expired leases (worker liveness not directly probed)."
+        )
+    return ProbeResult(status="healthy", summary=summary, details=details)
 
 
 def check_external_connectivity(ctx: DiagnosticContext) -> ProbeResult:
@@ -959,12 +1046,26 @@ def check_external_connectivity(ctx: DiagnosticContext) -> ProbeResult:
         )
     results: list[dict[str, Any]] = []
     failures = 0
+    budget = max(0.5, min(ctx.timeout, 5.0))
+    deadline = time.monotonic() + budget
+    attempted = 0
     for host in hosts:
+        if time.monotonic() >= deadline:
+            results.append(
+                {
+                    "host": host,
+                    "tcp_443": None,
+                    "error": "not attempted: external check budget exhausted",
+                }
+            )
+            continue
+        remaining = max(0.2, deadline - time.monotonic())
+        attempted += 1
         reachable = False
         error = None
         try:
             connection = socket.create_connection(
-                (host, 443), timeout=max(0.5, min(ctx.timeout, 5.0))
+                (host, 443), timeout=min(remaining, 2.0)
             )
             connection.close()
             reachable = True
@@ -976,6 +1077,8 @@ def check_external_connectivity(ctx: DiagnosticContext) -> ProbeResult:
         "hosts": results,
         "probe": "dns-and-tcp-443",
         "paid_or_authenticated_requests": False,
+        "hosts_attempted": attempted,
+        "budget_seconds": budget,
     }
     if failures:
         return ProbeResult(

@@ -200,9 +200,9 @@ docker compose exec backend python -m app.diagnostics bundle --output-dir /tmp/o
 docker compose cp backend:/tmp/oneone-support/oneone-support-<timestamp>.zip .
 ```
 
-The command reuses the existing `/healthz` database check, Alembic revision state, the
-shared Redis voice-worker registry, durable knowledge-job leases, and the private knowledge
-storage root. It reports stable check identifiers, per-check duration, status
+The command reuses the same database probe shape as `/healthz`, the Alembic revision
+state, the shared Redis voice-worker registry, durable knowledge-job leases, and the
+private knowledge storage root. It reports stable check identifiers, per-check duration, status
 (`healthy`/`failed`/`unavailable`/`unconfigured`), dependencies, and an actionable
 remediation. Checks are read-only: they do not apply migrations, create provider resources,
 or write customer data. Each check is time-bounded and a failed dependency does not block

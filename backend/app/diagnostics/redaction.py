@@ -20,6 +20,7 @@ _MAX_MESSAGE = 600
 _SECRET_SETTING_FIELDS = (
     "secret_key",
     "voice_worker_secret",
+    "metrics_token",
     "llm_api_key",
     "embedding_api_key",
     "twilio_auth_token",

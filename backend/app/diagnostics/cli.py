@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from app.diagnostics.bundle import BundleArtifact, BundleError, write_support_bundle
 from app.diagnostics.identity import application_version
@@ -99,6 +100,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _celery_ping(timeout: float) -> Any:
+    """Bounded Celery liveness ping used by the knowledge check."""
+
+    from app.celery_app import celery_app
+
+    inspector = celery_app.control.inspect(timeout=max(0.5, min(float(timeout), 2.0)))
+    return inspector.ping()
+
+
 def _bundle_payload(artifact: BundleArtifact) -> dict:
     return {
         "path": str(artifact.path),
@@ -119,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             concurrency=args.concurrency,
             include_external=args.external,
+            celery_ping=_celery_ping,
         )
         if args.command == "check":
             if args.json:

@@ -187,4 +187,6 @@ uv run python -m app.diagnostics bundle --output-dir .\support-bundles
 Inspect the archive with a zip tool and confirm the manifest allowlist, the absence of all
 seeded secret values (including inside exception text and credential URLs), and the size
 bound. Stop the database/Redis services and repeat `check` to confirm bounded `unavailable`
-results; do not run these checks against customer data.
+results; do not run these checks against customer data. `KNOWLEDGE-001` performs a bounded
+Celery liveness ping, so a running `knowledge-worker` (or the Compose stack) is required for
+it to report `healthy`; otherwise it reports `unavailable`.

@@ -17,6 +17,7 @@ from app.knowledge import IndexBuild, search_knowledge
 from app.knowledge_indexes import (
     cleanup_versions,
     process_index_job,
+    request_index_build,
     touch_index,
     version_references,
 )
@@ -267,6 +268,92 @@ def test_concurrent_source_change_rejects_activation(
         ).one()
         assert rejected.status == "failed"
         assert "Sources changed" in rejected.failure_reason
+
+
+def test_activate_rejects_stale_version(
+    client: TestClient, engine
+) -> None:
+    document_id = _create_document(client)
+    _run_document_jobs(engine)
+    _run_index_jobs(engine)
+    version = _active_version(engine)
+
+    patched = client.patch(
+        f"/api/v1/knowledge/documents/{document_id}",
+        json={"content": TEXT + " Changed after the version was built."},
+    )
+    assert patched.status_code == 202, patched.text
+    _run_document_jobs(engine)
+
+    response = client.post(f"/api/v1/knowledge/indexes/{version.id}/activate")
+    assert response.status_code == 409, response.text
+    assert "changed" in response.json()["detail"].lower()
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        index = session.get(KnowledgeIndex, DEMO_WORKSPACE_ID)
+        assert index.active_version_id == version.id
+
+
+def test_permanent_failure_with_pending_rebuild_queues_replacement(
+    client: TestClient, engine, monkeypatch
+) -> None:
+    document_id = _create_document(client)
+    _run_document_jobs(engine)
+    _run_index_jobs(engine)
+    first = _active_version(engine)
+
+    assert (
+        client.patch(
+            f"/api/v1/knowledge/documents/{document_id}",
+            json={"content": TEXT + " Second revision."},
+        ).status_code
+        == 202
+    )
+    _run_document_jobs(engine)
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    second = _active_version(engine)
+    assert second.id != first.id
+
+    assert (
+        client.patch(
+            f"/api/v1/knowledge/documents/{document_id}",
+            json={"content": TEXT + " Third revision."},
+        ).status_code
+        == 202
+    )
+    _run_document_jobs(engine)
+
+    import app.knowledge_indexes as indexes
+
+    def fail_while_rebuild_requested(*_args, **_kwargs):
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            request_index_build(
+                session,
+                workspace_id=DEMO_WORKSPACE_ID,
+                reason="concurrent_change",
+                now=utcnow(),
+            )
+            session.commit()
+        raise EmbeddingDimensionMismatchError("permanent build failure")
+
+    monkeypatch.setattr(indexes, "_copy_version", fail_while_rebuild_requested)
+    failed = _run_index_jobs(engine)
+    assert failed[0]["status"] == "failed"
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        index = session.get(KnowledgeIndex, DEMO_WORKSPACE_ID)
+        assert index.active_version_id == second.id
+        queued = session.exec(
+            select(KnowledgeIndexJob).where(KnowledgeIndexJob.status == "queued")
+        ).all()
+        assert len(queued) == 1
+        replacement_id = queued[0].id
+
+    monkeypatch.undo()
+    assert process_index_job(
+        replacement_id, DEMO_WORKSPACE_ID, engine=engine, publish=lambda *_: True
+    )["status"] == "completed"
+    third = _active_version(engine)
+    assert third.id not in {first.id, second.id}
 
 
 def test_embedding_identity_mismatch_fails_explicitly(

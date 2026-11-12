@@ -54,3 +54,6 @@ __pycache__/
 *.keyring.json
 private-keys.json
 
+# installation diagnostics output
+/support-bundles/
+/backend/support-bundles/

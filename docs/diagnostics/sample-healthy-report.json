@@ -1,0 +1,267 @@
+{
+  "checks": [
+    {
+      "component": "application",
+      "details": {
+        "application": "oneone-backend",
+        "build_commit": "abcdef1234567890",
+        "build_version": "1.2.3-verify",
+        "diagnostic_schema_version": "oneone.diagnostics/1",
+        "environment": "production",
+        "platform": "Windows-11-10.0.26300-SP0",
+        "python": "3.13.12",
+        "version": "0.1.0"
+      },
+      "duration_ms": 105.801,
+      "id": "APP-001",
+      "status": "healthy",
+      "summary": "oneone-backend 0.1.0 (commit abcdef1234567890)",
+      "title": "Application and build identity"
+    },
+    {
+      "component": "configuration",
+      "details": {
+        "bootstrap_configured": false,
+        "bootstrap_partial": false,
+        "database_backend": "postgresql",
+        "metrics_token_present": false,
+        "redis_configured": true,
+        "redis_required": true,
+        "secret_key_present": true,
+        "voice_worker_enabled": true,
+        "voice_worker_secret_present": true
+      },
+      "duration_ms": 0.04,
+      "id": "CONFIG-001",
+      "status": "healthy",
+      "summary": "Required service secrets and Redis settings are present.",
+      "title": "Required service configuration"
+    },
+    {
+      "component": "configuration",
+      "depends_on": [
+        "CONFIG-001"
+      ],
+      "details": {
+        "lease_heartbeat_ratio": 4.0,
+        "voice_installation_max_sessions": 10,
+        "voice_ownership_lease_seconds": 20,
+        "voice_worker_drain_seconds": 30,
+        "voice_worker_heartbeat_seconds": 5,
+        "voice_worker_max_sessions": 2,
+        "voice_workspace_max_sessions": 2
+      },
+      "duration_ms": 0.039,
+      "id": "CONFIG-002",
+      "status": "healthy",
+      "summary": "Ownership timing is consistent (lease 20s, heartbeat 5s); workspace cap 2 <= installation cap 10.",
+      "title": "Ownership timing and capacity relationships"
+    },
+    {
+      "component": "configuration",
+      "details": {
+        "email_configured": false,
+        "embedding_configured": false,
+        "installation_llm_enabled": false,
+        "llm_configured": false,
+        "telephony_media_token_present": false,
+        "telephony_voice_url_present": false,
+        "telephony_webhook_base_url_present": false,
+        "telnyx_api_key_present": false,
+        "telnyx_public_key_present": false,
+        "twilio_auth_token_present": false,
+        "twilio_sid_present": false
+      },
+      "duration_ms": 0.035,
+      "id": "INTEGRATIONS-001",
+      "status": "unconfigured",
+      "summary": "No optional LLM, embedding, email, or carrier integration is configured.",
+      "title": "Optional integration configuration"
+    },
+    {
+      "component": "database",
+      "details": {
+        "backend": "postgresql",
+        "server_version": "16.14 (Debian 16.14-1.pgdg12+1)"
+      },
+      "duration_ms": 1027.664,
+      "id": "DB-001",
+      "status": "healthy",
+      "summary": "Database connection succeeded (postgresql 16.14 (Debian 16.14-1.pgdg12+1)).",
+      "title": "Database connectivity"
+    },
+    {
+      "component": "database",
+      "depends_on": [
+        "DB-001"
+      ],
+      "details": {
+        "current_revision": "d2f8b0c4e6a3",
+        "database_backend": "postgresql",
+        "head_revision": "d2f8b0c4e6a3",
+        "head_revisions": [
+          "d2f8b0c4e6a3"
+        ],
+        "pending": false,
+        "revision_count": 12
+      },
+      "duration_ms": 1031.75,
+      "id": "SCHEMA-001",
+      "status": "healthy",
+      "summary": "Database schema is at migration head d2f8b0c4e6a3.",
+      "title": "Schema and migration compatibility"
+    },
+    {
+      "component": "redis",
+      "details": {
+        "configured": true,
+        "server_version": "7.4.9"
+      },
+      "duration_ms": 46.617,
+      "id": "REDIS-001",
+      "status": "healthy",
+      "summary": "Redis connection succeeded. (version 7.4.9)",
+      "title": "Redis connectivity"
+    },
+    {
+      "component": "storage",
+      "details": {
+        "executable": true,
+        "exists": true,
+        "free_bytes": 49984671744,
+        "is_directory": true,
+        "minimum_free_bytes": 67108864,
+        "path": "~\\AppData\\Local\\Temp\\oneone-diag-samples\\verify-storage",
+        "readable": true,
+        "writable": true
+      },
+      "duration_ms": 5.581,
+      "id": "STORAGE-001",
+      "status": "healthy",
+      "summary": "Knowledge storage is accessible (46.6 GiB free).",
+      "title": "Knowledge storage accessibility"
+    },
+    {
+      "component": "voice",
+      "depends_on": [
+        "CONFIG-001",
+        "CONFIG-002",
+        "REDIS-001"
+      ],
+      "details": {
+        "active_sessions": 1,
+        "draining_workers": 0,
+        "enabled": true,
+        "free_capacity": 3,
+        "ready_workers": 2,
+        "stale_after_seconds": 15,
+        "stale_workers": 0,
+        "total_capacity": 4,
+        "worker_count": 2,
+        "workers": [
+          {
+            "active": 0,
+            "capacity": 2,
+            "draining": false,
+            "heartbeat_age_seconds": 3.43,
+            "stale": false,
+            "worker_id": "diag-a"
+          },
+          {
+            "active": 1,
+            "capacity": 2,
+            "draining": false,
+            "heartbeat_age_seconds": 4.43,
+            "stale": false,
+            "worker_id": "diag-b"
+          }
+        ],
+        "workers_truncated": false
+      },
+      "duration_ms": 18.097,
+      "id": "VOICE-001",
+      "status": "healthy",
+      "summary": "2 of 2 voice worker(s) ready; 0 draining, 0 stale; 3 free of 4 slots.",
+      "title": "Voice worker readiness and capacity"
+    },
+    {
+      "component": "knowledge",
+      "depends_on": [
+        "DB-001",
+        "SCHEMA-001",
+        "REDIS-001"
+      ],
+      "details": {
+        "availability_signal": "queue-depth-and-job-leases",
+        "celery_workers_responding": 1,
+        "completed_jobs": 0,
+        "dispatch_grace_seconds": 30,
+        "expired_leases": 0,
+        "failed_jobs": 0,
+        "oldest_queued_age_seconds": null,
+        "queue_configured": true,
+        "queue_depth": 0,
+        "queue_name": "knowledge",
+        "queued_jobs": 0,
+        "running_jobs": 0,
+        "running_jobs_sampled": 0,
+        "worker_liveness": "celery-ping"
+      },
+      "duration_ms": 2600.011,
+      "id": "KNOWLEDGE-001",
+      "status": "healthy",
+      "summary": "1 knowledge worker(s) responding; queue depth 0; jobs queued 0, running 0, failed 0.",
+      "title": "Knowledge worker and queue readiness"
+    }
+  ],
+  "duration_ms": 2688.113,
+  "environment": "production",
+  "generated_at": "2026-11-12T12:04:32.848339Z",
+  "installation": {
+    "application": "oneone-backend",
+    "build_commit": "abcdef1234567890",
+    "build_version": "1.2.3-verify",
+    "database_backend": "postgresql",
+    "diagnostic_schema_version": "oneone.diagnostics/1",
+    "environment": "production",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.12",
+    "schema": {
+      "current_revision": "d2f8b0c4e6a3",
+      "head_revision": "d2f8b0c4e6a3",
+      "pending": false
+    },
+    "version": "0.1.0"
+  },
+  "limitations": [
+    "Local, read-only checks only; no paid provider requests, carrier calls, or resource creation.",
+    "Schema checks read the migration revision and never apply migrations.",
+    "Optional provider TCP connectivity is excluded unless --external is passed; it does not authenticate or prove account, quota, or model access.",
+    "Knowledge worker liveness is probed with a bounded Celery ping by the CLI; queue depth and durable job leases are reported alongside it, and callers without a ping fall back to queue and lease evidence.",
+    "Voice worker readiness is read from the shared Redis registry; development without Redis uses a process-local registry."
+  ],
+  "overall_status": "healthy",
+  "redaction": {
+    "applied": true,
+    "omitted": [
+      "provider credentials and API keys",
+      "session cookies, bearer tokens, and activation tokens",
+      "signing and encryption keys",
+      "database and Redis connection strings",
+      "customer prompts, conversations, transcripts, and recordings",
+      "uploaded documents and knowledge source material",
+      "raw environment variable dumps",
+      "unstructured application logs"
+    ],
+    "policy": "oneone.diagnostics.redaction/1"
+  },
+  "schema_version": "oneone.diagnostics/1",
+  "summary": {
+    "failed": 0,
+    "healthy": 9,
+    "total": 10,
+    "unavailable": 0,
+    "unconfigured": 1
+  },
+  "tool_version": "0.1.0"
+}

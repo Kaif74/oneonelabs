@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     app_name: str = "OneOne Labs API"
     environment: str = "development"
     api_prefix: str = "/api/v1"
+    # Optional identity supplied by the release pipeline; reported by diagnostics.
+    build_version: str = ""
+    build_commit: str = ""
     database_url: str = "sqlite:///./oneone.db"
     frontend_url: str = "http://localhost:3000"
     cors_origins: list[str] = []

@@ -66,6 +66,69 @@ admission enforcement yet; no real provider/carrier/cloud acceptance. Clock dete
 commercial enforcement with documented host-administrator limits, not a hardware trust
 anchor. See `LICENSING.md`.
 
+## Installation diagnostics checkpoint — 2026-11-12
+
+- Focused diagnostics suite: **26 passed** (`backend/tests/test_diagnostics.py`),
+  covering status classification, dependency links, bounded per-check deadlines,
+  database/Redis outages, uninitialized and mismatched schema, missing storage, voice
+  draining/stale/no-worker states, knowledge worker liveness and queue/expired-lease
+  states, optional integration classification, configuration-load failure,
+  secret/credential-URL redaction, missing-file SQLite safety, and support-bundle
+  manifest/allowlist/log/write-failure behavior.
+- Full deterministic backend suite with the diagnostics suite included: **281 passed,
+  7 skipped**. The skips are the opt-in PostgreSQL/Redis cases.
+- Real disposable PostgreSQL 16.14 + Redis 7.4.9 (separate project ports 55436/56391,
+  database `oneone_test`, runtime role `oneone_app`): migration chain applied through
+  `d2f8b0c4e6a3`; `tests/test_postgres_isolation.py` + `tests/test_shared_limits.py`:
+  **9 passed**.
+- Healthy production-like report against that stack with two seeded voice workers and a
+  real Celery `knowledge` worker container: **9 healthy, 1 unconfigured, 0 failed,
+  0 unavailable**. `KNOWLEDGE-001` reported `1 knowledge worker(s) responding` via the
+  bounded Celery liveness ping; the unconfigured result is the optional integration
+  check (no provider/email/carrier configured).
+- Stopping the knowledge-worker container made `KNOWLEDGE-001` `unavailable` via the
+  Celery ping (report duration 2.43s) while database, Redis, storage and voice results
+  remained.
+- Redis outage: **6 healthy, 3 unavailable** (`REDIS-001`, `VOICE-001`, `KNOWLEDGE-001`)
+  with the database/storage results still present; report duration 2.67s.
+- PostgreSQL outage: **3 unavailable** (`DB-001`, `SCHEMA-001`, `KNOWLEDGE-001`) while
+  Redis/storage/application results remained; report duration 3.26s.
+- Schema mismatch (`old-revision` vs head) and missing storage each produced one
+  `failed` check with remediation while other checks stayed available.
+- Voice states: all-draining → `failed`; stale heartbeats → `failed`; no registered
+  workers → `unavailable`.
+- Knowledge state: an expired running-job lease → `failed` with recovery remediation.
+- Invalid configuration (lease 10s vs heartbeat 5s): `CONFIG-002` failed and every
+  config-dependent check reported `unavailable`/`blocked_by=CONFIG-002` without hanging.
+- `--external` added the optional TCP-only `EXTERNAL-001` check (default reports contain
+  10 checks; no authenticated or billable request). The probe now stops after a bounded
+  budget even if DNS is slow; the default run never contacts providers.
+- Redacted support bundle with a deliberately safe structured log extract: 8,287 bytes;
+  manifest format `oneone.support-bundle`/version 1 with section list, per-entry
+  SHA-256, limits and omitted-information list; a secret-shaped `code` value in the input
+  logs was replaced with `[REDACTED]`, free-form/unknown-key lines were skipped, and all
+  archive entries decompressed and checked for seeded secret values, the runtime database
+  password, and a credential-bearing connection string — none present. `config.json`
+  contained only the explicit allowlist (no `database_url`).
+- Container check: `docker build` of the backend image passed; `python -m app.diagnostics
+  check` and `bundle` ran inside the image against the disposable services and produced
+  the archive.
+- Review-driven fixes made before final commit: bounded Celery liveness ping for
+  knowledge workers (overlapped with the job query and budgeted), redaction of
+  accepted structured-log values, permission changes only when the output directory is
+  newly created, an aggregate external-probe budget, ordered expired-lease sampling,
+  metrics-token redaction registration, and stable check ordering in the
+  configuration-load-failure report.
+- Python lint: `ruff check app tests` passed. `ruff check ../scripts` reports one
+  pre-existing `I001` in `scripts/smoke_knowledge_worker.py` at baseline `a19bbf4`
+  (knowledge-ingestion-owned file, not modified by this slice).
+- Compose validation: `docker compose --env-file .env.example config --quiet` and
+  `docker compose --env-file .env.example -f docker-compose.test.yml config --quiet`
+  both passed.
+- Sample synthetic reports were generated from the real disposable stack and are
+  checked in at `docs/diagnostics/sample-healthy-report.json` and
+  `docs/diagnostics/sample-degraded-report.json`.
+- No paid provider, carrier, cloud, or infrastructure usage occurred.
 
 ## Dedicated voice workers checkpoint — 2026-11-11
 

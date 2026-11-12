@@ -10,7 +10,19 @@ from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
-from app.carrier import CarrierRequestError, CarrierUnavailableError, place_outbound_call
+from app.call_control import (
+    apply_dial_accepted,
+    mark_call_ambiguous,
+    mark_call_failed,
+    mark_pending_outbound_call,
+    resolve_outbound_credentials,
+)
+from app.carrier import (
+    CarrierAmbiguousError,
+    CarrierRequestError,
+    CarrierUnavailableError,
+    place_outbound_call,
+)
 from app.compliance import (
     DncViolationError,
     ensure_not_dnc,
@@ -441,42 +453,69 @@ def run_campaign(
             session.add(contact)
             skipped += 1
             continue
-        try:
-            result = place_outbound_call(
-                number, contact.phone, agent_id=campaign.agent_id
-            )
-        except CarrierUnavailableError as exc:
-            failed += 1
-            errors.append(str(exc))
-            error_status = status.HTTP_409_CONFLICT
-            break
-        except CarrierRequestError as exc:
-            failed += 1
-            errors.append(str(exc))
-            error_status = status.HTTP_502_BAD_GATEWAY
-            break
-
-        call = Call(
-            id=f"call_{uuid4().hex}",
-            phone_number_id=number.id,
+        credentials = None
+        if number.provider == "Twilio":
+            try:
+                credentials = resolve_outbound_credentials(session, number)
+            except CarrierUnavailableError as exc:
+                failed += 1
+                errors.append(str(exc))
+                error_status = status.HTTP_409_CONFLICT
+                break
+        # Persist the call before dialing so an early status callback can be
+        # reconciled by ``call_id`` instead of being dropped.
+        call = mark_pending_outbound_call(
+            session,
+            number,
+            to_number=contact.phone,
             agent_id=campaign.agent_id,
-            direction="outbound",
-            from_number=result.from_number,
-            to_number=result.to_number,
-            status="in_progress",
-            outcome="Dialing",
-            sentiment="neutral",
-            duration_sec=0,
-            cost=0,
             summary=(
                 f"Outbound campaign [{campaign.id}] {campaign.name}. "
                 f"Contact {contact.name or contact.phone}."
             ),
-            provider_call_id=result.provider_call_id,
-            started_at=now,
+            account_sid=credentials.account_sid if credentials is not None else "",
         )
-        session.add(call)
-        session.flush()
+        session.commit()
+        try:
+            result = place_outbound_call(
+                number,
+                contact.phone,
+                agent_id=campaign.agent_id,
+                credentials=credentials,
+                call_id=call.id,
+            )
+        except CarrierUnavailableError as exc:
+            session.delete(call)
+            session.commit()
+            failed += 1
+            errors.append(str(exc))
+            error_status = status.HTTP_409_CONFLICT
+            break
+        except CarrierAmbiguousError as exc:
+            mark_call_ambiguous(session, call)
+            session.commit()
+            failed += 1
+            errors.append(
+                f"{exc}. Reference call {call.id}; do not redial automatically."
+            )
+            error_status = status.HTTP_502_BAD_GATEWAY
+            break
+        except CarrierRequestError as exc:
+            mark_call_failed(session, call, "Carrier rejected call")
+            session.commit()
+            failed += 1
+            errors.append(str(exc))
+            error_status = status.HTTP_502_BAD_GATEWAY
+            break
+        if not apply_dial_accepted(session, call, result):
+            session.commit()
+            failed += 1
+            errors.append(
+                f"Carrier identity conflict for call {call.id}; "
+                "manual reconciliation is required."
+            )
+            error_status = status.HTTP_502_BAD_GATEWAY
+            break
 
         contact.attempts += 1
         contact.last_attempt_at = now
@@ -835,34 +874,62 @@ def dial_campaign(
         ensure_not_dnc(session, payload.to_number)
     except DncViolationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    try:
-        result = place_outbound_call(number, payload.to_number, agent_id=campaign.agent_id)
-    except CarrierUnavailableError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except CarrierRequestError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    credentials = None
+    if number.provider == "Twilio":
+        try:
+            credentials = resolve_outbound_credentials(session, number)
+        except CarrierUnavailableError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     now = utcnow()
-    call = Call(
-        id=f"call_{uuid4().hex}",
-        phone_number_id=number.id,
+    # Persist the call before dialing so an early status callback reconciles by
+    # ``call_id``. An ambiguous dial failure must not be retried automatically.
+    call = mark_pending_outbound_call(
+        session,
+        number,
+        to_number=payload.to_number,
         agent_id=campaign.agent_id,
-        direction="outbound",
-        from_number=result.from_number,
-        to_number=result.to_number,
-        status="in_progress",
-        outcome="Dialing",
-        sentiment="neutral",
-        duration_sec=0,
-        cost=0,
         summary=(
             f"Outbound campaign [{campaign.id}] {campaign.name}. "
             f"Attempt {campaign.completed + 1} of {campaign.contacts}."
         ),
-        provider_call_id=result.provider_call_id,
-        started_at=now,
+        account_sid=credentials.account_sid if credentials is not None else "",
     )
-    session.add(call)
+    session.commit()
+    try:
+        result = place_outbound_call(
+            number,
+            payload.to_number,
+            agent_id=campaign.agent_id,
+            credentials=credentials,
+            call_id=call.id,
+        )
+    except CarrierUnavailableError as exc:
+        session.delete(call)
+        session.commit()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CarrierAmbiguousError as exc:
+        mark_call_ambiguous(session, call)
+        session.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=f"{exc}. Reference call {call.id}; do not redial automatically.",
+        ) from exc
+    except CarrierRequestError as exc:
+        mark_call_failed(session, call, "Carrier rejected call")
+        session.commit()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if not apply_dial_accepted(session, call, result):
+        session.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Carrier identity conflict for call {call.id}; "
+                "manual reconciliation is required."
+            ),
+        )
 
     campaign.completed += 1
     if campaign.completed >= campaign.contacts:

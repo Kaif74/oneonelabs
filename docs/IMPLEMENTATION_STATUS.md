@@ -42,8 +42,11 @@ subscriptions or infrastructure were purchased.
       session results; real HTTP/WebSocket proxy handshake tested.
 - [ ] Browser visual/microphone journey: the browser automation host is disconnected.
 - [ ] Real bounded English/Hindi conversation, code-switching/noise and interruption timing.
-- [ ] Full audit of all legacy carrier/media/storage paths. Carrier media and callbacks remain
-      pilot-only; they are not covered by browser-ticket certification.
+- [x] Workspace-owned Twilio accounts (create/list/rename/test/rotate/revoke) with encrypted
+      credentials, number ownership verified through the Twilio REST API, signature-verified
+      inbound/status callbacks, deduplicated deliveries and an absorbing call state machine.
+- [ ] Full audit of all legacy carrier/media/storage paths. Carrier media remains a disabled
+      pilot path and is not covered by browser-ticket certification.
 
 Compose runs a private voice-worker pool. The gateway authenticates browser audio and
 relays bounded frames to an assigned worker. Pipecat 1.14 orchestrates finalized
@@ -161,7 +164,7 @@ not production sizing or latency guarantees.
 | Milestone | Required work still outstanding |
 | --- | --- |
 | 2 — Execution | Real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations, immutable publication/session pinning, pinned local CPU e5 and workspace-owned versioned 768-dimensional indexes are implemented. Real English/Hindi e5 text ingestion/retrieval passed; two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Docker/PostgreSQL release checks and ten-call/voice quality qualification remain open. |
-| 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
+| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); session-specific carrier-media authorization and carrier-audio qualification; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. Redacted local diagnostics and support bundles are implemented (see [installation diagnostics](DIAGNOSTICS.md)); versioned signed images, the installer/CloudFormation path, the setup wizard, licensing, and encrypted off-host backup/restore remain. |
 | 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment, receipts, and runtime admission enforcement — expiry must stop new preview/inbound sessions and outbound dispatch, let active calls finish, keep login/data/export available, and require an explicit campaign resume after renewal. |
 

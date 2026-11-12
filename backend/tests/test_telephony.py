@@ -208,7 +208,7 @@ def test_test_call_places_a_real_carrier_request(client: TestClient, monkeypatch
 
     monkeypatch.setattr(
         "app.api.routes.telephony.place_outbound_call",
-        lambda number, to_number, agent_id=None: DialResult(
+        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
             provider_call_id="CA_telephony_test",
             from_number=number.number,
             to_number=to_number,

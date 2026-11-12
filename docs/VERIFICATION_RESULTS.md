@@ -42,6 +42,35 @@
   test flaked under full-suite load while passing in isolation; its internal `wait_for` guard
   was widened from 8 s to 30 s, after which the complete suite passed.
 
+## Workspace Twilio call-control checkpoint — 2026-11-12
+
+- Base commit `a19bbf4` (the reviewed voice-worker merge on top of `8d5b2ab`); branch
+  `feature/twilio-call-lifecycle`. At handback `origin/main` did **not** yet contain
+  `a19bbf4`, so this slice is stacked on it and must be rebased once that merge lands.
+- Backend deterministic suite: **275 passed, 8 skipped** with local PostgreSQL/Redis
+  disabled. The 8 skips are the opt-in PostgreSQL/Redis integration tests.
+- New deterministic coverage for this slice: Twilio request-signature vectors and tamper
+  rejection, callback parameter allowlist/truncation, inbound/status dedup identities, the
+  absorbing terminal call-state machine, inbound one-call idempotency and routing fallbacks
+  (human Dial and spoken message), status applied/duplicate behavior, outbound
+  pending-before-dial reconciliation, ambiguous-timeout state, signed HTTP inbound/status
+  route flows, the workspace account/number lifecycle, and default-deny legacy media.
+- PostgreSQL (pgvector `pg16`) migration `b6f3a9c1d4e7` upgrade → downgrade to
+  `d2f8b0c4e6a3` → upgrade passed, and the same round trip passed on SQLite. The three new
+  partial unique indexes (`uq_calls_provider_call_id`,
+  `uq_carrier_numbers_provider_number_verified`, `uq_carrier_numbers_provider_sid_verified`)
+  were verified to carry `WHERE` predicates on the migrated database.
+- Restricted-role PostgreSQL suite: **6 passed**, including a new test proving the carrier
+  connection/number tables are workspace-scoped for the unprivileged runtime role and that
+  cross-workspace reads, updates, deletes and reassignment are rejected.
+- Frontend: deterministic `npm ci`, `tsc --noEmit` (exit 0) and `next build` (exit 0, 24/24
+  static pages) all passed.
+- Lint: `ruff check app tests` reported no issues. Compose configuration validated for both
+  `docker-compose.yml` and `docker-compose.test.yml`.
+- Explicitly out of scope and not claimed: live Twilio network verification, real
+  number-ownership checks, and end-to-end carrier audio. No live Twilio account is available
+  in CI, so those remain unverified. The legacy Twilio Media Streams bridge is disabled by
+  default, requires a shared media token, and is not the production carrier-audio path.
 ## Licensing foundation checkpoint - 2026-11-12
 
 Branch `feature/license-foundation` starts from the verified voice-worker baseline

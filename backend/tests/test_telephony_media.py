@@ -11,6 +11,28 @@ from app.telephony_media import mulaw_to_pcm16, pcm16_to_mulaw
 
 MEDIA_URL = "/api/v1/telephony/twilio/media"
 STREAM_SID = "MZ_test_stream"
+LEGACY_TOKEN = "media-test-token"
+
+
+@pytest.fixture(autouse=True)
+def legacy_media_enabled(monkeypatch: pytest.MonkeyPatch):
+    """Enable the gated legacy bridge for the media-protocol tests.
+
+    The bridge is disabled by default in production, so these tests opt in with
+    the explicit flag and a shared token. ``test_twilio_media_disabled_by_default``
+    overrides this to prove the default-deny behavior.
+    """
+
+    from app.core.config import get_settings
+
+    settings = get_settings().model_copy(
+        update={
+            "telephony_legacy_media_enabled": True,
+            "telephony_media_token": LEGACY_TOKEN,
+        }
+    )
+    monkeypatch.setattr("app.telephony_media.get_settings", lambda: settings)
+    return settings
 
 
 class FakePipeline:
@@ -118,7 +140,7 @@ def _start_message(
     call_id: str,
     session_id: str,
     account_sid: str = "AC_test",
-    token: str | None = None,
+    token: str | None = LEGACY_TOKEN,
 ) -> dict[str, Any]:
     custom_parameters: dict[str, str] = {
         "call_id": call_id,
@@ -374,7 +396,10 @@ def test_twilio_media_token_is_enforced_when_configured(
     from app.core.config import get_settings
 
     settings = get_settings().model_copy(
-        update={"telephony_media_token": "media-secret"}
+        update={
+            "telephony_media_token": "media-secret",
+            "telephony_legacy_media_enabled": True,
+        }
     )
     monkeypatch.setattr("app.telephony_media.get_settings", lambda: settings)
     runtime, call = _create_live_call(client, provider_call_id="CA_media_token")
@@ -407,6 +432,27 @@ def test_twilio_media_token_is_enforced_when_configured(
         )
         assert websocket.receive_json()["event"] == "mark"
         websocket.send_json(_stop_message("CA_media_token"))
+
+
+def test_twilio_media_disabled_by_default(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The legacy bridge is default-deny and also requires a shared token."""
+
+    from app.core.config import get_settings
+
+    settings = get_settings().model_copy(
+        update={"telephony_legacy_media_enabled": False, "telephony_media_token": ""}
+    )
+    monkeypatch.setattr("app.telephony_media.get_settings", lambda: settings)
+
+    with client.websocket_connect(MEDIA_URL) as websocket:
+        error = websocket.receive_json()
+        assert error["type"] == "error"
+        assert "disabled" in error["detail"].lower()
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            websocket.receive_json()
+        assert exc_info.value.code == 4403
 
 
 def test_ulaw_codec_known_values() -> None:

@@ -100,8 +100,20 @@ class Settings(BaseSettings):
     telnyx_api_key: str = ""
     telnyx_public_key: str = ""
     telephony_webhook_base_url: str = ""
+    telephony_public_base_url: str = ""
     telephony_voice_url: str = ""
     telephony_media_token: str = ""
+    telephony_unavailable_message: str = (
+        "This number is not available right now. Please try again later."
+    )
+    # Legacy compatibility only. Existing installation-level Twilio credentials
+    # may be imported into a workspace-owned, verified connection. Keep false
+    # unless an operator is deliberately migrating an older installation.
+    allow_installation_twilio: bool = False
+    # The legacy Twilio Media Streams bridge is not the production carrier
+    # audio path. It is disabled unless explicitly enabled with a shared token.
+    telephony_legacy_media_enabled: bool = False
+    twilio_request_timeout_seconds: float = Field(default=10, ge=1, le=60)
 
     # Customer-side license verification. Remote calls are disabled when the
     # service URL is empty; local verification keeps working during outages.
@@ -148,6 +160,15 @@ class Settings(BaseSettings):
     def _voice_lease_timing(self):
         if self.voice_worker_heartbeat_seconds * 3 >= self.voice_ownership_lease_seconds:
             raise ValueError("Voice ownership lease must exceed three heartbeat intervals")
+        return self
+
+    @model_validator(mode="after")
+    def _legacy_media_requires_token(self):
+        if self.telephony_legacy_media_enabled and not self.telephony_media_token.strip():
+            raise ValueError(
+                "ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED requires "
+                "ONEONE_TELEPHONY_MEDIA_TOKEN"
+            )
         return self
 
     @model_validator(mode="after")
@@ -229,6 +250,19 @@ class Settings(BaseSettings):
     @property
     def twilio_configured(self) -> bool:
         return bool(self.twilio_account_sid and self.twilio_auth_token)
+
+    @property
+    def telephony_canonical_base_url(self) -> str:
+        """The exact public base Twilio uses for signed callbacks.
+
+        ``ONEONE_TELEPHONY_PUBLIC_BASE_URL`` is authoritative. The older
+        ``ONEONE_TELEPHONY_WEBHOOK_BASE_URL`` remains a compatibility alias.
+        Forwarded headers are never trusted for signature reconstruction.
+        """
+        return (
+            self.telephony_public_base_url.strip()
+            or self.telephony_webhook_base_url.strip()
+        ).rstrip("/")
 
     @property
     def telnyx_configured(self) -> bool:

@@ -167,6 +167,7 @@ def test_verify_archive_and_wrong_passphrase(tmp_path: Path) -> None:
 
     wrong = tmp_path / "wrong-passphrase"
     wrong.write_text("wrong passphrase entirely\n", encoding="utf-8")
+    wrong.chmod(0o600)
     with pytest.raises(AuthenticationError):
         verify_archive(archive=archive, passphrase_file=wrong, deep=False)
 

@@ -24,8 +24,8 @@ voice-worker implementation.
 - Quarantine verified in the restored database: one active runtime session ended, one
   queued knowledge job failed, one in-progress call interrupted, one running campaign
   paused; dialing contact marked interrupted.
-- Full backend regression with the locked `audio` extra installed: **303 passed, 7 skipped**
-  in 451.8 s. The skips are the opt-in PostgreSQL/Redis environment cases; the Pipecat
+- Full backend regression with the locked `audio` extra installed: **306 passed, 7 skipped**
+  in 652.2 s. The skips are the opt-in PostgreSQL/Redis environment cases; the Pipecat
   voice-worker test passes with `pipecat-ai` present. Without the extra, that one test
   fails on its optional import, which is the pre-existing optional-dependency behavior.
 - Compose configuration validated with the `backup` profile enabled, and the operator

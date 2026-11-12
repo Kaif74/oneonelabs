@@ -189,7 +189,37 @@ environment files, authorization headers or customer content in diagnostics.
 
 `/healthz` checks the database; it does not establish provider readiness. `/metrics` is
 process-local and private through Caddy; set `ONEONE_METRICS_TOKEN` for direct scraping.
-No off-host backup or diagnostic-bundle automation is yet implemented.
+A local installation-diagnostics command and redacted support-bundle generator are
+available for operators; off-host backup automation is still not implemented.
+
+### Installation diagnostics and support bundles
+
+Run bounded, read-only diagnostics inside the backend environment:
+
+```powershell
+docker compose exec backend python -m app.diagnostics check
+docker compose exec backend python -m app.diagnostics check --json
+docker compose exec backend python -m app.diagnostics bundle --output-dir /tmp/oneone-support
+docker compose cp backend:/tmp/oneone-support/oneone-support-<timestamp>.zip .
+```
+
+The command reuses the same database probe shape as `/healthz`, the Alembic revision
+state, the shared Redis voice-worker registry, durable knowledge-job leases, and the
+private knowledge storage root. It reports stable check identifiers, per-check duration, status
+(`healthy`/`failed`/`unavailable`/`unconfigured`), dependencies, and an actionable
+remediation. Checks are read-only: they do not apply migrations, create provider resources,
+or write customer data. Each check is time-bounded and a failed dependency does not block
+the rest of the report. Optional external provider connectivity is excluded unless
+`--external` is passed, and then it performs DNS/TCP checks only, never an authenticated or
+billable request.
+
+Support archives contain an explicit allowlist of diagnostic fields and selected
+non-sensitive configuration, plus a manifest. Credentials, session/activation tokens,
+signing keys, database/Redis connection strings, customer prompts/transcripts/recordings,
+uploaded sources, raw environment dumps, and unstructured logs are excluded. See
+[installation diagnostics](DIAGNOSTICS.md) for the report contract, field allowlist,
+structured-log format, and interpretation of common failures. Review any archive before
+sharing it; redaction is best-effort.
 
 ## Knowledge ingestion jobs
 

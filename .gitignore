@@ -45,3 +45,7 @@ __pycache__/
 # private knowledge upload storage
 /backend/knowledge-storage/
 /knowledge-storage/
+
+# installation diagnostics output
+/support-bundles/
+/backend/support-bundles/

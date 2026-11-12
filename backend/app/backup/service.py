@@ -282,33 +282,25 @@ def _scope_snapshot(database_url: str, storage_dir: Path) -> dict[str, Any]:
                         or 0
                     )
             credential_counts: dict[str, int] = {}
-            if "provider_connections" in tables:
-                credential_counts["provider_connections"] = int(
-                    connection.execute(
-                        text(
-                            "SELECT count(*) FROM provider_connections "
-                            "WHERE credentials_encrypted <> ''"
-                        )
-                    ).scalar()
-                    or 0
-                )
-            if "integrations" in tables:
-                credential_counts["integrations"] = int(
-                    connection.execute(
-                        text(
-                            "SELECT count(*) FROM integrations "
-                            "WHERE credentials_encrypted <> ''"
-                        )
-                    ).scalar()
-                    or 0
-                )
-            if "tools" in tables:
+            for table in ("provider_connections", "integrations"):
+                if table in tables and "credentials_encrypted" in {
+                    column["name"] for column in inspector.get_columns(table)
+                }:
+                    credential_counts[table] = int(
+                        connection.execute(
+                            text(
+                                f"SELECT count(*) FROM {table} "
+                                "WHERE credentials_encrypted <> ''"
+                            )
+                        ).scalar()
+                        or 0
+                    )
+            if "tools" in tables and "auth_secret" in {
+                column["name"] for column in inspector.get_columns("tools")
+            }:
                 credential_counts["tools"] = int(
                     connection.execute(
-                        text(
-                            "SELECT count(*) FROM tools "
-                            "WHERE auth_secret LIKE 'enc:v1:%'"
-                        )
+                        text("SELECT count(*) FROM tools WHERE auth_secret LIKE 'enc:v1:%'")
                     ).scalar()
                     or 0
                 )
@@ -754,6 +746,8 @@ def _verify_restored(
             ):
                 if table not in tables:
                     continue
+                if column not in {item["name"] for item in inspector.get_columns(table)}:
+                    continue
                 values = connection.execute(
                     text(f'SELECT "{column}" FROM "{table}" WHERE "{column}" <> \'\'')
                 ).all()
@@ -764,7 +758,12 @@ def _verify_restored(
                     else:
                         failed += 1
                         by_table[table] = by_table.get(table, 0) + 1
-            if "tools" in tables:
+            tool_columns = (
+                {item["name"] for item in inspector.get_columns("tools")}
+                if "tools" in tables
+                else set()
+            )
+            if {"auth_secret", "headers"} <= tool_columns:
                 rows = connection.execute(
                     text("SELECT auth_secret, headers FROM tools")
                 ).all()

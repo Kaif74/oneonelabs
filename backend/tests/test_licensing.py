@@ -1,0 +1,600 @@
+"""Customer-side license status, activation, renewal, and boundary tests."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from app.core.config import Settings, get_settings
+from app.core.db import TenantSession, get_session
+from app.licensing.contract import load_private_key, sign_entitlement
+from app.licensing.keys import clear_public_key_cache
+from app.licensing.verify import evaluate_entitlement
+from app.main import create_app
+from app.models import AppLicenseIdentity, LicenseEntitlement
+from tests.conftest import DEMO_WORKSPACE_ID, TEST_PASSWORD, VIEWER_EMAIL
+
+KID = "lic-test"
+RELEASE = "oneone-1"
+NOW = datetime(2026, 11, 12, 10, 0, 0, tzinfo=UTC)
+
+
+def real_now() -> datetime:
+    return datetime.now(UTC).replace(microsecond=0)
+
+
+def _pem_public(private_key) -> str:
+    from cryptography.hazmat.primitives import serialization
+
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+
+
+def _claims(installation_id: str, *, base: datetime, days: int = 7, **overrides) -> dict:
+    claims = {
+        "v": 1,
+        "typ": "oneone-entitlement",
+        "ent": "ent_" + "1" * 32,
+        "iid": installation_id,
+        "pass": "pass_" + "2" * 32,
+        "kid": KID,
+        "iat": int(base.timestamp()),
+        "nbf": int(base.timestamp()),
+        "exp": int((base + timedelta(days=days)).timestamp()),
+        "days": days,
+        "rel": RELEASE,
+        "iss": "oneone-licensing",
+    }
+    claims.update(overrides)
+    return claims
+
+
+class FakeLicensingHandler(BaseHTTPRequestHandler):
+    """Deterministic licensing service double used only by the test suite."""
+
+    private_key = None
+    kid = KID
+    mode = "ok"
+    days = 7
+    base: datetime | None = None
+    counter = 0
+    requests: list[dict[str, Any]] = []
+    installation_override: str | None = None
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b"{}"
+        body = json.loads(raw.decode("utf-8"))
+        type(self).requests.append({"path": self.path, "body": body})
+
+        mode = type(self).mode
+        if mode == "invalid_token":
+            self._json(404, {"detail": "unknown token", "code": "invalid_token"})
+            return
+        if mode == "revoked":
+            self._json(410, {"detail": "revoked", "code": "pass_revoked"})
+            return
+        if mode == "renewal_required":
+            self._json(409, {"detail": "renew", "code": "renewal_required"})
+            return
+        if mode == "unavailable":
+            self._json(500, {"detail": "boom"})
+            return
+
+        type(self).counter += 1
+        base = type(self).base or datetime.now(UTC)
+        installation_id = type(self).installation_override or body["installation_id"]
+        signer_key = type(self).private_key
+        claims = _claims(
+            installation_id,
+            base=base,
+            days=type(self).days,
+            ent=f"ent_{type(self).counter:032d}",
+        )
+        signed = sign_entitlement(claims, signer_key, KID)
+        self._json(
+            200,
+            {
+                "entitlement": signed,
+                "entitlement_id": claims["ent"],
+                "pass_id": claims["pass"],
+                "installation_id": installation_id,
+                "days": claims["days"],
+                "release": claims["rel"],
+                "kid": KID,
+                "issued_at": base.isoformat().replace("+00:00", "Z"),
+                "activated_at": base.isoformat().replace("+00:00", "Z"),
+                "expires_at": (base + timedelta(days=type(self).days))
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "renewed_from": None,
+                "replayed": False,
+            },
+        )
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class FakeService:
+    def __init__(self, private_key):
+        handler = type(
+            "Handler",
+            (FakeLicensingHandler,),
+            {
+                "private_key": private_key,
+                "mode": "ok",
+                "days": 7,
+                "base": None,
+                "counter": 0,
+                "requests": [],
+                "installation_override": None,
+            },
+        )
+        self.handler = handler
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.stopped = False
+
+    def stop(self) -> None:
+        if self.stopped:
+            return
+        self.stopped = True
+        self.server.shutdown()
+        self.thread.join(timeout=5)
+        self.server.server_close()
+
+
+@pytest.fixture()
+def licensing(monkeypatch, tmp_path) -> Generator[FakeService, None, None]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    private_key = Ed25519PrivateKey.generate()
+    public_pem = _pem_public(private_key)
+    public_path = tmp_path / "public-keys.json"
+    public_path.write_text(
+        json.dumps({"keys": [{"kid": KID, "public_key": public_pem}]}), encoding="utf-8"
+    )
+    assert load_private_key(
+        private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode()
+    )
+
+    service = FakeService(private_key)
+    monkeypatch.setenv("ONEONE_LICENSE_SERVICE_URL", service.url)
+    monkeypatch.setenv("ONEONE_LICENSE_PUBLIC_KEYS_FILE", str(public_path))
+    monkeypatch.setenv("ONEONE_LICENSE_PUBLIC_KEYS", "{}")
+    monkeypatch.setenv("ONEONE_LICENSE_REQUIRED_RELEASE", RELEASE)
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", "[]")
+    get_settings.cache_clear()
+    clear_public_key_cache()
+    try:
+        yield service
+    finally:
+        service.stop()
+        get_settings.cache_clear()
+        clear_public_key_cache()
+
+
+@pytest.fixture()
+def viewer_client(engine) -> Generator[TestClient, None, None]:
+    app = create_app(init_storage=False, engine=engine)
+
+    def override_session():
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = override_session
+    with TestClient(app) as test_client:
+        login = test_client.post(
+            "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD}
+        )
+        assert login.status_code == 200, login.text
+        yield test_client
+    app.dependency_overrides.clear()
+
+
+def _fake_entitlement(private_key, installation_id: str, **overrides) -> str:
+    return sign_entitlement(
+        _claims(installation_id, base=NOW, **overrides), private_key, KID
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure evaluation
+# ---------------------------------------------------------------------------
+
+
+def test_pure_evaluation_reports_missing_and_development():
+    missing = evaluate_entitlement(
+        None,
+        installation_id="inst_" + "a" * 32,
+        public_keys={},
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert missing.status == "missing"
+    assert missing.valid is False
+
+    development = evaluate_entitlement(
+        None,
+        installation_id="inst_" + "a" * 32,
+        public_keys={},
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+        dev_mode=True,
+    )
+    assert development.status == "development"
+    assert development.valid is True
+    assert development.mode == "development"
+
+
+def test_pure_evaluation_time_validity_and_boundaries(licensing):
+    installation_id = "inst_" + "b" * 32
+    signed = _fake_entitlement(licensing.handler.private_key, installation_id)
+    keys = {KID: _pem_public(licensing.handler.private_key)}
+
+    active = evaluate_entitlement(
+        signed,
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW + timedelta(days=6, hours=23),
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert active.status == "active"
+
+    just_before = evaluate_entitlement(
+        signed,
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW + timedelta(days=7) - timedelta(seconds=1),
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert just_before.status == "active"
+
+    at_expiry = evaluate_entitlement(
+        signed,
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW + timedelta(days=7),
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert at_expiry.status == "expired"
+
+    not_yet = evaluate_entitlement(
+        signed,
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW - timedelta(seconds=301),
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert not_yet.status == "not_yet_valid"
+    assert not_yet.valid is False
+
+
+def test_pure_evaluation_installation_release_and_clock(licensing):
+    installation_id = "inst_" + "c" * 32
+    other = "inst_" + "d" * 32
+    keys = {KID: _pem_public(licensing.handler.private_key)}
+
+    mismatch = evaluate_entitlement(
+        _fake_entitlement(licensing.handler.private_key, installation_id),
+        installation_id=other,
+        public_keys=keys,
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert mismatch.status == "invalid"
+    assert mismatch.reason == "installation_mismatch"
+    assert mismatch.installation_match is False
+
+    other_release = evaluate_entitlement(
+        _fake_entitlement(licensing.handler.private_key, installation_id, rel="oneone-2"),
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert other_release.status == "active"
+    assert other_release.valid is True
+    assert other_release.release_eligible is False
+
+    wildcard = evaluate_entitlement(
+        _fake_entitlement(licensing.handler.private_key, installation_id, rel="*"),
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert wildcard.release_eligible is True
+
+    anomaly = evaluate_entitlement(
+        _fake_entitlement(licensing.handler.private_key, installation_id),
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW,
+        last_observed_at=NOW + timedelta(minutes=10),
+        required_release=RELEASE,
+    )
+    assert anomaly.status == "clock_anomaly"
+    assert anomaly.clock_anomaly is True
+    assert anomaly.valid is False
+
+
+def test_pure_evaluation_rejects_tampering_and_unknown_keys(licensing):
+    installation_id = "inst_" + "e" * 32
+    signed = _fake_entitlement(licensing.handler.private_key, installation_id)
+    header, payload, signature = signed.split(".")
+    tampered = f"{header}.{payload}.{'A' * len(signature)}"
+
+    keys = {KID: _pem_public(licensing.handler.private_key)}
+    decision = evaluate_entitlement(
+        tampered,
+        installation_id=installation_id,
+        public_keys=keys,
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert decision.status == "invalid"
+    assert decision.reason == "bad_signature"
+
+    unknown = evaluate_entitlement(
+        signed,
+        installation_id=installation_id,
+        public_keys={"other-key": keys[KID]},
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert unknown.status == "invalid"
+    assert unknown.reason == "unknown_key"
+
+    unconfigured = evaluate_entitlement(
+        signed,
+        installation_id=installation_id,
+        public_keys={},
+        now=NOW,
+        last_observed_at=None,
+        required_release=RELEASE,
+    )
+    assert unconfigured.status == "invalid"
+    assert unconfigured.reason == "verification_unconfigured"
+
+
+def test_dev_mode_never_enabled_in_production():
+    with pytest.raises(ValueError):
+        Settings(environment="production", license_dev_mode=True, secret_key="x" * 40)
+    with pytest.raises(ValueError):
+        Settings(environment="production", license_service_url="http://license.example.com")
+    assert Settings(environment="test", license_dev_mode=True).license_dev_mode is True
+
+
+# ---------------------------------------------------------------------------
+# API behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_status_creates_and_persists_installation_identity(client, engine, licensing):
+    first = client.get("/api/v1/license/status")
+    assert first.status_code == 200
+    body = first.json()
+    assert body["status"] == "missing"
+    assert body["installation_id"].startswith("inst_")
+    assert body["service_configured"] is True
+    assert body["checked_at"].endswith("Z")
+    assert first.headers["cache-control"] == "no-store"
+
+    second = client.get("/api/v1/license/status")
+    assert second.json()["installation_id"] == body["installation_id"]
+
+    with Session(engine) as session:
+        rows = session.exec(select(AppLicenseIdentity)).all()
+    assert len(rows) == 1
+    assert rows[0].installation_id == body["installation_id"]
+
+
+def test_activate_then_status_is_active(client, licensing):
+    licensing.handler.base = real_now()
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "A" * 43})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "active"
+    assert body["licensed"] is True
+    assert body["days"] == 7
+    activated = datetime.fromisoformat(body["activated_at"].replace("Z", "+00:00"))
+    expires = datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
+    assert expires - activated == timedelta(days=7)
+    assert body["clock"]["last_observed_at"] is not None
+
+    text = response.text
+    assert "oneone_act_" not in text
+    assert "PRIVATE KEY" not in text
+    assert "signed_entitlement" not in text
+
+    status = client.get("/api/v1/license/status").json()
+    assert status["status"] == "active"
+    assert status["entitlement_id"] == body["entitlement_id"]
+
+
+def test_license_response_never_returns_token_or_key(client, licensing, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    token = "oneone_act_" + "Z" * 43
+    response = client.post("/api/v1/license/activate", json={"token": token})
+    assert response.status_code == 200
+    assert token not in response.text
+    assert token not in caplog.text
+
+
+def test_service_error_mapping(client, licensing):
+    licensing.handler.mode = "renewal_required"
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "B" * 43})
+    assert response.status_code == 409
+    assert response.json()["code"] == "renewal_required"
+
+    licensing.handler.mode = "invalid_token"
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "C" * 43})
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_token"
+
+    licensing.handler.mode = "revoked"
+    response = client.post("/api/v1/license/renew", json={"token": "oneone_act_" + "D" * 43})
+    assert response.status_code == 410
+    assert response.json()["code"] == "pass_revoked"
+
+
+def test_verification_failure_changes_no_state(client, engine, licensing):
+    licensing.handler.private_key = Ed25519PrivateKey.generate()
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "E" * 43})
+    assert response.status_code == 503
+    assert response.json()["code"] == "verification_failed"
+    with Session(engine) as session:
+        assert session.exec(select(LicenseEntitlement)).all() == []
+
+
+def test_installation_mismatch_from_service_changes_no_state(client, engine, licensing):
+    licensing.handler.installation_override = "inst_" + "9" * 32
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "F" * 43})
+    assert response.status_code == 503
+    assert response.json()["code"] in {"verification_failed", "invalid_service_response"}
+    with Session(engine) as session:
+        assert session.exec(select(LicenseEntitlement)).all() == []
+
+
+def test_outage_preserves_local_verification(client, engine, licensing):
+    licensing.handler.base = real_now()
+    assert client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "G" * 43}
+    ).status_code == 200
+    licensing.stop()
+
+    status = client.get("/api/v1/license/status")
+    assert status.status_code == 200
+    assert status.json()["status"] == "active"
+
+    renewal = client.post("/api/v1/license/renew", json={"token": "oneone_act_" + "H" * 43})
+    assert renewal.status_code == 503
+    assert renewal.json()["code"] == "service_unavailable"
+    assert client.get("/api/v1/license/status").json()["status"] == "active"
+
+
+def test_renew_uses_service_and_extends(client, licensing):
+    licensing.handler.base = real_now()
+    licensing.handler.days = 7
+    first = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "I" * 43})
+    assert first.status_code == 200
+    first_expiry = datetime.fromisoformat(first.json()["expires_at"].replace("Z", "+00:00"))
+
+    licensing.handler.base = real_now()
+    licensing.handler.days = 30
+    renewal = client.post("/api/v1/license/renew", json={"token": "oneone_act_" + "J" * 43})
+    assert renewal.status_code == 200
+    body = renewal.json()
+    assert body["status"] == "active"
+    extended = datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
+    assert extended > first_expiry
+    assert extended - datetime.fromisoformat(
+        body["activated_at"].replace("Z", "+00:00")
+    ) == timedelta(days=30)
+
+
+def test_role_boundaries(client, viewer_client, anonymous_client, licensing):
+    assert anonymous_client.get("/api/v1/license/status").status_code == 401
+    assert anonymous_client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "K" * 43}
+    ).status_code == 401
+
+    assert viewer_client.get("/api/v1/license/status").status_code == 200
+    forbidden = viewer_client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "L" * 43}
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["code"] == "not_authorized"
+    assert viewer_client.post(
+        "/api/v1/license/installation/rotate",
+        json={"confirm": "rotate-installation-identity"},
+    ).status_code == 403
+
+
+def test_admin_allowlist_restricts_owner(client, licensing, monkeypatch):
+    monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", '["someone-else@example.com"]')
+    get_settings.cache_clear()
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "M" * 43})
+    assert response.status_code == 403
+    assert response.json()["code"] == "not_authorized"
+
+
+def test_rotate_installation_requires_confirmation_and_retires_identity(
+    client, engine, licensing
+):
+    original = client.get("/api/v1/license/status").json()["installation_id"]
+    bad = client.post("/api/v1/license/installation/rotate", json={"confirm": "nope"})
+    assert bad.status_code == 422
+    assert bad.json()["code"] == "confirmation_required"
+
+    rotated = client.post(
+        "/api/v1/license/installation/rotate",
+        json={"confirm": "rotate-installation-identity"},
+    )
+    assert rotated.status_code == 200
+    body = rotated.json()
+    assert body["installation_id"] != original
+    assert body["status"] == "missing"
+    with Session(engine) as session:
+        row = session.get(AppLicenseIdentity, "installation")
+    assert row.previous_installation_id == original
+    assert row.current_entitlement_id is None
+
+
+def test_evaluate_local_license_is_read_only(engine):
+    from app.licensing.service import evaluate_local_license
+
+    with Session(engine) as session:
+        decision = evaluate_local_license(session, get_settings())
+        assert decision.status == "missing"
+        assert session.exec(select(AppLicenseIdentity)).all() == []
+        assert session.exec(select(LicenseEntitlement)).all() == []
+
+
+def test_activation_token_shape_is_validated(client, licensing):
+    response = client.post("/api/v1/license/activate", json={"token": "   "})
+    assert response.status_code == 422
+    response = client.post("/api/v1/license/activate", json={"token": "short"})
+    assert response.status_code == 422

@@ -10,6 +10,7 @@ rejected instead of being preserved.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import stat
@@ -20,6 +21,8 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from app.backup.errors import ArtifactError
+
+logger = logging.getLogger("oneone.backup")
 
 _ARCHIVE_FORMAT = tarfile.PAX_FORMAT
 _COPY_CHUNK = 1024 * 1024
@@ -76,7 +79,10 @@ def _validate_source_name(name: str) -> str:
 def _iter_source_files(root: Path) -> Iterator[tuple[Path, str]]:
     root = root.resolve()
     if not root.exists():
-        return
+        raise ArtifactError(
+            "Configured storage path does not exist; mount or create the application "
+            "storage directory before capture"
+        )
     if not root.is_dir():
         raise ArtifactError("Configured storage path is not a directory")
     for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
@@ -97,7 +103,7 @@ def create_tree_archive(source_dir: str | Path, destination: str | Path) -> Tree
     source = Path(source_dir).expanduser().resolve()
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
-    files = list(_iter_source_files(source)) if source.exists() else []
+    files = list(_iter_source_files(source))
     if len(files) > _MAX_FILE_COUNT:
         raise ArtifactError("Storage contains too many files for a backup artifact")
 
@@ -230,7 +236,7 @@ def storage_inventory(source_dir: str | Path, *, sample_limit: int = 20) -> Stor
     """Return counts and a bounded digest sample for post-restore verification."""
 
     source = Path(source_dir).expanduser().resolve()
-    files = list(_iter_source_files(source)) if source.exists() else []
+    files = list(_iter_source_files(source))
     total = sum(path.stat().st_size for path, _ in files)
     sample_files = sorted(files, key=lambda item: item[1])[: max(0, sample_limit)]
     sample = tuple(
@@ -238,6 +244,46 @@ def storage_inventory(source_dir: str | Path, *, sample_limit: int = 20) -> Stor
         for path, relative in sample_files
     )
     return StorageInventory(file_count=len(files), total_bytes=total, sample=sample)
+
+
+def storage_inventory_from_archive(
+    archive_path: str | Path, *, sample_limit: int = 20
+) -> StorageInventory:
+    """Inventory the captured tar itself, so evidence matches the archived bytes."""
+
+    archive_file = Path(archive_path)
+    members: list[tuple[str, int]] = []
+    digests: dict[str, str] = {}
+    try:
+        with tarfile.open(archive_file, mode="r:gz") as archive:
+            for member in archive:
+                name = _validate_member_name(member.name)
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise ArtifactError("Captured storage archive contains links or special files")
+                members.append((name, int(member.size)))
+            total = sum(size for _name, size in members)
+            for name, _size in sorted(members)[: max(0, sample_limit)]:
+                extracted = archive.extractfile(name)
+                if extracted is None:
+                    raise ArtifactError("Captured storage archive member has no data")
+                digest = hashlib.sha256()
+                while True:
+                    chunk = extracted.read(_COPY_CHUNK)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                digests[name] = digest.hexdigest()
+    except ArtifactError:
+        raise
+    except (OSError, tarfile.TarError) as exc:
+        raise ArtifactError("Could not inventory the captured storage archive") from exc
+    sample = tuple(
+        FileDigest(path=name, size=size, sha256=digests.get(name, ""))
+        for name, size in sorted(members)[: max(0, sample_limit)]
+    )
+    return StorageInventory(file_count=len(members), total_bytes=total, sample=sample)
 
 
 def ensure_free_space(path: str | Path, required_bytes: int) -> None:
@@ -261,15 +307,23 @@ def ensure_free_space(path: str | Path, required_bytes: int) -> None:
         )
 
 
-def remove_tree(path: str | Path) -> None:
-    """Remove a staging tree if it exists; never follows a symlink root."""
+def remove_tree(path: str | Path) -> bool:
+    """Remove a staging tree; report whether it is really gone.
+
+    Staging can contain the decrypted database dump and application key, so a
+    silently ignored cleanup failure is not acceptable.
+    """
 
     target = Path(path)
     if target.is_symlink():
         target.unlink(missing_ok=True)
-        return
+        return not target.exists()
     if target.is_dir():
         shutil.rmtree(target, ignore_errors=True)
+        if target.exists():
+            logger.error("Backup staging path could not be fully removed: %s", target)
+            return False
+    return True
 
 
 def ensure_private_directory(path: str | Path) -> Path:

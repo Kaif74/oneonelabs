@@ -35,6 +35,16 @@ def test_parse_postgres_url_decodes_password_and_query() -> None:
     assert "p@ss:word" not in repr(info)
 
 
+def test_plain_postgresql_scheme_is_normalized_to_psycopg() -> None:
+    assert database.normalize_database_url(
+        "postgresql://oneone:secret@db:5432/oneone"
+    ).startswith("postgresql+psycopg://")
+    assert database.normalize_database_url("sqlite:///./oneone.db") == "sqlite:///./oneone.db"
+    info = database.parse_postgres_url("postgresql://oneone:secret@db:5432/oneone")
+    assert info.database == "oneone"
+    assert info.username == "oneone"
+
+
 def test_parse_postgres_url_rejects_non_postgres() -> None:
     with pytest.raises(CompatibilityError):
         database.parse_postgres_url("sqlite:///./oneone.db")

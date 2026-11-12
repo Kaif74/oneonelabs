@@ -215,6 +215,23 @@ def test_retention_is_idempotent_and_validates_counts(tmp_path: Path) -> None:
         prune_backups(backup_dir=backup_dir, keep=-1)
 
 
+def test_prune_keep_zero_removes_owned_archives_only(tmp_path: Path) -> None:
+    backup_dir = tmp_path / "backups-zero"
+    backup_dir.mkdir()
+    first = _make_archive(
+        backup_dir, name="oneone-backup-20261110T000000Z-aaaaaaaa.oneone"
+    )
+    second = _make_archive(
+        backup_dir, name="oneone-backup-20261111T000000Z-bbbbbbbb.oneone"
+    )
+    unrelated = backup_dir / "keep-me.txt"
+    unrelated.write_text("unrelated", encoding="utf-8")
+    result = prune_backups(backup_dir=backup_dir, keep=0)
+    assert sorted(result["deleted"]) == sorted([first.name, second.name])
+    assert not first.exists() and not second.exists()
+    assert unrelated.read_text(encoding="utf-8") == "unrelated"
+
+
 def test_passphrase_file_and_database_url_file_validation(tmp_path: Path) -> None:
     with pytest.raises(BackupError):
         service._read_passphrase(tmp_path / "missing", creating=False)
@@ -392,6 +409,19 @@ def test_verify_restored_counts_credentials_without_exposing_them(tmp_path: Path
     }
     with pytest.raises(RestoreError):
         _verify_restored(url, key, storage, missing_manifest)
+
+
+def test_cli_preflight_returns_not_ready_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.backup import cli
+
+    monkeypatch.setattr(cli, "_backup_dir", lambda _value: tmp_path)
+    monkeypatch.setattr(cli, "_storage_dir", lambda _value: tmp_path)
+    monkeypatch.setattr(cli, "preflight", lambda **_kwargs: {"status": "ok", "ready": False})
+    assert cli.main(["preflight"]) == cli.EXIT_NOT_READY
+    monkeypatch.setattr(cli, "preflight", lambda **_kwargs: {"status": "ok", "ready": True})
+    assert cli.main(["preflight", "--json"]) == cli.EXIT_OK
 
 
 def test_archive_name_is_retention_owned_pattern() -> None:

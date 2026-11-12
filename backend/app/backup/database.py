@@ -9,6 +9,7 @@ database instead of hard-coding the current model set.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -29,10 +30,11 @@ from app.backup.errors import (
     RestoreError,
 )
 
-_SUPPORTED_DRIVERS = {"postgresql", "postgresql+psycopg"}
+_SUPPORTED_DRIVERS = {"postgresql+psycopg"}
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
 _MAX_ERROR_CHARS = 2000
+logger = logging.getLogger("oneone.backup")
 
 
 @dataclass(frozen=True)
@@ -122,9 +124,22 @@ def redact(value: str) -> str:
     return re.sub(r"(?i)(://[^:/@\s]+):[^@\s]+@", r"\1:***@", value)
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Map plain ``postgresql://`` URLs to the psycopg 3 driver.
+
+    SQLAlchemy would otherwise select psycopg2, which the released image does
+    not ship.
+    """
+
+    for prefix in ("postgresql://", "postgres://"):
+        if database_url.startswith(prefix):
+            return "postgresql+psycopg://" + database_url[len(prefix) :]
+    return database_url
+
+
 def parse_postgres_url(database_url: str) -> ConnectionInfo:
     try:
-        url: URL = make_url(database_url)
+        url: URL = make_url(normalize_database_url(database_url))
     except Exception as exc:  # noqa: BLE001 - SQLAlchemy raises several types
         raise CompatibilityError("Database URL could not be parsed") from exc
     if url.drivername not in _SUPPORTED_DRIVERS:
@@ -150,7 +165,7 @@ def parse_postgres_url(database_url: str) -> ConnectionInfo:
 
 
 def _engine(database_url: str):
-    return create_engine(database_url, pool_pre_ping=True)
+    return create_engine(normalize_database_url(database_url), pool_pre_ping=True)
 
 
 def server_info(database_url: str) -> ServerInfo:
@@ -369,7 +384,10 @@ class _PgEnvironment:
 
     def close(self) -> None:
         if self._directory:
-            shutil.rmtree(self._directory, ignore_errors=True)
+            directory = Path(self._directory)
+            shutil.rmtree(directory, ignore_errors=True)
+            if directory.exists():
+                logger.error("PostgreSQL credential file could not be removed: %s", directory)
             self._directory = None
             self.path = None
 
@@ -608,17 +626,19 @@ def grant_runtime_role(database_url: str, role: str) -> None:
     if not _IDENTIFIER_RE.match(role):
         raise BackupError("Runtime role name is not a safe PostgreSQL identifier")
     engine = _engine(database_url)
+    preparer = engine.dialect.identifier_preparer
+    quoted_database = preparer.quote(engine.url.database)
+    quoted_role = preparer.quote(role)
     statements = [
-        f"GRANT CONNECT ON DATABASE {engine.url.database} TO {role}",
-        f"GRANT USAGE ON SCHEMA public TO {role}",
-        f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}",
-        f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}",
+        f"GRANT CONNECT ON DATABASE {quoted_database} TO {quoted_role}",
+        f"GRANT USAGE ON SCHEMA public TO {quoted_role}",
+        f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {quoted_role}",
+        f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {quoted_role}",
         f"ALTER DEFAULT PRIVILEGES IN SCHEMA public "
-        f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role}",
-        f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO {role}",
+        f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {quoted_role}",
+        f"ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+        f"GRANT USAGE, SELECT ON SEQUENCES TO {quoted_role}",
     ]
-    # The database name is quoted as an identifier; it comes from the parsed URL.
-    statements[0] = f'GRANT CONNECT ON DATABASE "{engine.url.database}" TO {role}'
     try:
         with engine.begin() as connection:
             for statement in statements:

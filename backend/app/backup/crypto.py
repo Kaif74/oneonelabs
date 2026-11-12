@@ -125,6 +125,9 @@ def read_container_header(path: str | Path) -> dict[str, Any]:
         raise CompatibilityError("Backup container uses an unsupported backup format version")
     if not isinstance(header.get("created_at"), str) or not header["created_at"]:
         raise CompatibilityError("Backup container timestamp is missing")
+    for key in ("application_version", "migration_revision"):
+        if not isinstance(header.get(key), str) or not header[key]:
+            raise CompatibilityError(f"Backup container {key} is missing")
     envelope = header.get("envelope")
     if not isinstance(envelope, str) or not envelope:
         raise CompatibilityError("Backup container recovery envelope is missing")
@@ -157,9 +160,15 @@ def _validate_envelope(envelope: Any) -> dict[str, Any]:
 
 
 def _compare_header(header: dict[str, Any], envelope: dict[str, Any]) -> None:
-    for key in ("container_version", "tool", "created_at", "format_version",
-                "application_version", "migration_revision"):
-        if key in header and header.get(key) != envelope.get(key):
+    for key in (
+        "container_version",
+        "tool",
+        "created_at",
+        "format_version",
+        "application_version",
+        "migration_revision",
+    ):
+        if header.get(key) != envelope.get(key):
             raise IntegrityError("Backup outer header failed authentication")
 
 

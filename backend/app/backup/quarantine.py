@@ -49,9 +49,7 @@ def quarantine_restored_database(
         columns = {table: _columns(engine, table) for table in tables}
         with engine.begin() as connection:
             conversation_ids: list[str] = []
-            if {"runtime_sessions"} <= tables and {"status", "ended_at"} <= columns[
-                "runtime_sessions"
-            ]:
+            if "runtime_sessions" in tables and "status" in columns["runtime_sessions"]:
                 if "conversation_id" in columns["runtime_sessions"]:
                     conversation_ids = [
                         str(row[0])
@@ -62,20 +60,16 @@ def quarantine_restored_database(
                             )
                         ).all()
                     ]
-                assignments = [
-                    "status = 'ended'",
-                    "ended_at = COALESCE(ended_at, :now)",
-                ]
+                assignments = ["status = 'ended'"]
+                if "ended_at" in columns["runtime_sessions"]:
+                    assignments.append("ended_at = COALESCE(ended_at, :now)")
                 if "updated_at" in columns["runtime_sessions"]:
                     assignments.append("updated_at = :now")
                 if "voice_worker_id" in columns["runtime_sessions"]:
                     assignments.append("voice_worker_id = NULL")
                 if "voice_lease_until" in columns["runtime_sessions"]:
                     assignments.append("voice_lease_until = NULL")
-                if "ended_at" in columns["runtime_sessions"]:
-                    where = "status = 'active' OR ended_at IS NULL"
-                else:
-                    where = "status = 'active'"
+                where = "status = 'active'"
                 result = connection.execute(
                     text(
                         f"UPDATE runtime_sessions SET {', '.join(assignments)} WHERE {where}"

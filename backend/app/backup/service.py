@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -35,6 +36,7 @@ from app.backup.database import (
     ensure_fresh_target,
     grant_runtime_role,
     migration_revision,
+    normalize_database_url,
     restore_database,
     server_info,
     wait_for_idle,
@@ -248,11 +250,16 @@ def _secret_key() -> str:
     return secret
 
 
-def _scope_snapshot(database_url: str, storage_dir: Path) -> dict[str, Any]:
-    """Capture non-secret verification evidence used after restore."""
+def _database_evidence(database_url: str) -> dict[str, Any]:
+    """Capture non-secret database verification evidence used after restore."""
 
-    engine = create_engine(database_url, pool_pre_ping=True)
-    verification: dict[str, Any] = {"counts": {}, "releases": [], "release_count_total": 0}
+    engine = create_engine(normalize_database_url(database_url), pool_pre_ping=True)
+    verification: dict[str, Any] = {
+        "counts": {},
+        "releases": [],
+        "release_count_total": 0,
+        "storage_references": 0,
+    }
     try:
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
@@ -305,13 +312,28 @@ def _scope_snapshot(database_url: str, storage_dir: Path) -> dict[str, Any]:
                     or 0
                 )
             verification["credentials"] = credential_counts
+            if "knowledge_jobs" in tables and {
+                "source_path"
+            } <= {item["name"] for item in inspector.get_columns("knowledge_jobs")}:
+                verification["storage_references"] = int(
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM knowledge_jobs "
+                            "WHERE source_path IS NOT NULL AND source_path <> ''"
+                        )
+                    ).scalar()
+                    or 0
+                )
     except Exception as exc:  # noqa: BLE001
         raise CaptureError(f"Could not capture verification evidence: {exc}") from exc
     finally:
         engine.dispose()
+    return verification
 
-    inventory = artifacts_module.storage_inventory(storage_dir)
-    verification["storage"] = {
+
+def _storage_evidence(archive_path: Path) -> dict[str, Any]:
+    inventory = artifacts_module.storage_inventory_from_archive(archive_path)
+    return {
         "file_count": inventory.file_count,
         "total_bytes": inventory.total_bytes,
         "sample": [
@@ -319,7 +341,6 @@ def _scope_snapshot(database_url: str, storage_dir: Path) -> dict[str, Any]:
             for item in inventory.sample
         ],
     }
-    return verification
 
 
 def _alembic_head() -> tuple[str, set[str]]:
@@ -381,20 +402,22 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
         if options.wait_idle_seconds
         else activity_snapshot(database_url)
     )
-    if not activity.idle and not options.allow_in_flight:
+    if (not activity.idle or activity.dispatch_risk) and not options.allow_in_flight:
         raise CaptureError(
-            "Database still has in-flight work "
+            "The installation still has in-flight or dispatch-capable work "
             f"(active runtime sessions={activity.active_runtime_sessions}, "
             f"queued knowledge jobs={activity.queued_knowledge_jobs}, "
-            f"running knowledge jobs={activity.running_knowledge_jobs}). "
-            "Stop writers and wait for drain, or pass --allow-in-flight to capture and "
-            "quarantine this work on restore."
+            f"running knowledge jobs={activity.running_knowledge_jobs}, "
+            f"in-progress calls={activity.in_progress_calls}, "
+            f"running campaigns={activity.running_campaigns}). "
+            "Stop writers and let work settle, or pass --allow-in-flight to capture; "
+            "restore always quarantines captured in-flight work."
         )
 
     server = server_info(database_url)
     revision = migration_revision(database_url)
     version = _application_version()
-    verification = _scope_snapshot(database_url, storage_dir)
+    verification = _database_evidence(database_url)
     started = time.monotonic()
 
     staging = backup_dir / f".oneone-backup-{uuid4().hex}.tmp"
@@ -412,6 +435,14 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
 
         tree_tar = staging / "knowledge-storage.tar.gz"
         tree = artifacts_module.create_tree_archive(storage_dir, tree_tar)
+        if verification.get("storage_references") and tree.file_count == 0:
+            raise CaptureError(
+                "The database references stored sources but the storage directory "
+                "contains no files; check ONEONE_KNOWLEDGE_STORAGE_DIR before backup"
+            )
+        verification["storage"] = _storage_evidence(tree_tar)
+        payload_bytes = dump_info.size_bytes + tree_tar.stat().st_size
+        artifacts_module.ensure_free_space(staging, 2 * payload_bytes)
         secret_path = artifacts_module.write_private_file(
             staging / "application-secret-key", secret_key.encode("utf-8")
         )
@@ -421,7 +452,7 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
 
         consistency = dict(activity.as_dict())
         consistency["captured_at"] = utc_now()
-        consistency["writers_stopped"] = activity.idle
+        consistency["writers_stopped"] = activity.idle and not activity.dispatch_risk
         manifest = build_manifest(
             application_version=version,
             database={
@@ -542,7 +573,8 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
-        artifacts_module.remove_tree(staging)
+        if not artifacts_module.remove_tree(staging):
+            logger.error("Backup staging was not fully removed; inspect %s", staging)
 
 
 def _verify_archive(
@@ -573,7 +605,7 @@ def _verify_archive(
     except ManifestError as exc:
         raise IntegrityError(str(exc)) from exc
     finally:
-        shutil.rmtree(temporary, ignore_errors=True)
+        artifacts_module.remove_tree(temporary)
     return {
         "status": "ok",
         "verified": True,
@@ -631,7 +663,7 @@ def inspect_archive(
         with BundleReader(bundle_path) as reader:
             summary = summarize_manifest(reader.manifest)
     finally:
-        shutil.rmtree(temporary, ignore_errors=True)
+        artifacts_module.remove_tree(temporary)
     return {
         "archive": str(archive),
         "authenticated": True,
@@ -662,7 +694,7 @@ def preflight(
         free = shutil.disk_usage(backup_dir_path).free
     except OSError:
         free = 0
-    ready = activity.idle or allow_in_flight
+    ready = (activity.idle and not activity.dispatch_risk) or allow_in_flight
     return {
         "status": "ok",
         "ready": ready,
@@ -701,7 +733,7 @@ def _verify_restored(
     storage_dir: Path,
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
-    engine = create_engine(database_url, pool_pre_ping=True)
+    engine = create_engine(normalize_database_url(database_url), pool_pre_ping=True)
     fernet, _invalid = _fernet_for(secret_key)
     result: dict[str, Any] = {
         "counts": {},
@@ -825,25 +857,40 @@ def _verify_restored(
     return result
 
 
-def _compare_verification(manifest: dict[str, Any], restored: dict[str, Any]) -> None:
+def _compare_verification(manifest: dict[str, Any], restored: dict[str, Any]) -> list[str]:
+    """Compare restored evidence with the manifest.
+
+    Structural mismatches (a table that vanished) are always fatal. Row-count and
+    release-identity drift is fatal only when the backup recorded a fully
+    quiesced installation; with ``--allow-in-flight`` it is reported as a warning
+    because the capture snapshot is intentionally best-effort.
+    """
+
     expected = manifest.get("verification") or {}
+    strict = bool((manifest.get("consistency") or {}).get("writers_stopped", True))
+    warnings: list[str] = []
+
+    def mismatch(message: str) -> None:
+        if strict:
+            raise RestoreError(message)
+        warnings.append(message)
+
     for table, count in (expected.get("counts") or {}).items():
         if table not in restored["counts"]:
             raise RestoreError(f"Restored database is missing the {table} table")
         if restored["counts"][table] != count:
-            raise RestoreError(
-                f"Restored row count for {table} does not match the backup manifest"
-            )
+            mismatch(f"Restored row count for {table} does not match the backup manifest")
     expected_total = expected.get("release_count_total")
     if expected_total is not None and restored.get("release_count_total") != expected_total:
-        raise RestoreError("Restored published-release count does not match the backup manifest")
+        mismatch("Restored published-release count does not match the backup manifest")
     expected_releases = expected.get("releases") or []
     if expected_releases:
         observed = {release["id"]: release for release in restored["releases"]}
         for release in expected_releases:
             current = observed.get(release["id"])
             if current is None or current["digest"] != release["digest"]:
-                raise RestoreError("Published release identity does not match the backup manifest")
+                mismatch("Published release identity does not match the backup manifest")
+    return warnings
 
 
 def _install_staged_storage(stage: Path, target: Path) -> None:
@@ -961,13 +1008,14 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
             artifacts_module.write_private_file(secret_key_out, secret_bytes)
 
         restored = _verify_restored(database_url, secret_key, storage_dir, manifest)
-        _compare_verification(manifest, restored)
+        verification_warnings = _compare_verification(manifest, restored)
         if restored["credentials"]["failed"] and not options.allow_credential_check_failures:
             raise RestoreError(
                 "The installation was restored but some stored credentials could not be "
                 f"decrypted (checked={restored['credentials']['checked']}, "
                 f"failed={restored['credentials']['failed']}). Verify that the application "
-                "uses the restored ONEONE_SECRET_KEY, then retry the restore into a fresh target."
+                "uses the restored ONEONE_SECRET_KEY; then drop and recreate the target "
+                "database and storage and retry."
             )
         return {
             "status": "ok",
@@ -991,11 +1039,14 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
                 "release_count_total": restored["release_count_total"],
                 "storage": restored["storage"],
             },
+            "verification_warnings": verification_warnings,
             "duration_seconds": round(time.monotonic() - started, 3),
         }
     finally:
-        artifacts_module.remove_tree(storage_stage)
-        artifacts_module.remove_tree(restore_root)
+        if not artifacts_module.remove_tree(storage_stage):
+            logger.error("Restore staging was not fully removed; inspect %s", storage_stage)
+        if not artifacts_module.remove_tree(restore_root):
+            logger.error("Restore staging was not fully removed; inspect %s", restore_root)
 
 
 def prune_backups(*, backup_dir: Path, keep: int, _quiet: bool = False) -> dict[str, Any]:
@@ -1005,7 +1056,7 @@ def prune_backups(*, backup_dir: Path, keep: int, _quiet: bool = False) -> dict[
     keep = int(keep)
     if keep < 0:
         raise RetentionError("Retention count must not be negative")
-    owned: list[tuple[str, Path]] = []
+    owned: list[tuple[datetime, Path]] = []
     skipped: list[dict[str, str]] = []
     for entry in sorted(directory.iterdir(), key=lambda item: item.name):
         if not entry.is_file() or entry.is_symlink():
@@ -1014,13 +1065,14 @@ def prune_backups(*, backup_dir: Path, keep: int, _quiet: bool = False) -> dict[
         if not match:
             continue
         try:
-            header = read_container_header(entry)
-            created_at = str(header["created_at"])
+            created_at = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ")
+        except ValueError:
+            skipped.append({"name": entry.name, "reason": "unparseable timestamp"})
+            continue
+        try:
+            read_container_header(entry)
         except BackupError as exc:
             skipped.append({"name": entry.name, "reason": str(exc)})
-            continue
-        if header.get("tool") != TOOL_NAME:
-            skipped.append({"name": entry.name, "reason": "not owned by this tooling"})
             continue
         owned.append((created_at, entry))
     owned.sort(key=lambda item: (item[0], item[1].name), reverse=True)

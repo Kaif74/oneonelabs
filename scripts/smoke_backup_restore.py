@@ -687,6 +687,15 @@ def main() -> int:
             assert (
                 connection.execute(
                     text(
+                        "SELECT status FROM campaign_contacts "
+                        "WHERE campaign_id = 'camp_acceptance'"
+                    )
+                ).scalar()
+                == "interrupted"
+            )
+            assert (
+                connection.execute(
+                    text(
                         "SELECT count(*) FROM knowledge_chunks WHERE document_id = 'doc_acceptance'"
                     )
                 ).scalar()
@@ -790,18 +799,17 @@ def main() -> int:
         assert results.results, results
         log("knowledge retrieval returned the restored document")
 
+        restore_payload = json.loads(restore_result.stdout)
         report = {
             "backup_archive": archive_name,
             "backup_bytes": created["archive_size_bytes"],
             "dump_bytes": created["database"]["dump_size_bytes"],
             "backup_seconds": created["duration_seconds"],
-            "restore_seconds": restore_seconds,
-            "stored_files": created["verification"]["storage"]["file_count"],
-            "stored_bytes": created["verification"]["storage"]["total_bytes"],
-            "quarantined_sessions": 1,
-            "quarantined_jobs": 1,
-            "quarantined_calls": 1,
-            "quarantined_campaigns": 1,
+            "restore_seconds": restore_payload["duration_seconds"],
+            "stored_files": restore_payload["storage"]["file_count"],
+            "stored_bytes": restore_payload["storage"]["total_bytes"],
+            "quarantine": restore_payload["quarantine"],
+            "verification_warnings": restore_payload.get("verification_warnings", []),
         }
         log("report: " + json.dumps(report, sort_keys=True))
         if args.keep:

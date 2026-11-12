@@ -90,9 +90,11 @@ separate filesystem, so the two stores are made consistent by a short bounded ma
 window: stop API admission first, drain voice sessions and let in-flight knowledge jobs
 finish, then capture. No new API write is accepted while the dump runs.
 
-`create` refuses to run when `runtime_sessions.status='active'` or `knowledge_jobs.status`
-is `queued`/`running`. `--allow-in-flight` captures anyway and records the counts; restore
-then quarantines that work instead of replaying it.
+`create` refuses to run when `runtime_sessions.status='active'`, `knowledge_jobs.status`
+is `queued`/`running`, a call is `in_progress` or an `outbound_campaigns` row is `running`.
+`--allow-in-flight` captures anyway and records the counts. Restore quarantines captured
+in-flight work **unconditionally**, whether or not the flag was used; the flag only relaxes
+the capture-time gate and downgrades row-count/release drift to warnings.
 
 Recommended sequence (Compose):
 
@@ -107,6 +109,7 @@ docker compose stop -t 180 voice-worker-a voice-worker-b
 docker compose stop -t 600 knowledge-worker knowledge-recovery
 
 # 4. Confirm the database is idle and capture.
+# preflight exits 6 when in-flight or dispatch-capable work remains.
 docker compose --profile backup run --rm backup preflight --wait-idle 300 --json
 docker compose --profile backup run --rm backup create `
   --passphrase-file /backup-secrets/passphrase --retain 7 --label "before-upgrade" --json
@@ -124,6 +127,8 @@ Consistency guarantees:
 
 - the database rows are a single recoverable snapshot; the storage tree is captured after
   writers stop, so every file referenced by the captured database exists in the archive;
+- `ONEONE_KNOWLEDGE_STORAGE_DIR` must exist; capture fails if the database references
+  stored sources but the directory contains no files;
 - a process crash between writing an upload and committing its job can leave an
   unreferenced storage file; it is captured harmlessly;
 - Redis leases/tickets are intentionally not captured; restored runtime and knowledge rows
@@ -143,7 +148,11 @@ docker compose --profile backup run --rm backup create `
 
 The archive appears in `ONEONE_BACKUP_HOST_DIR` (default `./backups`) as
 `oneone-backup-<UTC>-<random>.oneone`, mode 0600. `--output` allows a different filename;
-spaces and Unicode are supported.
+spaces and Unicode are supported. The container runs as root, so on a Linux host the
+mounted backup, passphrase and restore-secret directories and the restored key are
+root-owned; read them with `sudo`/`docker` or `chown` them to the operator before use.
+The Compose project also builds its own service image tag, so the tooling always matches
+the backend source in this checkout rather than a stale local tag.
 
 Outside Compose, with `pg_dump`/`pg_restore` on `PATH`:
 
@@ -246,8 +255,10 @@ during create; `prune --keep 0` removes all tool-owned archives.
 
 Budget approximately:
 
-- free space in the backup directory: `dump size + storage tree size` for the staging
-  files, plus the final encrypted archive (roughly the bundle size, not double);
+- free space in the backup directory: staging holds the dump and storage tar, then the
+  assembled bundle and the encrypted `.pending` archive, so peak use is roughly **2×
+  (dump + tree)**; `create` checks free space before assembling the bundle and adds
+  16 MiB headroom;
 - free space on the target storage filesystem: the uncompressed storage tree plus at
   least 16 MiB headroom, checked before extraction;
 - free space on the target PostgreSQL filesystem: at least the restored database size. The
@@ -264,9 +275,10 @@ Budget approximately:
 | Unknown or newer migration revision | Exit 2 before target changes |
 | Target database not empty | Exit 5, existing data untouched |
 | Insufficient storage | Exit 1 before extraction, with the required/free byte counts |
+| Preflight not ready | Exit 6 when runtime/knowledge work or dispatch-capable calls/campaigns remain |
 | Interrupted create | Partial staging and `.pending` files are removed; no complete archive appears |
 | `pg_restore` failure | Single transaction; empty target remains empty |
-| Credential decryption failure after restore | Exit 5 with counts only; verify `ONEONE_SECRET_KEY` |
+| Credential decryption failure after restore | Exit 5 with counts only; verify `ONEONE_SECRET_KEY`, then drop/recreate the target and retry |
 | Database restored but file installation failed | Clear diagnostic; no auto-retry against a non-empty target |
 
 Never rerun a restore into a database that already has data. Drop and recreate the target

@@ -6,14 +6,14 @@ Base revision `a19bbf4` (`feature/voice-workers`, unmerged at the time). The bac
 was created from that commit because it is the latest reviewed work containing the
 voice-worker implementation.
 
-- Focused backup suites: **48 passed** (`test_backup_format.py` 20,
-  `test_backup_database.py` 16, `test_backup_service.py` 12). Python lint passed for
+- Focused backup suites: **51 passed** (`test_backup_format.py` 20,
+  `test_backup_database.py` 17, `test_backup_service.py` 14). Python lint passed for
   `app`, `tests` and the new acceptance script.
 - Disposable PostgreSQL 16 acceptance (`scripts/smoke_backup_restore.py`) passed end to end:
-  archived **149,999 bytes** from a **144,112-byte** custom dump; backup took **4.5 s** and
-  restore into the fresh target took **14.8 s** for the fixture (one 44-byte stored file).
-  Repeated runs on the same host measured roughly 7.7 s / 9.7 s and 4.5 s / 14.8 s for
-  backup / restore; these are single local fixture samples, not statistical percentiles.
+  archived **150,036 bytes** from a **144,116-byte** custom dump; backup took **6.5 s** and
+  restore into the fresh target took **9.0 s** for the fixture (one 44-byte stored file).
+  Repeated runs on the same host measured roughly 4.5–7.7 s / 9.0–14.8 s for backup /
+  restore; these are single local fixture samples, not statistical percentiles.
 - Verified: wrong passphrase rejected (exit 3); half-truncated and byte-tampered archives
   rejected (exit 4); archive verification produced **395 dump TOC entries**; migration
   revision matched dynamically; restored API login, agent configuration, published-release

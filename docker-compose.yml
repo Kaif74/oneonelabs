@@ -292,7 +292,6 @@ services:
     profiles: ["backup"]
     build:
       context: ./backend
-    image: ${ONEONE_BACKEND_IMAGE:-oneone-backend:local}
     entrypoint: ["python", "-m", "app.backup"]
     command: ["--help"]
     restart: "no"

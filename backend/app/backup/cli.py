@@ -44,6 +44,7 @@ EXIT_USAGE = 2
 EXIT_AUTH = 3
 EXIT_INTEGRITY = 4
 EXIT_RESTORE = 5
+EXIT_NOT_READY = 6
 EXIT_FAILED = 1
 
 
@@ -239,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep",
         type=int,
         required=True,
-        help="Number of newest tool-owned backups to keep (0 removes none).",
+        help="Number of newest tool-owned backups to keep (0 removes all tool-owned archives).",
     )
     for subparser in (create, inspect, verify, restore, preflight, prune):
         _add_json(subparser)
@@ -378,4 +379,10 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Interrupted; no complete archive or restored installation was committed")
         return EXIT_FAILED
     _print_result(result, args.json)
+    if args.command == "preflight" and isinstance(result, dict) and not result.get("ready"):
+        logger.error(
+            "Preflight reports in-flight or dispatch-capable work; stop writers or pass "
+            "--allow-in-flight before capturing"
+        )
+        return EXIT_NOT_READY
     return EXIT_OK

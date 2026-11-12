@@ -156,8 +156,8 @@ jobs:
           required = {
               "licensing_passes",
               "licensing_entitlements",
-              "license_installations",
-              "license_idempotency",
+              "licensing_installations",
+              "licensing_idempotency",
           }
           missing = required - tables
           assert not missing, f"missing licensing tables: {sorted(missing)}"

@@ -29,6 +29,7 @@ def test_active_kid_override(key_material, tmp_path):
     document["private_keys"]["lic-2026-02"] = document["private_keys"]["lic-test"]
     path = tmp_path / "two-keys.json"
     path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
     keyring = load_keyring(path, active_kid="lic-2026-02")
     assert keyring.active_kid == "lic-2026-02"
 

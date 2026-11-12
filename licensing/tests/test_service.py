@@ -247,6 +247,7 @@ def test_key_rotation_keeps_old_and_rejects_unknown(settings, keyring, engine, c
     }
     keyring_path = tmp_path / "rotated-keyring.json"
     keyring_path.write_text(json.dumps(rotated_document), encoding="utf-8")
+    keyring_path.chmod(0o600)
     rotated = load_keyring(keyring_path)
     assert rotated.active_kid == "lic-2026-02"
 

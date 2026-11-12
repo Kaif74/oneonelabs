@@ -293,8 +293,8 @@ services:
     build:
       context: ./backend
     image: ${ONEONE_BACKEND_IMAGE:-oneone-backend:local}
-    entrypoint: []
-    command: ["python", "-m", "app.backup", "--help"]
+    entrypoint: ["python", "-m", "app.backup"]
+    command: ["--help"]
     restart: "no"
     depends_on:
       db:

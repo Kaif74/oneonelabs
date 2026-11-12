@@ -28,9 +28,12 @@ voice-worker implementation.
   in 451.8 s. The skips are the opt-in PostgreSQL/Redis environment cases; the Pipecat
   voice-worker test passes with `pipecat-ai` present. Without the extra, that one test
   fails on its optional import, which is the pre-existing optional-dependency behavior.
-- Compose configuration validated with the `backup` profile enabled. The released backend
-  image now installs PostgreSQL client 16 to match the Compose PostgreSQL 16 server; a
-  client/server major mismatch is rejected with a clear compatibility error.
+- Compose configuration validated with the `backup` profile enabled, and the operator
+  command path exercised through the real service (`docker compose -p <unique> --profile
+  backup run --rm --no-deps backup --version` and `... backup inspect --help`) before the
+  disposable project was removed. The released backend image now installs PostgreSQL client
+  16 to match the Compose PostgreSQL 16 server; a client/server major mismatch is rejected
+  with a clear compatibility error.
 - No real provider, carrier or cloud usage. AWS S3 delivery and cloud restore acceptance
   remain open.
 

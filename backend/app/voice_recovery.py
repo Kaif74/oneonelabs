@@ -50,6 +50,12 @@ def recover_voice_sessions(engine=None, *, now=None):
                 recovered += 1
         except VoiceRegistryUnavailable:
             break  # Ownership cannot be established during a Redis outage.
+        except Exception:  # noqa: BLE001 - one bad row must not abort the batch
+            logger.exception(
+                "voice recovery failed session_id=%s workspace_id=%s",
+                session_id,
+                workspace_id,
+            )
     return recovered
 
 

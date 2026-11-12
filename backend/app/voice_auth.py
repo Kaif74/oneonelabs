@@ -90,7 +90,11 @@ def verify_assignment(
         expected = _signature(secret, body)
     except UnicodeError as exc:
         raise VoiceAuthError("Malformed assignment proof") from exc
-    if not hmac.compare_digest(signature, expected):
+    try:
+        signature_bytes = signature.encode("utf-8")
+    except UnicodeError as exc:
+        raise VoiceAuthError("Malformed assignment proof") from exc
+    if not hmac.compare_digest(signature_bytes, expected.encode("utf-8")):
         raise VoiceAuthError("Invalid assignment proof")
     try:
         claims = AssignmentClaims.model_validate_json(_b64decode(body))

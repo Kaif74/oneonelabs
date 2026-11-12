@@ -14,7 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { KnowledgeDocument } from "@/lib/types";
+import type { KnowledgeDocument, KnowledgeIndexState } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { DocumentStatusBadge, KnowledgeJobStatusBadge } from "@/components/common/status-badge";
@@ -49,6 +49,7 @@ import {
   createKnowledgeDocument,
   deleteKnowledgeDocument,
   listKnowledgeDocuments,
+  listKnowledgeIndexes,
   reindexKnowledgeDocument,
   retryKnowledgeJob,
   searchKnowledge,
@@ -92,6 +93,7 @@ export function KnowledgeBaseView({
   items?: KnowledgeDocument[];
 }) {
   const [items, setItems] = React.useState<KnowledgeDocument[]>(initialItems);
+  const [indexState, setIndexState] = React.useState<KnowledgeIndexState | null>(null);
   const [loading, setLoading] = React.useState(initialItems.length === 0);
   const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
@@ -105,13 +107,16 @@ export function KnowledgeBaseView({
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        setItems(await listKnowledgeDocuments(agentId));
+        const [documents, indexes] = await Promise.all([
+          listKnowledgeDocuments(agentId),
+          listKnowledgeIndexes(),
+        ]);
+        setItems(documents);
+        setIndexState(indexes);
         setError(null);
       } catch (cause) {
         if (!silent) {
-          setError(
-            cause instanceof Error ? cause.message : "Could not load knowledge documents."
-          );
+          setError(cause instanceof Error ? cause.message : "Could not load the knowledge base.");
         }
       } finally {
         if (!silent) setLoading(false);
@@ -124,9 +129,10 @@ export function KnowledgeBaseView({
     void refresh();
   }, [refresh]);
 
-  const activeJobs = items.filter(
-    (item) => item.job?.status === "queued" || item.job?.status === "running"
-  ).length;
+  const activeJobs =
+    items.filter(
+      (item) => item.job?.status === "queued" || item.job?.status === "running"
+    ).length + (indexState?.buildingJobId ? 1 : 0);
 
   React.useEffect(() => {
     if (activeJobs === 0) return;
@@ -148,6 +154,30 @@ export function KnowledgeBaseView({
   );
   const chunks = items.reduce((sum, item) => sum + item.chunks, 0);
   const tokens = items.reduce((sum, item) => sum + Number.parseFloat(item.tokens), 0);
+  const activeIndexVersion =
+    indexState?.versions.find((version) => version.active) ?? null;
+  const indexLabel = !indexState
+    ? "Unknown"
+    : indexState.buildingJobId
+      ? indexState.activeVersionStale && activeIndexVersion
+        ? "Rebuilding"
+        : "Building"
+      : !activeIndexVersion
+        ? "Draft"
+        : indexState.activeVersionStale
+          ? "Stale"
+          : "Ready";
+  const indexDetail = !indexState
+    ? "Index status unavailable"
+    : activeIndexVersion
+      ? `${activeIndexVersion.provider} · ${activeIndexVersion.dimensions}d · ${activeIndexVersion.model}${
+          activeIndexVersion.modelRevision
+            ? `@${activeIndexVersion.modelRevision.slice(0, 8)}`
+            : ""
+        }`
+      : indexState.buildingJobId
+        ? "First index version in progress"
+        : "No pinned index version";
 
   async function testRetrieval() {
     if (!retrievalQuery.trim()) return;
@@ -270,7 +300,7 @@ export function KnowledgeBaseView({
         </div>
       ) : null}
 
-      <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-4">
+      <div className="mb-5 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 xl:grid-cols-5">
         {[
           { label: "Sources", value: items.length, detail: "PDF, URL, CSV, Markdown" },
           { label: "Indexed chunks", value: chunks, detail: "searchable segments" },
@@ -279,14 +309,17 @@ export function KnowledgeBaseView({
             value: `${tokens.toFixed(1)}k`,
             detail: "indexed text",
           },
-          { label: "Retrieval top-k", value: 6, detail: "per agent turn" },
+          { label: "Active index", value: indexLabel, detail: indexDetail },
+          { label: "Retrieval top-k", value: 3, detail: "citations per turn" },
         ].map((stat) => (
           <div key={stat.label} className="bg-surface px-4 py-3.5">
             <div className="text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
               {stat.label}
             </div>
-            <div className="mt-1 text-xl font-semibold tracking-[-0.03em]">{stat.value}</div>
-            <div className="mt-0.5 text-[10px] text-muted-foreground">{stat.detail}</div>
+            <div className="mt-1 truncate text-xl font-semibold tracking-[-0.03em]">
+              {stat.value}
+            </div>
+            <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{stat.detail}</div>
           </div>
         ))}
       </div>
@@ -488,6 +521,11 @@ export function KnowledgeBaseView({
               Sources are chunked and indexed by the OneOne knowledge service. Retrieval uses the
               configured embedding provider, or lexical search when no provider is set.
             </p>
+            {activeIndexVersion ? (
+              <p className="mt-2 break-all rounded-md bg-white/60 px-2 py-1 font-mono text-[9px] text-subtle-foreground">
+                {activeIndexVersion.id} · {activeIndexVersion.chunkCount} chunks
+              </p>
+            ) : null}
             <Button variant="ghost" size="xs" className="mt-2 px-0" asChild>
               <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
                 Read the RAG guide

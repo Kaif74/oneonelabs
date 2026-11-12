@@ -154,6 +154,10 @@ def _create_vector_index(engine: Engine) -> None:
             "CREATE INDEX IF NOT EXISTS ix_knowledge_chunks_embedding_hnsw "
             "ON knowledge_chunks USING hnsw (embedding vector_cosine_ops)"
         )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_knowledge_index_chunks_embedding_hnsw "
+            "ON knowledge_index_chunks USING hnsw (embedding vector_cosine_ops)"
+        )
 
 
 def init_db() -> None:

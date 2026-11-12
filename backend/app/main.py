@@ -16,7 +16,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.api.router import api_router, embed_router, meta_router
 from app.core.config import get_settings
 from app.core.db import get_engine, init_db
-from app.embeddings import EmbeddingProviderError, EmbeddingUnavailableError
+from app.embeddings import (
+    EmbeddingProviderError,
+    EmbeddingUnavailableError,
+    warm_embedding_model,
+)
 from app.observability import record_request, render_metrics
 
 logger = logging.getLogger("oneone.api")
@@ -35,6 +39,13 @@ def _route_label(request: Request) -> str:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    if get_settings().embedding_warmup:
+        try:
+            if warm_embedding_model():
+                logger.info("Local embedding model loaded")
+        except Exception as exc:  # noqa: BLE001 - explicit local configuration is fatal
+            logger.error("Local embedding model warmup failed: %s", type(exc).__name__)
+            raise
     yield
 
 

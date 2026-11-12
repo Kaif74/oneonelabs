@@ -17,9 +17,16 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Response, Uploa
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, WorkspaceSessionDep
+from app.api.deps import AdminDep, PaginationDep, WorkspaceSessionDep
 from app.ingestion import IngestionError, validate_upload, validate_url
 from app.knowledge import search_knowledge
+from app.knowledge_indexes import (
+    activate_version,
+    delete_version,
+    request_index_build,
+    touch_index,
+    version_payload,
+)
 from app.knowledge_jobs import (
     JobNotFoundError,
     JobNotRetryableError,
@@ -28,8 +35,17 @@ from app.knowledge_jobs import (
     delete_document_records,
     retry_job,
 )
-from app.knowledge_queue import publish_job
-from app.models import Agent, KnowledgeChunk, KnowledgeDocument, KnowledgeJob, utcnow
+from app.knowledge_queue import publish_index_job, publish_job
+from app.models import (
+    Agent,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeIndex,
+    KnowledgeIndexJob,
+    KnowledgeIndexVersion,
+    KnowledgeJob,
+    utcnow,
+)
 from app.schemas import (
     DocumentStatus,
     KnowledgeChunkList,
@@ -37,6 +53,10 @@ from app.schemas import (
     KnowledgeDocumentDetail,
     KnowledgeDocumentList,
     KnowledgeDocumentUpdate,
+    KnowledgeIndexBuildRequest,
+    KnowledgeIndexBuildResponse,
+    KnowledgeIndexList,
+    KnowledgeIndexVersionRead,
     KnowledgeJobList,
     KnowledgeJobRead,
     KnowledgeJobStatus,
@@ -190,6 +210,41 @@ def _dispatch(session: Session, job: KnowledgeJob) -> bool:
     return delivered
 
 
+def _dispatch_index_job(session: Session, job: KnowledgeIndexJob) -> bool:
+    """Publish an index build after its durable row is committed."""
+
+    try:
+        delivered = publish_index_job(job.id, job.workspace_id)
+    except Exception as exc:  # noqa: BLE001 - the durable row remains queued
+        logger.warning(
+            "Knowledge index dispatch failed job=%s error=%s",
+            job.id,
+            type(exc).__name__,
+        )
+        delivered = False
+    if delivered:
+        job.dispatched_at = utcnow()
+        job.updated_at = job.dispatched_at
+        session.add(job)
+        session.commit()
+    return delivered
+
+
+def _schedule_index_rebuild(session: Session, now) -> KnowledgeIndexJob | None:
+    """Request a build for metadata/deletion changes with no document job."""
+
+    workspace_id = _workspace_id(session)
+    touch_index(session, workspace_id, now=now)
+    job, _created = request_index_build(
+        session,
+        workspace_id=workspace_id,
+        requested_by="knowledge_api",
+        reason="source_change",
+        now=now,
+    )
+    return job if job.status == "queued" else None
+
+
 def _submission(
     session: Session, document: KnowledgeDocument, job: KnowledgeJob | None
 ) -> KnowledgeSubmission:
@@ -308,6 +363,7 @@ def create_document(
 
     source_kind, source_url, stored_content = _source_for_create(payload.type, payload.content)
     now = utcnow()
+    workspace_id = _workspace_id(session)
     document = KnowledgeDocument(
         id=document_id,
         name=payload.name,
@@ -332,6 +388,7 @@ def create_document(
         source_url=source_url,
         now=now,
     )
+    touch_index(session, workspace_id, now=now)
     session.commit()
     session.refresh(document)
     session.refresh(job)
@@ -375,6 +432,7 @@ async def upload_document(
         ) from exc
 
     now = utcnow()
+    workspace_id = _workspace_id(session)
     document = KnowledgeDocument(
         id=document_id,
         name=(name or filename).strip()[:240],
@@ -401,6 +459,7 @@ async def upload_document(
             source_name=filename,
             now=now,
         )
+        touch_index(session, workspace_id, now=now)
         session.commit()
     except Exception:
         session.rollback()
@@ -448,13 +507,19 @@ def update_document(
         validate_agent_ids(session, data["agent_ids"])
 
     now = utcnow()
+    workspace_id = _workspace_id(session)
     old_type = document.type
     new_type = data.get("type", document.type)
+    metadata_changed = any(
+        field in data and data[field] != getattr(document, field)
+        for field in ("name", "type", "agent_ids")
+    )
     for field, value in data.items():
         setattr(document, field, value)
     document.updated_at = now
 
     job: KnowledgeJob | None = None
+    index_job: KnowledgeIndexJob | None = None
     if content is not None:
         source_kind, source_url, source_text = _source_for_update(new_type, content)
         pending = _latest_job(session, document_id)
@@ -471,7 +536,7 @@ def update_document(
             session.flush()
             job = create_job(
                 session,
-                workspace_id=_workspace_id(session),
+                workspace_id=workspace_id,
                 document_id=document.id,
                 operation="update",
                 document_revision=document.revision,
@@ -480,11 +545,18 @@ def update_document(
                 source_url=source_url,
                 now=now,
             )
+            touch_index(session, workspace_id, now=now)
             response.status_code = status.HTTP_202_ACCEPTED
+    elif metadata_changed:
+        session.add(document)
+        index_job = _schedule_index_rebuild(session, now)
 
     session.add(document)
     session.commit()
     session.refresh(document)
+    if index_job is not None:
+        session.refresh(index_job)
+        _dispatch_index_job(session, index_job)
     if job is None:
         response.status_code = status.HTTP_200_OK
         return _submission(session, document, None)
@@ -503,7 +575,11 @@ def delete_document(document_id: str, session: WorkspaceSessionDep) -> Response:
         raise HTTPException(
             status_code=503, detail="Source cleanup failed; retry deleting the document"
         ) from exc
+    index_job = _schedule_index_rebuild(session, utcnow())
     session.commit()
+    if index_job is not None:
+        session.refresh(index_job)
+        _dispatch_index_job(session, index_job)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -521,19 +597,21 @@ def reindex(document_id: str, session: WorkspaceSessionDep) -> KnowledgeSubmissi
         )
 
     now = utcnow()
+    workspace_id = _workspace_id(session)
     document.revision += 1
     _mark_processing(document, now)
     session.add(document)
     session.flush()
     job = create_job(
         session,
-        workspace_id=_workspace_id(session),
+        workspace_id=workspace_id,
         document_id=document.id,
         operation="reindex",
         document_revision=document.revision,
         source_kind="document",
         now=now,
     )
+    touch_index(session, workspace_id, now=now)
     session.commit()
     session.refresh(document)
     session.refresh(job)
@@ -659,3 +737,103 @@ def stats(session: WorkspaceSessionDep) -> KnowledgeStats:
         processing=status_counts["processing"],
         failed=status_counts["failed"],
     )
+
+
+@router.get("/indexes", response_model=KnowledgeIndexList)
+def list_indexes(session: WorkspaceSessionDep) -> KnowledgeIndexList:
+    index = session.get(KnowledgeIndex, _workspace_id(session))
+    versions = session.exec(
+        select(KnowledgeIndexVersion).order_by(
+            KnowledgeIndexVersion.created_at.desc(), KnowledgeIndexVersion.id.desc()
+        )
+    ).all()
+    active_id = index.active_version_id if index is not None else None
+    return KnowledgeIndexList(
+        active_version_id=active_id,
+        active_version_stale=bool(index and index.active_version_stale),
+        building_job_id=index.building_job_id if index is not None else None,
+        rebuild_requested=bool(index and index.rebuild_requested),
+        versions=[
+            KnowledgeIndexVersionRead(
+                **version_payload(version, active=version.id == active_id)
+            )
+            for version in versions
+        ],
+    )
+
+
+@router.post(
+    "/indexes/build",
+    response_model=KnowledgeIndexBuildResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def build_index_version(
+    payload: KnowledgeIndexBuildRequest,
+    session: WorkspaceSessionDep,
+    admin: AdminDep,
+) -> KnowledgeIndexBuildResponse:
+    now = utcnow()
+    job, created = request_index_build(
+        session,
+        workspace_id=_workspace_id(session),
+        requested_by=admin.user.id,
+        reason=payload.reason.strip() or "manual",
+        now=now,
+    )
+    session.commit()
+    session.refresh(job)
+    version = session.get(KnowledgeIndexVersion, job.version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="Index version not found")
+    if job.status == "queued":
+        _dispatch_index_job(session, job)
+    index = session.get(KnowledgeIndex, _workspace_id(session))
+    return KnowledgeIndexBuildResponse(
+        version=KnowledgeIndexVersionRead(
+            **version_payload(
+                version,
+                active=bool(index and index.active_version_id == version.id),
+            )
+        ),
+        job_id=job.id,
+        job_status=job.status,
+        created=created,
+    )
+
+
+@router.post(
+    "/indexes/{version_id}/activate",
+    response_model=KnowledgeIndexVersionRead,
+)
+def activate_index_version(
+    version_id: str,
+    session: WorkspaceSessionDep,
+    admin: AdminDep,
+) -> KnowledgeIndexVersionRead:
+    version = session.get(KnowledgeIndexVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail=f"Index version '{version_id}' not found")
+    try:
+        activate_version(session, version=version)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.commit()
+    session.refresh(version)
+    return KnowledgeIndexVersionRead(**version_payload(version, active=True))
+
+
+@router.delete("/indexes/{version_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_index_version(
+    version_id: str,
+    session: WorkspaceSessionDep,
+    admin: AdminDep,
+) -> Response:
+    version = session.get(KnowledgeIndexVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail=f"Index version '{version_id}' not found")
+    try:
+        delete_version(session, version=version)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

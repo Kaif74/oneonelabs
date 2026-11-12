@@ -20,6 +20,7 @@ from app.models import (
     Conversation,
     EndUser,
     Guardrail,
+    KnowledgeIndexVersion,
     Procedure,
     RuntimeSession,
     Tool,
@@ -259,6 +260,17 @@ def start_session(
         snapshot = release.snapshot if release else capture_config(session, agent)
     except ValueError as exc:
         raise RuntimeSessionError(str(exc)) from exc
+    pinned_version_id = snapshot.get("knowledge_index_version_id")
+    if pinned_version_id:
+        version = session.get(KnowledgeIndexVersion, pinned_version_id)
+        if (
+            version is None
+            or version.status != "ready"
+            or version.workspace_id != agent.workspace_id
+        ):
+            raise RuntimeSessionError("Pinned knowledge index version is unavailable")
+    elif release is not None:
+        pinned_version_id = release.knowledge_index_version_id
     agent = Agent(**{**agent.model_dump(), **snapshot["agent"]})
 
     now = utcnow()
@@ -300,6 +312,7 @@ def start_session(
         status="active",
         preview=payload.preview,
         release_id=release.id if release else None,
+        knowledge_index_version_id=pinned_version_id,
         execution_snapshot=snapshot,
         user_name=payload.user_name,
         user_email=payload.user_email,

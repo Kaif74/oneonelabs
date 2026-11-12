@@ -129,6 +129,32 @@ export interface KnowledgeSubmission {
   job: KnowledgeJob | null;
 }
 
+export type KnowledgeIndexStatus = "building" | "ready" | "failed";
+
+export interface KnowledgeIndexVersion {
+  id: string;
+  status: KnowledgeIndexStatus;
+  active: boolean;
+  provider: string;
+  model: string;
+  modelRevision: string;
+  dimensions: number;
+  documentCount: number;
+  chunkCount: number;
+  tokenCount: number;
+  failureReason: string;
+  createdAt: string;
+  readyAt: string | null;
+}
+
+export interface KnowledgeIndexState {
+  activeVersionId: string | null;
+  activeVersionStale: boolean;
+  buildingJobId: string | null;
+  rebuildRequested: boolean;
+  versions: KnowledgeIndexVersion[];
+}
+
 export interface Tool {
   id: string;
   name: string;

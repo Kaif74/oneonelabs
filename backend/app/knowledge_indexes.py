@@ -32,6 +32,7 @@ from app.embeddings import (
     EmbeddingProviderError,
     EmbeddingUnavailableError,
     current_embedding_identity,
+    embed_texts,
 )
 from app.knowledge import CHUNK_OVERLAP_CHARS, CHUNK_TARGET_CHARS
 from app.knowledge_queue import publish_index_job
@@ -203,10 +204,19 @@ def touch_index(
 
     changed = now or utcnow()
     index = _get_or_create_index(session, workspace_id)
-    index.source_generation += 1
-    index.active_version_stale = True
-    index.updated_at = changed
-    session.add(index)
+    # Atomic increment avoids a lost update when two metadata edits for the same
+    # workspace race without a shared row lock.
+    session.execute(
+        update(KnowledgeIndex)
+        .where(KnowledgeIndex.workspace_id == workspace_id)
+        .values(
+            source_generation=KnowledgeIndex.source_generation + 1,
+            active_version_stale=True,
+            updated_at=changed,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    session.expire(index)
     return index
 
 
@@ -367,10 +377,25 @@ def _queue_replacement_after_failure(
     index: KnowledgeIndex,
     job: KnowledgeIndexJob,
     now: datetime,
+    *,
+    permanent: bool,
 ) -> str | None:
-    """Queue the coalesced rebuild that arrived while this build was running."""
+    """Queue a replacement build after a terminal failure.
 
-    if not index.rebuild_requested:
+    A coalesced rebuild that arrived while the failed build was running always
+    gets exactly one replacement. A transient failure that exhausted its
+    attempts also re-arms a still-stale workspace so an operator does not have
+    to trigger the build manually. A permanent configuration error with no
+    pending source change is left for explicit operator action. The
+    ``retry_after_failure`` reason marks the single replacement so a permanent
+    error cannot loop.
+    """
+
+    if job.reason == "retry_after_failure":
+        return None
+    if permanent and not index.rebuild_requested:
+        return None
+    if not index.rebuild_requested and not index.active_version_stale:
         return None
     replacement, created = request_index_build(
         session,
@@ -421,7 +446,9 @@ def _record_failure(
             retry=retry,
         )
         if not requeued:
-            replacement_id = _queue_replacement_after_failure(session, index, job, now)
+            replacement_id = _queue_replacement_after_failure(
+                session, index, job, now, permanent=permanent
+            )
         session.commit()
         status = job.status
     if requeued:
@@ -452,9 +479,11 @@ def _copy_version(
 ) -> list[dict[str, Any]]:
     """Copy installed chunks into a building version.
 
-    Documents are locked for share while their chunks are read so a concurrent
-    edit either happens before the copy or waits; the manifest revision check
-    still rejects a build whose sources changed after the copy.
+    Documents are locked while their chunks are read so a concurrent edit either
+    happens before the copy or waits; the manifest revision check still rejects a
+    build whose sources changed after the copy. A document whose vectors predate
+    identity recording is re-embedded with the version identity instead of
+    failing the build forever.
     """
 
     identity = _version_identity(version)
@@ -467,7 +496,7 @@ def _copy_version(
             document = session.exec(
                 select(KnowledgeDocument)
                 .where(KnowledgeDocument.id == candidate.id)
-                .with_for_update(read=True)
+                .with_for_update()
             ).first()
             if document is None:
                 continue
@@ -489,20 +518,38 @@ def _copy_version(
                     )
                 if any(vector is not None for vector in vectors):
                     if document_identity is None:
-                        raise EmbeddingModelMismatchError(
-                            f"Document '{document.id}' has vectors but no recorded "
-                            "embedding identity; reindex it before building a semantic index"
+                        # Legacy deployment: vectors were stored before identity
+                        # recording. Re-embed with the version identity and record
+                        # it so the document heals instead of failing every build.
+                        reembedded = embed_texts(
+                            [chunk.text for chunk in chunks],
+                            kind="passage",
+                            identity=identity,
                         )
-                    document_identity.require_compatible(
-                        identity, context=f"document '{document.id}'"
-                    )
-                for vector in vectors:
-                    if vector is not None and len(vector) != identity.dimensions:
-                        raise EmbeddingDimensionMismatchError(
-                            f"Document '{document.id}' has a {len(vector)}-dimension "
-                            f"vector; index '{version.id}' requires {identity.dimensions}"
+                        embeddings = [list(vector) for vector in reembedded]
+                        document.embedding_identity = identity.as_dict()
+                        session.add(document)
+                    else:
+                        document_identity.require_compatible(
+                            identity, context=f"document '{document.id}'"
                         )
-                embeddings = [list(vector) if vector is not None else None for vector in vectors]
+                        for vector in vectors:
+                            if vector is not None and len(vector) != identity.dimensions:
+                                raise EmbeddingDimensionMismatchError(
+                                    f"Document '{document.id}' has a {len(vector)}-dimension "
+                                    f"vector; index '{version.id}' requires {identity.dimensions}"
+                                )
+                        embeddings = [
+                            list(vector) if vector is not None else None for vector in vectors
+                        ]
+                else:
+                    for vector in vectors:
+                        if vector is not None and len(vector) != identity.dimensions:
+                            raise EmbeddingDimensionMismatchError(
+                                f"Document '{document.id}' has a {len(vector)}-dimension "
+                                f"vector; index '{version.id}' requires {identity.dimensions}"
+                            )
+                    embeddings = [None] * len(chunks)
 
             content_hash = hashlib.sha256(document.content.encode("utf-8")).hexdigest()
             index_document = KnowledgeIndexDocument(
@@ -819,7 +866,7 @@ def recover_index_jobs(
             )
             if not retry:
                 replacement_id = _queue_replacement_after_failure(
-                    session, index, job, current
+                    session, index, job, current, permanent=False
                 )
             session.commit()
             if retry:
@@ -836,6 +883,17 @@ def recover_index_jobs(
         with TenantSession(active_engine, workspace_id=workspace_id) as session:
             job = session.get(KnowledgeIndexJob, job_id)
             if job is None or job.status != "queued":
+                continue
+            index = session.get(KnowledgeIndex, workspace_id)
+            if index is None or index.building_job_id != job_id:
+                # The workspace pointer moved on; this job can never be claimed.
+                # Make it terminal so recovery stops republishing it forever.
+                job.status = "failed"
+                job.error = "Superseded by a newer index build"
+                job.finished_at = current
+                job.updated_at = current
+                session.add(job)
+                session.commit()
                 continue
             if job.dispatched_at is not None and _utc(job.dispatched_at) >= _utc(
                 current - grace
@@ -986,13 +1044,12 @@ def cleanup_versions(
                     AgentRelease.knowledge_index_version_id == version.id
                 )
             ).first()
-            active_session = session.exec(
+            session_reference = session.exec(
                 select(RuntimeSession).where(
                     RuntimeSession.knowledge_index_version_id == version.id,
-                    RuntimeSession.status == "active",
                 )
             ).first()
-            if release is not None or active_session is not None:
+            if release is not None or session_reference is not None:
                 retained += 1
                 continue
             jobs = _version_jobs(session, version.id)

@@ -320,7 +320,7 @@ DELETE /api/v1/knowledge/indexes/{version_id}
 The active version and versions referenced by releases or any runtime session cannot be
 deleted (HTTP 409). Retention cleanup deletes only unreferenced `ready`/`failed` versions older
 than `ONEONE_KNOWLEDGE_INDEX_RETENTION_DAYS` (default 30) after terminal build jobs; active
-versions and versions referenced by releases or active sessions are skipped. Run cleanup with:
+versions and versions referenced by releases or any runtime session are skipped. Run cleanup with:
 
 ```powershell
 uv run python -m app.knowledge_jobs cleanup

@@ -271,9 +271,13 @@ def _empty_response(
 
 def _legacy_embedding_identity(config: dict) -> EmbeddingIdentity:
     pinned = config.get("embedding") or {}
-    parsed = EmbeddingIdentity.from_dict(pinned)
-    if parsed is not None:
-        return parsed
+    # Only trust the structured identity when it actually carries a provider.
+    # Older schema-1 snapshots stored the legacy base-URL key set instead, which
+    # ``from_dict`` would turn into an empty, vector-less identity.
+    if pinned.get("provider"):
+        parsed = EmbeddingIdentity.from_dict(pinned)
+        if parsed is not None:
+            return parsed
     if pinned.get("embedding_base_url") and pinned.get("embedding_model"):
         return EmbeddingIdentity(
             provider="endpoint",
@@ -504,7 +508,7 @@ def search_knowledge(
             else:
                 rows = []
             for chunk_id, distance_value in rows:
-                if chunk_id is not None:
+                if chunk_id is not None and distance_value is not None:
                     semantic[chunk_id] = max(0.0, 1.0 - float(distance_value))
         except Exception as exc:  # pragma: no cover - falls back to in-process scoring
             logger.warning("Vector search fell back to in-process scoring: %s", exc)

@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.embeddings import (
     EmbeddingDimensionMismatchError,
+    EmbeddingProviderError,
     clear_embedding_cache,
     current_embedding_identity,
 )
@@ -17,6 +18,7 @@ from app.knowledge import IndexBuild, search_knowledge
 from app.knowledge_indexes import (
     cleanup_versions,
     process_index_job,
+    recover_index_jobs,
     request_index_build,
     touch_index,
     version_references,
@@ -624,3 +626,156 @@ def test_version_timestamps_are_serialized(client: TestClient, engine) -> None:
     assert version["ready_at"] is not None
     created = datetime.fromisoformat(version["created_at"].replace("Z", "+00:00"))
     assert created.year >= 2026
+
+
+def test_legacy_endpoint_keys_produce_vector_identity() -> None:
+    from app.knowledge import _legacy_embedding_identity
+
+    identity = _legacy_embedding_identity(
+        {
+            "embedding": {
+                "embedding_base_url": "https://embeddings.example/v1",
+                "embedding_model": "model-a",
+                "embedding_dimensions": 768,
+            }
+        }
+    )
+    assert identity.provider == "endpoint"
+    assert identity.has_vectors is True
+    assert identity.dimensions == 768
+    assert identity.endpoint == "https://embeddings.example/v1"
+
+
+def test_legacy_vectors_without_identity_are_reembedded(
+    client: TestClient, engine, monkeypatch
+) -> None:
+    monkeypatch.setenv("ONEONE_EMBEDDING_PROVIDER", "endpoint")
+    monkeypatch.setenv("ONEONE_EMBEDDING_BASE_URL", "https://embeddings.example/v1")
+    monkeypatch.setenv("ONEONE_EMBEDDING_MODEL", "model-a")
+    get_settings.cache_clear()
+    clear_embedding_cache()
+
+    def fake_embed(texts, *, kind, identity):
+        return [[0.02] * 768 for _ in texts]
+
+    monkeypatch.setattr("app.knowledge_indexes.embed_texts", fake_embed)
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        document = session.get(KnowledgeDocument, "doc_cancellation")
+        assert document is not None
+        chunk = session.exec(
+            select(KnowledgeChunk).where(KnowledgeChunk.document_id == document.id)
+        ).first()
+        assert chunk is not None
+        chunk.embedding = [0.5] * 768
+        document.embedding_identity = None
+        session.add(chunk)
+        session.add(document)
+        touch_index(session, DEMO_WORKSPACE_ID)
+        session.commit()
+
+    assert client.post("/api/v1/knowledge/indexes/build", json={}).status_code == 202
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        document = session.get(KnowledgeDocument, "doc_cancellation")
+        assert document is not None
+        assert document.embedding_identity is not None
+        assert document.embedding_identity.get("provider") == "endpoint"
+        rows = session.exec(
+            select(KnowledgeIndexChunk).where(
+                KnowledgeIndexChunk.source_document_id == document.id
+            )
+        ).all()
+        assert rows
+        assert all(row.embedding is not None for row in rows)
+
+
+def test_exhausted_transient_build_failure_requeues_replacement(
+    client: TestClient, engine, monkeypatch
+) -> None:
+    monkeypatch.setenv("ONEONE_KNOWLEDGE_INDEX_BUILD_MAX_ATTEMPTS", "1")
+    get_settings.cache_clear()
+    _create_document(client)
+    _run_document_jobs(engine)
+
+    import app.knowledge_indexes as indexes
+
+    def fail_copy(*_args, **_kwargs):
+        raise EmbeddingProviderError("temporary provider outage")
+
+    monkeypatch.setattr(indexes, "_copy_version", fail_copy)
+    assert _run_index_jobs(engine)[0]["status"] == "failed"
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        queued = session.exec(
+            select(KnowledgeIndexJob).where(KnowledgeIndexJob.status == "queued")
+        ).all()
+        assert len(queued) == 1
+        assert queued[0].reason == "retry_after_failure"
+
+
+def test_cleanup_retains_version_referenced_by_ended_session(
+    client: TestClient, engine
+) -> None:
+    _create_document(client)
+    _run_document_jobs(engine)
+    _run_index_jobs(engine)
+    version_a = _active_version(engine)
+
+    started = client.post(
+        "/api/v1/runtime/sessions", json={"agent_id": AGENT, "preview": True}
+    )
+    assert started.status_code == 201, started.text
+    session_id = started.json()["id"]
+
+    assert client.post("/api/v1/knowledge/indexes/build", json={}).status_code == 202
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    version_b = _active_version(engine)
+    assert version_b.id != version_a.id
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        runtime = session.get(RuntimeSession, session_id)
+        assert runtime is not None
+        assert runtime.knowledge_index_version_id == version_a.id
+        runtime.status = "ended"
+        session.add(runtime)
+        old = session.get(KnowledgeIndexVersion, version_a.id)
+        assert old is not None
+        old.updated_at = utcnow() - timedelta(days=90)
+        session.add(old)
+        session.commit()
+
+    result = cleanup_versions(engine=engine, retention_days=30)
+    assert result["deleted"] == 0
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(KnowledgeIndexVersion, version_a.id) is not None
+
+
+def test_recovery_fails_orphaned_queued_job(client: TestClient, engine) -> None:
+    _create_document(client)
+    _run_document_jobs(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.exec(
+            select(KnowledgeIndexJob).where(KnowledgeIndexJob.status == "queued")
+        ).one()
+        orphan_id = job.id
+        index = session.get(KnowledgeIndex, DEMO_WORKSPACE_ID)
+        assert index is not None
+        index.building_job_id = None
+        session.add(index)
+        session.commit()
+
+    published: list[str] = []
+    result = recover_index_jobs(
+        engine=engine,
+        publish=lambda job_id, _workspace: published.append(job_id) or True,
+        grace_seconds=1,
+    )
+    assert published == []
+    assert result["published"] == 0
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(KnowledgeIndexJob, orphan_id)
+        assert job is not None and job.status == "failed"
+        assert "Superseded" in job.error

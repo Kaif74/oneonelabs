@@ -251,14 +251,17 @@ def capture_config(session, agent, *, require_ready_index: bool = False):
         except (WorkflowContractError, WorkflowValidationError) as exc:
             raise ValueError(f"Workflow is invalid: {exc}") from exc
     if "embedding" not in snapshot:
-        snapshot["embedding"] = {
-            key: getattr(get_settings(), key)
-            for key in (
-                "embedding_base_url",
-                "embedding_model",
-                "embedding_dimensions",
-            )
-        }
+        # Schema-1 inline snapshots carry the configured identity so legacy
+        # readers keep their vector space instead of silently going lexical.
+        embedding = current_embedding_identity().as_dict()
+        embedding.update(
+            {
+                "embedding_base_url": get_settings().embedding_base_url,
+                "embedding_model": get_settings().embedding_model,
+                "embedding_dimensions": get_settings().embedding_dimensions,
+            }
+        )
+        snapshot["embedding"] = embedding
     snapshot.update(
         {
             "agent": agent_snapshot(agent),

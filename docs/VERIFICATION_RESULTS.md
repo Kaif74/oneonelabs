@@ -1,5 +1,40 @@
 # Verification record — 2026-11-12
 
+## Merged baseline status audit — 2026-11-12
+
+- GitHub `main` matched local `9cbc2cd4cfd1dc71f65cdcae9a4ff3235dd738fa`.
+  PRs #3 through #8 are merged, including all five parallel handoffs. PR #2 was
+  closed and superseded by the merged knowledge-index PR #8.
+- Fresh merged-backend run on Windows/Python 3.13.12 completed with **408 passed,
+  12 skipped**, zero failures, in 990.55 s. Command from `backend` was
+  `.venv/Scripts/python.exe -u -m pytest -v -p no:cacheprovider`.
+  Skips cover six restricted-role PostgreSQL cases, two Redis cases, the customer
+  PostgreSQL licensing migration, two unavailable Windows symlink/POSIX-permission
+  checks, and the optional Pipecat pipeline check because the audio extra is absent.
+  Thirteen warnings concern Python's deprecated SQLite datetime adapter.
+- Fresh separate licensing-service run completed with **70 passed, 3 skipped**,
+  zero failures, in 28.85 s. It used the existing backend virtual environment from
+  `licensing`, with `../backend/.venv/Scripts/python.exe -u -m pytest -v
+  -p no:cacheprovider`. The skips are the two PostgreSQL-gated checks and the POSIX
+  keyring-permission check on Windows. One Starlette status-code deprecation warning remains.
+- Documented-scope lint passed from `backend` with
+  `.venv/Scripts/python.exe -m ruff check app tests ../scripts`, and from `licensing`
+  with `../backend/.venv/Scripts/python.exe -m ruff check .`. Frontend
+  `npm run typecheck` and `git diff --check` passed.
+- Alembic reports one customer head, `b6f3a9c1d4e7`, following knowledge revision
+  `a4d8e2f6b1c9` and licensing revision `c8f1a2b3d4e5`. This checks graph topology;
+  merged-chain PostgreSQL migration/role acceptance remains open.
+- The initial restricted test runs made no observable progress and were stopped.
+  The completed runs above used the approved unrestricted local runner.
+- Status review identified integration work in restore handling of the separate
+  `knowledge_index_jobs`, archive installation binding, deployment-wide license
+  administration, and admission/expiry enforcement. These are recorded in
+  [the updated implementation plan](IMPLEMENTATION_STATUS.md).
+- This audit changed documentation only. Production builds, Docker/process harnesses,
+  PostgreSQL/Redis integrations, real speech/carrier calls and AWS acceptance were not
+  rerun. Earlier slice-specific evidence is preserved below. No paid infrastructure
+  or provider requests were made.
+
 ## Versioned knowledge indexes and local e5 embeddings — 2026-11-12
 
 - Implemented immutable workspace index versions and the pinned local CPU embedding

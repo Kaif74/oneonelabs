@@ -1,0 +1,62 @@
+name: oneone-licensing
+
+# Separate deployment for the pass licensing service. It has its own database
+# and signing material and never connects to a customer installation database.
+# Copy this tree to an operator-controlled host where the customer image cannot
+# read the signing keyring.
+services:
+  licensing-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${LICENSING_POSTGRES_DB:-oneone_licensing}
+      POSTGRES_USER: ${LICENSING_POSTGRES_USER:-oneone_licensing}
+      POSTGRES_PASSWORD: ${LICENSING_POSTGRES_PASSWORD:?Set LICENSING_POSTGRES_PASSWORD}
+    volumes:
+      - licensing_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${LICENSING_POSTGRES_USER:-oneone_licensing} -d ${LICENSING_POSTGRES_DB:-oneone_licensing}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  licensing:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      licensing-db:
+        condition: service_healthy
+    environment:
+      ONEONE_LICENSE_ENVIRONMENT: production
+      ONEONE_LICENSE_DATABASE_URL: postgresql+psycopg://${LICENSING_POSTGRES_USER:-oneone_licensing}:${LICENSING_POSTGRES_PASSWORD:?Set LICENSING_POSTGRES_PASSWORD}@licensing-db:5432/${LICENSING_POSTGRES_DB:-oneone_licensing}
+      ONEONE_LICENSE_ADMIN_TOKEN: ${ONEONE_LICENSE_ADMIN_TOKEN:?Set ONEONE_LICENSE_ADMIN_TOKEN}
+      ONEONE_LICENSE_SIGNING_KEYRING_FILE: /run/secrets/licensing-keyring.json
+      ONEONE_LICENSE_ACTIVE_KID: ${ONEONE_LICENSE_ACTIVE_KID:-}
+      ONEONE_LICENSE_RELEASE: ${ONEONE_LICENSE_RELEASE:-oneone-1}
+      ONEONE_LICENSE_LOG_LEVEL: ${ONEONE_LICENSE_LOG_LEVEL:-INFO}
+    volumes:
+      # Directory containing private-keys.json renamed to licensing-keyring.json,
+      # mode 0600 and owned by uid 10001. Never bake it into the image.
+      - ${ONEONE_LICENSE_KEYRING_DIR:-./.license-keys}:/run/secrets:ro
+    ports:
+      # Bind to loopback by default; expose through the operator's TLS proxy.
+      - "${ONEONE_LICENSE_BIND:-127.0.0.1}:${ONEONE_LICENSE_PORT_HOST:-8100}:8100"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+volumes:
+  licensing_pgdata:

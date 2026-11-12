@@ -46,6 +46,14 @@ __pycache__/
 /backend/knowledge-storage/
 /knowledge-storage/
 
+# licensing private material — never commit signing keys or local service state
+/licensing/.license-keys/
+/licensing/.env
+/licensing/*.db
+/licensing/*.sqlite3
+*.keyring.json
+private-keys.json
+
 # installation diagnostics output
 /support-bundles/
 /backend/support-bundles/

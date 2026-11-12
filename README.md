@@ -88,16 +88,51 @@ separate one-shot service applies migrations using the database owner; the API r
 only runtime credentials. Existing volumes require the documented role-provisioning
 upgrade in [operations.md](docs/operations.md); initialization scripts do not rerun.
 
+## Licensing
+
+Pilot access is issued as a separate 7-day or 30-day pass, activated against
+one installation, and verified locally from a signed Ed25519 entitlement. The
+licensing service lives in `licensing/` and has its own database and signing
+keyring; the customer API and verifier live in `backend/app/licensing/`.
+
+```powershell
+cd licensing
+uv sync
+uv run python -m license_service.cli keygen --kid lic-2026-01 --out-dir .license-keys
+uv run alembic upgrade head
+uv run uvicorn license_service.api:app --port 8100
+```
+
+Issue a pass with `uv run python -m license_service.cli issue-pass --days 7`.
+Configure the customer installation with `ONEONE_LICENSE_SERVICE_URL` and
+`ONEONE_LICENSE_PUBLIC_KEYS_FILE`, then `POST /api/v1/license/activate` as a
+workspace owner. Existing entitlements verify offline, so a licensing-service
+outage does not block login or active calls.
+
+See [licensing](docs/LICENSING.md) for the signed format, key rotation,
+activation/renewal semantics, clock policy, recovery, and the future admission
+hook. Runtime expiry enforcement is intentionally not part of this slice.
+
 ## Verification
 
 ```powershell
 cd backend
 uv run pytest -p no:cacheprovider
 uv run ruff check app tests ../scripts
+# Real-process licensing smoke test; uses both virtual environments.
+uv run python ../scripts/license_smoke.py
+cd ../licensing
+uv run pytest
+uv run ruff check .
 cd ..
 npm run typecheck
 npm run build
 ```
+
+Set `ONEONE_TEST_POSTGRES_URL` (for example
+`postgresql+psycopg://user:password@127.0.0.1:5432/oneone_licensing`) to also run
+the licensing-service PostgreSQL migration/concurrency checks and the
+customer-database PostgreSQL upgrade/downgrade/upgrade check.
 
 For independent build output, set `ONEONE_NEXT_DIST_DIR=.next-verification`. This avoids
 touching a running developer build. See [verification instructions](docs/VERIFICATION.md)

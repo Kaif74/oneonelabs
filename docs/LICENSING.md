@@ -1,0 +1,476 @@
+# Licensing foundation
+
+Status: implementation baseline for administrative pilot passes. Checkout,
+self-serve purchase, receipts, and runtime admission enforcement are later
+slices. The implementation status matrix records exactly what is verified.
+
+The licensing design is deliberately split in two:
+
+| Component | Location | Trust boundary |
+| --- | --- | --- |
+| Licensing service | `licensing/` | Holds private signing keys, pass tokens (hashed), installation bindings, renewal state, and its own database |
+| Customer application | `backend/app/licensing/` | Holds one installation identity, the signed entitlement, public verification keys, and a last-observed clock |
+
+The service never receives provider credentials, transcripts, recordings,
+knowledge content, or agent configuration. The customer application never
+receives the private signing key, the admin token, or another installation's
+activation token.
+
+## Pass rules
+
+- A pass is a prepaid **7-day or 30-day** entitlement issued by the operator.
+- A pass is consumed by exactly one activation or renewal. It binds to exactly
+  one installation.
+- Activation success time `t0`, from the licensing service's UTC clock, starts
+  the pass: `expires_at = t0 + days × 86,400` seconds.
+- Durations are consecutive 24-hour periods, not calendar days. There is no
+  daylight-saving adjustment.
+- Validity is `not_before <= now < expires_at`; the expiry instant is
+  exclusive.
+- **Renewing active access** extends the current expiry:
+  `expires_at = current_expiry + days × 86,400`.
+- **Renewing expired access** starts at renewal activation:
+  `expires_at = renewal_now + days × 86,400`.
+- Repeated activation or renewal with the same pass returns the original
+  entitlement and never extends access again. A retry after a lost response is
+  therefore safe.
+- Revocation stops future activation and renewal. It cannot retract an
+  entitlement that is already installed and verifying offline.
+
+## Signed entitlement format (v1)
+
+A signed entitlement is a compact JWS profile over Ed25519:
+
+```
+base64url(header) "." base64url(payload) "." base64url(signature)
+```
+
+* Header: `{"alg":"EdDSA","kid":"<key id>","typ":"oneone-entitlement+jws"}`.
+* Payload: canonical JSON (sorted keys, no whitespace, ASCII escapes).
+* Signature: Ed25519 over the ASCII signing input
+  `base64url(header) + "." + base64url(payload)`.
+* The `cryptography` library supplies the Ed25519 implementation. This is the
+  same primitive JOSE calls `EdDSA`; the envelope is pinned to one algorithm so
+  `none`, HMAC, and algorithm-confusion attacks are impossible.
+
+| Claim | Type | Meaning |
+| --- | --- | --- |
+| `v` | integer | Format version, `1` |
+| `typ` | string | `oneone-entitlement` |
+| `ent` | string | Entitlement identity, `ent_` + 32 hex |
+| `iid` | string | Installation identity, `inst_` + 32 hex |
+| `pass` | string | Pass identity, `pass_` + 32 hex |
+| `kid` | string | Signing key id; must equal the header `kid` |
+| `iat` | integer | Issue time, UTC epoch seconds |
+| `nbf` | integer | Activation/valid-from time, UTC epoch seconds |
+| `exp` | integer | Exclusive expiry, UTC epoch seconds |
+| `days` | integer | Purchased duration, `7` or `30` |
+| `rel` | string | Release entitlement, for example `oneone-1` |
+| `iss` | string | `oneone-licensing` |
+| `renewed_from` | string, optional | Previous entitlement id when this is a renewal |
+
+Verification rejects malformed base64/JSON, an unsupported algorithm, type,
+issuer, or version, missing or mistyped claims, invalid identity prefixes,
+unsupported durations, `exp <= nbf`, an unknown key id, a header/claim key-id
+mismatch, and any signature failure. Time validity, installation match, clock
+anomalies, and release eligibility are evaluated locally after verification.
+
+The canonical implementation is `licensing/license_service/contract.py`.
+`backend/app/licensing/contract.py` is byte-identical, and CI fails if the two
+copies drift. The customer verifier therefore uses the same parser and
+signature rules as the signer.
+
+## Key management and rotation
+
+The licensing service loads its private keyring from a runtime file:
+
+```json
+{
+  "active_kid": "lic-2026-01",
+  "private_keys": {
+    "lic-2026-01": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+  }
+}
+```
+
+`ONEONE_LICENSE_SIGNING_KEYRING_FILE` points at it; `ONEONE_LICENSE_ACTIVE_KID`
+optionally overrides `active_kid`. The file must be mode `0600`, owned by the
+service account, mounted from a secret store, and absent from images,
+repository history, and backups that leave the operator's control. The service
+refuses to start in production without it.
+
+Customer installations load only public keys, from
+`ONEONE_LICENSE_PUBLIC_KEYS_FILE` (preferred) or the inline
+`ONEONE_LICENSE_PUBLIC_KEYS` JSON object:
+
+```json
+{
+  "keys": [
+    {"kid": "lic-2026-01", "public_key": "<base64url raw 32-byte key>"}
+  ]
+}
+```
+
+Rotation procedure:
+
+1. Generate a new key pair with `python -m license_service.cli keygen --kid <new>`.
+2. Publish the new **public** key to every customer installation and confirm it
+   is loaded (status must not report `unknown_key` for the new id).
+3. Switch the service's `active_kid` and restart it.
+4. Keep the previous public key trusted until every entitlement signed by it has
+   expired; then remove it.
+
+Old entitlements are never re-signed. An unknown or removed key is rejected;
+there is no "trust the newest key" fallback.
+
+## Activation and renewal semantics
+
+An activation token is `oneone_act_` followed by 32 random bytes encoded as
+base64url. The service stores only its SHA-256 hash and returns the token once
+at issuance. Tokens are never written to logs, API responses after issuance, or
+the customer database.
+
+Activation request:
+
+```json
+{
+  "token": "oneone_act_...",
+  "installation_id": "inst_...",
+  "request_id": "7b9f0d2f6a4c4b5e9f2d0c1a8e7b6d5c"
+}
+```
+
+Activation outcomes:
+
+| Condition | Result |
+| --- | --- |
+| Unknown token | `404 invalid_token` |
+| Revoked pass | `410 pass_revoked` |
+| Pass bound to another installation | `409 installation_mismatch` |
+| Pass already bound to this installation | Original entitlement, `replayed=true` |
+| Installation already has a current entitlement and a different pass is activated | `409 renewal_required`; the new pass stays unbound for renewal |
+| Same request id reused with a different pass | `409 request_id_conflict` |
+| Concurrent activation of the same token | Exactly one binding; other requests return the original entitlement |
+| Concurrent activation of different passes | Serialized per installation; one succeeds and the other gets `409 renewal_required` |
+
+Renewal uses the same request shape. It requires an existing current
+entitlement for the installation (`409 activation_required` otherwise). Active
+and expired renewal use the formulas above. Concurrent renewals serialize on
+the installation row, so each distinct pass is applied exactly once and the
+resulting expiry is the serialized sum of extensions. Repeating the same
+request returns the stored result.
+
+The service database is authoritative for activation/renewal state. Losing the
+customer database does not let a customer re-activate a consumed pass; the
+operator must issue a replacement (see recovery). Losing the licensing service
+database loses bindings and renewal history; restore it from backup, because
+issued offline entitlements remain valid but cannot be renewed without that
+state.
+
+## Local verification and clock handling
+
+`backend/app/licensing/verify.py` exposes one pure function:
+
+```python
+decision = evaluate_entitlement(
+    signed_entitlement,
+    installation_id=...,
+    public_keys=...,
+    now=...,
+    last_observed_at=...,
+    required_release=...,
+    clock_tolerance_seconds=300,
+    dev_mode=False,
+)
+```
+
+It performs no I/O. The customer status service loads the stored artifact,
+evaluates it, and then advances `last_observed_at` monotonically.
+
+Decisions:
+
+| Status | Meaning |
+| --- | --- |
+| `active` | Signature valid, installation matches, `nbf <= now < exp` |
+| `expired` | Signature and installation valid, `now >= exp` |
+| `not_yet_valid` | Local clock is more than the tolerance before `nbf` |
+| `clock_anomaly` | Local clock moved backwards by more than the tolerance |
+| `missing` | No entitlement is installed |
+| `invalid` | Malformed, tampered, unknown key, wrong installation, or unsupported format |
+| `development` | Explicit `ONEONE_LICENSE_DEV_MODE=true` fallback, never in production |
+
+Release eligibility is reported separately: `rel == required_release` or
+`rel == "*"`. Admission code will require both a time-valid entitlement and
+release eligibility. A license can be valid but not eligible for the running
+release; that is deliberate.
+
+Clock policy:
+
+* The last observed UTC time is persisted on every authenticated status,
+  activation, and renewal call.
+* If `now < last_observed_at - 300 seconds`, the decision is `clock_anomaly`
+  with `valid=false`, regardless of the entitlement's nominal dates.
+* The same 300-second tolerance is applied to `nbf` to absorb normal NTP skew.
+* The service's clock is authoritative for activation and renewal timestamps.
+
+Limits: an administrator who controls the host can reset the database, restore
+an old backup, stop the clock, or edit the stored timestamp. A gradual
+backward drift below the tolerance is not detected, and forward clock changes
+shorten the remaining validity. This is commercial enforcement, not a
+tamper-proof hardware trust anchor. Mitigations are audit logs, periodic
+status checks, a future online heartbeat, and monitoring for `clock_anomaly`
+decisions. Document any incident rather than claiming it is impossible.
+
+## Installation identity and recovery
+
+The customer installation generates `inst_` + 32 random hex bytes on first use
+and stores it in `app_license_identity` (a singleton row). The identity is part
+of every entitlement and is required for local verification. It is not derived
+from hardware, hostnames, or IP addresses.
+
+Backups:
+
+* Back up the customer database, which contains the installation identity and
+  the signed entitlement.
+* Back up the licensing service database, which contains pass bindings,
+  renewal history, and current expiry.
+* Back up the signing keyring separately and encrypted. Restoring the service
+  database without the keyring still allows new issuance only after the key is
+  restored; old entitlements verify against the public keys the customer
+  already has.
+* Restore order: licensing service database and keyring first, then the
+  customer database. Previously issued entitlements remain valid offline for
+  their full remaining term, even if the service is down.
+
+Server loss or migration:
+
+1. If the customer database survives, the installation identity and entitlement
+   survive. Keep using them; no service call is needed until renewal.
+2. If the customer database is lost, the identity is lost. On the new
+   installation, an owner rotates the identity (Settings/API
+   `POST /api/v1/license/installation/rotate` with the exact confirmation
+   string). The old entitlement stops verifying.
+3. The operator issues a replacement pass for the new installation with
+   `issue-pass`. Activation tokens are stored hashed, so the original token
+   cannot be recovered or rebound; reissuing is the supported path.
+4. If only the licensing service database is lost, restore its backup. If the
+   backup is also lost, issue replacement passes to affected installations.
+   Previously installed entitlements continue to verify until expiry, but
+   renewal cannot extend them without prior state.
+
+`POST /api/v1/license/installation/rotate` is destructive and owner-only. It
+keeps old entitlement rows for audit but clears the current pointer.
+
+## Deployment-administrator boundary
+
+The customer API uses the existing workspace role model:
+
+* `GET /api/v1/license/status` — any authenticated member.
+* `POST /api/v1/license/activate` — `owner` role.
+* `POST /api/v1/license/renew` — `owner` role.
+* `POST /api/v1/license/installation/rotate` — `owner` role.
+
+If `ONEONE_LICENSE_ADMIN_EMAILS` is non-empty, the authenticated owner's email
+must also be in that allowlist. This is the explicit deployment-administrator
+boundary for installations with more than one workspace owner. On a
+single-workspace pilot, the owner is the deployment administrator.
+
+The licensing service's `/admin/v1` API uses a separate bearer token,
+`ONEONE_LICENSE_ADMIN_TOKEN`, compared in constant time. It is not a customer
+credential, is never accepted by the customer API, and must not be placed in
+the customer image or browser bundle. For pilots the CLI is the recommended
+issuance path.
+
+Non-owners cannot activate, renew, replace the installation identity, or issue
+passes. The customer API never accepts an administrator token.
+
+## Service API
+
+`POST /api/v1/activate` and `POST /api/v1/renew` accept the activation request
+shape above and return:
+
+```json
+{
+  "entitlement": "<compact signed entitlement>",
+  "entitlement_id": "ent_...",
+  "pass_id": "pass_...",
+  "installation_id": "inst_...",
+  "days": 7,
+  "release": "oneone-1",
+  "kid": "lic-2026-01",
+  "issued_at": "2026-11-12T10:00:00Z",
+  "activated_at": "2026-11-12T10:00:00Z",
+  "expires_at": "2026-11-19T10:00:00Z",
+  "renewed_from": null,
+  "replayed": false
+}
+```
+
+`activated_at` is the entitlement's `nbf`. The response never echoes the
+activation token.
+
+Activation and renewal attempts are throttled per client IP with an
+in-process sliding window (`ONEONE_LICENSE_ACTIVATION_RATE_LIMIT`, default 60
+per minute). This is single-instance protection only; a multi-replica
+deployment should also throttle at the edge. Tokens are 256-bit random values,
+so the limit bounds abuse rather than protecting a guessable secret.
+
+`/admin/v1`:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/admin/v1/passes` | Issue a 7/30-day pass and return its one-time token |
+| `GET` | `/admin/v1/passes` | List passes without tokens or hashes |
+| `GET` | `/admin/v1/passes/{id}` | Pass detail without token or hash |
+| `POST` | `/admin/v1/passes/{id}/revoke` | Stop future activation/renewal |
+| `GET` | `/admin/v1/installations/{id}` | Current binding and expiry |
+
+## Customer API
+
+All routes require authentication and live under `/api/v1/license`.
+
+`GET /status` returns the decision, installation id, `service_configured`,
+`mode`, and `checked_at`. It never returns the signed artifact, activation
+tokens, token hashes, or key material. Example:
+
+```json
+{
+  "mode": "licensed",
+  "licensed": true,
+  "status": "active",
+  "reason": "active",
+  "message": "License is active",
+  "installation_id": "inst_...",
+  "entitlement_id": "ent_...",
+  "pass_id": "pass_...",
+  "days": 7,
+  "release": "oneone-1",
+  "required_release": "oneone-1",
+  "release_eligible": true,
+  "installation_match": true,
+  "issued_at": "2026-11-12T10:00:00Z",
+  "activated_at": "2026-11-12T10:00:00Z",
+  "expires_at": "2026-11-19T10:00:00Z",
+  "seconds_remaining": 604800,
+  "clock": {
+    "anomaly": false,
+    "last_observed_at": "2026-11-12T10:00:00Z",
+    "tolerance_seconds": 300
+  },
+  "service_configured": true,
+  "checked_at": "2026-11-12T10:00:00Z"
+}
+```
+
+Activation, renewal, and rotation return the same status shape on success.
+Errors use `{"detail": "...", "code": "..."}` with `400`, `401`, `403`, `409`,
+`410`, `422`, or `503` and never echo the submitted token. Stable codes
+include `invalid_token`, `pass_revoked`, `installation_mismatch`,
+`renewal_required`, `activation_required`, `verification_failed`,
+`service_unavailable`, `confirmation_required`, and `not_authorized`.
+License responses carry `Cache-Control: no-store`.
+
+## Startup
+
+The licensing service is independent of the customer installation.
+
+```powershell
+cd licensing
+uv sync
+uv run python -m license_service.cli keygen --kid lic-2026-01 --out-dir .license-keys
+# Keep .license-keys/private-keys.json secret and outside the repository.
+$env:ONEONE_LICENSE_SIGNING_KEYRING_FILE="$PWD/.license-keys/private-keys.json"
+$env:ONEONE_LICENSE_ADMIN_TOKEN='<at-least-32-random-characters>'
+$env:ONEONE_LICENSE_DATABASE_URL='sqlite:///./licensing-dev.db'
+uv run alembic upgrade head
+uv run uvicorn license_service.api:app --port 8100
+```
+
+Issue a pilot pass (the token is printed once, on stdout):
+
+```powershell
+uv run python -m license_service.cli issue-pass --days 7 --note "pilot"
+```
+
+Customer installation:
+
+```powershell
+cd backend
+uv sync
+$env:ONEONE_LICENSE_SERVICE_URL='http://127.0.0.1:8100'
+$env:ONEONE_LICENSE_PUBLIC_KEYS_FILE="$PWD/../licensing/.license-keys/public-keys.json"
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload --port 8000
+```
+
+With `ONEONE_LICENSE_DEV_MODE=true` (never in production), the customer status
+reports `status="development"` and `message` states that licensing is not
+enforced. No entitlement is fabricated or persisted in that mode.
+
+Compose deployment for the service: `licensing/docker-compose.yml`, with the
+keyring and admin token supplied as runtime secrets. The customer Compose file
+adds the `ONEONE_LICENSE_*` customer variables and never enables dev mode.
+
+## Verification
+
+```powershell
+cd licensing
+uv run pytest
+uv run ruff check .
+
+cd ../backend
+uv run pytest
+uv run ruff check app tests ../scripts
+# Real-process end-to-end check; needs both virtual environments.
+uv run python ../scripts/license_smoke.py
+```
+
+Set `ONEONE_TEST_POSTGRES_URL` to include the PostgreSQL migration and
+advisory-lock concurrency checks.
+
+The required cases are listed in `licensing/DESIGN.md`: exact 7/30-day
+boundaries, tampering, wrong installation, unknown key, malformed and
+unsupported formats, replay, concurrent activation, lost responses, active and
+expired renewal, concurrent renewals, outage verification, clock anomalies,
+key rotation, restart, backup restore, administrator authorization, secret
+absence, and migration upgrade/downgrade/upgrade on SQLite and PostgreSQL.
+
+## Integration guide: future admission checks
+
+Call the shared local evaluator before admitting new licensed work. It performs
+no network I/O, so it works during service outages:
+
+```python
+from app.licensing.service import evaluate_local_license
+
+decision = evaluate_local_license(session, settings)
+admitted = decision.valid and decision.release_eligible
+```
+
+Planned call sites and behaviour:
+
+| Call site | On `not admitted` |
+| --- | --- |
+| Preview/browser session creation | Reject with `403` and `decision.reason`; do not open a worker |
+| Inbound carrier call | Reject or play a configured unavailable message; do not admit a worker |
+| Outbound campaign dispatch | Mark the campaign `paused` with a license reason; do not dial |
+| Active calls | Let them finish normally; do not terminate mid-call |
+| Login, data export, recordings, settings | Keep available |
+| Campaigns after renewal | Require an explicit resume action; do not auto-resume |
+
+Every call site must use the same function. Do not read the entitlement blob
+directly in routes or workers, do not duplicate date math, and do not call the
+licensing service from admission paths.
+
+When enforcement lands, add a startup check that logs (without secrets) the
+current status and a metric for `license_expired`, `license_invalid`, and
+`clock_anomaly` decisions.
+
+## Deliberately out of scope
+
+* Checkout, merchant integration, prices, receipts, subscriptions, and refunds.
+* Self-serve pass purchase or plan changes.
+* Runtime admission enforcement, campaign pause/resume behaviour, and
+  cluster-wide license state.
+* Hardware binding or tamper-proof clock attestation.
+* Serving private keys or the admin API from the customer installation.

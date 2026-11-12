@@ -268,6 +268,7 @@ class KnowledgeSearchResponse(BaseModel):
     query: str
     results: list[KnowledgeSearchHit]
     took_ms: float
+    knowledge_index_version_id: str | None = None
 
 
 class KnowledgeStats(BaseModel):
@@ -277,6 +278,53 @@ class KnowledgeStats(BaseModel):
     indexed: int
     processing: int
     failed: int
+
+
+class KnowledgeIndexVersionRead(BaseModel):
+    id: str
+    status: Literal["building", "ready", "failed"]
+    active: bool = False
+    provider: str
+    model: str
+    model_revision: str
+    dimensions: int
+    endpoint: str = ""
+    artifact: str = ""
+    artifact_revision: str = ""
+    artifact_sha256: str = ""
+    query_prefix: str = ""
+    passage_prefix: str = ""
+    normalize: bool = True
+    pooling: str = "none"
+    chunking: dict[str, Any] = Field(default_factory=dict)
+    document_count: int = 0
+    chunk_count: int = 0
+    token_count: int = 0
+    failure_reason: str = ""
+    created_by: str = ""
+    created_at: datetime
+    ready_at: datetime | None = None
+    failed_at: datetime | None = None
+    updated_at: datetime
+
+
+class KnowledgeIndexList(BaseModel):
+    active_version_id: str | None = None
+    active_version_stale: bool = False
+    building_job_id: str | None = None
+    rebuild_requested: bool = False
+    versions: list[KnowledgeIndexVersionRead]
+
+
+class KnowledgeIndexBuildRequest(BaseModel):
+    reason: str = Field(default="manual", max_length=64)
+
+
+class KnowledgeIndexBuildResponse(BaseModel):
+    version: KnowledgeIndexVersionRead
+    job_id: str
+    job_status: KnowledgeJobStatus
+    created: bool
 
 
 ToolKind = Literal["webhook", "system"]

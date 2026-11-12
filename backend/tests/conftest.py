@@ -41,16 +41,24 @@ def isolated_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("ONEONE_REDIS_URL", "")
     monkeypatch.setenv("ONEONE_ENVIRONMENT", "development")
     monkeypatch.setenv("ONEONE_ALLOW_UNPUBLISHED_AGENTS", "true")
-    monkeypatch.setenv(
-        "ONEONE_KNOWLEDGE_STORAGE_DIR", str(tmp_path / "knowledge-storage")
-    )
+    monkeypatch.setenv("ONEONE_EMBEDDING_PROVIDER", "")
+    monkeypatch.setenv("ONEONE_EMBEDDING_BASE_URL", "")
+    monkeypatch.setenv("ONEONE_EMBEDDING_MODEL", "")
+    monkeypatch.setenv("ONEONE_EMBEDDING_LOCAL_MODEL_PATH", "")
+    monkeypatch.setenv("ONEONE_KNOWLEDGE_STORAGE_DIR", str(tmp_path / "knowledge-storage"))
     get_settings.cache_clear()
+    from app.embeddings import clear_embedding_cache
     from app.storage import clear_storage_cache
 
+    clear_embedding_cache()
     clear_storage_cache()
     from app.security import login_limiter
     login_limiter.clear()
     yield
+    from app.embeddings import clear_embedding_cache
+    from app.storage import clear_storage_cache
+
+    clear_embedding_cache()
     clear_storage_cache()
     get_settings.cache_clear()
 

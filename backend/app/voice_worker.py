@@ -620,6 +620,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
 def create_voice_worker_app(engine=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from app.core.config import get_settings
+        from app.embeddings import warm_embedding_model
+
+        if get_settings().embedding_warmup and warm_embedding_model():
+            logger.info("Local embedding model loaded in voice worker")
         state = VoiceWorkerState(app.state.engine)
         app.state.voice = state
         await state.start()

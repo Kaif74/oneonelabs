@@ -90,11 +90,48 @@ SQLite migration up/down/up and the deterministic backend suite passed. The fron
 typecheck and production build passed; the repository has no lint script or ESLint
 dependency, so `npm run lint` could not be run.
 
+## Versioned knowledge indexes and local embeddings
+
+Document jobs now install the mutable draft index and request a separate workspace index build.
+`knowledge_index_versions` are immutable once ready and contain a full copy of the document
+metadata, chunk text and vectors. Activation only moves the workspace pointer after the source
+generation and every copied document revision/content hash still match, so readers see either
+the previous ready version or the new one, never a partial build. Failed or stale builds clear
+their own rows and leave the previous active version serving retrieval. One serialized build
+job per workspace coalesces rapid document changes; duplicate delivery, expired leases and
+worker death are recovered through the existing durable job pattern.
+
+Releases, preview/live sessions and evaluations store `knowledge_index_version_id`. New
+snapshots use schema 2 and reference the ready version instead of embedding a copy of every
+chunk/vector. Existing schema-1 releases and sessions keep their inline snapshots indefinitely.
+A publish or new preview uses the live draft only when no versioning exists yet; once a workspace
+has index state, publication requires a fresh ready version, while previews may freeze the live
+draft during a stale/failed rebuild.
+
+The local provider runs `Xenova/multilingual-e5-base` revision
+`1ec9243030a27d1a115d5c340572074c125b58b2` (`onnx/model_quantized.onnx`, 278,647,662 bytes,
+SHA-256 `df7a9a29…fac94`) on CPU with `query:`/`passage:` prefixes, mean pooling, L2
+normalization and 768 dimensions. The upstream `intfloat/multilingual-e5-base` revision is
+`d128750597153bb5987e10b1c3493a34e5a4502a`; license is MIT. Endpoint and lexical-only modes
+remain supported, and each index records the provider, logical model, revision, artifact hash,
+dimensions, prefixes, pooling/normalization and chunking configuration. Querying a ready
+version with an incompatible configured model raises an explicit mismatch error.
+
+Measured on an AMD Ryzen 5 4600H (6 cores/12 threads) Windows development host: cold load with
+artifact verification took 7.6–8.1 s and approximately 645–667 MiB RSS. The final reproducible
+`scripts/check_local_embeddings.py` run loaded with verification in 4.223 s (warm OS cache), used
+669.1 MiB RSS after load and 676.6 MiB after indexing, indexed four English/Hindi documents in
+0.755 s and built the version in 0.228 s. Pinned retrieval returned the correct top-1 document for
+all four queries at 25.68–29.85 ms per query; an earlier run measured roughly 46–61 ms per query,
+and the first query in an even earlier run took 365 ms. The ready version held 4 documents, 4
+chunks and 114 tokens with 768-dimensional unit-norm vectors. These are single-host measurements,
+not production sizing or latency guarantees.
+
 ## Remaining release gates
 
 | Milestone | Required work still outstanding |
 | --- | --- |
-| 2 — Execution | CPU multilingual-e5-base/shared versioned 768-dimensional indexes; real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations and immutable publication/session pinning are implemented. Knowledge is copied into snapshots. Two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Real English/Hindi and ten-call qualification remain open. |
+| 2 — Execution | Real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations, immutable publication/session pinning, pinned local CPU e5 and workspace-owned versioned 768-dimensional indexes are implemented. Real English/Hindi e5 text ingestion/retrieval passed; two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Docker/PostgreSQL release checks and ten-call/voice quality qualification remain open. |
 | 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. |
 | 5 — Access passes | Separate purchase/activation service with private signing key; locally verified installation-bound 7/30-day entitlements; activation/replay/renewal/clock/restore tests; expiry stops admission and outbound dispatch while active calls finish and data/login/export remain; explicit campaign resume after renewal; receipts/support definition. |

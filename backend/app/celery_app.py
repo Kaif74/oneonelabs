@@ -7,10 +7,14 @@ message, decides whether work is still claimable.
 
 from __future__ import annotations
 
+import logging
+
 from celery import Celery
+from celery.signals import worker_process_init
 
 from app.core.config import get_settings
 
+logger = logging.getLogger("oneone.celery")
 settings = get_settings()
 
 celery_app = Celery(
@@ -36,6 +40,24 @@ celery_app.conf.update(
         "socket_timeout": 3,
         "visibility_timeout": 3600,
     },
-    task_routes={"oneone.knowledge.process_job": {"queue": "knowledge"}},
+    task_routes={
+        "oneone.knowledge.process_job": {"queue": "knowledge"},
+        "oneone.knowledge.process_index_job": {"queue": "knowledge"},
+    },
     task_default_queue="knowledge",
 )
+
+
+@worker_process_init.connect
+def warm_embedding_model_on_worker(**_kwargs) -> None:
+    """Load the local model before the first task so cold start is observable."""
+
+    from app.embeddings import warm_embedding_model
+
+    try:
+        warmed = warm_embedding_model()
+    except Exception:  # noqa: BLE001 - fail the worker process, not a claimed job
+        logger.exception("Local embedding model warmup failed; refusing to start worker")
+        raise
+    if warmed:
+        logger.info("Local embedding model loaded in worker process")

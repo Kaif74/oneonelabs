@@ -1,4 +1,46 @@
-# Verification record — 2026-11-11
+# Verification record — 2026-11-12
+
+## Versioned knowledge indexes and local e5 embeddings — 2026-11-12
+
+- Implemented immutable workspace index versions and the pinned local CPU embedding
+  provider on a Windows development host (AMD Ryzen 5 4600H, 6 cores/12 threads). The
+  artifact is `Xenova/multilingual-e5-base` revision
+  `1ec9243030a27d1a115d5c340572074c125b58b2`: `model_quantized.onnx` is 278,647,662
+  bytes with SHA-256 `df7a9a29…fac94`, `tokenizer.json` is 17,082,660 bytes with
+  SHA-256 `62c24cdc…75626`, and `config.json` has SHA-256 `4c27930e…9bcd`. It derives
+  from upstream `intfloat/multilingual-e5-base` revision
+  `d128750597153bb5987e10b1c3493a34e5a4502a` under the MIT license.
+- The final reproducible `scripts/check_local_embeddings.py` run loaded the model with
+  artifact verification in 4.223 s (warm OS cache), used 669.1 MiB RSS after load and
+  676.6 MiB after indexing, and produced 768-dimensional vectors with norm 1.0.
+- That run drove four English/Hindi documents through the real document jobs and index
+  build: document creation 0.105 s, four-document indexing 0.755 s, and index version
+  build 0.228 s. All 4/4 English/Hindi top-1 retrieval assertions passed at
+  25.68–29.85 ms per query; the ready version contained 4 documents, 4 chunks and 114
+  tokens, with provider `local`.
+- An earlier run measured 7.6–8.1 s cold load with verification and roughly 645–667 MiB
+  RSS; four-document indexing took 0.9–2.2 s and version build 0.53 s, with 4/4 top-1
+  retrieval at roughly 46–61 ms per query (the first query in an even earlier run took
+  365 ms). These are single-host measurements, not production sizing or latency
+  guarantees.
+- Docker/PostgreSQL/Redis/Compose service startup and restricted-role verification could
+  not be run locally because this host has no Docker daemon or local PostgreSQL/Redis
+  server. The Compose file parses as YAML and `docker compose config --quiet` passes with
+  placeholder secrets; no containers were started. No paid provider, carrier or cloud
+  calls were made.
+- Reproduce the real-model check with
+  `backend/.venv/Scripts/python.exe scripts/check_local_embeddings.py` after provisioning
+  the pinned cache. Deterministic version and pinning coverage is in
+  `backend/tests/test_knowledge_indexes.py` and the new
+  `backend/tests/test_knowledge_version_pinning.py`.
+- The full backend regression passed with **274 passed, 7 skipped**. Ruff passed for
+  `backend/app`, `backend/tests` and `scripts`. Frontend `npm run typecheck` and the
+  production build passed. Migration `a4d8e2f6b1c9` passed SQLite upgrade/downgrade/upgrade;
+  the five new index tables, both immutability triggers and the three new identity/reference
+  columns were present after the round trip. The legal inventory was regenerated and now
+  includes `onnxruntime` and `tokenizers`. The pre-existing voice slow-consumer backpressure
+  test flaked under full-suite load while passing in isolation; its internal `wait_for` guard
+  was widened from 8 s to 30 s, after which the complete suite passed.
 
 ## Dedicated voice workers checkpoint — 2026-11-11
 

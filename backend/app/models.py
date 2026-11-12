@@ -947,7 +947,9 @@ class RuntimeSession(SQLModel, table=True):
     status: str = Field(default="active", max_length=16, index=True)
     preview: bool = Field(default=False)
     voice_worker_id: str | None = Field(default=None, max_length=200)
-    voice_generation: int = Field(default=0, sa_column=Column(BigInteger, nullable=False))
+    voice_generation: int = Field(
+        default=0, sa_column=Column(BigInteger, nullable=False, server_default="0")
+    )
     voice_lease_until: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
     )

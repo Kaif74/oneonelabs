@@ -342,9 +342,13 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-    environment: *voice-environment
-    volumes:
-      - embedding_models:/app/model-cache
+    environment:
+      ONEONE_ENVIRONMENT: production
+      ONEONE_DATABASE_URL: postgresql+psycopg://oneone_app:${ONEONE_APP_DB_PASSWORD:?Set ONEONE_APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-oneone}
+      ONEONE_SECRET_KEY: ${ONEONE_SECRET_KEY:?Set ONEONE_SECRET_KEY in .env}
+      ONEONE_REDIS_URL: redis://redis:6379/0
+      ONEONE_VOICE_WORKER_SECRET: ${ONEONE_VOICE_WORKER_SECRET:?Set ONEONE_VOICE_WORKER_SECRET in .env}
+      ONEONE_VOICE_OWNERSHIP_LEASE_SECONDS: ${ONEONE_VOICE_OWNERSHIP_LEASE_SECONDS:-20}
     healthcheck:
       disable: true
 

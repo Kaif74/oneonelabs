@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 from fastapi import WebSocket
@@ -19,6 +20,7 @@ from app.voice_protocol import (
     End,
     Interrupt,
     Ping,
+    SessionAccepted,
     SessionStart,
     UserMessage,
     VoiceMessage,
@@ -53,15 +55,24 @@ class VoiceBackpressure(RuntimeError):
     pass
 
 
+class _WorkerHandshakeRejected(RuntimeError):
+    """The worker closed or refused before accepting the assignment."""
+
+
 def _admission_message(reason: str) -> str:
     return _ADMISSION_MESSAGES.get(reason, "Voice capacity is unavailable")
+
+
+_OWNERSHIP_PROBE_SECONDS = 1.0
 
 
 def _still_owner(session_id: str, worker_id: str, generation: int) -> bool:
     try:
         return verify_voice_session(session_id, worker_id, generation)
     except VoiceRegistryUnavailable:
-        return False
+        # A registry blip must not tear down an otherwise healthy call. Stale
+        # commits remain fenced by the database lease/generation at commit time.
+        return True
 
 
 async def relay_voice_session(
@@ -170,6 +181,23 @@ async def relay_voice_session(
                     ),
                     timeout=5,
                 )
+                # The worker only owns the session after it accepts. Reading the
+                # acceptance here keeps a pre-accept rejection (capacity or
+                # configuration) retryable against another worker.
+                try:
+                    raw = await asyncio.wait_for(
+                        worker.recv(),
+                        timeout=settings.voice_worker_connect_timeout_seconds,
+                    )
+                except (TimeoutError, ConnectionClosed, WebSocketException) as exc:
+                    raise _WorkerHandshakeRejected("Voice worker did not accept") from exc
+                if isinstance(raw, bytes):
+                    raise _WorkerHandshakeRejected("Voice worker sent audio before accepting")
+                accepted = parse_message(raw)
+                if not isinstance(accepted, SessionAccepted) or (
+                    accepted.generation != admission.generation
+                ):
+                    raise _WorkerHandshakeRejected("Voice worker did not accept the assignment")
                 handshake_done = True
                 await _relay_connected(
                     websocket,
@@ -182,7 +210,14 @@ async def relay_voice_session(
                     settings,
                 )
                 return
-        except (OSError, TimeoutError, WebSocketException, ConnectionClosed) as exc:
+        except (
+            OSError,
+            TimeoutError,
+            WebSocketException,
+            ConnectionClosed,
+            VoiceProtocolError,
+            _WorkerHandshakeRejected,
+        ) as exc:
             last_error = "Voice worker is unavailable"
             logger.warning(
                 "voice worker connect failed worker_id=%s session_id=%s error=%s",
@@ -403,13 +438,19 @@ async def _relay_connected(
 
     async def browser_sender() -> str:
         nonlocal ended_sent
+        last_probe = 0.0
+        owner = True
         try:
             while True:
                 kind, payload = await to_browser.get()
                 terminal_event = kind == "json" and payload.get("type") == "session.ended"
-                if not terminal_event and not await asyncio.to_thread(
-                    _still_owner, session_id, worker_id, generation
-                ):
+                now = time.monotonic()
+                if not terminal_event and now - last_probe >= _OWNERSHIP_PROBE_SECONDS:
+                    last_probe = now
+                    owner = await asyncio.to_thread(
+                        _still_owner, session_id, worker_id, generation
+                    )
+                if not terminal_event and not owner:
                     return "ownership_lost"
                 async with asyncio.timeout(5):
                     if kind == "bytes":

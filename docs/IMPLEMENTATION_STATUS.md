@@ -45,8 +45,11 @@ subscriptions or infrastructure were purchased.
 - [ ] Full audit of all legacy carrier/media/storage paths. Carrier media and callbacks remain
       pilot-only; they are not covered by browser-ticket certification.
 
-The voice adapter currently runs inside the API process, not the planned separate Pipecat
-pool. Immutable publication and session configuration pinning are now implemented. The
+Compose runs a private voice-worker pool. The gateway authenticates browser audio and
+relays bounded frames to an assigned worker. Pipecat 1.14 orchestrates finalized
+transcription/runtime-event turns with streaming Deepgram adapters. Redis coordinates
+capacity and renewable ownership, and persisted generations fence late writes.
+Immutable publication and session configuration pinning are implemented. The
 Versions screen separates restorable draft snapshots from published releases. Live sessions
 require publication; previews freeze their starting draft. Credentials remain revocable
 references rather than secret copies. This does not complete licensing or calling acceptance.
@@ -91,7 +94,7 @@ dependency, so `npm run lint` could not be run.
 
 | Milestone | Required work still outstanding |
 | --- | --- |
-| 2 — Execution | Separate voice workers; CPU multilingual-e5-base/shared versioned 768-dimensional indexes; full provider failure and cancellation qualification. Validated workflow transitions, durable ingestion jobs, shared scripted text evaluations, immutable releases and session pinning are implemented; knowledge is currently copied into the snapshot rather than stored as a shared versioned index. Workflow semantics are tested deterministically in text only; PostgreSQL runtime-role workflow persistence was not executed here, and audio/production capacity remain unqualified. |
+| 2 — Execution | CPU multilingual-e5-base/shared versioned 768-dimensional indexes; real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations and immutable publication/session pinning are implemented. Knowledge is copied into snapshots. Two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Real English/Hindi and ten-call qualification remain open. |
 | 3 — Calling | Twilio account/number verification and complete inbound entry; session-specific carrier media authorization; deduplicated/monotonic callbacks; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts and ambiguity reconciliation; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. |
 | 5 — Access passes | Separate purchase/activation service with private signing key; locally verified installation-bound 7/30-day entitlements; activation/replay/renewal/clock/restore tests; expiry stops admission and outbound dispatch while active calls finish and data/login/export remain; explicit campaign resume after renewal; receipts/support definition. |

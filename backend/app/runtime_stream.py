@@ -7,13 +7,21 @@ from collections.abc import AsyncIterator
 
 from app.core.db import TenantSession
 from app.runtime import process_message, resolve_agent, resolve_runtime
+from app.voice_ownership import VoiceOwnershipLost
 
 
 class TurnCancelled(RuntimeError):
     pass
 
 
-async def turn_events(engine, session_id: str, workspace_id: str, text: str) -> AsyncIterator[dict]:
+async def turn_events(
+    engine,
+    session_id: str,
+    workspace_id: str,
+    text: str,
+    *,
+    guard=None,
+) -> AsyncIterator[dict]:
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
     cancelled = threading.Event()
@@ -21,6 +29,8 @@ async def turn_events(engine, session_id: str, workspace_id: str, text: str) -> 
     def check():
         if cancelled.is_set():
             raise TurnCancelled("Turn cancelled")
+        if guard is not None:
+            guard()
 
     def put(event):
         check()
@@ -34,6 +44,8 @@ async def turn_events(engine, session_id: str, workspace_id: str, text: str) -> 
     def run():
         try:
             with TenantSession(engine, workspace_id=workspace_id) as session:
+                if guard is not None:
+                    session.info["voice_fence"] = guard
                 runtime = resolve_runtime(session, session_id)
                 agent = resolve_agent(session, runtime.agent_id)
                 reply = process_message(
@@ -45,7 +57,7 @@ async def turn_events(engine, session_id: str, workspace_id: str, text: str) -> 
                     check_cancelled=check,
                 )
                 put({"type": "assistant.completed", **reply.model_dump(mode="json")})
-        except TurnCancelled:
+        except (TurnCancelled, VoiceOwnershipLost):
             pass
         except Exception:
             if not cancelled.is_set():

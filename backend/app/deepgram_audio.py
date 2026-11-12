@@ -1,20 +1,64 @@
-"""BYOK Nova-3 / Flux browser PCM transport; no credentials leave the server."""
+"""BYOK Nova-3 / Flux browser PCM transport; no credentials leave the server.
+
+The transport is deliberately independent of FastAPI. ``BrowserVoiceIO`` is the
+same-process preview adapter; ``voice_worker.InternalVoiceIO`` is the private
+worker adapter. This keeps one speech implementation behind both boundaries.
+"""
+
+from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
+from dataclasses import dataclass
+from typing import Protocol
 from urllib.parse import urlencode
 
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
+from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
 from app.provider_connections import runtime_connection
 from app.provider_network import public_address
 from app.runtime import end_session, resolve_agent, resolve_runtime, session_payload
-from app.runtime_stream import turn_events
+from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
+
+
+class VoiceIO(Protocol):
+    async def send_json(self, event: dict) -> None: ...
+
+    async def send_bytes(self, data: bytes) -> None: ...
+
+    async def receive(self) -> dict: ...
+
+
+@dataclass(frozen=True)
+class VoiceClose:
+    reason: str
+    outcome: str | None = None
+
+
+class BrowserVoiceIO:
+    """Adapter for the public same-origin browser WebSocket."""
+
+    def __init__(self, websocket: WebSocket):
+        self.websocket = websocket
+        self._lock = asyncio.Lock()
+
+    async def send_json(self, event: dict) -> None:
+        async with self._lock:
+            await asyncio.wait_for(self.websocket.send_json(event), timeout=5)
+
+    async def send_bytes(self, data: bytes) -> None:
+        async with self._lock:
+            await asyncio.wait_for(self.websocket.send_bytes(data), timeout=5)
+
+    async def receive(self) -> dict:
+        return await self.websocket.receive()
 
 
 def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
@@ -29,10 +73,21 @@ def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
         return {"key": decrypt_secret(record.credentials_encrypted), "voice": record.voice}
 
 
-def finish_audio(engine, session_id, workspace_id):
+def speech_connection_available(engine, session_id: str, workspace_id: str) -> bool:
+    """Check the pinned speech reference without decrypting it in the gateway."""
     with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
-        end_session(session, runtime)
+        with execution_config(runtime.execution_snapshot):
+            return (
+                runtime_connection(session, runtime.agent_id, "llm") is not None
+                and runtime_connection(session, runtime.agent_id, "speech") is not None
+            )
+
+
+def finish_audio(engine, session_id, workspace_id, outcome: str | None = None):
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        runtime = resolve_runtime(session, session_id)
+        end_session(session, runtime, outcome=outcome)
 
 
 def load_payload(engine, session_id, workspace_id):
@@ -46,12 +101,22 @@ def load_payload(engine, session_id, workspace_id):
 
 
 async def stream_deepgram(
-    websocket: WebSocket,
+    io: VoiceIO,
+    engine,
     session_id: str,
     workspace_id: str,
     config: dict,
-) -> None:
-    engine = websocket.app.state.engine
+    *,
+    guard=None,
+    worker_id: str | None = None,
+    turn_runner=None,
+    idle_timeout_seconds: float | None = None,
+) -> VoiceClose:
+    """Run one Deepgram speech session.
+
+    Returns a close reason: ``ended``, ``disconnected``, ``timeout``, ``error``
+    or ``cancelled``. The caller owns database finalization and WebSocket close.
+    """
     lock = asyncio.Lock()
     turns: asyncio.Queue[str] = asyncio.Queue(maxsize=2)
     turn_task: asyncio.Task | None = None
@@ -60,10 +125,30 @@ async def stream_deepgram(
     speaking = False
     interrupt_done = asyncio.Event()
     interrupt_done.set()
+    close_reason = "disconnected"
+    end_outcome: str | None = None
+    terminal_reply = asyncio.Event()
+    audio_drained = asyncio.Event()
+    run_events = turn_runner or turn_events
+    receive_timeout = (
+        idle_timeout_seconds
+        if idle_timeout_seconds is not None
+        else get_settings().voice_worker_idle_timeout_seconds
+    )
+
+    def check_guard():
+        if guard is not None:
+            guard()
 
     async def emit(event):
+        await asyncio.to_thread(check_guard)
         async with lock:
-            await asyncio.wait_for(websocket.send_json(event), timeout=5)
+            await asyncio.wait_for(io.send_json(event), timeout=5)
+
+    async def send_audio(data: bytes):
+        await asyncio.to_thread(check_guard)
+        async with lock:
+            await asyncio.wait_for(io.send_bytes(data), timeout=5)
 
     headers = {"Authorization": f"Token {config['key']}"}
     stt_url = "wss://api.deepgram.com/v1/listen?" + urlencode(
@@ -109,18 +194,20 @@ async def stream_deepgram(
             ) as tts,
         ):
             payload = await asyncio.to_thread(load_payload, engine, session_id, workspace_id)
-            await emit(
-                {
-                    "type": "audio.ready",
-                    "protocol": "oneone.runtime.v1",
-                    "session": payload,
-                    "format": "pcm16",
-                    "sample_rate": 16000,
-                    "channels": 1,
-                    "stt_provider": "deepgram-nova-3",
-                    "tts_provider": "deepgram-flux",
-                }
-            )
+            ready_event = {
+                "type": "audio.ready",
+                "protocol": "oneone.runtime.v1",
+                "session": payload,
+                "format": "pcm16",
+                "sample_rate": 16000,
+                "channels": 1,
+                "stt_provider": "deepgram-nova-3",
+                "tts_provider": "deepgram-flux",
+            }
+            if worker_id is not None:
+                ready_event["worker_id"] = worker_id
+                ready_event["worker_pid"] = os.getpid()
+            await emit(ready_event)
 
             async def interrupt():
                 nonlocal suppress_audio, speaking
@@ -134,11 +221,15 @@ async def stream_deepgram(
                         turn_task.cancel()
 
             async def receive_browser():
+                nonlocal close_reason, end_outcome
                 started = time.monotonic()
                 audio_bytes = 0
                 while True:
-                    message = await asyncio.wait_for(websocket.receive(), timeout=120)
+                    message = await asyncio.wait_for(
+                        io.receive(), timeout=receive_timeout
+                    )
                     if message["type"] == "websocket.disconnect":
+                        close_reason = "disconnected"
                         return
                     if message.get("bytes") is not None:
                         audio = message["bytes"]
@@ -147,6 +238,7 @@ async def stream_deepgram(
                         audio_bytes += len(audio)
                         if audio_bytes > 32_000 * (time.monotonic() - started + 1):
                             raise ValueError("Audio frames exceed real-time input rate")
+                        await asyncio.to_thread(check_guard)
                         await stt.send(audio)
                         continue
                     raw = message.get("text") or ""
@@ -157,6 +249,9 @@ async def stream_deepgram(
                         raise ValueError("Control frame must be an object")
                     kind = command.get("type")
                     if kind == "end":
+                        close_reason = "ended"
+                        outcome = command.get("outcome")
+                        end_outcome = str(outcome)[:200] if outcome else None
                         return
                     if kind == "ping":
                         await emit({"type": "pong"})
@@ -167,6 +262,8 @@ async def stream_deepgram(
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                             raise ValueError("Invalid caller text")
                         await interrupt()
+                        if turns.full():
+                            raise ValueError("Voice turn queue is full")
                         turns.put_nowait(text.strip())
 
             async def receive_stt():
@@ -184,9 +281,13 @@ async def stream_deepgram(
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
                         if event.get("speech_final") and segments:
+                            if turns.full():
+                                raise ValueError("Voice turn queue is full")
                             turns.put_nowait(" ".join(segments))
                             segments.clear()
                     elif kind == "UtteranceEnd" and segments:
+                        if turns.full():
+                            raise ValueError("Voice turn queue is full")
                         turns.put_nowait(" ".join(segments))
                         segments.clear()
                     elif kind == "Error":
@@ -197,8 +298,7 @@ async def stream_deepgram(
                 async for raw in tts:
                     if isinstance(raw, bytes):
                         if not suppress_audio:
-                            async with lock:
-                                await asyncio.wait_for(websocket.send_bytes(raw), timeout=5)
+                            await send_audio(raw)
                         continue
                     event = json.loads(raw)
                     kind = event.get("type")
@@ -212,6 +312,8 @@ async def stream_deepgram(
                             suppress_audio = False
                             interrupt_done.set()
                         await emit({"type": "audio.completed"})
+                        if terminal_reply.is_set():
+                            audio_drained.set()
                     elif kind == "Error":
                         raise RuntimeError("Speech synthesis failed")
                     elif kind == "Warning" and suppress_audio:
@@ -225,11 +327,20 @@ async def stream_deepgram(
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 await emit({"type": "transcript.user", "text": text, "final": True})
                 await emit({"type": "assistant.started"})
-                async for event in turn_events(engine, session_id, workspace_id, text):
+                async for event in run_events(
+                    engine,
+                    session_id,
+                    workspace_id,
+                    text,
+                    guard=guard,
+                ):
                     await emit(event)
                     if event["type"] == "assistant.delta" and not suppress_audio:
+                        await asyncio.to_thread(check_guard)
                         await tts.send(json.dumps({"type": "Speak", "text": event["text"]}))
                     elif event["type"] == "assistant.completed":
+                        if event.get("session_status") == "ended":
+                            terminal_reply.set()
                         await tts.send(json.dumps({"type": "Flush"}))
                     elif event["type"] == "error":
                         await tts.send(json.dumps({"type": "Interrupt"}))
@@ -262,6 +373,15 @@ async def stream_deepgram(
                     await asyncio.sleep(5)
                     await stt.send(json.dumps({"type": "KeepAlive"}))
 
+            async def finish_terminal_reply():
+                nonlocal close_reason
+                await terminal_reply.wait()
+                try:
+                    await asyncio.wait_for(audio_drained.wait(), timeout=10)
+                except TimeoutError:
+                    pass
+                close_reason = "ended"
+
             greeting = next((m["text"] for m in payload["transcript"] if m["role"] == "agent"), "")
             if greeting and payload["turn_count"] == 0:
                 await tts.send(json.dumps({"type": "Speak", "text": greeting}))
@@ -274,13 +394,24 @@ async def stream_deepgram(
                     receive_tts,
                     dispatch,
                     keepalive,
+                    finish_terminal_reply,
                 )
             ]
             # The browser preview is bounded to the planned default 15 minutes.
-            done, _ = await asyncio.wait(tasks, timeout=900, return_when=asyncio.FIRST_COMPLETED)
+            done, _pending = await asyncio.wait(
+                tasks, timeout=900, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                close_reason = "timeout"
             for task in done:
                 task.result()
+    except TurnCancelled:
+        close_reason = "cancelled"
+    except asyncio.CancelledError:
+        close_reason = "cancelled"
+        raise
     except Exception:
+        close_reason = "error"
         try:
             await emit(
                 {"type": "error", "detail": "Voice connection failed; check the assigned providers"}
@@ -293,10 +424,4 @@ async def stream_deepgram(
         if turn_task:
             turn_task.cancel()
         await asyncio.gather(*tasks, *([turn_task] if turn_task else []), return_exceptions=True)
-        try:
-            await asyncio.to_thread(finish_audio, engine, session_id, workspace_id)
-        finally:
-            try:
-                await websocket.close()
-            except RuntimeError:
-                pass
+    return VoiceClose(reason=close_reason, outcome=end_outcome)

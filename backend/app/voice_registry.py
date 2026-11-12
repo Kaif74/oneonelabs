@@ -1,0 +1,588 @@
+"""Atomic voice-worker registration, capacity admission and ownership leases.
+
+Redis is the shared source of truth when configured. A process-local fallback is
+used by development and tests; it is intentionally not a multi-process
+coordination mechanism.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+from redis import RedisError
+
+from app.core.config import get_settings
+from app.limits import redis_client
+
+WORKERS_KEY = "oneone:voice:workers"
+INSTALLATION_SESSIONS_KEY = "oneone:voice:installation:sessions"
+GENERATION_KEY = "oneone:voice:generation"
+PROOF_PREFIX = "oneone:voice:proof:"
+
+_ADMIT = """
+local session_key = KEYS[1]
+local workspace_key = KEYS[2]
+local installation_key = KEYS[3]
+local generation_key = KEYS[4]
+local now = tonumber(ARGV[1])
+local lease = tonumber(ARGV[2])
+local workspace_limit = tonumber(ARGV[3])
+local installation_limit = tonumber(ARGV[4])
+local stale = tonumber(ARGV[5])
+local session_id = ARGV[6]
+local workspace_id = ARGV[7]
+local worker_count = tonumber(ARGV[8])
+local floor = tonumber(ARGV[9 + worker_count] or '0')
+if redis.call('EXISTS', session_key) == 1 then
+  return {0, 'already_owned', 0, ''}
+end
+redis.call('ZREMRANGEBYSCORE', workspace_key, '-inf', now)
+if redis.call('ZCARD', workspace_key) >= workspace_limit then
+  return {0, 'workspace_capacity', 0, ''}
+end
+redis.call('ZREMRANGEBYSCORE', installation_key, '-inf', now)
+if redis.call('ZCARD', installation_key) >= installation_limit then
+  return {0, 'installation_capacity', 0, ''}
+end
+local best_id = ''
+local best_count = -1
+local best_url = ''
+for i = 1, worker_count do
+  local worker_id = ARGV[8 + i]
+  local worker_key = 'oneone:voice:worker:' .. worker_id
+  local data = redis.call('HMGET', worker_key, 'url', 'capacity', 'last_seen', 'draining')
+  local url = data[1]
+  local capacity = tonumber(data[2] or '0')
+  local seen = tonumber(data[3] or '0')
+  local draining = data[4]
+  if url and capacity and capacity > 0 and seen and (now - seen) <= stale and draining ~= '1' then
+    local sessions_key = worker_key .. ':sessions'
+    redis.call('ZREMRANGEBYSCORE', sessions_key, '-inf', now)
+    local count = redis.call('ZCARD', sessions_key)
+    if count < capacity and (best_count < 0 or count < best_count) then
+      best_count = count
+      best_id = worker_id
+      best_url = url
+    end
+  end
+end
+if best_id == '' then
+  return {0, 'worker_capacity', 0, ''}
+end
+if tonumber(redis.call('GET', generation_key) or '0') < floor then
+  redis.call('SET', generation_key, floor)
+end
+local generation = redis.call('INCR', generation_key)
+local lease_until = now + lease
+redis.call('ZADD', 'oneone:voice:worker:' .. best_id .. ':sessions', lease_until, session_id)
+redis.call('ZADD', workspace_key, lease_until, session_id)
+redis.call('ZADD', installation_key, lease_until, session_id)
+local membership_ttl = lease * 2
+redis.call('PEXPIRE', 'oneone:voice:worker:' .. best_id .. ':sessions', membership_ttl)
+redis.call('PEXPIRE', workspace_key, membership_ttl)
+redis.call('PEXPIRE', installation_key, membership_ttl)
+redis.call(
+  'HSET', session_key,
+  'worker_id', best_id,
+  'workspace_id', workspace_id,
+  'generation', generation,
+  'lease_until', lease_until
+)
+redis.call('PEXPIRE', session_key, lease)
+return {1, best_id, generation, best_url}
+"""
+
+_RENEW = """
+local session_key = KEYS[1]
+local worker_id = ARGV[1]
+local generation = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local lease = tonumber(ARGV[4])
+local data = redis.call('HMGET', session_key, 'worker_id', 'workspace_id', 'generation')
+if data[1] ~= worker_id or tonumber(data[3] or '0') ~= generation then
+  return 0
+end
+local lease_until = now + lease
+redis.call('HSET', session_key, 'lease_until', lease_until)
+redis.call('PEXPIRE', session_key, lease)
+redis.call('ZADD', 'oneone:voice:worker:' .. worker_id .. ':sessions', lease_until, ARGV[5])
+redis.call('ZADD', 'oneone:voice:workspace:' .. data[2] .. ':sessions', lease_until, ARGV[5])
+redis.call('ZADD', 'oneone:voice:installation:sessions', lease_until, ARGV[5])
+redis.call('PEXPIRE', 'oneone:voice:worker:' .. worker_id .. ':sessions', lease * 2)
+redis.call('PEXPIRE', 'oneone:voice:workspace:' .. data[2] .. ':sessions', lease * 2)
+redis.call('PEXPIRE', 'oneone:voice:installation:sessions', lease * 2)
+return 1
+"""
+
+_RELEASE = """
+local session_key = KEYS[1]
+local worker_id = ARGV[1]
+local generation = tonumber(ARGV[2])
+local session_id = ARGV[3]
+local data = redis.call('HMGET', session_key, 'worker_id', 'workspace_id', 'generation')
+if data[1] ~= worker_id or tonumber(data[3] or '0') ~= generation then
+  return 0
+end
+redis.call('DEL', session_key)
+redis.call('ZREM', 'oneone:voice:worker:' .. worker_id .. ':sessions', session_id)
+redis.call('ZREM', 'oneone:voice:workspace:' .. data[2] .. ':sessions', session_id)
+redis.call('ZREM', 'oneone:voice:installation:sessions', session_id)
+return 1
+"""
+
+
+class VoiceRegistryError(RuntimeError):
+    pass
+
+
+class VoiceRegistryUnavailable(VoiceRegistryError):
+    pass
+
+
+class VoiceAdmissionError(VoiceRegistryError):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class WorkerRecord:
+    worker_id: str
+    url: str
+    capacity: int
+    active: int
+    draining: bool
+    last_seen: float
+
+
+@dataclass(frozen=True)
+class VoiceAdmission:
+    worker_id: str
+    url: str
+    generation: int
+    lease_until: float
+
+
+@dataclass
+class _LocalWorker:
+    url: str
+    capacity: int
+    draining: bool
+    last_seen: float
+
+
+@dataclass
+class _LocalSession:
+    worker_id: str
+    workspace_id: str
+    generation: int
+    lease_until: float
+
+
+_local_lock = threading.RLock()
+_local_workers: dict[str, _LocalWorker] = {}
+_local_sessions: dict[str, _LocalSession] = {}
+_local_proofs: dict[str, float] = {}
+_local_generation = 0
+
+
+def _registry_settings():
+    settings = get_settings()
+    if settings.is_production and not settings.redis_url:
+        raise VoiceRegistryUnavailable("Shared voice registry is not configured")
+    return settings
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _text(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode()
+    return str(value)
+
+
+def _worker_key(worker_id: str) -> str:
+    return f"oneone:voice:worker:{worker_id}"
+
+
+def _worker_sessions_key(worker_id: str) -> str:
+    return f"{_worker_key(worker_id)}:sessions"
+
+
+def _workspace_sessions_key(workspace_id: str) -> str:
+    return f"oneone:voice:workspace:{workspace_id}:sessions"
+
+
+def _session_key(session_id: str) -> str:
+    return f"oneone:voice:session:{session_id}"
+
+
+def _redis():
+    settings = _registry_settings()
+    if not settings.redis_url:
+        return None
+    return redis_client(settings.redis_url)
+
+
+def register_worker(
+    worker_id: str,
+    url: str,
+    capacity: int,
+    *,
+    draining: bool = False,
+    ttl_seconds: int = 30,
+) -> None:
+    if capacity < 1:
+        raise VoiceRegistryError("Worker capacity must be positive")
+    settings = _registry_settings()
+    now = time.time()
+    if settings.redis_url:
+        try:
+            client = redis_client(settings.redis_url)
+            key = _worker_key(worker_id)
+            client.hset(
+                key,
+                mapping={
+                    "url": url,
+                    "capacity": capacity,
+                    "last_seen": _now_ms(),
+                    "draining": "1" if draining else "0",
+                },
+            )
+            client.expire(key, max(5, ttl_seconds))
+            client.sadd(WORKERS_KEY, worker_id)
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice worker registry is unavailable") from exc
+        return
+    with _local_lock:
+        _local_workers[worker_id] = _LocalWorker(
+            url=url,
+            capacity=capacity,
+            draining=draining,
+            last_seen=now,
+        )
+
+
+def unregister_worker(worker_id: str) -> None:
+    settings = _registry_settings()
+    if settings.redis_url:
+        try:
+            client = redis_client(settings.redis_url)
+            client.delete(_worker_key(worker_id))
+            client.srem(WORKERS_KEY, worker_id)
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice worker registry is unavailable") from exc
+        return
+    with _local_lock:
+        _local_workers.pop(worker_id, None)
+        for session_id, item in list(_local_sessions.items()):
+            if item.worker_id == worker_id:
+                _local_sessions.pop(session_id, None)
+
+
+def list_workers(*, stale_after_seconds: float = 20) -> list[WorkerRecord]:
+    settings = _registry_settings()
+    now = time.time()
+    stale = max(1.0, stale_after_seconds)
+    if settings.redis_url:
+        try:
+            client = redis_client(settings.redis_url)
+            ids = sorted(client.smembers(WORKERS_KEY))
+            records: list[WorkerRecord] = []
+            stale_ids: list[str] = []
+            for raw_id in ids:
+                worker_id = raw_id.decode() if isinstance(raw_id, bytes) else str(raw_id)
+                data = client.hgetall(_worker_key(worker_id))
+                if not data:
+                    stale_ids.append(worker_id)
+                    continue
+                decoded = {
+                    (key.decode() if isinstance(key, bytes) else key): (
+                        value.decode() if isinstance(value, bytes) else value
+                    )
+                    for key, value in data.items()
+                }
+                last_seen = float(decoded.get("last_seen", 0)) / 1000
+                if now - last_seen > stale:
+                    stale_ids.append(worker_id)
+                    continue
+                sessions_key = _worker_sessions_key(worker_id)
+                client.zremrangebyscore(sessions_key, "-inf", _now_ms())
+                records.append(
+                    WorkerRecord(
+                        worker_id=worker_id,
+                        url=decoded.get("url", ""),
+                        capacity=int(decoded.get("capacity", 0) or 0),
+                        active=int(client.zcard(sessions_key)),
+                        draining=decoded.get("draining") == "1",
+                        last_seen=last_seen,
+                    )
+                )
+            if stale_ids:
+                client.srem(WORKERS_KEY, *stale_ids)
+            return records
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice worker registry is unavailable") from exc
+    with _local_lock:
+        _prune_local(now)
+        return [
+            WorkerRecord(
+                worker_id=worker_id,
+                url=item.url,
+                capacity=item.capacity,
+                active=_local_active(worker_id),
+                draining=item.draining,
+                last_seen=item.last_seen,
+            )
+            for worker_id, item in _local_workers.items()
+            if now - item.last_seen <= stale
+        ]
+
+
+def admit_voice_session(
+    session_id: str,
+    workspace_id: str,
+    *,
+    workspace_limit: int,
+    installation_limit: int,
+    lease_seconds: int,
+    stale_after_seconds: float = 20,
+    candidate_ids: list[str] | None = None,
+    generation_floor: int = 0,
+) -> VoiceAdmission:
+    settings = _registry_settings()
+    lease_ms = max(5, lease_seconds) * 1000
+    now = _now_ms()
+    candidates = candidate_ids
+    if candidates is None:
+        candidates = [
+            worker.worker_id for worker in list_workers(stale_after_seconds=stale_after_seconds)
+        ]
+    candidates = list(dict.fromkeys(candidates))
+    if not candidates:
+        raise VoiceAdmissionError("no_workers")
+    if settings.redis_url:
+        try:
+            result = redis_client(settings.redis_url).eval(
+                _ADMIT,
+                4,
+                _session_key(session_id),
+                _workspace_sessions_key(workspace_id),
+                INSTALLATION_SESSIONS_KEY,
+                GENERATION_KEY,
+                now,
+                lease_ms,
+                workspace_limit,
+                installation_limit,
+                int(stale_after_seconds * 1000),
+                session_id,
+                workspace_id,
+                len(candidates),
+                *candidates,
+                generation_floor,
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice capacity service is unavailable") from exc
+        if not result or int(result[0]) != 1:
+            reason = _text(result[1]) if result and len(result) > 1 else "worker_capacity"
+            raise VoiceAdmissionError(reason)
+        return VoiceAdmission(
+            worker_id=_text(result[1]),
+            url=_text(result[3]),
+            generation=int(result[2]),
+            lease_until=(now + lease_ms) / 1000,
+        )
+    with _local_lock:
+        _prune_local(now / 1000)
+        if session_id in _local_sessions:
+            raise VoiceAdmissionError("already_owned")
+        workspace_count = sum(
+            1 for item in _local_sessions.values() if item.workspace_id == workspace_id
+        )
+        if workspace_count >= workspace_limit:
+            raise VoiceAdmissionError("workspace_capacity")
+        if len(_local_sessions) >= installation_limit:
+            raise VoiceAdmissionError("installation_capacity")
+        best: tuple[int, str, _LocalWorker] | None = None
+        for worker_id in candidates:
+            worker = _local_workers.get(worker_id)
+            if worker is None:
+                continue
+            if now / 1000 - worker.last_seen > stale_after_seconds:
+                continue
+            if worker.draining:
+                continue
+            active = _local_active(worker_id)
+            if active >= worker.capacity:
+                continue
+            if best is None or active < best[0]:
+                best = (active, worker_id, worker)
+        if best is None:
+            raise VoiceAdmissionError("worker_capacity")
+        global _local_generation
+        _local_generation = max(_local_generation, generation_floor) + 1
+        generation = _local_generation
+        lease_until = now / 1000 + max(5, lease_seconds)
+        _local_sessions[session_id] = _LocalSession(
+            worker_id=best[1],
+            workspace_id=workspace_id,
+            generation=generation,
+            lease_until=lease_until,
+        )
+        return VoiceAdmission(
+            worker_id=best[1],
+            url=best[2].url,
+            generation=generation,
+            lease_until=lease_until,
+        )
+
+
+def renew_voice_session(
+    session_id: str,
+    worker_id: str,
+    generation: int,
+    *,
+    lease_seconds: int,
+) -> bool:
+    settings = _registry_settings()
+    now_ms = _now_ms()
+    lease_ms = max(5, lease_seconds) * 1000
+    if settings.redis_url:
+        try:
+            result = redis_client(settings.redis_url).eval(
+                _RENEW,
+                1,
+                _session_key(session_id),
+                worker_id,
+                generation,
+                now_ms,
+                lease_ms,
+                session_id,
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice ownership service is unavailable") from exc
+        return bool(result)
+    with _local_lock:
+        item = _local_sessions.get(session_id)
+        if (
+            item is None
+            or item.worker_id != worker_id
+            or item.generation != generation
+            or item.lease_until <= now_ms / 1000
+        ):
+            return False
+        item.lease_until = now_ms / 1000 + lease_ms / 1000
+        return True
+
+
+def release_voice_session(session_id: str, worker_id: str, generation: int) -> bool:
+    settings = _registry_settings()
+    if settings.redis_url:
+        try:
+            result = redis_client(settings.redis_url).eval(
+                _RELEASE,
+                1,
+                _session_key(session_id),
+                worker_id,
+                generation,
+                session_id,
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice ownership service is unavailable") from exc
+        return bool(result)
+    with _local_lock:
+        item = _local_sessions.get(session_id)
+        if item is None or item.worker_id != worker_id or item.generation != generation:
+            return False
+        _local_sessions.pop(session_id, None)
+        return True
+
+
+def verify_voice_session(session_id: str, worker_id: str, generation: int) -> bool:
+    settings = _registry_settings()
+    now = time.time()
+    if settings.redis_url:
+        try:
+            data = redis_client(settings.redis_url).hmget(
+                _session_key(session_id),
+                "worker_id",
+                "generation",
+                "lease_until",
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice ownership service is unavailable") from exc
+        if not data or not data[0]:
+            return False
+        return (
+            (data[0].decode() if isinstance(data[0], bytes) else str(data[0])) == worker_id
+            and int(data[1] or 0) == generation
+            and int(data[2] or 0) / 1000 > now
+        )
+    with _local_lock:
+        item = _local_sessions.get(session_id)
+        return bool(
+            item
+            and item.worker_id == worker_id
+            and item.generation == generation
+            and item.lease_until > now
+        )
+
+
+def consume_assignment_proof(jti: str, *, ttl_seconds: int = 60) -> bool:
+    settings = _registry_settings()
+    now = time.time()
+    key = PROOF_PREFIX + jti
+    if settings.redis_url:
+        try:
+            return bool(
+                redis_client(settings.redis_url).set(key, "1", nx=True, ex=max(5, ttl_seconds))
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice assignment service is unavailable") from exc
+    with _local_lock:
+        _prune_local(now)
+        if jti in _local_proofs:
+            return False
+        _local_proofs[jti] = now + max(5, ttl_seconds)
+        return True
+
+
+def worker_active_count(worker_id: str) -> int:
+    settings = _registry_settings()
+    if settings.redis_url:
+        try:
+            client = redis_client(settings.redis_url)
+            key = _worker_sessions_key(worker_id)
+            client.zremrangebyscore(key, "-inf", _now_ms())
+            return int(client.zcard(key))
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice capacity service is unavailable") from exc
+    with _local_lock:
+        _prune_local(time.time())
+        return _local_active(worker_id)
+
+
+def _local_active(worker_id: str) -> int:
+    return sum(1 for item in _local_sessions.values() if item.worker_id == worker_id)
+
+
+def _prune_local(now: float) -> None:
+    for session_id, item in list(_local_sessions.items()):
+        if item.lease_until <= now:
+            _local_sessions.pop(session_id, None)
+    for jti, expires_at in list(_local_proofs.items()):
+        if expires_at <= now:
+            _local_proofs.pop(jti, None)
+
+
+def reset_local_voice_registry() -> None:
+    global _local_generation
+    with _local_lock:
+        _local_workers.clear()
+        _local_sessions.clear()
+        _local_proofs.clear()
+        _local_generation = 0

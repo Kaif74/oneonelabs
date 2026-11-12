@@ -180,6 +180,9 @@ def _finalize_turn(
     *,
     terminal: bool,
 ) -> None:
+    fence = session.info.get("voice_fence")
+    if fence is not None:
+        fence.check_commit(session, runtime)
     conversation.transcript = transcript
     conversation.duration_sec = int((finished - as_utc(runtime.created_at)).total_seconds())
     conversation.summary = _running_summary(transcript)
@@ -638,9 +641,7 @@ def generate_reply(
             if check_cancelled:
                 check_cancelled()
             try:
-                event, item = _run_tool(
-                    session, tool, agent, conversation_id, arguments, elapsed
-                )
+                event, item = _run_tool(session, tool, agent, conversation_id, arguments, elapsed)
             except (ToolArgumentError, ToolConfigError) as exc:
                 messages.append(
                     {
@@ -666,6 +667,8 @@ def generate_reply(
 def process_message(session, runtime, agent, text, on_delta=None, check_cancelled=None):
     with runtime_turn_lock(runtime.id):
         session.refresh(runtime)
+        if runtime.voice_worker_id and session.info.get("voice_fence") is None:
+            raise RuntimeSessionError("Send messages through this session's voice connection")
         agent = resolve_agent(session, runtime.agent_id)
         if not runtime.execution_snapshot:
             raise RuntimeSessionError(
@@ -736,6 +739,7 @@ def _process_message(
         ).results
         closing_guidance = None
         if turn is not None and turn.resolve_closing_after_tools:
+
             def closing_guidance(events: list[RuntimeToolEvent]) -> str:
                 return workflow_closing_guidance(workflow, turn.state, input_outcome.text, events)
 

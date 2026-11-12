@@ -57,3 +57,62 @@ def test_redis_outage_fails_closed(monkeypatch):
     with pytest.raises(HTTPException) as error:
         shared_limit("test", 2, 10)
     assert error.value.status_code == 503
+
+
+def test_voice_admission_is_atomic_across_workers_and_preserves_new_generations(monkeypatch):
+    from app import voice_registry as registry
+
+    url = os.getenv("ONEONE_TEST_REDIS_URL", "")
+    if not url:
+        pytest.skip("Set ONEONE_TEST_REDIS_URL to a local verification Redis")
+    settings = get_settings().model_copy(update={"redis_url": url})
+    monkeypatch.setattr(registry, "get_settings", lambda: settings)
+    prefix = uuid4().hex
+    workers = [f"voice-{prefix}-{i}" for i in range(2)]
+    admissions = []
+    try:
+        for worker in workers:
+            registry.register_worker(worker, "ws://localhost/internal/voice", 2)
+
+        def attempt(i):
+            session_id, workspace_id = f"s-{prefix}-{i}", f"ws-{prefix}-{i % 3}"
+            try:
+                item = registry.admit_voice_session(
+                    session_id,
+                    workspace_id,
+                    workspace_limit=2,
+                    installation_limit=3,
+                    lease_seconds=20,
+                    candidate_ids=workers,
+                    generation_floor=10000000000,
+                )
+                return session_id, workspace_id, item
+            except registry.VoiceAdmissionError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            admissions = [item for item in pool.map(attempt, range(24)) if item]
+        assert len(admissions) == 3
+        assert all(registry.worker_active_count(worker) <= 2 for worker in workers)
+        assert all(sum(other[1] == item[1] for other in admissions) <= 2 for item in admissions)
+        session_id, workspace_id, old = admissions.pop()
+        assert old.generation > 10000000000
+        assert registry.release_voice_session(session_id, old.worker_id, old.generation)
+        new = registry.admit_voice_session(
+            session_id,
+            workspace_id,
+            workspace_limit=2,
+            installation_limit=3,
+            lease_seconds=20,
+            candidate_ids=workers,
+        )
+        admissions.append((session_id, workspace_id, new))
+        assert not registry.release_voice_session(session_id, old.worker_id, old.generation)
+        assert registry.verify_voice_session(session_id, new.worker_id, new.generation)
+        assert registry.consume_assignment_proof(prefix)
+        assert not registry.consume_assignment_proof(prefix)
+    finally:
+        for session_id, _, item in admissions:
+            registry.release_voice_session(session_id, item.worker_id, item.generation)
+        for worker in workers:
+            registry.unregister_worker(worker)

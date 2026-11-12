@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, Column, DateTime, Index, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Index, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 EMBEDDING_DIMENSIONS = 768
@@ -757,6 +757,13 @@ class RuntimeSession(SQLModel, table=True):
     channel: str = Field(default="Web", max_length=16, index=True)
     status: str = Field(default="active", max_length=16, index=True)
     preview: bool = Field(default=False)
+    voice_worker_id: str | None = Field(default=None, max_length=200)
+    voice_generation: int = Field(
+        default=0, sa_column=Column(BigInteger, nullable=False, server_default="0")
+    )
+    voice_lease_until: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
     release_id: str | None = Field(default=None, max_length=64)
     execution_snapshot: dict[str, Any] = Field(
         default_factory=dict, sa_column=Column(JSON, nullable=False)

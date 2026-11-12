@@ -194,6 +194,13 @@ def finish_session(
     runtime = get_runtime_or_404(session, session_id)
     agent = get_agent_or_404(session, runtime.agent_id)
     end_session(session, runtime, outcome=payload.outcome)
+    if runtime.voice_worker_id:
+        from app.voice_registry import VoiceRegistryUnavailable, release_voice_session
+
+        try:
+            release_voice_session(session_id, runtime.voice_worker_id, runtime.voice_generation)
+        except VoiceRegistryUnavailable:
+            pass  # Workers fail closed and recovery handles the expired lease.
     return session_payload(session, runtime, agent)
 
 
@@ -343,14 +350,22 @@ async def stream_audio(websocket: WebSocket, session_id: str) -> None:
         token = websocket.scope.get("oneone_socket_lease")
         if token:
             await run_in_threadpool(release_socket, session_id, token)
+        try:
+            await websocket.close()
+        except (RuntimeError, WebSocketDisconnect):
+            pass
 
 
 async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
-    """Bidirectional PCM16 audio for the live preview (Pipecat pipeline).
+    """Bidirectional PCM16 audio for the live preview.
 
     Client -> server: raw little-endian PCM16, mono, 16 kHz binary frames, plus
-    JSON control messages (``ping``, ``user_message``, ``end``).
+    JSON control messages (``ping``, ``user_message``, ``interrupt``, ``end``).
     Server -> client: JSON runtime events and binary PCM16 reply audio.
+
+    With ``voice_worker_enabled`` and a pinned speech connection, the gateway
+    relays this browser socket to a dedicated worker. Otherwise the existing
+    in-process BYOK transport (or explicit local Pipecat audio) is used.
     """
     engine = websocket.app.state.engine
     settings = get_settings()
@@ -360,7 +375,13 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
         return
     await websocket.accept(subprotocol=PROTOCOL)
 
-    from app.deepgram_audio import speech_config, stream_deepgram
+    from app.deepgram_audio import (
+        BrowserVoiceIO,
+        finish_audio,
+        speech_config,
+        speech_connection_available,
+        stream_deepgram,
+    )
 
     if not settings.audio_enabled:
         await websocket.send_json(
@@ -368,6 +389,27 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
         )
         await websocket.close(code=4403)
         return
+
+    if settings.voice_worker_enabled:
+        try:
+            has_speech = await run_in_threadpool(
+                speech_connection_available, engine, session_id, workspace_id
+            )
+        except LookupError:
+            await websocket.send_json({"type": "error", "detail": "Runtime session not found"})
+            await websocket.close(code=4404)
+            return
+        except (ValueError, RuntimeError):
+            await websocket.send_json(
+                {"type": "error", "detail": "Assigned speech connection is unavailable"}
+            )
+            await websocket.close(code=4403)
+            return
+        if has_speech:
+            from app.voice_gateway import relay_voice_session
+
+            await relay_voice_session(websocket, engine, session_id, workspace_id)
+            return
 
     try:
         config = await run_in_threadpool(speech_config, engine, session_id, workspace_id)
@@ -378,7 +420,17 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
         await websocket.close(code=4403)
         return
     if config:
-        await stream_deepgram(websocket, session_id, workspace_id, config)
+        close = await stream_deepgram(
+            BrowserVoiceIO(websocket),
+            engine,
+            session_id,
+            workspace_id,
+            config,
+        )
+        try:
+            await run_in_threadpool(finish_audio, engine, session_id, workspace_id, close.outcome)
+        except LookupError:
+            pass
         return
 
     if not settings.allow_local_audio or not audio_available(settings):

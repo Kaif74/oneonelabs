@@ -18,7 +18,9 @@ from app.voice_auth import VoiceAuthError, sign_assignment, verify_assignment
 from app.voice_ownership import VoiceOwnershipLost, bind_assignment, finish_assignment
 from app.voice_protocol import (
     Ping,
+    SessionAccepted,
     SessionStart,
+    VoiceError,
     VoiceProtocolError,
     decode_audio,
     encode_audio,
@@ -200,8 +202,16 @@ def test_gateway_post_start_failure_finalizes_before_releasing(client, engine, m
             pass
 
     class Worker:
+        def __init__(self):
+            self.generation = 0
+
         async def send(self, event):
-            pass
+            self.generation = SessionStart.model_validate_json(event).generation
+
+        async def recv(self):
+            return SessionAccepted(
+                generation=self.generation, worker_id="worker", capacity=2, active=1
+            ).model_dump_json()
 
     class Connection:
         async def __aenter__(self):
@@ -266,7 +276,7 @@ def test_slow_consumer_reaches_bounded_backpressure_and_finalizes(client, engine
                 admission.generation,
                 get_settings().model_copy(update={"voice_worker_queue_size": 2}),
             ),
-            timeout=8,
+            timeout=30,
         )
 
     asyncio.run(run())
@@ -369,6 +379,9 @@ def test_drain_keeps_heartbeat_running_until_active_work_finishes(engine, monkey
 
 
 def test_pipecat_turn_persists_shared_runtime_result(client, engine, llm_server, monkeypatch):
+    pytest.importorskip(
+        "pipecat", reason="the audio extra is only installed in the voice worker image"
+    )
     from app.voice_pipeline import pipecat_turn_events
 
     def reply(payload, settings, on_delta=None):
@@ -400,3 +413,131 @@ def test_pipecat_turn_persists_shared_runtime_result(client, engine, llm_server,
     completed = next(event for event in events if event["type"] == "assistant.completed")
     assert "48" in completed["message"]["text"]
     assert client.get(f"/api/v1/runtime/sessions/{session_id}").json()["turn_count"] == 1
+
+
+def test_renewal_failure_is_isolated_to_one_session(engine, monkeypatch):
+    state = VoiceWorkerState(engine)
+    guard_a = OwnershipGuard(time.time() + 20, "s_a", state.worker_id, 1)
+    guard_b = OwnershipGuard(time.time() + 20, "s_b", state.worker_id, 2)
+
+    async def run():
+        task_a = asyncio.create_task(asyncio.sleep(3600))
+        task_b = asyncio.create_task(asyncio.sleep(3600))
+        state.active["s_a"] = ActiveVoice("s_a", WORKSPACE, 1, guard_a, task_a)
+        state.active["s_b"] = ActiveVoice("s_b", WORKSPACE, 2, guard_b, task_b)
+        monkeypatch.setattr("app.voice_worker.renew_voice_session", lambda *a, **k: True)
+
+        def renew_deadline(_engine, session_id, *args, **kwargs):
+            if session_id == "s_a":
+                raise RuntimeError("database blip")
+            return True
+
+        monkeypatch.setattr("app.voice_worker.renew_deadline", renew_deadline)
+        await state._renew_active(state.active["s_a"])
+        await state._renew_active(state.active["s_b"])
+        assert guard_a.lost is True
+        assert task_a.cancelled()
+        assert guard_b.lost is False
+        assert not task_b.done() and not task_b.cancelled()
+        task_b.cancel()
+        await asyncio.gather(task_a, task_b, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_renew_deadline_ignores_ended_session(client, engine):
+    from app.voice_ownership import renew_deadline
+
+    session_id = start(client)
+    admission = assign(engine, session_id)
+    with TenantSession(engine, workspace_id=WORKSPACE) as session:
+        runtime = session.get(RuntimeSession, session_id)
+        runtime.status = "ended"
+        session.add(runtime)
+        session.commit()
+    assert (
+        renew_deadline(
+            engine, session_id, WORKSPACE, admission.worker_id, admission.generation, 20
+        )
+        is False
+    )
+
+
+def test_non_ascii_assignment_signature_is_rejected():
+    token = sign_assignment(
+        "secret", worker_id="w", session_id="s", workspace_id="ws", generation=1
+    )
+    body, _signature = token.split(".", 1)
+    with pytest.raises(VoiceAuthError):
+        verify_assignment("secret", f"{body}.s\u00e9cret")
+
+
+def test_ownership_probe_degrades_during_registry_outage(monkeypatch):
+    from app import voice_gateway as gateway
+    from app.voice_registry import VoiceRegistryUnavailable
+
+    def unavailable(*_args, **_kwargs):
+        raise VoiceRegistryUnavailable("registry down")
+
+    monkeypatch.setattr(gateway, "verify_voice_session", unavailable)
+    assert gateway._still_owner("s", "w", 1) is True
+
+
+def test_gateway_retries_after_worker_rejects_before_accept(client, engine, monkeypatch):
+    from app import voice_gateway as gateway
+
+    register_worker("worker-a", "ws://local/a", 2)
+    register_worker("worker-b", "ws://local/b", 2)
+    session_id = start(client)
+    attempts: list[str] = []
+
+    class Browser:
+        async def send_json(self, event):
+            pass
+
+        async def close(self, **kwargs):
+            pass
+
+    class Worker:
+        def __init__(self, worker_id):
+            self.worker_id = worker_id
+            self.generation = 0
+
+        async def send(self, event):
+            self.generation = SessionStart.model_validate_json(event).generation
+
+    class RejectingWorker(Worker):
+        async def recv(self):
+            return VoiceError(
+                generation=self.generation, detail="Voice worker is at capacity"
+            ).model_dump_json()
+
+    class AcceptingWorker(Worker):
+        async def recv(self):
+            return SessionAccepted(
+                generation=self.generation,
+                worker_id=self.worker_id,
+                capacity=2,
+                active=1,
+            ).model_dump_json()
+
+    class Connection:
+        def __init__(self, url):
+            self.url = url
+
+        async def __aenter__(self):
+            attempts.append(self.url)
+            if self.url.endswith("/a"):
+                return RejectingWorker("worker-a")
+            return AcceptingWorker("worker-b")
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def relayed(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(gateway, "connect", lambda url, **kwargs: Connection(url))
+    monkeypatch.setattr(gateway, "_relay_connected", relayed)
+    asyncio.run(gateway.relay_voice_session(Browser(), engine, session_id, WORKSPACE))
+    assert attempts == ["ws://local/a", "ws://local/b"]

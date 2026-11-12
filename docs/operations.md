@@ -136,15 +136,18 @@ activate a paused agent or configure a carrier/channel.
 
 New live sessions require a published release. Draft previews freeze configuration when
 they start, including prompts, provider IDs/model/voice, workflow, guardrails, procedures,
-tool definitions and attached knowledge chunks/vectors. Later edits or publication affect
-only later sessions. Release rows reject updates at the ORM and migrated database layers.
-Do not copy keys into release payloads. Existing connection/tool credentials are resolved
-by reference, allowing explicit rotation/revocation; removed or disabled dependencies fail
-closed. Knowledge snapshots currently have an 8 MB limit; shared immutable indexes remain
-planned. A changed embedding provider configuration fails instead of reinterpreting vectors.
-Deleting or reindexing draft knowledge leaves its published/session copy intact. Those
-copies are agent configuration and remain until the agent/configuration is deleted; deleting
-only source documents is not erasure of content already present in releases or transcripts.
+tool definitions and either a ready knowledge-index version reference or a legacy inline
+knowledge copy. Later edits or publication affect only later sessions. Release rows reject
+updates at the ORM and migrated database layers. Do not copy keys into release payloads.
+Existing connection/tool credentials are resolved by reference, allowing explicit
+rotation/revocation; removed or disabled dependencies fail closed. New releases and sessions
+pin an immutable workspace index version (schema 2), so the former 8 MB inline-vector limit no
+longer applies to them. Legacy schema-1 snapshots retain their inline chunks/vectors and remain
+readable. A changed embedding provider configuration fails explicitly instead of reinterpreting
+vectors. Deleting or reindexing draft knowledge leaves release/session-pinned versions intact;
+those versions are agent configuration and remain until unreferenced or explicitly deleted.
+Deleting only source documents is not erasure of content already present in releases,
+transcripts or referenced index versions.
 
 Drain existing sessions before this schema upgrade. Pre-upgrade sessions have no execution
 snapshot and cannot accept further turns; they can still be ended. Development-only legacy
@@ -253,10 +256,93 @@ orphan-file reconciliation is still pending. Do not erase the storage volume to 
 single failed job.
 
 Run migrations with the migration service as usual (`docker compose run --rm migrate`); the
-new knowledge-job table is applied by `alembic upgrade head`. The job and retry routes are
-workspace-scoped API routes, not public management endpoints. This work does not implement
-versioned shared indexes or download a multilingual embedding model; retrieval still uses the
-configured embedding provider (or the lexical fallback) and rejects dimension mismatches.
+knowledge-job and index-version tables are applied by `alembic upgrade head`. The job, index
+and retry routes are workspace-scoped API routes, not public management endpoints.
+
+### Local embedding model and immutable index versions
+
+The pinned CPU model is **not** baked into the application image or committed to Git. Compose
+provides an `embedding_models` volume at `/app/model-cache` for the API, knowledge worker,
+recovery loop and voice workers. Provision it once from a connected host:
+
+```powershell
+docker compose --profile embeddings run --rm model-provisioner
+# Or copy an already-verified cache to the volume and run only verification:
+docker compose --profile embeddings run --rm model-provisioner
+```
+
+`app.model_provision` downloads only the hard-coded `Xenova/multilingual-e5-base` revision
+`1ec9243030a27d1a115d5c340572074c125b58b2`, verifies every file against recorded SHA-256
+digests, and writes `oneone-model-manifest.json`. To enable it, set:
+
+```dotenv
+ONEONE_EMBEDDING_PROVIDER=local
+ONEONE_EMBEDDING_LOCAL_MODEL_PATH=/app/model-cache/multilingual-e5-base
+```
+
+Then restart `backend`, `knowledge-worker`, `knowledge-recovery`, `voice-worker-a` and
+`voice-worker-b`. With `ONEONE_EMBEDDING_PROVIDER` empty, an existing local artifact is
+auto-detected; otherwise an endpoint is used when configured; otherwise retrieval is
+lexical-only. `ONEONE_EMBEDDING_VERIFY_ARTIFACTS=true` re-hashes the artifact at process
+start (about 8 seconds cold on the measured host); disable it only when the volume is
+integrity-controlled by another mechanism.
+
+The local provider uses `query:`/`passage:` prefixes, mean pooling, L2 normalization, a
+512-token truncation limit, batch size 16 (configurable, maximum 128), a 120-second local
+inference deadline and `CPUExecutionProvider`. `ONEONE_EMBEDDING_THREADS=0` derives a
+bounded thread count (up to 4 on the measured host); set it explicitly when co-locating
+workers. Expect roughly 650–700 MiB RSS per process that loads the model. Compose runs one
+`knowledge-worker` by default; scale it with `docker compose up --scale knowledge-worker=N`
+only after budgeting one model copy per worker, plus the API and any voice workers. Reduce
+Celery concurrency or disable local embeddings on memory-constrained hosts.
+
+Document ingestion remains two-stage. A document job installs the mutable draft chunks, marks
+the active workspace version stale and requests one serialized workspace index build. The
+build copies installed document metadata, chunk text and vectors into `building` rows; it does
+not mutate the active version. Activation is atomic and only succeeds when the workspace
+source generation and every copied document revision/content hash still match. A stale,
+failed or cancelled build clears its own rows and leaves the previous ready version active.
+Duplicate delivery and worker death are handled by the same database lease/recovery pattern as
+document jobs; one `KnowledgeIndexJob` per workspace coalesces rapid changes.
+
+New publications require an active, fresh ready version. Previews created while a rebuild is
+stale freeze the live draft as a schema-1 snapshot. Releases, live sessions and evaluations
+store `knowledge_index_version_id`; text, voice and evaluation turns all use the same pinned
+retrieval path. Ready versions are immutable at the API and database-trigger layers. A query
+whose configured provider/model/revision/artifact/dimensions/prefixes/pooling/normalization
+does not match a pinned version fails explicitly rather than mixing vectors. After changing
+the embedding model, re-index every document and build a new version; the old version remains
+usable until it is superseded or explicitly deleted.
+
+Administrators/owners can inspect, request, activate and delete versions:
+
+```text
+GET    /api/v1/knowledge/indexes
+POST   /api/v1/knowledge/indexes/build
+POST   /api/v1/knowledge/indexes/{version_id}/activate
+DELETE /api/v1/knowledge/indexes/{version_id}
+```
+
+The active version and versions referenced by releases or any runtime session cannot be
+deleted (HTTP 409). Retention cleanup deletes only unreferenced `ready`/`failed` versions older
+than `ONEONE_KNOWLEDGE_INDEX_RETENTION_DAYS` (default 30) after terminal build jobs; active
+versions and versions referenced by releases or any runtime session are skipped. Run cleanup with:
+
+```powershell
+uv run python -m app.knowledge_jobs cleanup
+```
+
+The recovery loop now scans both document and index jobs. Back up the database and
+`knowledge_storage` together; the model cache is reproducible from the pinned revisions and
+hashes, but keeping a verified copy shortens cold starts and supports offline recovery.
+
+Schema revision `a4d8e2f6b1c9` adds the index tables, identity columns and ready-version
+triggers. Existing releases/sessions are not rewritten and keep schema-1 inline snapshots;
+no backfill creates versions for legacy workspaces until a source change or explicit build
+does so. In a rolling multi-version deployment, deploy readers that understand schema 2 before
+writers begin creating it. PostgreSQL-specific immutability triggers and the HNSW index for
+`knowledge_index_chunks` are created by the migration; SQLite uses JSON vectors and application
+checks.
 
 ## Voice workers
 

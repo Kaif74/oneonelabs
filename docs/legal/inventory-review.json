@@ -1,9 +1,9 @@
 {
   "lockfile_sha256": {
     "package-lock.json": "e780303794a031706f55affd3af94ff418453b126aed88b94b512cfb3528f418",
-    "backend\\uv.lock": "d5cd222091be416b74c0c5202a0a446f802d62753a27599d4d2927d90b01527b"
+    "backend\\uv.lock": "c6f9f76b3a0069a6ee3ca47f14fcca08c7e5ce8ae84ef4735d695aad45f73e9a"
   },
-  "components": 254,
+  "components": 260,
   "uncollected_notices": [
     {
       "name": "@img/sharp-darwin-arm64",
@@ -374,6 +374,12 @@
     {
       "name": "sentencex",
       "version": "1.0.32",
+      "ecosystem": "pypi",
+      "reason": "License notice not installed or missing; review before redistribution"
+    },
+    {
+      "name": "tokenizers",
+      "version": "0.23.3",
       "ecosystem": "pypi",
       "reason": "License notice not installed or missing; review before redistribution"
     },

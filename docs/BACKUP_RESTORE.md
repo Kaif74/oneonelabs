@@ -243,6 +243,12 @@ installation cannot automatically repeat indexing, tool calls or outbound dispat
   major for other deployments.
 - Target database, migration head and storage requirements are checked before any change.
 
+Known limitation: an archive is not bound to a specific installation identity. Restoring a
+backup captured from installation A into a fresh target provisioned for installation B
+succeeds without a warning, so operators must confirm the archive and target belong to the
+same deployment. A capture-time installation identifier with a restore mismatch refusal is
+planned.
+
 ## Retention
 
 `create --retain N` and `python -m app.backup prune --keep N` remove only regular files

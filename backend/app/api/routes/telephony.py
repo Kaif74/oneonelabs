@@ -1,6 +1,4 @@
 import base64
-import hashlib
-import hmac
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import uuid4
@@ -10,16 +8,34 @@ from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
+from app.call_control import (
+    apply_dial_accepted,
+    create_inbound_call,
+    mark_call_ambiguous,
+    mark_call_failed,
+    mark_pending_outbound_call,
+    record_status_callback,
+    resolve_carrier_account,
+    resolve_outbound_credentials,
+    resolve_verified_inbound_number,
+)
 from app.carrier import (
+    CarrierAmbiguousError,
+    CarrierAuthenticationError,
     CarrierRequestError,
     CarrierUnavailableError,
+    CarrierVerificationError,
     place_outbound_call,
+    twilio_callback_url,
+    validate_twilio_signature,
 )
 from app.compliance import DncViolationError, ensure_not_dnc
 from app.core.config import get_settings
 from app.models import (
     Agent,
     Call,
+    CarrierConnection,
+    CarrierNumber,
     Conversation,
     PhoneNumber,
     utcnow,
@@ -167,6 +183,7 @@ def call_payload(
         "recording_url": call.recording_url,
         "conversation_id": call.conversation_id,
         "provider_call_id": call.provider_call_id,
+        "carrier_request_state": call.carrier_request_state,
         "started_at": call.started_at,
         "ended_at": call.ended_at,
         "created_at": call.created_at,
@@ -318,6 +335,11 @@ def assign_number(
 @router.delete("/numbers/{number_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_number(number_id: str, session: WorkspaceSessionDep) -> Response:
     number = get_number_or_404(session, number_id)
+    registrations = session.exec(
+        select(CarrierNumber).where(CarrierNumber.phone_number_id == number_id)
+    ).all()
+    for registration in registrations:
+        session.delete(registration)
     calls = session.exec(select(Call).where(Call.phone_number_id == number_id)).all()
     for call in calls:
         session.delete(call)
@@ -387,30 +409,61 @@ def _dial(
         ensure_not_dnc(session, to_number)
     except DncViolationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    credentials = None
+    if number.provider == "Twilio":
+        try:
+            credentials = resolve_outbound_credentials(session, number)
+        except CarrierUnavailableError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # Persist the call before the carrier request so a status callback that
+    # races the API response can be reconciled by call id.
+    call = mark_pending_outbound_call(
+        session,
+        number,
+        to_number=to_number,
+        agent_id=number.agent_id,
+        summary=f"Outbound call placed via {number.provider}.",
+        account_sid=credentials.account_sid if credentials is not None else "",
+    )
+    session.commit()
+
     try:
-        result = place_outbound_call(number, to_number, agent_id=number.agent_id)
+        result = place_outbound_call(
+            number,
+            to_number,
+            agent_id=number.agent_id,
+            credentials=credentials,
+            call_id=call.id,
+        )
     except CarrierUnavailableError as exc:
+        session.delete(call)
+        session.commit()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CarrierAmbiguousError as exc:
+        mark_call_ambiguous(session, call)
+        session.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"{exc}. Reference call {call.id}; do not redial automatically."
+            ),
+        ) from exc
     except CarrierRequestError as exc:
+        mark_call_failed(session, call, "Carrier rejected call")
+        session.commit()
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    call = Call(
-        id=f"call_{uuid4().hex}",
-        phone_number_id=number.id,
-        agent_id=number.agent_id,
-        direction="outbound",
-        from_number=result.from_number,
-        to_number=result.to_number,
-        status="in_progress",
-        outcome="Dialing",
-        sentiment="neutral",
-        duration_sec=0,
-        cost=0,
-        summary=f"Outbound call placed via {number.provider}.",
-        provider_call_id=result.provider_call_id,
-        started_at=utcnow(),
-    )
-    session.add(call)
+    if not apply_dial_accepted(session, call, result):
+        session.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Carrier identity conflict for call {call.id}; "
+                "manual reconciliation is required."
+            ),
+        )
     session.commit()
     session.refresh(call)
     return call
@@ -530,7 +583,43 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
         if number.provider in counts:
             counts[number.provider] += 1  # type: ignore[index]
 
-    twilio_live = settings.twilio_configured
+    connections = session.exec(
+        select(CarrierConnection).where(CarrierConnection.provider == "Twilio")
+    ).all()
+    verified_numbers = session.exec(
+        select(CarrierNumber).where(
+            CarrierNumber.provider == "Twilio",
+            CarrierNumber.status == "verified",
+        )
+    ).all()
+    twilio_connected = any(
+        record.status == "connected" and record.credentials_encrypted
+        for record in connections
+    )
+    legacy_twilio = (
+        not connections
+        and settings.allow_installation_twilio
+        and settings.twilio_configured
+    )
+    twilio_live = twilio_connected or legacy_twilio
+    if connections:
+        twilio_detail = (
+            f"{len(connections)} workspace Twilio account(s); "
+            f"{len(verified_numbers)} verified number(s)."
+        )
+        if any(record.status == "error" for record in connections):
+            twilio_detail += " At least one account needs attention."
+    elif legacy_twilio:
+        twilio_detail = (
+            "Installation-level Twilio credentials are enabled for migration. "
+            "Import and verify them before production inbound routing."
+        )
+    else:
+        twilio_detail = (
+            "Connect a workspace Twilio account and verify number ownership "
+            "before enabling inbound or outbound calling."
+        )
+
     telnyx_live = settings.telnyx_configured
     sip_configured = any(sip_trunk_configured(number) for number in numbers)
 
@@ -540,11 +629,7 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
             mode="byok" if twilio_live else "unconfigured",
             connected=twilio_live,
             numbers=counts["Twilio"],
-            detail=(
-                "Account credentials detected in the environment."
-                if twilio_live
-                else "Set ONEONE_TWILIO_ACCOUNT_SID and ONEONE_TWILIO_AUTH_TOKEN."
-            ),
+            detail=twilio_detail,
         ),
         TelephonyCarrier(
             provider="Telnyx",
@@ -572,74 +657,113 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
     return TelephonyCarrierList(items=items)
 
 
-def _twilio_signature_valid(request: Request, params: dict[str, str]) -> bool:
-    settings = get_settings()
-    if not settings.twilio_configured:
-        return False
+async def _twilio_form(request: Request) -> dict[str, str]:
+    content_type = request.headers.get("content-type", "").lower()
+    if not content_type.startswith("application/x-www-form-urlencoded"):
+        raise HTTPException(status_code=415, detail="Twilio callbacks must be form encoded")
+    form = await request.form()
+    return {key: str(value) for key, value in form.items()}
+
+
+def _twilio_account(engine, account_sid: str):
+    with Session(engine) as session:
+        return resolve_carrier_account(session, account_sid)
+
+
+def _require_valid_twilio_signature(
+    request: Request, params: dict[str, str], auth_token: str
+) -> None:
+    try:
+        url = twilio_callback_url(request)
+    except CarrierUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     signature = request.headers.get("x-twilio-signature", "")
-    base = settings.telephony_webhook_base_url.strip().rstrip("/")
-    url = f"{base}{request.url.path}"
-    payload = url + "".join(f"{key}{params[key]}" for key in sorted(params))
-    digest = hmac.new(
-        settings.twilio_auth_token.encode("utf-8"),
-        payload.encode("utf-8"),
-        hashlib.sha1,
-    ).digest()
-    expected = base64.b64encode(digest).decode("ascii")
-    return hmac.compare_digest(signature, expected)
+    if not validate_twilio_signature(auth_token, url, params, signature):
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
 
 
-TWILIO_STATUS_MAP: dict[str, tuple[str, str]] = {
-    "queued": ("in_progress", "Dialing"),
-    "initiated": ("in_progress", "Dialing"),
-    "ringing": ("in_progress", "Ringing"),
-    "in-progress": ("in_progress", "Connected"),
-    "completed": ("completed", "Completed"),
-    "busy": ("missed", "Busy"),
-    "no-answer": ("missed", "No answer"),
-    "canceled": ("missed", "Canceled"),
-    "failed": ("failed", "Failed"),
-}
+@router.post("/twilio/inbound", include_in_schema=False)
+async def twilio_inbound(request: Request) -> Response:
+    """Twilio inbound-call webhook.
+
+    The response is TwiML. A verified number always creates at most one call;
+    unavailable routing returns the configured fallback message or human
+    destination without exposing internal account/workspace details.
+    """
+
+    params = await _twilio_form(request)
+    account_sid = params.get("AccountSid", "").strip()
+    if not account_sid:
+        raise HTTPException(status_code=400, detail="AccountSid is required")
+    engine = request.app.state.engine
+    account = _twilio_account(engine, account_sid)
+    if account is None:
+        raise HTTPException(status_code=403, detail="Unknown Twilio account")
+    _require_valid_twilio_signature(request, params, account.credentials.auth_token)
+    call_sid = params.get("CallSid", "").strip()
+    if not call_sid:
+        raise HTTPException(status_code=400, detail="CallSid is required")
+    with Session(engine) as session:
+        registration = resolve_verified_inbound_number(
+            session, account_sid, params.get("To", "")
+        )
+    if registration is None:
+        raise HTTPException(status_code=404, detail="Unknown or unverified Twilio number")
+    try:
+        result = create_inbound_call(
+            engine,
+            account_sid=account_sid,
+            credentials=account.credentials,
+            registration=registration,
+            params=params,
+        )
+    except CarrierAuthenticationError as exc:
+        raise HTTPException(status_code=403, detail="Twilio account is unavailable") from exc
+    except CarrierVerificationError as exc:
+        raise HTTPException(status_code=409, detail="Inbound number verification failed") from exc
+    return Response(content=result.twiml, media_type="application/xml")
 
 
 @router.post("/twilio/status", include_in_schema=False)
 async def twilio_status(request: Request) -> Response:
-    form = await request.form()
-    params = {key: str(value) for key, value in form.items()}
-    if not _twilio_signature_valid(request, params):
-        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
-    call_sid = params.get("CallSid", "")
-    call_status = params.get("CallStatus", "")
-    if not call_sid:
-        raise HTTPException(status_code=400, detail="CallSid is required")
-    mapped = TWILIO_STATUS_MAP.get(call_status)
-    if mapped is None:
-        return Response(status_code=204)
-    status_value, outcome = mapped
+    params = await _twilio_form(request)
+    account_sid = params.get("AccountSid", "").strip()
+    if not account_sid:
+        raise HTTPException(status_code=400, detail="AccountSid is required")
     engine = request.app.state.engine
-    with Session(engine) as session:
-        call = session.exec(select(Call).where(Call.provider_call_id == call_sid)).first()
-        if call is None:
-            raise HTTPException(status_code=404, detail="Call not found")
-        call.status = status_value
-        call.outcome = outcome
-        duration = params.get("CallDuration", "")
-        if duration.isdigit():
-            call.duration_sec = int(duration)
-        if status_value in {"completed", "missed", "failed"}:
-            call.ended_at = utcnow()
-        session.add(call)
-        session.commit()
+    account = _twilio_account(engine, account_sid)
+    if account is None:
+        raise HTTPException(status_code=403, detail="Unknown Twilio account")
+    _require_valid_twilio_signature(request, params, account.credentials.auth_token)
+    if not params.get("CallSid", "").strip():
+        raise HTTPException(status_code=400, detail="CallSid is required")
+    try:
+        result = record_status_callback(
+            engine,
+            account=account,
+            params=params,
+            call_id_hint=request.query_params.get("call_id"),
+        )
+    except CarrierAuthenticationError as exc:
+        raise HTTPException(
+            status_code=403, detail="Callback is not valid for this account"
+        ) from exc
+    except CarrierVerificationError as exc:
+        raise HTTPException(
+            status_code=400, detail="Invalid carrier status callback"
+        ) from exc
+    if result.outcome == "unknown":
+        raise HTTPException(status_code=404, detail="Call not found")
     return Response(status_code=204)
 
 
 @router.websocket("/twilio/media")
 async def twilio_media_stream(websocket: WebSocket) -> None:
-    """Twilio Media Streams bridge for real carrier audio.
+    """Legacy Twilio Media Streams bridge.
 
-    Twilio connects here after a TwiML ``<Start><Stream>`` instruction. The
-    stream's ``customParameters`` must include ``call_id`` and ``session_id`` so
-    the bridge can resolve the tenant-scoped call and runtime session.
+    This path is disabled unless ``ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED`` and a
+    shared media token are configured. It is not the production carrier-audio
+    path and is not qualified by call-control tests.
     """
     await run_twilio_media_stream(websocket, websocket.app.state.engine)
 

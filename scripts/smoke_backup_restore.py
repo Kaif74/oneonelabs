@@ -567,7 +567,11 @@ def main() -> int:
         assert public_payload["authenticated"] is False
         combined = create.stdout + verify.stdout + public.stdout
         assert PASSPHRASE not in combined
+        assert SECRET_KEY not in combined
         assert seeded["provider_plaintext"] not in combined
+        archive_bytes = archive_path.read_bytes()
+        for secret in (PASSPHRASE, SECRET_KEY, seeded["provider_plaintext"]):
+            assert secret.encode("utf-8") not in archive_bytes, "plaintext leaked into archive"
 
         wrong = secrets_dir / "wrong-passphrase"
         write_private(wrong, "the wrong passphrase entirely\n")
@@ -612,7 +616,7 @@ def main() -> int:
         log("truncated and tampered archives rejected")
 
         restore_started = time.time()
-        tool(
+        restore_result = tool(
             f"oneone-backup-restore-{suffix}",
             [
                 "restore",
@@ -640,8 +644,12 @@ def main() -> int:
             },
         )
         restore_seconds = round(time.time() - restore_started, 2)
+        assert PASSPHRASE not in (restore_result.stdout + restore_result.stderr)
+        assert seeded["provider_plaintext"] not in (restore_result.stdout + restore_result.stderr)
         restored_key = (restore_secrets / "oneone-secret-key").read_text(encoding="utf-8")
         assert restored_key == SECRET_KEY
+        assert not list(backup_dir.glob(".*")), "retained temporary files in the backup directory"
+        assert not list(temp_root.rglob(".oneone-*")), "retained restore staging files"
         log(f"restored into the fresh target in {restore_seconds}s")
 
         from sqlalchemy import create_engine, text

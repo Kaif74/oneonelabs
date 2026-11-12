@@ -13,6 +13,11 @@ from sqlmodel import SQLModel, select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.core.config import get_settings
+from app.embeddings import (
+    EmbeddingIdentity,
+    EmbeddingModelMismatchError,
+    current_embedding_identity,
+)
 from app.execution_config import current_config
 from app.models import (
     Agent,
@@ -21,6 +26,9 @@ from app.models import (
     Guardrail,
     KnowledgeChunk,
     KnowledgeDocument,
+    KnowledgeIndex,
+    KnowledgeIndexDocument,
+    KnowledgeIndexVersion,
     Procedure,
     ProviderConnection,
     Tool,
@@ -37,6 +45,7 @@ class AgentRelease(SQLModel, table=True):
     agent_id: str = DBField(foreign_key="agents.id", max_length=64, index=True)
     label: str = DBField(default="", max_length=120)
     digest: str = DBField(max_length=64)
+    knowledge_index_version_id: str | None = DBField(default=None, max_length=64, index=True)
     snapshot: dict = DBField(sa_column=Column(JSON, nullable=False))
     created_by: str = DBField(max_length=64)
     created_at: datetime = DBField(default_factory=utcnow)
@@ -54,7 +63,40 @@ def reject_release_update(*_):
     raise RuntimeError("Published releases are immutable")
 
 
-def capture_config(session, agent):
+def _version_identity(version: KnowledgeIndexVersion) -> EmbeddingIdentity:
+    return EmbeddingIdentity(
+        provider=version.provider,
+        model=version.model,
+        revision=version.model_revision,
+        dimensions=version.dimensions,
+        endpoint=version.endpoint,
+        artifact=version.artifact,
+        artifact_revision=version.artifact_revision,
+        artifact_sha256=version.artifact_sha256,
+        query_prefix=version.query_prefix,
+        passage_prefix=version.passage_prefix,
+        normalize=version.normalize,
+        pooling=version.pooling,
+    )
+
+
+def _active_index_version(
+    session, agent
+) -> tuple[KnowledgeIndex | None, KnowledgeIndexVersion | None]:
+    index = session.get(KnowledgeIndex, agent.workspace_id)
+    if index is None or not index.active_version_id or index.active_version_stale:
+        return index, None
+    version = session.get(KnowledgeIndexVersion, index.active_version_id)
+    if (
+        version is None
+        or version.status != "ready"
+        or version.workspace_id != agent.workspace_id
+    ):
+        return index, None
+    return index, version
+
+
+def capture_config(session, agent, *, require_ready_index: bool = False):
     def rows(model, statement):
         return [row.model_dump(mode="json") for row in session.exec(statement).all()]
 
@@ -69,28 +111,113 @@ def capture_config(session, agent):
         }
         data["credential_headers"] = [key for key in tool.headers if sensitive_header(key)]
         tool_data.append(data)
-    documents = session.exec(
-        select(KnowledgeDocument).where(KnowledgeDocument.status == "indexed")
-    ).all()
-    documents = [row for row in documents if not row.agent_ids or agent.id in row.agent_ids]
-    ids = [row.id for row in documents]
-    chunks = (
-        session.exec(select(KnowledgeChunk).where(KnowledgeChunk.document_id.in_(ids))).all()
-        if ids
-        else []
-    )
-    chunk_data = []
-    for row in chunks:
-        vector = row.embedding
-        chunk_data.append(
+
+    index, version = _active_index_version(session, agent)
+    if version is not None:
+        identity = _version_identity(version)
+        if identity.has_vectors:
+            try:
+                identity.require_compatible(
+                    current_embedding_identity(), context="active index version"
+                )
+            except EmbeddingModelMismatchError as exc:
+                if require_ready_index:
+                    raise ValueError(str(exc)) from exc
+                version = None
+
+    snapshot: dict = {"schema": 1}
+    if version is not None:
+        identity = _version_identity(version)
+        pinned_documents = session.exec(
+            select(KnowledgeIndexDocument).where(
+                KnowledgeIndexDocument.version_id == version.id
+            )
+        ).all()
+        pinned_documents = [
+            row
+            for row in pinned_documents
+            if not row.agent_ids or agent.id in row.agent_ids
+        ]
+        embedding = identity.as_dict()
+        embedding.update(
             {
-                "id": row.id,
-                "document_id": row.document_id,
-                "ordinal": row.ordinal,
-                "text": row.text,
-                "embedding": list(map(float, vector)) if vector is not None else None,
+                "embedding_base_url": identity.endpoint,
+                "embedding_model": identity.model,
+                "embedding_dimensions": identity.dimensions,
             }
         )
+        snapshot = {
+            "schema": 2,
+            "knowledge_index_version_id": version.id,
+            "knowledge_index": {
+                "id": version.id,
+                "provider": version.provider,
+                "model": version.model,
+                "revision": version.model_revision,
+                "dimensions": version.dimensions,
+                "artifact": version.artifact,
+                "artifact_revision": version.artifact_revision,
+                "artifact_sha256": version.artifact_sha256,
+                "document_count": len(pinned_documents),
+                "chunk_count": sum(row.chunks_count for row in pinned_documents),
+                "document_ids": sorted(row.source_document_id for row in pinned_documents),
+                "ready_at": version.ready_at.isoformat() if version.ready_at else None,
+            },
+            "embedding": embedding,
+            "documents": [
+                {
+                    "id": row.source_document_id,
+                    "name": row.name,
+                    "agent_ids": row.agent_ids,
+                    "status": "indexed",
+                    "revision": row.source_revision,
+                }
+                for row in pinned_documents
+            ],
+        }
+    else:
+        if index is not None and require_ready_index:
+            raise ValueError(
+                "Knowledge sources changed; build and activate a fresh index version "
+                "before publishing"
+            )
+        documents = session.exec(
+            select(KnowledgeDocument).where(KnowledgeDocument.status == "indexed")
+        ).all()
+        documents = [
+            row for row in documents if not row.agent_ids or agent.id in row.agent_ids
+        ]
+        ids = [row.id for row in documents]
+        chunks = (
+            session.exec(
+                select(KnowledgeChunk).where(KnowledgeChunk.document_id.in_(ids))
+            ).all()
+            if ids
+            else []
+        )
+        chunk_data = []
+        for row in chunks:
+            vector = row.embedding
+            chunk_data.append(
+                {
+                    "id": row.id,
+                    "document_id": row.document_id,
+                    "ordinal": row.ordinal,
+                    "text": row.text,
+                    "embedding": list(map(float, vector)) if vector is not None else None,
+                }
+            )
+        snapshot["documents"] = [
+            {
+                "id": row.id,
+                "name": row.name,
+                "agent_ids": row.agent_ids,
+                "status": row.status,
+            }
+            for row in documents
+        ]
+        snapshot["chunks"] = chunk_data
+
     binding = session.get(AgentConnection, agent.id)
     providers = {}
     for kind in ("llm", "speech"):
@@ -123,38 +250,35 @@ def capture_config(session, agent):
             )
         except (WorkflowContractError, WorkflowValidationError) as exc:
             raise ValueError(f"Workflow is invalid: {exc}") from exc
-    snapshot = {
-        "embedding": {
+    if "embedding" not in snapshot:
+        snapshot["embedding"] = {
             key: getattr(get_settings(), key)
             for key in (
                 "embedding_base_url",
                 "embedding_model",
                 "embedding_dimensions",
             )
-        },
-        "schema": 1,
-        "agent": agent_snapshot(agent),
-        "providers": providers,
-        "tools": tool_data,
-        "guardrails": rows(
-            Guardrail,
-            select(Guardrail)
-            .where(Guardrail.agent_id == agent.id, Guardrail.enabled.is_(True))
-            .order_by(Guardrail.created_at, Guardrail.id),
-        ),
-        "procedures": rows(
-            Procedure,
-            select(Procedure)
-            .where(Procedure.agent_id == agent.id, Procedure.enabled.is_(True))
-            .order_by(Procedure.position, Procedure.created_at, Procedure.id),
-        ),
-        "workflow": workflow_data,
-        "documents": [
-            {"id": row.id, "name": row.name, "agent_ids": row.agent_ids, "status": row.status}
-            for row in documents
-        ],
-        "chunks": chunk_data,
-    }
+        }
+    snapshot.update(
+        {
+            "agent": agent_snapshot(agent),
+            "providers": providers,
+            "tools": tool_data,
+            "guardrails": rows(
+                Guardrail,
+                select(Guardrail)
+                .where(Guardrail.agent_id == agent.id, Guardrail.enabled.is_(True))
+                .order_by(Guardrail.created_at, Guardrail.id),
+            ),
+            "procedures": rows(
+                Procedure,
+                select(Procedure)
+                .where(Procedure.agent_id == agent.id, Procedure.enabled.is_(True))
+                .order_by(Procedure.position, Procedure.created_at, Procedure.id),
+            ),
+            "workflow": workflow_data,
+        }
+    )
     if len(json.dumps(snapshot).encode()) > 8_000_000:
         raise ValueError("Execution configuration exceeds 8 MB; reduce the attached knowledge set")
     return snapshot
@@ -191,6 +315,7 @@ class ReleaseRead(BaseModel):
     agent_id: str
     label: str
     digest: str
+    knowledge_index_version_id: str | None = None
     created_by: str
     created_at: datetime
 
@@ -201,7 +326,7 @@ def publish(agent_id: str, payload: PublishRequest, session: WorkspaceSessionDep
     if agent is None:
         raise HTTPException(404, "Agent not found")
     try:
-        snapshot = capture_config(session, agent)
+        snapshot = capture_config(session, agent, require_ready_index=True)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if not snapshot["providers"]["llm"]:
@@ -211,6 +336,7 @@ def publish(agent_id: str, payload: PublishRequest, session: WorkspaceSessionDep
         agent_id=agent_id,
         label=payload.label,
         snapshot=snapshot,
+        knowledge_index_version_id=snapshot.get("knowledge_index_version_id"),
         created_by=admin.user.id,
         digest=hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest(),
     )

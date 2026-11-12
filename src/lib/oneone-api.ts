@@ -34,6 +34,8 @@ import type {
   IssueStats,
   IssueStatus,
   KnowledgeDocument,
+  KnowledgeIndexState,
+  KnowledgeIndexVersion,
   KnowledgeJob,
   KnowledgeSubmission,
   PhoneCall,
@@ -290,6 +292,30 @@ interface ApiKnowledgeDocument {
 interface ApiKnowledgeSubmission {
   document: ApiKnowledgeDocument;
   job: ApiKnowledgeJob | null;
+}
+
+interface ApiKnowledgeIndexVersion {
+  id: string;
+  status: string;
+  active: boolean;
+  provider: string;
+  model: string;
+  model_revision: string;
+  dimensions: number;
+  document_count: number;
+  chunk_count: number;
+  token_count: number;
+  failure_reason: string;
+  created_at: string;
+  ready_at: string | null;
+}
+
+interface ApiKnowledgeIndexList {
+  active_version_id: string | null;
+  active_version_stale: boolean;
+  building_job_id: string | null;
+  rebuild_requested: boolean;
+  versions: ApiKnowledgeIndexVersion[];
 }
 
 interface ApiTool {
@@ -984,6 +1010,30 @@ function mapKnowledgeSubmission(submission: ApiKnowledgeSubmission): KnowledgeSu
     job: submission.job ? mapKnowledgeJob(submission.job) : null,
   };
 }
+
+function mapKnowledgeIndexVersion(version: ApiKnowledgeIndexVersion): KnowledgeIndexVersion {
+  return {
+    id: version.id,
+    status: oneOf(
+      ["building", "ready", "failed"] as const,
+      version.status,
+      "building"
+    ),
+    active: version.active,
+    provider: version.provider,
+    model: version.model,
+    modelRevision: version.model_revision,
+    dimensions: version.dimensions,
+    documentCount: version.document_count,
+    chunkCount: version.chunk_count,
+    tokenCount: version.token_count,
+    failureReason: version.failure_reason,
+    createdAt: version.created_at,
+    readyAt: version.ready_at,
+  };
+}
+
+export type { KnowledgeIndexState, KnowledgeIndexVersion };
 
 function mapTool(tool: ApiTool): Tool {
   return {
@@ -1885,6 +1935,17 @@ export async function getKnowledgeJob(jobId: string): Promise<KnowledgeJob> {
     `/knowledge/jobs/${encodeURIComponent(jobId)}`
   );
   return mapKnowledgeJob(data);
+}
+
+export async function listKnowledgeIndexes(): Promise<KnowledgeIndexState> {
+  const data = await apiGet<ApiKnowledgeIndexList>("/knowledge/indexes");
+  return {
+    activeVersionId: data.active_version_id,
+    activeVersionStale: data.active_version_stale,
+    buildingJobId: data.building_job_id,
+    rebuildRequested: data.rebuild_requested,
+    versions: data.versions.map(mapKnowledgeIndexVersion),
+  };
 }
 
 export async function retryKnowledgeJob(jobId: string): Promise<KnowledgeSubmission> {

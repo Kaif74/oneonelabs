@@ -20,6 +20,8 @@ dependencies = [
     "redis>=5,<7",
     "celery[redis]>=5.4,<6",
     "websockets>=15,<17",
+    "onnxruntime>=1.20,<2",
+    "tokenizers>=0.20,<1",
 ]
 
 [project.optional-dependencies]

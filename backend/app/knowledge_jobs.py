@@ -36,7 +36,13 @@ from app.ingestion import (
     fetch_url_text,
 )
 from app.knowledge import IndexBuild, NoIndexableTextError, build_index, install_index
-from app.knowledge_queue import publish_job
+from app.knowledge_indexes import (
+    cleanup_versions,
+    recover_index_jobs,
+    request_index_build,
+    touch_index,
+)
+from app.knowledge_queue import publish_index_job, publish_job
 from app.models import KnowledgeChunk, KnowledgeDocument, KnowledgeJob, utcnow
 from app.storage import SourceMissingError, StorageError, get_storage
 
@@ -349,17 +355,17 @@ def _finalize(
     claim_token: str,
     build: IndexBuild,
     now: datetime,
-) -> str:
+) -> tuple[str, str | None]:
     with TenantSession(engine, workspace_id=workspace_id) as session:
         source = session.get(KnowledgeJob, job_id)
         if source is None:
-            return "missing"
+            return "missing", None
         document = _locked_document(session, source.document_id)
         job = _locked_job(session, job_id)
         if job is None:
-            return "missing"
+            return "missing", None
         if job.status != "running" or job.claim_token != claim_token:
-            return "lost_claim"
+            return "lost_claim", None
 
         if document is None:
             _fail_job_in_session(
@@ -370,7 +376,7 @@ def _finalize(
                 touch_document=False,
             )
             session.commit()
-            return "stale"
+            return "stale", None
 
         if document.revision != job.document_revision:
             _fail_job_in_session(
@@ -381,9 +387,18 @@ def _finalize(
                 touch_document=False,
             )
             session.commit()
-            return "stale"
+            return "stale", None
 
         install_index(session, document, build)
+        touch_index(session, workspace_id, now=now)
+        index_job, _created = request_index_build(
+            session,
+            workspace_id=workspace_id,
+            requested_by="document_job",
+            reason="document_indexed",
+            now=now,
+        )
+        publish_index_id = index_job.id if index_job.status == "queued" else None
         job.status = "completed"
         job.error = ""
         job.finished_at = now
@@ -393,7 +408,7 @@ def _finalize(
         job.lease_expires_at = None
         session.add(job)
         session.commit()
-        return "completed"
+        return "completed", publish_index_id
 
 
 def _record_failure(
@@ -510,6 +525,7 @@ def process_job(
     storage=None,
     index_builder: Callable[[str], IndexBuild] | None = None,
     publish: Callable[[str, str], bool] | None = None,
+    publish_index: Callable[[str, str], bool] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Process one job. Safe for repeated delivery and cross-workspace rejection."""
@@ -574,7 +590,7 @@ def process_job(
         }
 
     try:
-        result = _finalize(
+        result, index_job_id = _finalize(
             active_engine,
             job_id=job_id,
             workspace_id=workspace_id,
@@ -595,6 +611,8 @@ def process_job(
         )
         return {"status": status, "reason": "finalization_error"}
 
+    if index_job_id:
+        (publish_index or publish_index_job)(index_job_id, workspace_id)
     if result == "completed" and snapshot["source_kind"] == "upload":
         _cleanup_completed_source(
             engine=active_engine,
@@ -838,13 +856,30 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "recover":
         interval = args.interval or get_settings().knowledge_recovery_interval_seconds
         while True:
-            print(json.dumps(recover_jobs(), sort_keys=True), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "documents": recover_jobs(),
+                        "index_versions": recover_index_jobs(),
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
             if not args.loop:
                 return 0
             time.sleep(max(1, interval))
     if args.command == "cleanup":
         print(
-            json.dumps(cleanup_jobs(retention_days=args.retention_days), sort_keys=True),
+            json.dumps(
+                {
+                    "jobs": cleanup_jobs(retention_days=args.retention_days),
+                    "index_versions": cleanup_versions(
+                        retention_days=args.retention_days
+                    ),
+                },
+                sort_keys=True,
+            ),
             flush=True,
         )
         return 0

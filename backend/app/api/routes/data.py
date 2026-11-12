@@ -16,7 +16,9 @@ from sqlmodel import select
 
 from app.api.deps import AdminDep, PrincipalDep, WorkspaceSessionDep
 from app.core.db import TenantSession
+from app.knowledge_indexes import request_index_build, touch_index
 from app.knowledge_jobs import delete_document_records
+from app.knowledge_queue import publish_index_job
 from app.models import (
     Agent,
     AgentTest,
@@ -508,7 +510,20 @@ def purge_workspace_data(
     else:
         deleted, unlinked = _purge_all(session)
 
+    index_job = None
+    if scope in {"knowledge", "all"}:
+        now = utcnow()
+        touch_index(session, session.workspace_id, now=now)
+        index_job, _created = request_index_build(
+            session,
+            workspace_id=session.workspace_id,
+            requested_by=principal.user.id,
+            reason="workspace_purge",
+            now=now,
+        )
     session.commit()
+    if index_job is not None and index_job.status == "queued":
+        publish_index_job(index_job.id, session.workspace_id)
     return PurgeResponse(
         scope=scope,
         deleted=deleted,

@@ -264,6 +264,9 @@ class KnowledgeDocument(SQLModel, table=True):
     tokens_count: int = Field(default=0, ge=0)
     status: str = Field(default="indexed", max_length=16, index=True)
     revision: int = Field(default=0, ge=0, index=True)
+    embedding_identity: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
     agent_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
@@ -347,6 +350,192 @@ class KnowledgeJob(SQLModel, table=True):
     updated_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class KnowledgeIndex(SQLModel, table=True):
+    """Workspace pointer to the latest ready immutable index version."""
+
+    __tablename__ = "knowledge_indexes"
+
+    workspace_id: str = Field(primary_key=True, foreign_key="workspaces.id", max_length=64)
+    active_version_id: str | None = Field(default=None, max_length=64, index=True)
+    building_job_id: str | None = Field(default=None, max_length=64, index=True)
+    active_version_stale: bool = Field(default=True)
+    rebuild_requested: bool = Field(default=False)
+    source_generation: int = Field(default=0, ge=0)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class KnowledgeIndexVersion(SQLModel, table=True):
+    """Immutable snapshot of source documents, chunks and embedding identity."""
+
+    __tablename__ = "knowledge_index_versions"
+    __table_args__ = (
+        Index("ix_knowledge_index_versions_workspace_status", "workspace_id", "status"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    status: str = Field(default="building", max_length=16, index=True)
+    provider: str = Field(default="lexical", max_length=16)
+    model: str = Field(default="", max_length=200)
+    model_revision: str = Field(default="", max_length=120)
+    dimensions: int = Field(default=EMBEDDING_DIMENSIONS, ge=1)
+    endpoint: str = Field(default="", max_length=500)
+    artifact: str = Field(default="", max_length=200)
+    artifact_revision: str = Field(default="", max_length=120)
+    artifact_sha256: str = Field(default="", max_length=64)
+    query_prefix: str = Field(default="", max_length=32)
+    passage_prefix: str = Field(default="", max_length=32)
+    normalize: bool = Field(default=True)
+    pooling: str = Field(default="none", max_length=32)
+    chunking: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    source_manifest: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    document_count: int = Field(default=0, ge=0)
+    chunk_count: int = Field(default=0, ge=0)
+    token_count: int = Field(default=0, ge=0)
+    failure_reason: str = Field(default="", max_length=1000)
+    created_by: str = Field(default="", max_length=64)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    ready_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    failed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class KnowledgeIndexJob(SQLModel, table=True):
+    """Durable build request; mirrors the document job lease semantics."""
+
+    __tablename__ = "knowledge_index_jobs"
+    __table_args__ = (
+        Index("ix_knowledge_index_jobs_status_available", "status", "available_at"),
+        Index("ix_knowledge_index_jobs_workspace_status", "workspace_id", "status"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    version_id: str = Field(foreign_key="knowledge_index_versions.id", max_length=64, index=True)
+    status: str = Field(default="queued", max_length=16, index=True)
+    requested_by: str = Field(default="", max_length=64)
+    reason: str = Field(default="source_change", max_length=64)
+    source_generation: int = Field(default=0, ge=0)
+    attempts: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    error: str = Field(default="", max_length=1000)
+    claim_token: str | None = Field(default=None, max_length=64)
+    locked_by: str | None = Field(default=None, max_length=120)
+    available_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    dispatched_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    lease_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    started_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    finished_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class KnowledgeIndexDocument(SQLModel, table=True):
+    """Document metadata copied into one immutable version."""
+
+    __tablename__ = "knowledge_index_documents"
+    __table_args__ = (
+        UniqueConstraint(
+            "version_id", "source_document_id", name="uq_knowledge_index_documents_version_source"
+        ),
+        Index(
+            "ix_knowledge_index_documents_version_source",
+            "version_id",
+            "source_document_id",
+        ),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    version_id: str = Field(
+        foreign_key="knowledge_index_versions.id", max_length=64, index=True
+    )
+    source_document_id: str = Field(max_length=64, index=True)
+    name: str = Field(max_length=240)
+    type: str = Field(default="Text", max_length=16)
+    content_hash: str = Field(default="", max_length=64)
+    source_revision: int = Field(default=0, ge=0)
+    size_bytes: int = Field(default=0, ge=0)
+    chunks_count: int = Field(default=0, ge=0)
+    tokens_count: int = Field(default=0, ge=0)
+    agent_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+
+
+class KnowledgeIndexChunk(SQLModel, table=True):
+    """Chunk text and vector copied into one immutable version."""
+
+    __tablename__ = "knowledge_index_chunks"
+    __table_args__ = (
+        UniqueConstraint(
+            "version_id",
+            "source_document_id",
+            "ordinal",
+            name="uq_knowledge_index_chunks_version_document_ordinal",
+        ),
+        Index(
+            "ix_knowledge_index_chunks_version_document",
+            "version_id",
+            "source_document_id",
+            "ordinal",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    version_id: str = Field(
+        foreign_key="knowledge_index_versions.id", max_length=64, index=True
+    )
+    index_document_id: str = Field(
+        foreign_key="knowledge_index_documents.id", max_length=64, index=True
+    )
+    source_document_id: str = Field(max_length=64, index=True)
+    ordinal: int = Field(default=0, ge=0)
+    text: str = Field(sa_column=Column(Text, nullable=False))
+    tokens: int = Field(default=0, ge=0)
+    embedding: list[float] | None = Field(
+        default=None,
+        sa_column=Column(
+            Vector(EMBEDDING_DIMENSIONS).with_variant(JSON(), "sqlite"),
+            nullable=True,
+        ),
     )
 
 
@@ -763,6 +952,7 @@ class RuntimeSession(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
     )
     release_id: str | None = Field(default=None, max_length=64)
+    knowledge_index_version_id: str | None = Field(default=None, max_length=64, index=True)
     execution_snapshot: dict[str, Any] = Field(
         default_factory=dict, sa_column=Column(JSON, nullable=False)
     )

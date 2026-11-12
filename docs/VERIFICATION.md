@@ -84,7 +84,11 @@ verifies a failed rebuild preserves the prior chunks/count/status, rejects embed
 mismatches and checks retained-source cleanup. `backend/tests/test_knowledge.py` covers the
 workspace-scoped async API, job list/detail/retry, cross-workspace rejection, private upload
 storage and English/Hindi retrieval. The PostgreSQL run above adds restricted-role job scoping
-and claiming.
+and claiming. `backend/tests/test_knowledge_indexes.py` covers immutable workspace index
+versions, atomic activation, stale-source rejection, failed-rebuild retention, embedding
+identity mismatches, release/preview pinning, retention and workspace isolation. The new
+`backend/tests/test_knowledge_version_pinning.py` adds version-pinning, legacy schema-1
+snapshot and embedding-identity enforcement checks.
 
 These pytest cases are deterministic component tests. For a real Linux worker check,
 use the disposable PostgreSQL/Redis services above, then run from the repository root:
@@ -102,6 +106,20 @@ a controlled local HTTP fetch, expires the lease, runs recovery and verifies com
 after restart. It deletes its own container/workspace and uses no AI provider. The test
 explicitly permits its private local HTTP source; this is not a production endpoint-policy
 setting or a full Compose/installation acceptance test.
+
+For a reproducible real-model check, provision the pinned cache as described in
+`operations.md`, then run from the repository root:
+
+```powershell
+backend/.venv/Scripts/python.exe scripts/check_local_embeddings.py
+```
+
+The script uses a disposable SQLite database and makes no network or model-download calls.
+It loads the local CPU artifact with checksum verification, drives four English/Hindi
+documents through the real document and version jobs, asserts 4/4 top-1 retrieval, and
+reports load time, RSS and per-query latency. It exits non-zero on any failure. Compose
+deployments provision the same cache with
+`docker compose --profile embeddings run --rm model-provisioner`.
 
 For an API-level manual restart check, submit an upload or reindex with the worker
 stopped, confirm the document/job remains `queued`, start `knowledge-worker`, and confirm one

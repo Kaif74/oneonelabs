@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 import zipfile
@@ -194,7 +195,10 @@ def _safe_log_code(redactor: SecretRedactor, value: str) -> str | None:
 def _safe_logs(path: Path, redactor: SecretRedactor) -> tuple[bytes, dict[str, Any]]:
     stats = {"included_lines": 0, "skipped_lines": 0, "truncated": False}
     try:
-        size = path.stat().st_size
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise BundleError("The log path is not a regular file")
+        size = info.st_size
         with path.open("rb") as handle:
             raw = handle.read(MAX_LOG_BYTES + 1)
     except OSError as exc:

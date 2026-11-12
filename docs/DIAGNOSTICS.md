@@ -169,7 +169,9 @@ are never copied.
   maximum 30s) and a bounded collection deadline. A dependency that hangs
   produces an `unavailable` result instead of blocking the command.
 - The optional external probe stops after a bounded budget even if an
-  individual DNS lookup is slow; the command still returns at its deadline.
+  individual DNS lookup is slow; DNS resolution is not separately interruptible,
+  so the overall run's wall-clock deadline (at most 300 seconds) is the real
+  bound and the command still returns at that deadline.
 - At most `--concurrency` checks run at once (default 4, maximum 8).
 - A failed dependency still leaves every other result in the report.
 - Checks never write customer records, never apply migrations, never create

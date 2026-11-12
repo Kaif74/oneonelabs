@@ -574,6 +574,27 @@ def test_redaction_removes_known_secrets_and_credential_urls():
     assert "[REDACTED]" in cleaned
 
 
+def test_redaction_removes_quoted_json_credentials():
+    redactor = SecretRedactor()
+    message = (
+        'body={"api_key": "abcdef1234567890", "password": "hunter2xyz", '
+        '"authorization": "Bearer abcdefghijklmnop"}'
+    )
+    cleaned = redactor.redact(message)
+    assert "abcdef1234567890" not in cleaned
+    assert "hunter2xyz" not in cleaned
+    assert "abcdefghijklmnop" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+
+def test_redaction_removes_short_configured_secrets():
+    redactor = SecretRedactor(["tok12", "abcd"])
+    cleaned = redactor.redact("value is tok12 and abcd here")
+    assert "tok12" not in cleaned
+    assert "abcd" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+
 def test_probe_exceptions_are_sanitized(monkeypatch, migrated_engine, tmp_path):
     def broken_engine(_ctx):
         raise RuntimeError(

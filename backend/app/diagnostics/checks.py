@@ -639,10 +639,11 @@ def _voice_workers(ctx: DiagnosticContext) -> tuple[list[dict[str, Any]], bool]:
             key = f"oneone:voice:worker:{worker_id}"
             data = client.hgetall(key)
             decoded = {_decode(name): _decode(value) for name, value in (data or {}).items()}
+            display_id = ctx.redactor.redact(worker_id, max_length=80)
             if not decoded:
                 workers.append(
                     {
-                        "worker_id": worker_id,
+                        "worker_id": display_id,
                         "capacity": 0,
                         "active": 0,
                         "draining": False,
@@ -657,7 +658,7 @@ def _voice_workers(ctx: DiagnosticContext) -> tuple[list[dict[str, Any]], bool]:
             active = int(client.zcount(f"{key}:sessions", int(now * 1000), "+inf"))
             workers.append(
                 {
-                    "worker_id": worker_id,
+                    "worker_id": display_id,
                     "capacity": int(decoded.get("capacity", 0) or 0),
                     "active": active,
                     "draining": decoded.get("draining") == "1",

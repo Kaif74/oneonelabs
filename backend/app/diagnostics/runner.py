@@ -28,6 +28,10 @@ from app.diagnostics.models import (
 from app.diagnostics.redaction import SecretRedactor
 from app.limits import redis_client
 
+# Absolute wall-clock ceiling for one diagnostics run, independent of how many
+# checks are configured, so one hung probe cannot extend the run without bound.
+MAX_WALL_SECONDS = 300.0
+
 MAX_TIMEOUT_SECONDS = 30.0
 MIN_TIMEOUT_SECONDS = 0.5
 MAX_CONCURRENCY = 8
@@ -160,7 +164,10 @@ def _run_bounded(
     for thread in threads:
         thread.start()
 
-    deadline = time.monotonic() + timeout * max(1, math.ceil(len(specs) / concurrency)) + 1.0
+    deadline = time.monotonic() + min(
+        MAX_WALL_SECONDS,
+        timeout * max(1, math.ceil(len(specs) / concurrency)) + 1.0,
+    )
     timed_out: set[str] = set()
     with condition:
         while len(results) < len(specs):

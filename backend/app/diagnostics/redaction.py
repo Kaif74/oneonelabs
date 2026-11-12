@@ -35,12 +35,13 @@ _QUERY_SECRET = re.compile(
     r"(?i)([?&](?:access_token|api_key|apikey|auth|key|password|secret|token)=)[^&\s#]+"
 )
 _AUTH_HEADER = re.compile(
-    r"(?i)\b(authorization|proxy-authorization)\s*:\s*(?:bearer|basic)?\s*[^\s,;]+"
+    r"(?i)\b(authorization|proxy-authorization)['\"]?\s*:\s*['\"]?\s*"
+    r"(?:bearer|basic)?\s*['\"]?[^\s,;\"']+"
 )
 _BEARER = re.compile(r"(?i)\b(bearer)\s+[a-z0-9._~+/=-]{8,}")
 _KEY_VALUE = re.compile(
     r"(?i)\b(api[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|"
-    r"password|passwd|secret[_-]?key|token)\b\s*[:=]\s*[\"']?[^\s\"',;]+"
+    r"password|passwd|secret[_-]?key|token)\b['\"]?\s*[:=]\s*[\"']?[^\s\"',;]+"
 )
 _JWT = re.compile(
     r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
@@ -77,7 +78,7 @@ def environment_secrets() -> list[str]:
 
     values: list[str] = []
     for name, value in os.environ.items():
-        if not name.startswith("ONEONE_") or not value or len(value) < 6:
+        if not name.startswith("ONEONE_") or not value or len(value) < 4:
             continue
         upper = name.upper()
         if any(
@@ -95,7 +96,7 @@ class SecretRedactor:
         unique = {
             value
             for value in secrets
-            if isinstance(value, str) and len(value) >= 6 and value.strip()
+            if isinstance(value, str) and len(value) >= 4 and value.strip()
         }
         # Longest first so a secret containing another secret still disappears.
         self._secrets = sorted(unique, key=len, reverse=True)
@@ -122,6 +123,11 @@ class SecretRedactor:
         text = str(value)
         text = _ANSI.sub("", text)
         text = _CONTROL.sub(" ", text)
+        # Bound the work before running substitutions so a multi-megabyte
+        # exception message cannot drive unbounded regex/allocation cost.
+        raw_limit = max(256, max_length * 4)
+        if len(text) > raw_limit:
+            text = text[:raw_limit]
         if self._home_pattern is not None:
             text = self._home_pattern.sub("~", text)
         for secret in self._secrets:

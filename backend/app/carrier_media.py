@@ -33,11 +33,13 @@ from xml.sax.saxutils import quoteattr
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.engine import Engine
-from sqlmodel import Session
+from sqlmodel import Session, select
 
+from app.carrier import CarrierAuthenticationError
 from app.core.config import Settings, get_settings
 from app.core.db import TenantSession
 from app.deepgram_audio import speech_config, stream_deepgram
+from app.limits import acquire_socket, release_socket
 from app.models import Call, Conversation, PhoneNumber, RuntimeSession, utcnow
 from app.publication import AgentRelease
 from app.session_lifecycle import as_utc, session_deadline_expired
@@ -149,9 +151,7 @@ def mint_media_token(
     return f"{body}.{signature}"
 
 
-def verify_media_token(
-    secret: str, token: str, *, now: int | None = None
-) -> MediaClaims:
+def verify_media_token(secret: str, token: str, *, now: int | None = None) -> MediaClaims:
     if not token or "." not in token:
         raise MediaAuthorizationError("Media authorization is missing", close_code=CLOSE_FORBIDDEN)
     body, _, signature = token.partition(".")
@@ -159,9 +159,7 @@ def verify_media_token(
         hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
     )
     if not hmac.compare_digest(expected, signature):
-        raise MediaAuthorizationError(
-            "Media authorization is invalid", close_code=CLOSE_FORBIDDEN
-        )
+        raise MediaAuthorizationError("Media authorization is invalid", close_code=CLOSE_FORBIDDEN)
     try:
         claims = json.loads(_b64decode(body).decode("utf-8"))
     except (binascii.Error, ValueError, UnicodeDecodeError) as exc:
@@ -213,8 +211,7 @@ def public_media_stream_url(settings: Settings) -> str:
     base = settings.telephony_canonical_base_url
     if not base:
         raise MediaAuthorizationError(
-            "Set ONEONE_TELEPHONY_PUBLIC_BASE_URL to the externally visible carrier "
-            "media base URL",
+            "Set ONEONE_TELEPHONY_PUBLIC_BASE_URL to the externally visible carrier media base URL",
             close_code=CLOSE_FORBIDDEN,
         )
     if base.startswith("https://"):
@@ -239,9 +236,7 @@ def build_stream_twiml(settings: Settings, *, token: str, call_id: str) -> str:
     )
 
 
-def media_twiml_for_session(
-    settings: Settings, *, call: Call, runtime: RuntimeSession
-) -> str:
+def media_twiml_for_session(settings: Settings, *, call: Call, runtime: RuntimeSession) -> str:
     """Mint a short-lived media authorization and return the stream TwiML."""
 
     secret = media_secret(settings)
@@ -278,9 +273,7 @@ class MediaTarget:
     deadline: datetime | None
 
 
-def resolve_media_target(
-    engine: Engine, claims: MediaClaims, *, stream_sid: str
-) -> MediaTarget:
+def resolve_media_target(engine: Engine, claims: MediaClaims, *, stream_sid: str) -> MediaTarget:
     """Validate every binding before any provider execution."""
 
     settings = get_settings()
@@ -342,7 +335,7 @@ def resolve_media_target(
                 "Media session has no persisted admission evidence",
                 close_code=CLOSE_CONFLICT,
             )
-        if runtime.voice_generation < claims.generation:
+        if runtime.voice_generation != claims.generation:
             raise MediaAuthorizationError(
                 "Media authorization is stale for the current owner",
                 close_code=CLOSE_CONFLICT,
@@ -450,9 +443,7 @@ def _parse_start(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _await_start(
-    websocket: WebSocket, *, timeout_seconds: float = 20.0
-) -> dict[str, Any]:
+async def _await_start(websocket: WebSocket, *, timeout_seconds: float = 20.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_seconds
     while True:
         remaining = deadline - time.monotonic()
@@ -519,8 +510,12 @@ class TwilioMediaStreamIO:
         self.closed = False
         self.silence_exceeded = False
         self.outcome: str | None = None
+        self.assignment_generation: int | None = None
         self._mark_counter = 0
         self._send_lock = asyncio.Lock()
+
+    def voice_assignment_started(self, generation: int) -> None:
+        self.assignment_generation = generation
 
     async def receive(self) -> dict[str, Any]:
         while True:
@@ -541,7 +536,11 @@ class TwilioMediaStreamIO:
             if event == "media":
                 pcm = self._decode_media(payload.get("media") or {})
                 if pcm is not None:
-                    self.last_inbound_at = time.monotonic()
+                    # PCM transport remains active during caller silence. A small
+                    # energy gate tracks audible input separately from packet arrival.
+                    samples = memoryview(pcm).cast("h")
+                    if samples and sum(value * value for value in samples) / len(samples) > 250**2:
+                        self.last_inbound_at = time.monotonic()
                     return {"type": "websocket.receive", "bytes": pcm}
                 continue
             if event == "dtmf":
@@ -624,9 +623,7 @@ class TwilioMediaStreamIO:
             return
         try:
             async with self._send_lock:
-                await asyncio.wait_for(
-                    self._websocket.send_text(json.dumps(payload)), timeout=5
-                )
+                await asyncio.wait_for(self._websocket.send_text(json.dumps(payload)), timeout=5)
         except Exception as exc:  # noqa: BLE001 - a closed carrier socket ends media
             logger.debug("Carrier media send failed: %s", type(exc).__name__)
             self.closed = True
@@ -677,13 +674,25 @@ async def _monitor(io: TwilioMediaStreamIO) -> None:
 # ---------------------------------------------------------------------------
 
 
-def finalize_carrier_call(engine: Engine, target: MediaTarget, *, outcome: str) -> None:
+def finalize_carrier_call(
+    engine: Engine, target: MediaTarget, *, outcome: str, generation: int | None = None
+) -> None:
     """Persist the final carrier-call state and end the runtime session once."""
 
     from app.runtime import end_session
 
     try:
         with TenantSession(engine, workspace_id=target.workspace_id) as session:
+            runtime = session.exec(
+                select(RuntimeSession)
+                .where(RuntimeSession.id == target.session_id)
+                .with_for_update()
+            ).first()
+            expected = target.generation if generation is None else generation
+            if runtime is None or runtime.voice_generation != expected:
+                return
+            if generation is None and runtime.voice_worker_id is not None:
+                return
             call = session.get(Call, target.call_id)
             if call is not None and call.status not in TERMINAL_CALL_STATUSES:
                 ended = utcnow()
@@ -718,9 +727,7 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
 
     try:
         if not settings.audio_enabled:
-            raise MediaAuthorizationError(
-                "Audio is disabled", close_code=CLOSE_FORBIDDEN
-            )
+            raise MediaAuthorizationError("Audio is disabled", close_code=CLOSE_FORBIDDEN)
         secret = media_secret(settings)
         claims = verify_media_token(secret, start["token"])
         if claims.call_id != start["call_id"] or claims.call_sid != start["call_sid"]:
@@ -728,11 +735,36 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
                 "Media authorization does not match the carrier call",
                 close_code=CLOSE_CONFLICT,
             )
+        from app.call_control import resolve_carrier_account
+        from app.carrier import validate_twilio_signature
+
+        if start["account_sid"] != claims.account_sid:
+            raise MediaAuthorizationError("Carrier account does not match authorization")
+        try:
+            with Session(engine) as session:
+                account = resolve_carrier_account(session, claims.account_sid)
+        except CarrierAuthenticationError as exc:
+            raise MediaAuthorizationError("Carrier account is unavailable") from exc
+        url = (
+            public_media_stream_url(settings)
+            .replace("wss://", "https://", 1)
+            .replace("ws://", "http://", 1)
+        )
+        if account is None or not validate_twilio_signature(
+            account.credentials.auth_token, url, {}, websocket.headers.get("x-twilio-signature", "")
+        ):
+            raise MediaAuthorizationError("Invalid carrier handshake signature")
+        target = resolve_media_target(engine, claims, stream_sid=start["stream_sid"])
         if not consume_media_authorization(claims):
             raise MediaAuthorizationError(
                 "Media authorization was already used", close_code=CLOSE_CONFLICT
             )
-        target = resolve_media_target(engine, claims, stream_sid=start["stream_sid"])
+        if not acquire_socket(
+            target.session_id, claims.jti, ttl_seconds=settings.runtime_session_max_seconds + 30
+        ):
+            raise MediaAuthorizationError(
+                "Media session is already connected", close_code=CLOSE_CONFLICT
+            )
     except MediaAuthorizationError as exc:
         await _reject(websocket, exc)
         return
@@ -762,9 +794,7 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
         logger.info("Carrier media rejected call=%s: %s", target.call_id, exc.detail)
     except Exception as exc:  # noqa: BLE001 - never leak carrier/provider internals
         io.outcome = io.outcome or "error"
-        logger.warning(
-            "Carrier media failed call=%s error=%s", target.call_id, type(exc).__name__
-        )
+        logger.warning("Carrier media failed call=%s error=%s", target.call_id, type(exc).__name__)
     finally:
         monitor.cancel()
         await io.close()
@@ -778,7 +808,12 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
             outcome = "Media error"
         else:
             outcome = "Completed"
-        finalize_carrier_call(engine, target, outcome=outcome)
+        try:
+            finalize_carrier_call(
+                engine, target, outcome=outcome, generation=io.assignment_generation
+            )
+        finally:
+            release_socket(target.session_id, claims.jti)
 
 
 # ---------------------------------------------------------------------------
@@ -821,9 +856,7 @@ def transfer_carrier_call(
     if account is None:
         raise CarrierTransferError("The call's carrier account is unavailable")
     config = number.carrier_config if isinstance(number.carrier_config, dict) else {}
-    destination = canonical_twilio_number(
-        to_number or str(config.get("human_destination", ""))
-    )
+    destination = canonical_twilio_number(to_number or str(config.get("human_destination", "")))
     if not destination:
         raise CarrierTransferError("A human destination number is required")
     if not call.provider_call_id:
@@ -836,12 +869,8 @@ def transfer_carrier_call(
         or config.get("unavailable_message")
         or settings.telephony_unavailable_message
     ).strip()[:500]
-    fallback_twiml = (
-        f"<Response><Say voice=\"alice\">{message}</Say><Hangup/></Response>"
-    )
-    endpoint = (
-        f"{_TWILIO_API}/Accounts/{account_sid}/Calls/{call.provider_call_id}.json"
-    )
+    fallback_twiml = f'<Response><Say voice="alice">{message}</Say><Hangup/></Response>'
+    endpoint = f"{_TWILIO_API}/Accounts/{account_sid}/Calls/{call.provider_call_id}.json"
     try:
         with httpx.Client(
             trust_env=False,
@@ -864,9 +893,7 @@ def transfer_carrier_call(
         raise CarrierTransferError("The carrier transfer request failed") from exc
     ended = utcnow()
     if call.started_at is not None:
-        call.duration_sec = max(
-            0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds())
-        )
+        call.duration_sec = max(0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds()))
     call.status = "completed"
     call.outcome = ("Transferred" if transferred else "Transfer failed")[:40]
     call.ended_at = ended

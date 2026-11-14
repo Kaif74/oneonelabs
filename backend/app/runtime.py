@@ -235,6 +235,7 @@ def start_session(
     payload: RuntimeSessionCreate,
     *,
     channel_id: str | None = None,
+    commit: bool = True,
 ) -> tuple[RuntimeSession, Conversation]:
     # Admission is evaluated once, at the moment a new session is created. Later
     # turns, reconnects and worker replacement continue the already-admitted
@@ -336,7 +337,10 @@ def start_session(
     record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     session.refresh(conversation)
     session.refresh(runtime)
     return runtime, conversation

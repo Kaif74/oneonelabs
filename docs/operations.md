@@ -721,3 +721,23 @@ recording consent and license-expiry routing pass Milestone 3/5 acceptance, and 
 Twilio verification and carrier-audio qualification complete. New campaigns default to
 unconfirmed consent, including the creation UI. Consent evidence and durable dispatch remain
 release blockers.
+
+
+### Carrier media review hardening
+
+The built-in voice TwiML endpoint requires a valid Twilio signature and matching
+AccountSid/CallSid. Signed early outbound requests can reconcile a pending carrier SID.
+The media handshake validates the signature against the configured public stream URL
+(converted to its HTTP(S) equivalent), the account binding and the single-use grant.
+Reverse proxies must preserve the signature header and the configured public URL.
+
+Carrier connections acquire a shared socket lease. Worker assignment generations are
+reported to the adapter and checked under a database row lock during finalization.
+Rejected competing connections and stale generations cannot end the live owner's call.
+Inbound call/event and runtime creation commit together, so deduplication failure also
+rolls back the new conversation and runtime.
+
+Silence timing uses PCM energy with an RMS threshold of 250 on signed 16-bit samples.
+Silent media packets keep transport reception active without resetting speech silence.
+Playback completion resets the response window. This detector requires real noise and
+voice qualification, and audible silence prompts remain a later enhancement.

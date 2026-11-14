@@ -399,7 +399,7 @@ def _inbound_twiml(
 
 
 def _start_call_session(
-    session: Session, agent: Agent, *, from_number: str
+    session: Session, agent: Agent, *, from_number: str, commit: bool = True
 ) -> RuntimeSession:
     """Create the single admitted runtime conversation for an inbound call."""
 
@@ -415,6 +415,7 @@ def _start_call_session(
             user_name=from_number.strip() or "Caller",
             preview=False,
         ),
+        commit=commit,
     )
     return runtime
 
@@ -529,9 +530,10 @@ def create_inbound_call(
             if available:
                 try:
                     runtime = _start_call_session(
-                        session, agent, from_number=params.get("From", "")
+                        session, agent, from_number=params.get("From", ""), commit=False
                     )
                 except Exception as exc:  # noqa: BLE001 - route to fallback instead
+                    session.rollback()
                     logger.info(
                         "Inbound call media session unavailable: %s", type(exc).__name__
                     )

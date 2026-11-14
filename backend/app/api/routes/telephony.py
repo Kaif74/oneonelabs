@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.call_control import (
+    _validate_callback_call,
     apply_dial_accepted,
     create_inbound_call,
     mark_call_ambiguous,
@@ -228,9 +229,7 @@ def list_numbers(
             )
         )
 
-    total = session.exec(
-        select(func.count()).select_from(PhoneNumber).where(*filters)
-    ).one()
+    total = session.exec(select(func.count()).select_from(PhoneNumber).where(*filters)).one()
     numbers = session.exec(
         select(PhoneNumber)
         .where(*filters)
@@ -425,9 +424,7 @@ def _discard_call_session(session: Session, call: Call, *, outcome: str) -> None
         end_session(session, runtime, outcome=outcome)
 
 
-def _dial(
-    session: Session, number: PhoneNumber, to_number: str
-) -> Call:
+def _dial(session: Session, number: PhoneNumber, to_number: str) -> Call:
     try:
         ensure_not_dnc(session, to_number)
     except DncViolationError as exc:
@@ -510,9 +507,7 @@ def _dial(
         session.commit()
         raise HTTPException(
             status_code=502,
-            detail=(
-                f"{exc}. Reference call {call.id}; do not redial automatically."
-            ),
+            detail=(f"{exc}. Reference call {call.id}; do not redial automatically."),
         ) from exc
     except CarrierRequestError as exc:
         _discard_call_session(session, call, outcome="Carrier rejected call")
@@ -525,8 +520,7 @@ def _dial(
         raise HTTPException(
             status_code=502,
             detail=(
-                f"Carrier identity conflict for call {call.id}; "
-                "manual reconciliation is required."
+                f"Carrier identity conflict for call {call.id}; manual reconciliation is required."
             ),
         )
     session.commit()
@@ -666,9 +660,7 @@ def telephony_stats(session: WorkspaceSessionDep) -> TelephonyStats:
         calls_logged=total_logged,
         connect_rate=round(len(completed) / len(calls) * 100, 1) if calls else 0,
         avg_duration_sec=(
-            round(sum(call.duration_sec for call in calls) / len(calls), 1)
-            if calls
-            else 0
+            round(sum(call.duration_sec for call in calls) / len(calls), 1) if calls else 0
         ),
         total_cost=round(sum(call.cost for call in calls), 4),
     )
@@ -693,13 +685,10 @@ def list_carriers(session: WorkspaceSessionDep) -> TelephonyCarrierList:
         )
     ).all()
     twilio_connected = any(
-        record.status == "connected" and record.credentials_encrypted
-        for record in connections
+        record.status == "connected" and record.credentials_encrypted for record in connections
     )
     legacy_twilio = (
-        not connections
-        and settings.allow_installation_twilio
-        and settings.twilio_configured
+        not connections and settings.allow_installation_twilio and settings.twilio_configured
     )
     twilio_live = twilio_connected or legacy_twilio
     if connections:
@@ -809,9 +798,7 @@ async def twilio_inbound(request: Request) -> Response:
     if not call_sid:
         raise HTTPException(status_code=400, detail="CallSid is required")
     with Session(engine) as session:
-        registration = resolve_verified_inbound_number(
-            session, account_sid, params.get("To", "")
-        )
+        registration = resolve_verified_inbound_number(session, account_sid, params.get("To", ""))
     if registration is None:
         raise HTTPException(status_code=404, detail="Unknown or unverified Twilio number")
     try:
@@ -854,9 +841,7 @@ async def twilio_status(request: Request) -> Response:
             status_code=403, detail="Callback is not valid for this account"
         ) from exc
     except CarrierVerificationError as exc:
-        raise HTTPException(
-            status_code=400, detail="Invalid carrier status callback"
-        ) from exc
+        raise HTTPException(status_code=400, detail="Invalid carrier status callback") from exc
     if result.outcome == "unknown":
         raise HTTPException(status_code=404, detail="Call not found")
     return Response(status_code=204)
@@ -879,14 +864,37 @@ async def twilio_voice(request: Request) -> Response:
     engine = request.app.state.engine
     call_id = request.query_params.get("call_id", "").strip()
     fallback_message = str(settings.telephony_unavailable_message).strip()[:500]
-    fallback = (
-        f"<Response><Say voice=\"alice\">{escape(fallback_message)}</Say>"
-        "<Hangup/></Response>"
-    )
+    fallback = f'<Response><Say voice="alice">{escape(fallback_message)}</Say><Hangup/></Response>'
     if not call_id:
         return Response(content=fallback, media_type="application/xml")
+    params = await _twilio_form(request) if request.method == "POST" else dict(request.query_params)
+    account = _twilio_account(engine, params.get("AccountSid", ""))
+    if account is None:
+        raise HTTPException(status_code=403, detail="Unknown Twilio account")
+    _require_valid_twilio_signature(
+        request, params if request.method == "POST" else {}, account.credentials.auth_token
+    )
     with Session(engine) as session:
-        call = session.get(Call, call_id)
+        call = session.exec(select(Call).where(Call.id == call_id).with_for_update()).first()
+        if call is not None:
+            try:
+                _validate_callback_call(session, call, account, params)
+            except CarrierAuthenticationError as exc:
+                raise HTTPException(
+                    status_code=403, detail="Carrier call does not match request"
+                ) from exc
+            if not params.get("CallSid"):
+                raise HTTPException(status_code=403, detail="Carrier call id is required")
+            if not call.provider_call_id and call.carrier_request_state in {"pending", "ambiguous"}:
+                call.provider_call_id = params["CallSid"]
+                session.add(call)
+                try:
+                    session.commit()
+                except IntegrityError as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=403, detail="Carrier identity conflict"
+                    ) from exc
         if call is None or call.status in {"completed", "missed", "failed", "voicemail"}:
             return Response(content=fallback, media_type="application/xml")
         runtime = (
@@ -935,9 +943,7 @@ def _telnyx_signature_valid(request: Request, body: bytes) -> bool:
     if not signature or not timestamp:
         return False
     try:
-        key = Ed25519PublicKey.from_public_bytes(
-            base64.b64decode(settings.telnyx_public_key)
-        )
+        key = Ed25519PublicKey.from_public_bytes(base64.b64decode(settings.telnyx_public_key))
         key.verify(base64.b64decode(signature), f"{timestamp}|".encode() + body)
     except (InvalidSignature, ValueError):
         return False
@@ -975,9 +981,7 @@ async def telnyx_events(request: Request) -> Response:
             status_value, outcome = "missed", cause.replace("_", " ").title()
     engine = request.app.state.engine
     with Session(engine) as session:
-        call = session.exec(
-            select(Call).where(Call.provider_call_id == call_control_id)
-        ).first()
+        call = session.exec(select(Call).where(Call.provider_call_id == call_control_id)).first()
         if call is None:
             raise HTTPException(status_code=404, detail="Call not found")
         call.status = status_value

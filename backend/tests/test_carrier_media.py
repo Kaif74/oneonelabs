@@ -9,6 +9,8 @@ request is made.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -47,6 +49,14 @@ ACCOUNT_SID = "AC" + "0" * 32
 AUTH_TOKEN = "carrier-media-auth-token"
 BASE_URL = "https://gateway.example.com"
 STREAM_PATH = "/api/v1/telephony/twilio/stream"
+
+
+def _media_headers():
+    signature = base64.b64encode(
+        hmac.new(AUTH_TOKEN.encode(), (BASE_URL + STREAM_PATH).encode(), hashlib.sha1).digest()
+    ).decode()
+    return {"x-twilio-signature": signature}
+
 
 MEDIA_TOKEN_RE = re.compile(r'name="token" value="([^"]+)"')
 
@@ -141,9 +151,7 @@ def published_media_agent(engine: Engine) -> None:
         )
         session.commit()
         session.add(
-            AgentPublication(
-                agent_id=AGENT_ID, workspace_id=WORKSPACE_ID, release_id="rel_media"
-            )
+            AgentPublication(agent_id=AGENT_ID, workspace_id=WORKSPACE_ID, release_id="rel_media")
         )
         session.commit()
 
@@ -356,7 +364,7 @@ def test_stream_twiml_contains_signed_parameters(media_settings):
 def test_media_codec_round_trip():
     from app.telephony_media import mulaw_to_pcm16, pcm16_to_mulaw
 
-    pcm = (b"\x00\x10" * 320)
+    pcm = b"\x00\x10" * 320
     mulaw = pcm16_to_mulaw(pcm, sample_rate=16000)
     assert mulaw
     restored = mulaw_to_pcm16(mulaw, sample_rate=16000)
@@ -414,16 +422,12 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
     monkeypatch.setattr(carrier_media, "stream_deepgram", fake_stream)
 
     inbound = base64.b64encode(b"\xff" * 160).decode("ascii")
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
         ws.send_json(_start_message(token, call_sid="CA_stream_1", call_id=result.call.id))
-        ws.send_json(
-            {"event": "media", "media": {"track": "inbound", "payload": inbound}}
-        )
+        ws.send_json({"event": "media", "media": {"track": "inbound", "payload": inbound}})
         ws.send_json({"event": "dtmf", "dtmf": {"digit": "5"}})
-        ws.send_json(
-            {"event": "media", "media": {"track": "inbound", "payload": inbound}}
-        )
+        ws.send_json({"event": "media", "media": {"track": "inbound", "payload": inbound}})
         outbound: list[dict[str, Any]] = []
         while True:
             try:
@@ -454,11 +458,9 @@ def test_carrier_stream_rejects_bad_authorization(
     client: TestClient, engine, twilio_number, published_media_agent, media_settings
 ):
     result, token = _create_bound_call(engine, twilio_number, call_sid="CA_stream_bad")
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(
-            _start_message(
-                token[:-2] + "zz", call_sid="CA_stream_bad", call_id=result.call.id
-            )
+            _start_message(token[:-2] + "zz", call_sid="CA_stream_bad", call_id=result.call.id)
         )
         payload = ws.receive_json()
         assert payload["type"] == "error"
@@ -468,7 +470,7 @@ def test_carrier_stream_rejects_unsupported_format(
     client: TestClient, engine, twilio_number, published_media_agent, media_settings
 ):
     result, token = _create_bound_call(engine, twilio_number, call_sid="CA_stream_fmt")
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(
             _start_message(
                 token,
@@ -498,7 +500,7 @@ def test_carrier_stream_replay_is_rejected(
 
     monkeypatch.setattr(carrier_media, "speech_config", fake_speech_config)
     monkeypatch.setattr(carrier_media, "stream_deepgram", fake_stream)
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(_start_message(token, call_sid="CA_stream_replay", call_id=result.call.id))
         while True:
             try:
@@ -506,7 +508,7 @@ def test_carrier_stream_replay_is_rejected(
             except Exception:
                 break
     # A second connection with the same authorization is rejected.
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(_start_message(token, call_sid="CA_stream_replay", call_id=result.call.id))
         payload = ws.receive_json()
         assert payload["type"] == "error"
@@ -656,9 +658,7 @@ def test_transfer_call_marks_transferred(
         call.carrier_account_sid = ACCOUNT_SID
         session.add(call)
         session.commit()
-        outcome = carrier_media.transfer_carrier_call(
-            session, call, to_number="+14155550111"
-        )
+        outcome = carrier_media.transfer_carrier_call(session, call, to_number="+14155550111")
         assert outcome == "Transferred"
         assert call.outcome == "Transferred"
 
@@ -693,9 +693,7 @@ def test_transfer_failure_falls_back_to_spoken_message(
         call.carrier_account_sid = ACCOUNT_SID
         session.add(call)
         session.commit()
-        outcome = carrier_media.transfer_carrier_call(
-            session, call, to_number="+14155550111"
-        )
+        outcome = carrier_media.transfer_carrier_call(session, call, to_number="+14155550111")
     assert outcome == "Transfer failed"
 
 
@@ -749,7 +747,7 @@ def test_media_connection_does_not_create_a_session(
     monkeypatch.setattr(carrier_media, "stream_deepgram", fake_stream)
     with Session(engine) as session:
         before = len(session.exec(select(RuntimeSession)).all())
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(_start_message(token, call_sid="CA_no_new_session", call_id=result.call.id))
         ws.send_json(
             {
@@ -1090,7 +1088,7 @@ def test_carrier_stream_relay_failure_finalizes_state(
         raise RuntimeError("gateway lost")
 
     monkeypatch.setattr(carrier_media, "relay_voice_session", broken_relay)
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(_start_message(token, call_sid="CA_relay_fail", call_id=result.call.id))
         while True:
             try:
@@ -1122,7 +1120,191 @@ def test_carrier_stream_rejects_cross_workspace_token(
         generation=0,
         ttl_seconds=120,
     )
-    with client.websocket_connect(STREAM_PATH) as ws:
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
         ws.send_json(_start_message(forged, call_sid="CA_cross_ws", call_id=result.call.id))
         payload = ws.receive_json()
     assert payload["type"] == "error"
+
+
+def test_unsigned_twiml_cannot_issue_media_token(
+    client, engine, twilio_number, published_media_agent, media_settings
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_unsigned")
+    response = client.get("/api/v1/telephony/twilio/voice", params={"call_id": result.call.id})
+    assert response.status_code == 403
+    assert "<Stream" not in response.text
+
+
+def test_signed_twiml_requires_matching_call(
+    client, engine, twilio_number, published_media_agent, media_settings
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_signed")
+    path = "/api/v1/telephony/twilio/voice?call_id=" + result.call.id
+    params = {"AccountSid": ACCOUNT_SID, "CallSid": "CA_signed"}
+    value = BASE_URL + path + "".join(key + params[key] for key in sorted(params))
+    signature = base64.b64encode(
+        hmac.new(AUTH_TOKEN.encode(), value.encode(), hashlib.sha1).digest()
+    ).decode()
+    response = client.post(path, data=params, headers={"x-twilio-signature": signature})
+    assert response.status_code == 200
+    assert "<Stream" in response.text
+
+
+def test_unsigned_websocket_cannot_execute_providers(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch
+):
+    result, token = _create_bound_call(engine, twilio_number, call_sid="CA_no_signature")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Provider execution must not start")
+
+    monkeypatch.setattr(carrier_media, "speech_config", forbidden)
+    with client.websocket_connect(STREAM_PATH) as ws:
+        ws.send_json(_start_message(token, call_sid="CA_no_signature", call_id=result.call.id))
+        assert "signature" in ws.receive_json()["detail"].lower()
+    with Session(engine) as session:
+        assert session.get(RuntimeSession, result.call.runtime_session_id).status == "active"
+
+
+def test_rejected_competing_connection_preserves_owner(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch
+):
+    from app.voice_registry import VoiceAdmissionError
+
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_owned")
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, result.call.runtime_session_id)
+        runtime.voice_generation = 1
+        runtime.voice_worker_id = "live_worker"
+        session.add(runtime)
+        session.commit()
+        token = carrier_media.media_twiml_for_session(
+            media_settings, call=result.call, runtime=runtime
+        )
+        token = MEDIA_TOKEN_RE.search(token).group(1)
+    monkeypatch.setenv("ONEONE_VOICE_WORKER_ENABLED", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.voice_gateway.list_workers", lambda **kwargs: [])
+
+    def reject(*args, **kwargs):
+        raise VoiceAdmissionError("already_owned")
+
+    monkeypatch.setattr("app.voice_gateway.admit_voice_session", reject)
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
+        ws.send_json(_start_message(token, call_sid="CA_owned", call_id=result.call.id))
+        while True:
+            try:
+                ws.receive_json()
+            except Exception:
+                break
+    with Session(engine) as session:
+        assert session.get(RuntimeSession, result.call.runtime_session_id).status == "active"
+        assert session.get(Call, result.call.id).status == "in_progress"
+
+
+def test_continuous_silent_packets_do_not_reset_speech_timer():
+    import asyncio
+    import time
+
+    class SilentSocket:
+        async def receive(self):
+            return {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {
+                        "event": "media",
+                        "media": {"payload": base64.b64encode(b"\xff" * 160).decode()},
+                    }
+                ),
+            }
+
+        async def close(self, code=1000):
+            pass
+
+    io = carrier_media.TwilioMediaStreamIO(
+        SilentSocket(),
+        stream_sid="MZ",
+        engine=None,
+        target=carrier_media.MediaTarget(
+            "call", "rt", "conv", WORKSPACE_ID, "CA", "MZ", "", 0, None
+        ),
+        sample_rate=16000,
+        silence_timeout_seconds=1,
+    )
+    io.last_inbound_at = time.monotonic() - 5
+    for _ in range(10):
+        asyncio.run(io.receive())
+    asyncio.run(carrier_media._monitor(io))
+    assert io.silence_exceeded
+
+
+def test_inbound_dedup_failure_rolls_back_runtime(
+    engine, twilio_number, published_media_agent, media_settings
+):
+    from sqlalchemy import event
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models import CarrierEvent, Conversation
+
+    with Session(engine) as session:
+        before = len(session.exec(select(RuntimeSession)).all())
+        conversations = len(session.exec(select(Conversation)).all())
+
+    def reject_event(session, *args):
+        if any(isinstance(row, CarrierEvent) for row in session.new):
+            raise IntegrityError("duplicate event", {}, Exception("duplicate"))
+
+    event.listen(Session, "before_flush", reject_event)
+    try:
+        with pytest.raises(IntegrityError):
+            _create_bound_call(engine, twilio_number, call_sid="CA_duplicate")
+    finally:
+        event.remove(Session, "before_flush", reject_event)
+    with Session(engine) as session:
+        assert len(session.exec(select(RuntimeSession)).all()) == before
+        assert len(session.exec(select(Conversation)).all()) == conversations
+
+
+
+def test_replaced_generation_cannot_finalize_live_call(
+    engine, twilio_number, published_media_agent, media_settings
+):
+    result, token = _create_bound_call(engine, twilio_number, call_sid="CA_new_owner")
+    claims = verify_media_token(carrier_media.media_secret(media_settings), token)
+    target = carrier_media.resolve_media_target(engine, claims, stream_sid="MZ")
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, target.session_id)
+        runtime.voice_generation = 2
+        runtime.voice_worker_id = "replacement"
+        session.add(runtime)
+        session.commit()
+    carrier_media.finalize_carrier_call(engine, target, outcome="stale", generation=1)
+    with Session(engine) as session:
+        assert session.get(RuntimeSession, target.session_id).status == "active"
+        assert session.get(Call, target.call_id).status == "in_progress"
+    with pytest.raises(MediaAuthorizationError):
+        carrier_media.resolve_media_target(engine, claims, stream_sid="MZ_old")
+
+
+def test_signed_early_voice_request_reconciles_pending_sid(
+    client, engine, twilio_number, published_media_agent, media_settings
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_early")
+    with Session(engine) as session:
+        call = session.get(Call, result.call.id)
+        call.provider_call_id = ""
+        call.direction = "outbound"
+        call.carrier_request_state = "pending"
+        session.add(call)
+        session.commit()
+    path = "/api/v1/telephony/twilio/voice?call_id=" + result.call.id
+    params = {"AccountSid": ACCOUNT_SID, "CallSid": "CA_early"}
+    value = BASE_URL + path + "".join(key + params[key] for key in sorted(params))
+    signature = base64.b64encode(
+        hmac.new(AUTH_TOKEN.encode(), value.encode(), hashlib.sha1).digest()
+    ).decode()
+    response = client.post(path, data=params, headers={"x-twilio-signature": signature})
+    assert response.status_code == 200
+    assert "<Stream" in response.text
+    with Session(engine) as session:
+        assert session.get(Call, result.call.id).provider_call_id == "CA_early"

@@ -156,6 +156,9 @@ async def relay_voice_session(
         handshake_done = False
         try:
             await asyncio.to_thread(bind_assignment, engine, session_id, workspace_id, admission)
+            assignment_callback = getattr(websocket, "voice_assignment_started", None)
+            if assignment_callback is not None:
+                assignment_callback(admission.generation)
             async with connect(
                 admission.url,
                 additional_headers={

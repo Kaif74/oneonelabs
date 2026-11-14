@@ -531,3 +531,16 @@ Browser visual/microphone testing remains unavailable because the automation hos
 disconnected. No real provider/carrier calls or AWS resources were used. Actual speech
 quality, latency, concurrency, calling, installation and licensing acceptance remain open
 as recorded in `IMPLEMENTATION_STATUS.md`.
+
+
+## Carrier media review fixes — 2026-11-15
+
+- Focused carrier-media, call-control and telephony suite passed **60 tests** in 77.28 s.
+- Added regressions for unsigned TwiML and WebSocket requests, signed TwiML issuance,
+  competing-owner rejection, generation-fenced finalization, continuous silent packets,
+  transactional rollback after inbound deduplication failure and early outbound SID binding.
+- Existing media transport tests now authenticate their simulated Twilio handshakes.
+- Python lint and whitespace checks passed. Full regression, migration, frontend and
+  backup/restore checks run through the PR CI gate before merge.
+- Tests use synthetic credentials and provider adapters. Live carrier and noisy-speech
+  qualification remain open.

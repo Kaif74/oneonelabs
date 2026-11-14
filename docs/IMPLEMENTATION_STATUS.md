@@ -18,7 +18,7 @@ voice-worker prerequisite. GitHub reported zero open pull requests in the curren
 | Shared runtime and voice workers | [PR #3](https://github.com/Kaif74/oneonelabs/pull/3), following the workflow and publication work | Real browser microphone journeys, English/Hindi speech, provider failures and measured concurrency |
 | Versioned knowledge and local CPU e5 | [PR #8](https://github.com/Kaif74/oneonelabs/pull/8) | Merged-schema PostgreSQL isolation/migrations, Linux worker execution and recovery across restore |
 | Twilio call control | [PR #4](https://github.com/Kaif74/oneonelabs/pull/4) | Authorized carrier media, shared voice-worker execution, real calls and remaining call controls |
-| Licensing foundation | [PR #6](https://github.com/Kaif74/oneonelabs/pull/6) | Runtime admission/expiry enforcement, campaign renewal behavior and purchase flow. The deployment-administrator boundary is implemented in the integration-hardening slice. |
+| Licensing foundation | [PR #6](https://github.com/Kaif74/oneonelabs/pull/6) | Campaign renewal behavior and purchase flow. The deployment-administrator boundary is implemented in the integration-hardening slice; runtime admission/expiry enforcement is implemented in the license-admission slice. |
 | Encrypted local backup/restore | [PR #5](https://github.com/Kaif74/oneonelabs/pull/5) | Off-host S3 delivery and merged-version recovery acceptance. Installation identity binding and index-build quarantine are implemented in the integration-hardening slice. |
 | Diagnostics and support bundles | [PR #7](https://github.com/Kaif74/oneonelabs/pull/7) | Extend health coverage as licensing, index jobs and production carrier media are integrated |
 
@@ -34,6 +34,11 @@ index-build backup consistency and installation-identity recovery, with focused 
 and CI coverage for the PostgreSQL runtime role, real Redis, both worker harnesses and
 backup/restore acceptance. Its measured results are recorded in
 [verification results](VERIFICATION_RESULTS.md).
+
+The stacked `feature/license-admission-enforcement` slice (base: PR #9 head `6112e5f`)
+adds runtime admission and expiry enforcement. It introduces customer migration
+`e2b4c6d8f0a1`, which adds admission identity/time columns to `runtime_sessions` and `calls`
+and `pause_reason`/`paused_at` to `outbound_campaigns`.
 
 ## Milestone 0
 
@@ -217,7 +222,7 @@ not production sizing or latency guarantees.
 | 2 — Execution | Core execution, local CPU e5 and immutable knowledge-index references are implemented. Remaining work covers combined PostgreSQL/Redis/Linux verification, real browser voice, English/Hindi speech and provider-failure qualification, latency and the two-hour ten-call soak. Audio evaluations remain future work beyond the implemented scripted text evaluator. |
 | 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); session-specific carrier-media authorization and carrier-audio qualification; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Local diagnostics/support bundles, manual encrypted local backup/restore and voice-worker draining are implemented. Remaining work covers cross-feature restore correctness, automated off-host backups/retention, signed versioned images, an idempotent image-based installer, CloudFormation, protected single-use first-owner setup, the browser setup wizard, private S3/instance roles, schema-aware upgrades/recovery and independent customer installation/restore exercises. |
-| 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment, receipts, and runtime admission enforcement — expiry must stop new preview/inbound sessions and outbound dispatch, let active calls finish, keep login/data/export available, and require an explicit campaign resume after renewal. |
+| 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; runtime admission and expiry enforcement across preview/API/public/inbound/outbound paths with active-call continuity and campaign pause/resume; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment and receipts. |
 
 Live checkout requires merchant eligibility, selected gateway and owner-approved prices.
 Administrative pilot issuance precedes it. A credible paid-pilot commitment with written
@@ -245,17 +250,26 @@ is part of this first product.
 Gate is a reproducible combined baseline, tenant isolation, and successful restoration of
 all newly merged durable state.
 
-### 2. Enforce access-pass admission and expiry
+### 2. Enforce access-pass admission and expiry — implemented
 
-- Use the existing local entitlement evaluator at new preview/API execution, inbound AI
-  admission and every outbound dispatch. Keep verification local during service outages.
-- Preserve already-admitted calls through expiry. Keep login, data, recordings, export,
-  renewal and management available. Route expired inbound calls to the configured fallback.
-- Block queued campaign work at expiry and require explicit resume after renewal, with
-  eligibility checks repeated. Show that customer cloud/provider charges continue.
-- Test races at admission/expiry, renewal replay, clock anomalies, outages and restoration.
+- [x] The existing local entitlement evaluator gates new preview/API execution, public web
+  sessions, scripted evaluations, inbound AI routing and every outbound dispatch. Admission
+  uses only local verification, so a licensing-service outage does not change decisions.
+- [x] Already-admitted sessions and calls continue through expiry (turns, reconnects, worker
+  replacement and carrier callbacks). Login, data, recordings, export, renewal and management
+  stay available; expired inbound calls use the configured human destination or spoken
+  fallback.
+- [x] Campaign dispatch pauses with `pause_reason="license"` and stays blocked until an
+  explicit authorized resume; consent, DNC, window, capacity and license are rechecked.
+  Customer provider/carrier charges continue independently.
+- [x] Deterministic coverage includes expiry boundaries, malformed/mismatched/release-
+  ineligible entitlements, clock anomaly, outage, retries/reconnects, concurrent campaign
+  dispatch, active-session continuity, post-expiry management, restricted-role PostgreSQL
+  persistence and migration round trips.
 
 Gate is consistent expiry behavior across every admission path with active-call continuity.
+Durable campaign workers/outbox remain in sequence 4; the synchronous dispatch API pauses on
+the first blocked attempt after expiry.
 
 ### 3. Complete production Twilio media and call controls
 

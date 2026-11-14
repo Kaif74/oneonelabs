@@ -138,7 +138,12 @@ Publication requires a workspace LLM connection. Restoring an old draft snapshot
 change live behavior until that draft is published again. Publication does not itself
 activate a paused agent or configure a carrier/channel.
 
-New live sessions require a published release. Draft previews freeze configuration when
+New live sessions require a published release *and* a locally valid OneOne license.
+Draft previews and scripted evaluations are also new AI work and are refused while the
+installation license is missing, expired, malformed, installation-mismatched,
+release-ineligible or clock-anomalous (`403` with a stable `code`). Existing sessions keep
+running: turns, reconnects, worker replacement and carrier callbacks are continuations and
+are not re-evaluated. Draft previews freeze configuration when
 they start, including prompts, provider IDs/model/voice, workflow, guardrails, procedures,
 tool definitions and either a ready knowledge-index version reference or a legacy inline
 knowledge copy. Later edits or publication affect only later sessions. Release rows reject
@@ -528,6 +533,36 @@ stays readable and login/data remain available. Development keeps the
 historical workspace-owner fallback so existing local flows keep working. To
 replace or recover an administrator, edit the allowlist and restart the
 backend. See [LICENSING.md](LICENSING.md) for the full lifecycle.
+
+### Runtime admission and expiry
+
+Every new AI session and outbound dial requires a valid local entitlement. The
+check uses `app/licensing/admission.py`, performs no network I/O, and runs once
+when work is created:
+
+* `POST /api/v1/runtime/sessions` (preview or live), the public channel session
+  route and scripted evaluations return `403` with `code`, `reason` and
+  `retryable` when admission fails.
+* Twilio inbound calls return the configured human destination or spoken
+  unavailable message and are recorded as `missed`; no AI session starts.
+* `POST /telephony/numbers/{id}/test-call` and both campaign dispatch routes
+  recheck admission immediately before the carrier request.
+* A blocked campaign dispatch persists `status="paused"`, `pause_reason="license"`
+  and `paused_at`. Renewal never resumes it; an authorized
+  `POST /campaigns/{id}/resume` (or `PATCH` to `running`) is required, and
+  consent, DNC, calling-window, capacity and license are rechecked before the
+  next dial.
+
+Active calls and sessions finish normally. Authentication, agents, knowledge,
+conversations, call records/recordings, exports, settings, status, activation,
+renewal and administrator recovery remain available after expiry. `GET
+/api/v1/license/status` exposes `admission_allowed`, `admission_reason` and
+`admission_message`; `GET /api/v1/runtime/status` exposes `license_admitted`,
+`license_reason` and `license_message`. The diagnostics command adds a
+read-only `LICENSE-001` check.
+
+`ONEONE_LICENSE_DEV_MODE=true` is the only bypass and is refused in production.
+Provider/carrier charges continue independently after OneOne access expires.
 
 ### Key custody
 

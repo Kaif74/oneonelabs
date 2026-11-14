@@ -25,7 +25,8 @@ available at `/register`; every account creates a separate workspace.
 | Shared limits | Atomic Redis admission for authentication/public traffic/tickets; shared per-session turn locks. Production fails closed if Redis is missing. Local memory is development-only. |
 | Portable deployment | Source-development Compose with Caddy, PostgreSQL/pgvector, restricted runtime DB role and Redis. API/DB/Redis have no published ports. Production images, installer and AWS qualification remain planned. |
 | Telephony and campaigns | Existing partial Twilio/Telnyx dialing/callback code. Twilio media still requires an external gateway. Campaign consent defaults to false. Durable dispatch, recording lifecycle and full calling acceptance are pending. |
-| Licensing, setup wizard, AWS, S3 recordings/off-host backups | Not implemented. No pass-expiry enforcement or release-entitlement claims. Encrypted local backups exist; S3 delivery and instance-role qualification do not. |
+| Licensing | Deployment-wide administrator allowlist; signed installation-bound 7/30-day passes with offline verification; runtime admission and expiry enforcement for new preview/API/public/inbound/outbound work, with active calls finishing and campaign pause/explicit-resume. Checkout, payments, receipts and the setup wizard remain pending. |
+| AWS, S3 recordings/off-host backups | Not implemented. Encrypted local backups exist; S3 delivery and instance-role qualification do not. |
 
 See [implementation status and release gates](docs/IMPLEMENTATION_STATUS.md),
 [security and operator notes](docs/operations.md),
@@ -109,12 +110,14 @@ uv run uvicorn license_service.api:app --port 8100
 Issue a pass with `uv run python -m license_service.cli issue-pass --days 7`.
 Configure the customer installation with `ONEONE_LICENSE_SERVICE_URL` and
 `ONEONE_LICENSE_PUBLIC_KEYS_FILE`, then `POST /api/v1/license/activate` as a
-workspace owner. Existing entitlements verify offline, so a licensing-service
-outage does not block login or active calls.
+deployment administrator. Existing entitlements verify offline, so a
+licensing-service outage does not block login or active calls. New AI sessions
+and outbound dials require a valid local entitlement; at expiry new work stops
+while admitted calls finish.
 
 See [licensing](docs/LICENSING.md) for the signed format, key rotation,
-activation/renewal semantics, clock policy, recovery, and the future admission
-hook. Runtime expiry enforcement is intentionally not part of this slice.
+activation/renewal semantics, clock policy, administrator boundary, recovery
+and the runtime admission contract.
 
 ## Verification
 

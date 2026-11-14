@@ -11,10 +11,10 @@ silence and cleanup. New customer migration `f3c5d7e9a1b2` adds
 | Check | Result |
 | --- | --- |
 | Focused carrier-media suite | 26 passed, 0 failed (`tests/test_carrier_media.py`) |
-| Full backend suite (Windows/Python 3.13, audio extra absent) | PENDING_FULL_COUNT |
+| Full backend suite (Windows/Python 3.13, audio extra absent) | 471 passed, 13 skipped, 0 failed, 669.88 s |
 | Licensing-service suite | 70 passed, 3 skipped, 11.14 s |
 | Restricted-role PostgreSQL + real Redis integration | 11 passed (`test_postgres_isolation.py`, `test_shared_limits.py`) |
-| PostgreSQL migration through `f3c5d7e9a1b2` | PASS (single head; column and index applied) |
+| PostgreSQL migration upgrade→downgrade→upgrade through `f3c5d7e9a1b2` | PASS; column and index present at head, absent after downgrade |
 | SQLite migration upgrade→downgrade→upgrade | PASS; column absent after downgrade, present after re-upgrade |
 | Python lint `ruff check app tests ../scripts` and licensing `ruff check .` | PASS |
 | Frontend `npm ci`, `npm run typecheck`, `npm run build` | PASS; production build completed |

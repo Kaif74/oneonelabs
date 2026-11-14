@@ -369,7 +369,7 @@ def _inbound_twiml(
     settings = get_settings()
     config = number.carrier_config if isinstance(number.carrier_config, dict) else {}
     if reason is None:
-        if call is not None and runtime is not None:
+        if call is not None and runtime is not None and runtime.status == "active":
             try:
                 from app.carrier_media import media_twiml_for_session
 

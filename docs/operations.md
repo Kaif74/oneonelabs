@@ -538,7 +538,9 @@ Twilio account, call SID, workspace, phone number, call, runtime session, pinned
 release and ownership generation. The token travels only in the stream custom
 parameters; carrier credentials and the signing secret never appear in URLs or
 browser responses. The signing secret is `ONEONE_VOICE_WORKER_SECRET` when set,
-otherwise `ONEONE_SECRET_KEY`. The stream endpoint validates every binding and the
+otherwise `ONEONE_SECRET_KEY`. Single-use tracking uses the shared Redis registry
+when `ONEONE_REDIS_URL` is set (required when running more than one API replica);
+without Redis it is process-local. The stream endpoint validates every binding and the
 persisted license-admission evidence before any provider execution, rejects
 forged, replayed, expired, cross-workspace, mismatched, terminal-call and
 duplicate-owner connections, and closes with the codes below. Keep the worker

@@ -251,8 +251,11 @@ is part of this first product.
   required extras. Re-run frontend types/build, lint, image builds and Compose checks.
 - Verify the linear customer migration chain through `b6f3a9c1d4e7` on PostgreSQL and
   SQLite, including restricted-role tests for the new knowledge, licensing and carrier data.
-- Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
-  against this combined schema. Prior branch counts describe different snapshots.
+- [x] Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
+  against this combined schema. On 2026-11-15 the disposable PostgreSQL/Redis services,
+  restricted-role integration tests, the Linux knowledge-worker harness and the two-worker
+  voice harness passed on Docker/WSL2; the harness runs also fixed a PostgreSQL index-job
+  insert-order bug. Prior branch counts describe different snapshots.
 - [x] Extend backup preflight/quarantine to index-build jobs and verify pinned index
   references, installation identity, entitlement and clock observation after restoration.
   Interrupted work is never replayed automatically; an operator explicitly rebuilds.

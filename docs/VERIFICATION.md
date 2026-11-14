@@ -179,6 +179,14 @@ draining and killing a worker during a turn. It verifies persisted results and c
 up its own containers and workspace. It refuses any database except `oneone_test`
 under `oneone_app` and uses the local test Redis. Fake provider keys are intentional.
 
+On the documented Docker/WSL2 Linux environment (2026-11-15) the knowledge-worker and
+two-worker voice harnesses both pass. Enabling them exposed a PostgreSQL-only
+insert-order failure in index-job creation, fixed by flushing the version before the
+job, and three harness gaps: index rows were not cleaned up after a successful run,
+the voice fixture never built/activated its ingested index before publishing, and
+readiness checked worker registration but not free capacity. The readiness gate now
+requires both workers to report free capacity, removing a startup race.
+
 The fixture emits simulated transcriptions and audio and measures one deterministic
 conversation at a time across two open audio sessions. The printed timings and sampled
 container resource usage describe that local run. English/Hindi voice quality, production

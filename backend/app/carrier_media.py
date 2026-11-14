@@ -795,8 +795,12 @@ def transfer_carrier_call(
 ) -> str:
     """Transfer an active Twilio call to a human destination.
 
-    Returns the persisted outcome. Raises ``CarrierTransferError`` with an
-    operator-safe message when both the transfer and the spoken fallback fail.
+    The carrier call update is attempted first; when it is rejected the configured
+    spoken fallback is played. The persisted outcome is ``Transferred`` or
+    ``Transfer failed`` and never contains the raw carrier response. Raises
+    ``CarrierTransferError`` with an operator-safe message when the call, account
+    or destination cannot be used at all (the caller still hears the provider's
+    own error handling in that case).
     """
 
     import httpx

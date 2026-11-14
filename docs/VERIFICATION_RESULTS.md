@@ -113,8 +113,8 @@ customer migration `e2b4c6d8f0a1` adds admission identity/time to `runtime_sessi
 
 | Check | Result |
 | --- | --- |
-| Focused admission suites | 105 passed, 1 skipped, 148.97 s |
-| Full backend suite with the locked `audio` extra | 441 passed, 13 skipped, 0 failed, 803.68 s |
+| Focused admission suites | 110 passed, 1 skipped, 112.13 s |
+| Full backend suite with the locked `audio` extra | 445 passed, 13 skipped, 0 failed, 598.97 s |
 | Licensing-service suite | 70 passed, 3 skipped, 17.63 s |
 | SQLite migration upgrade→downgrade→upgrade through `e2b4c6d8f0a1` | PASS; head `e2b4c6d8f0a1`, all admission columns present |
 | Python lint `ruff check app tests ../scripts` and licensing `ruff check .` | PASS |
@@ -146,6 +146,15 @@ retry/reconnect behavior, active-session continuity, gated public channels/evalu
 individual dial and campaign dispatch rechecks, campaign pause/explicit resume, post-expiry
 management and renewal, restricted-role PostgreSQL admission persistence, and migration
 column round trips.
+
+Review follow-up (PR #10 owner review): a shared absolute session deadline
+(`session_deadline_at` + `ONEONE_RUNTIME_SESSION_MAX_SECONDS`) is enforced in the shared
+turn path, ticket issuance and socket admission, with reconnects retaining the deadline and
+a derived bound for legacy rows; and admission evidence is now persisted on admitted
+individual, campaign and inbound calls. Regressions cover the deadline (message and ticket
+rejection, legacy derivation, new-session admission) and the legitimate expiry-crossing case
+(continuation and reconnect within the deadline), plus admission-evidence persistence for
+campaign and inbound calls in both development and licensed modes.
 
 Limitations: campaign dispatch remains the synchronous API; durable workers/outbox,
 per-request idempotency for client retries after an ambiguous carrier result, and

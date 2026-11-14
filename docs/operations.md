@@ -553,10 +553,14 @@ when work is created:
   consent, DNC, calling-window, capacity and license are rechecked before the
   next dial.
 
-Active calls and sessions finish normally. Authentication, agents, knowledge,
-conversations, call records/recordings, exports, settings, status, activation,
-renewal and administrator recovery remain available after expiry. `GET
-/api/v1/license/status` exposes `admission_allowed`, `admission_reason` and
+Active calls and sessions finish normally, bounded by the absolute session
+deadline persisted at admission (`ONEONE_RUNTIME_SESSION_MAX_SECONDS`, default
+900; reconnects keep the original deadline). Admission evidence (entitlement
+id, expiry and check time) is stored on admitted runtime sessions and on
+admitted individual, campaign and inbound calls. Authentication, agents,
+knowledge, conversations, call records/recordings, exports, settings, status,
+activation, renewal and administrator recovery remain available after expiry.
+`GET /api/v1/license/status` exposes `admission_allowed`, `admission_reason` and
 `admission_message`; `GET /api/v1/runtime/status` exposes `license_admitted`,
 `license_reason` and `license_message`. The diagnostics command adds a
 read-only `LICENSE-001` check.

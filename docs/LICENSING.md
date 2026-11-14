@@ -505,19 +505,31 @@ Admission is evaluated **once, when new work is created**:
 | Individual outbound dial (`/telephony/numbers/{id}/test-call`) | Rechecked immediately before the carrier request; `403` and no call row/carrier request. |
 | Campaign dispatch (`/campaigns/{id}/run`, `/campaigns/{id}/dial`) | Rechecked before every dial; the campaign is set `paused` with `pause_reason="license"` and no carrier request is made. |
 
-Continuations are deliberately **not** re-evaluated: a later turn on an
-admitted session, a browser reconnect through a new one-use ticket, a worker
-replacement, or a carrier status callback all continue the existing session.
-Expiry therefore stops new sessions and dials while active calls finish normally.
-Existing preview and session duration limits still bound continuation.
+Continuations are deliberately **not** re-evaluated for licensing: a later turn
+on an admitted session, a browser reconnect through a new one-use ticket, a
+worker replacement, or a carrier status callback all continue the existing
+session. Expiry therefore stops new sessions and dials while active calls finish
+normally.
+
+Every continuation is still bounded by an **absolute session deadline** persisted
+at admission (`runtime_sessions.session_deadline_at`, `ONEONE_RUNTIME_SESSION_MAX_SECONDS`,
+default 900 s). The same bound is enforced in the shared turn path
+(`process_message`), the authenticated and public message endpoints, connection-ticket
+issuance, socket admission and voice workers; reconnects keep the original deadline.
+Legacy rows without the column derive the same bound from `created_at`. A session
+admitted while licensed may cross entitlement expiry but cannot run past its
+supported lifetime: an eight-day-old session is rejected even if its pass
+expired only recently.
 
 Persisted admission identity:
 
-* `runtime_sessions.admission_entitlement_id`, `admission_expires_at` and
-  `admission_checked_at` record the entitlement that admitted the session.
+* `runtime_sessions.admission_entitlement_id`, `admission_expires_at`,
+  `admission_checked_at` and `session_deadline_at` record the entitlement that
+  admitted the session and its absolute lifetime bound.
 * `calls.admission_entitlement_id`, `admission_expires_at` and
   `admission_checked_at` record the entitlement rechecked immediately before
-  an outbound dial.
+  every admitted outbound dial (individual and campaign) and the entitlement
+  evaluated for each admitted inbound call.
 * Nothing stores the signed entitlement blob; entitlement signatures and clock
   observation remain in the licensing tables.
 

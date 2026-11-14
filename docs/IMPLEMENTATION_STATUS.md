@@ -255,10 +255,12 @@ all newly merged durable state.
 - [x] The existing local entitlement evaluator gates new preview/API execution, public web
   sessions, scripted evaluations, inbound AI routing and every outbound dispatch. Admission
   uses only local verification, so a licensing-service outage does not change decisions.
-- [x] Already-admitted sessions and calls continue through expiry (turns, reconnects, worker
-  replacement and carrier callbacks). Login, data, recordings, export, renewal and management
-  stay available; expired inbound calls use the configured human destination or spoken
-  fallback.
+- [x] Already-admitted sessions and calls continue through expiry but are bounded by an
+  absolute session deadline persisted at admission (`ONEONE_RUNTIME_SESSION_MAX_SECONDS`,
+  enforced in turns, tickets, socket admission and workers; reconnects keep it). Admission
+  evidence is stored on admitted sessions and on admitted individual, campaign and inbound
+  calls. Login, data, recordings, export, renewal and management stay available; expired
+  inbound calls use the configured human destination or spoken fallback.
 - [x] Campaign dispatch pauses with `pause_reason="license"` and stays blocked until an
   explicit authorized resume; consent, DNC, window, capacity and license are rechecked.
   Customer provider/carrier charges continue independently.

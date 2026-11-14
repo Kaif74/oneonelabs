@@ -25,8 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app.core.config import get_settings
 from app.core.db import get_engine
+from app.knowledge_indexes import process_index_job
 from app.knowledge_jobs import process_job
-from app.models import User, Workspace
+from app.models import KnowledgeIndex, User, Workspace
 from app.publication import AgentRelease
 from app.voice_registry import list_workers, verify_voice_session
 
@@ -171,16 +172,18 @@ def main():
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             try:
+                workers = [
+                    worker
+                    for worker in list_workers()
+                    if worker.worker_id in names
+                ]
                 if (
                     client.get("/healthz").status_code == 200
-                    and len(
-                        [
-                            worker
-                            for worker in list_workers()
-                            if worker.worker_id in names
-                        ]
+                    and len(workers) == 2
+                    and all(
+                        worker.active < worker.capacity and not worker.draining
+                        for worker in workers
                     )
-                    == 2
                 ):
                     break
             except (httpx.HTTPError, OSError):
@@ -258,6 +261,14 @@ def main():
         )
         assert (
             process_job(source["job"]["id"], workspace_id, engine=engine)["status"]
+            == "completed"
+        )
+        with Session(engine) as session:
+            index_row = session.get(KnowledgeIndex, workspace_id)
+            index_job_id = index_row.building_job_id if index_row else None
+        assert index_job_id, "Ingestion should request an index build"
+        assert (
+            process_index_job(index_job_id, workspace_id, engine=engine)["status"]
             == "completed"
         )
         request(

@@ -221,6 +221,29 @@ def main():
                     select(KnowledgeDocument).with_for_update()
                 ).all():
                     delete_document_records(session, document)
+                # A successful run leaves an immutable index version referencing
+                # the workspace; remove the smoke workspace's indexing rows too.
+                from app.models import (
+                    KnowledgeIndex,
+                    KnowledgeIndexChunk,
+                    KnowledgeIndexDocument,
+                    KnowledgeIndexJob,
+                    KnowledgeIndexVersion,
+                )
+
+                for model in (
+                    KnowledgeIndexChunk,
+                    KnowledgeIndexDocument,
+                    KnowledgeIndexJob,
+                    KnowledgeIndexVersion,
+                ):
+                    for row in session.exec(
+                        select(model).where(model.workspace_id == workspace_id)
+                    ).all():
+                        session.delete(row)
+                index_row = session.get(KnowledgeIndex, workspace_id)
+                if index_row is not None:
+                    session.delete(index_row)
                 session.commit()
             with Session(engine) as session:
                 session.delete(session.get(Workspace, workspace_id))

@@ -558,9 +558,10 @@ def main() -> int:
     backup_dir = temp_root / "backups ünïcode"
     storage_dir = temp_root / "source storage"
     restore_storage = temp_root / "restored storage"
+    restore_root_dir = temp_root / "restore root"
     secrets_dir = temp_root / "backup secrets"
     restore_secrets = temp_root / "restore secrets"
-    for directory in (backup_dir, storage_dir, secrets_dir, restore_secrets):
+    for directory in (backup_dir, storage_dir, restore_root_dir, secrets_dir, restore_secrets):
         directory.mkdir(parents=True, exist_ok=True)
     passphrase_file = secrets_dir / "passphrase"
     write_private(passphrase_file, PASSPHRASE + "\n")
@@ -758,7 +759,7 @@ def main() -> int:
                 "restore",
                 f"/backups/{archive_name}",
                 "--storage-dir",
-                "/app/knowledge-storage",
+                "/restore/knowledge-storage",
                 "--secret-key-out",
                 "/restore-secrets/mismatch-key",
                 "--expected-installation-id",
@@ -770,18 +771,20 @@ def main() -> int:
             network=network,
             mounts=[
                 f"{backup_dir}:/backups",
-                f"{restore_storage}:/app/knowledge-storage",
+                f"{restore_root_dir}:/restore",
+                f"{restore_storage}:/restore/knowledge-storage",
                 f"{secrets_dir}:/backup-secrets:ro",
                 f"{restore_secrets}:/restore-secrets",
             ],
             extra_env={
                 "ONEONE_DATABASE_URL": f"postgresql+psycopg://oneone:{DB_PASSWORD}@{target_container}:5432/oneone",
-                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/app/knowledge-storage",
+                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/restore/knowledge-storage",
             },
             check=False,
         )
         assert mismatch.returncode == 2, mismatch.stderr
         assert not any(restore_storage.iterdir()), "mismatch attempt touched the target storage"
+        assert not any(restore_root_dir.iterdir()), "mismatch attempt left restore staging"
         assert not (restore_secrets / "mismatch-key").exists()
         log("installation identity mismatch refused before target changes")
 
@@ -791,7 +794,7 @@ def main() -> int:
                 "restore",
                 f"/backups/{archive_name}",
                 "--storage-dir",
-                "/app/knowledge-storage",
+                "/restore/knowledge-storage",
                 "--secret-key-out",
                 "/restore-secrets/oneone-secret-key",
                 "--runtime-role",
@@ -805,13 +808,14 @@ def main() -> int:
             network=network,
             mounts=[
                 f"{backup_dir}:/backups",
-                f"{restore_storage}:/app/knowledge-storage",
+                f"{restore_root_dir}:/restore",
+                f"{restore_storage}:/restore/knowledge-storage",
                 f"{secrets_dir}:/backup-secrets:ro",
                 f"{restore_secrets}:/restore-secrets",
             ],
             extra_env={
                 "ONEONE_DATABASE_URL": f"postgresql+psycopg://oneone:{DB_PASSWORD}@{target_container}:5432/oneone",
-                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/app/knowledge-storage",
+                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/restore/knowledge-storage",
             },
         )
         restore_seconds = round(time.time() - restore_started, 2)

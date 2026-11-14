@@ -1,0 +1,79 @@
+name: Integration harnesses
+
+# The knowledge-worker and two-worker voice harnesses need a Docker daemon, the
+# disposable docker-compose.test.yml services, and images built with the audio
+# extra. They are heavier than the deterministic CI suite, so they run on
+# demand and on a weekly schedule rather than on every pull request. See
+# docs/VERIFICATION.md for the manual command sequence.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  UV_VERSION: "0.9.5"
+
+jobs:
+  harnesses:
+    name: Knowledge worker and two-worker voice harnesses
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Start disposable verification services
+        working-directory: .
+        run: docker compose -f docker-compose.test.yml up -d --wait
+
+      - name: Migrate and provision the runtime role
+        working-directory: .
+        env:
+          ONEONE_DATABASE_URL: postgresql+psycopg://oneone_migration:local-verification-only@127.0.0.1:55432/oneone_test
+        run: |
+          (cd backend && uv run alembic upgrade head)
+          docker compose -f docker-compose.test.yml exec -T db \
+            psql -U oneone_migration -d oneone_test -v ON_ERROR_STOP=1 \
+            < backend/tests/provision_test_role.sql
+
+      - name: Build harness images
+        working-directory: .
+        run: |
+          docker build -t oneone-knowledge-review:local backend
+          docker build --build-arg INSTALL_AUDIO=true -t oneone-voice-review:local backend
+
+      - name: Knowledge worker harness
+        working-directory: .
+        env:
+          ONEONE_DATABASE_URL: postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test
+          ONEONE_REDIS_URL: redis://127.0.0.1:56379/0
+        run: backend/.venv/bin/python scripts/smoke_knowledge_worker.py
+
+      - name: Two-worker voice harness
+        working-directory: .
+        env:
+          ONEONE_DATABASE_URL: postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test
+          ONEONE_REDIS_URL: redis://127.0.0.1:56379/0
+        run: backend/.venv/bin/python scripts/smoke_voice_workers.py

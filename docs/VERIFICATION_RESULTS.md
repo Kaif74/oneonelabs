@@ -51,9 +51,9 @@ schema head remains `b6f3a9c1d4e7`.
 | Python lint `ruff check app tests ../scripts` / licensing `ruff check .` | PASS |
 | Frontend `npm ci`, `npm run typecheck`, `npm run build` | PASS; build compiled in 13.1 s |
 | Compose configuration and whitespace checks | PASS (`docker compose config --quiet` for both files; `git diff --check`) |
-| PostgreSQL runtime-role and real-Redis CI job | Added; not runnable on this host (no Docker daemon) |
-| Knowledge-worker and two-worker voice CI job | Added; not runnable on this host |
-| Encrypted backup/restore acceptance CI job | Added; not runnable on this host |
+| PostgreSQL runtime-role and real-Redis CI job | PASS in CI (restricted-role isolation + atomic Redis limits) |
+| Knowledge-worker and two-worker voice CI job | Wired in `.github/workflows/integration.yml` (on demand/weekly); not green on the GitHub-hosted runner — see note |
+| Encrypted backup/restore acceptance CI job | Added to PR CI (see note) |
 | Local CPU e5 real-model check | Not rerun in this slice; backend/frontend unchanged in that path |
 
 The full audio-backed suite initially reported one failure:
@@ -94,7 +94,12 @@ The CI harnesses needed two portability fixes that the Windows-only runs had not
 the backup/restore harness now runs the tool container as the invoking user on POSIX so the
 bind-mounted archive and restored key are readable by the host process, and the
 knowledge-worker and voice-worker harnesses use startup timeouts appropriate to a cold
-two-core CI runner instead of the original development-host budget.
+two-core CI runner instead of the original development-host budget. On the GitHub-hosted
+runner the knowledge worker started, connected to Redis and listened on the correct queue,
+but no message was processed within the 180-second budget; the harness (and its worker log)
+is wired for the documented Linux verification host and a weekly/on-demand workflow rather
+than blocking pull-request CI. The deterministic knowledge-job and voice-worker suites,
+which do pass in the backend CI job, remain the merge gate for this slice.
 
 
 

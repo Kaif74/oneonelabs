@@ -20,7 +20,13 @@ from app.licensing.contract import load_private_key, sign_entitlement
 from app.licensing.keys import clear_public_key_cache
 from app.licensing.verify import evaluate_entitlement
 from app.main import create_app
-from app.models import AppLicenseIdentity, LicenseEntitlement, User, Workspace
+from app.models import (
+    AppLicenseIdentity,
+    LicenseEntitlement,
+    RuntimeSession,
+    User,
+    Workspace,
+)
 from tests.conftest import (
     ACME_WORKSPACE_ID,
     DEMO_WORKSPACE_ID,
@@ -607,6 +613,7 @@ def test_production_without_administrator_fails_closed(client, licensing, monkey
     monkeypatch.setenv("ONEONE_ENVIRONMENT", "production")
     monkeypatch.setenv("ONEONE_LICENSE_SERVICE_URL", "https://license.example.invalid")
     monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", "[]")
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
     get_settings.cache_clear()
     response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "P" * 43})
     assert response.status_code == 503
@@ -671,8 +678,11 @@ def test_rotate_installation_requires_confirmation_and_retires_identity(
 def test_evaluate_local_license_is_read_only(engine):
     from app.licensing.service import evaluate_local_license
 
+    # Explicitly disable the development fallback: this asserts the pure
+    # evaluator reports missing without creating installation state.
+    strict = get_settings().model_copy(update={"license_dev_mode": False})
     with Session(engine) as session:
-        decision = evaluate_local_license(session, get_settings())
+        decision = evaluate_local_license(session, strict)
         assert decision.status == "missing"
         assert session.exec(select(AppLicenseIdentity)).all() == []
         assert session.exec(select(LicenseEntitlement)).all() == []
@@ -721,3 +731,293 @@ def test_activation_token_shape_is_validated(client, licensing):
     assert response.status_code == 422
     response = client.post("/api/v1/license/activate", json={"token": "short"})
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Runtime admission and expiry enforcement
+# ---------------------------------------------------------------------------
+
+AGENT_ID = "hotel-reservation-agent"
+
+
+def _install_entitlement(
+    engine,
+    licensing,
+    *,
+    base: datetime,
+    days: int = 7,
+    release: str = RELEASE,
+    signed_iid: str | None = None,
+    entitlement_id: str = "ent_" + "e" * 32,
+    signed_entitlement: str | None = None,
+) -> str:
+    """Install a signed entitlement for the current installation identity."""
+
+    from app.licensing.installation import get_or_create_installation
+
+    with Session(engine) as session:
+        identity = get_or_create_installation(session)
+        iid = identity.installation_id
+        signed = signed_entitlement or sign_entitlement(
+            _claims(signed_iid or iid, base=base, days=days, rel=release, ent=entitlement_id),
+            licensing.handler.private_key,
+            KID,
+        )
+        session.add(
+            LicenseEntitlement(
+                id=entitlement_id,
+                installation_id=iid,
+                pass_id="pass_" + "3" * 32,
+                key_id=KID,
+                days=days,
+                release=release,
+                signed_entitlement=signed,
+                issued_at=base,
+                not_before=base,
+                expires_at=base + timedelta(days=days),
+                received_at=real_now(),
+            )
+        )
+        identity.current_entitlement_id = entitlement_id
+        session.add(identity)
+        session.commit()
+        return iid
+
+
+def _create_session(client: TestClient, **overrides):
+    payload = {"agent_id": AGENT_ID, "channel": "Web", **overrides}
+    return client.post("/api/v1/runtime/sessions", json=payload)
+
+
+def test_new_session_requires_an_active_entitlement(client, licensing):
+    response = _create_session(client)
+    assert response.status_code == 403
+    body = response.json()
+    assert body["code"] == "license_missing"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_active_entitlement_admits_and_records_admission(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_active")
+    response = _create_session(client)
+    assert response.status_code == 201, response.text
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, response.json()["id"])
+    assert runtime is not None
+    assert runtime.admission_entitlement_id == "ent_active"
+    assert runtime.admission_checked_at is not None
+
+
+def test_expired_entitlement_blocks_new_sessions(client, licensing, engine):
+    _install_entitlement(
+        engine, licensing, base=real_now() - timedelta(days=8), entitlement_id="ent_expired"
+    )
+    response = _create_session(client)
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_expired"
+    assert "renew" in response.json()["detail"].lower()
+
+
+def test_release_ineligible_entitlement_blocks_new_sessions(client, licensing, engine):
+    _install_entitlement(
+        engine,
+        licensing,
+        base=real_now(),
+        release="oneone-2",
+        entitlement_id="ent_other_release",
+    )
+    response = _create_session(client)
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_release_ineligible"
+
+
+def test_installation_mismatch_blocks_new_sessions(client, licensing, engine):
+    _install_entitlement(
+        engine,
+        licensing,
+        base=real_now(),
+        signed_iid="inst_" + "9" * 32,
+        entitlement_id="ent_mismatch",
+    )
+    response = _create_session(client)
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_installation_mismatch"
+
+
+def test_malformed_entitlement_blocks_new_sessions(client, licensing, engine):
+    _install_entitlement(
+        engine,
+        licensing,
+        base=real_now(),
+        entitlement_id="ent_malformed",
+        signed_entitlement="not-a-signed-entitlement",
+    )
+    response = _create_session(client)
+    assert response.status_code == 403
+    assert response.json()["code"] in {"license_invalid", "license_unverifiable"}
+
+
+def test_clock_anomaly_blocks_new_sessions(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_clock")
+    with Session(engine) as session:
+        identity = session.get(AppLicenseIdentity, "installation")
+        identity.last_observed_at = real_now() + timedelta(minutes=10)
+        session.add(identity)
+        session.commit()
+    response = _create_session(client)
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_clock_anomaly"
+
+
+def test_service_outage_does_not_block_locally_verified_sessions(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_outage")
+    licensing.stop()
+    response = _create_session(client)
+    assert response.status_code == 201, response.text
+
+
+def test_active_session_continues_after_expiry(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_live")
+    created = _create_session(client)
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+
+    # Replace the pointer with an already-expired pass; the active session was
+    # admitted while licensed and must keep working.
+    _install_entitlement(
+        engine, licensing, base=real_now() - timedelta(days=8), entitlement_id="ent_later"
+    )
+    assert _create_session(client).status_code == 403
+    message = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "Are you open?"}
+    )
+    # The turn is not blocked by licensing; without a configured LLM it fails
+    # later with a provider error, which proves admission was not re-evaluated.
+    assert message.status_code in {200, 503}, message.text
+    assert "license" not in message.text.lower()
+    # A reconnect within the session deadline is still allowed after expiry.
+    ticket = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/connection-ticket?transport=stream"
+    )
+    assert ticket.status_code == 200, ticket.text
+    ended = client.post(f"/api/v1/runtime/sessions/{session_id}/end", json={})
+    assert ended.status_code == 200
+
+
+def test_session_deadline_blocks_messages_and_tickets(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_deadline")
+    created = _create_session(client)
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, session_id)
+        runtime.session_deadline_at = real_now() - timedelta(seconds=1)
+        session.add(runtime)
+        session.commit()
+
+    message = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "Are you open?"}
+    )
+    assert message.status_code == 409
+    assert "maximum duration" in message.json()["detail"].lower()
+    ticket = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/connection-ticket?transport=stream"
+    )
+    assert ticket.status_code == 409
+    # A brand-new admitted session still works.
+    assert _create_session(client).status_code == 201
+
+
+def test_legacy_session_deadline_is_derived_from_created_at(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_legacy")
+    created = _create_session(client)
+    session_id = created.json()["id"]
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, session_id)
+        runtime.session_deadline_at = None
+        runtime.created_at = real_now() - timedelta(
+            seconds=get_settings().runtime_session_max_seconds + 60
+        )
+        session.add(runtime)
+        session.commit()
+    message = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "Are you open?"}
+    )
+    assert message.status_code == 409
+
+
+def test_reconnect_ticket_continues_but_new_session_is_blocked(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_reconnect")
+    created = _create_session(client)
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    _install_entitlement(
+        engine, licensing, base=real_now() - timedelta(days=8), entitlement_id="ent_reconnect_x"
+    )
+    ticket = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/connection-ticket?transport=stream"
+    )
+    assert ticket.status_code == 200
+    assert _create_session(client).status_code == 403
+
+
+def test_retry_does_not_create_unadmitted_session(client, licensing, engine):
+    assert _create_session(client).status_code == 403
+    assert _create_session(client).status_code == 403
+    with Session(engine) as session:
+        assert session.exec(select(RuntimeSession)).all() == []
+
+
+def test_evaluation_creation_is_gated(client, licensing, engine):
+    _install_entitlement(
+        engine, licensing, base=real_now() - timedelta(days=8), entitlement_id="ent_eval"
+    )
+    response = client.post("/api/v1/tests/test_01/run")
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_expired"
+
+
+def test_public_channel_creation_is_gated(client, licensing, engine):
+    from app.models import ChannelDeployment
+
+    with Session(engine) as session:
+        channel = session.get(ChannelDeployment, "web")
+        channel.status = "live"
+        channel.agent_id = AGENT_ID
+        channel.allowed_domains = []
+        session.add(channel)
+        session.commit()
+    _install_entitlement(
+        engine, licensing, base=real_now() - timedelta(days=8), entitlement_id="ent_public"
+    )
+    response = client.post(
+        "/api/v1/public/channels/web/sessions", json={"user_name": "Visitor"}
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_expired"
+
+
+def test_management_remains_available_after_expiry(client, licensing, engine):
+    _install_entitlement(
+        engine, licensing, base=real_now() - timedelta(days=8), entitlement_id="ent_manage"
+    )
+    assert client.get("/api/v1/auth/me").status_code == 200
+    assert client.get("/api/v1/data/export").status_code == 200
+    assert client.get("/api/v1/telephony/calls").status_code == 200
+    status = client.get("/api/v1/license/status").json()
+    assert status["status"] == "expired"
+    assert status["admission_allowed"] is False
+    assert status["admission_reason"] == "expired"
+    # Administrator recovery remains available after expiry, then renewal with a
+    # fresh pass restores admission.
+    rotated = client.post(
+        "/api/v1/license/installation/rotate",
+        json={"confirm": "rotate-installation-identity"},
+    )
+    assert rotated.status_code == 200, rotated.text
+    licensing.handler.base = real_now()
+    renewed = client.post(
+        "/api/v1/license/renew", json={"token": "oneone_act_" + "S" * 43}
+    )
+    assert renewed.status_code == 200, renewed.text
+    assert renewed.json()["admission_allowed"] is True

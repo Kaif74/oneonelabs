@@ -130,6 +130,10 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
         "redis_url": "",
         "voice_worker_enabled": False,
         "provider_allowed_hosts": ["api.openai.com", "api.deepgram.com"],
+        # Diagnostics tests exercise a development installation. Licensing is
+        # reported as unconfigured rather than failed unless a test opts in to a
+        # licensed or production posture.
+        "license_dev_mode": True,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
@@ -197,8 +201,8 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
         "healthy": 9,
         "failed": 0,
         "unavailable": 0,
-        "unconfigured": 1,
-        "total": 10,
+        "unconfigured": 2,
+        "total": 11,
     }
     assert [check.id for check in report.checks] == [
         "APP-001",
@@ -209,6 +213,7 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
         "SCHEMA-001",
         "REDIS-001",
         "STORAGE-001",
+        "LICENSE-001",
         "VOICE-001",
         "KNOWLEDGE-001",
     ]
@@ -815,3 +820,23 @@ def test_report_text_is_readable_and_has_remediation(migrated_engine, tmp_path):
     assert "[FAIL] SCHEMA-001" in text
     assert "Remediation:" in text
     assert report.overall_status == "degraded"
+
+
+def test_license_check_reports_admission_state(migrated_engine, tmp_path):
+    from app.models import AppLicenseIdentity
+
+    AppLicenseIdentity.__table__.create(migrated_engine)
+
+    strict = _run(_settings(tmp_path, license_dev_mode=False), migrated_engine, FakeRedis())
+    blocked = _check(strict, "LICENSE-001")
+    assert blocked.status == "failed"
+    assert blocked.details["admission_allowed"] is False
+    assert blocked.details["reason"] == "missing"
+    assert blocked.error == "missing"
+    # No signed entitlement or key material is exposed.
+    assert "signed_entitlement" not in json.dumps(strict.to_dict())
+
+    development = _run(
+        _settings(tmp_path, license_dev_mode=True), migrated_engine, FakeRedis()
+    )
+    assert _check(development, "LICENSE-001").status == "unconfigured"

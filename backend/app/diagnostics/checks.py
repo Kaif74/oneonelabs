@@ -23,7 +23,7 @@ from typing import Any
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, func
+from sqlalchemy import create_engine, func, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
@@ -1101,6 +1101,97 @@ def check_external_connectivity(ctx: DiagnosticContext) -> ProbeResult:
     )
 
 
+def check_license(ctx: DiagnosticContext) -> ProbeResult:
+    """Report local licensing readiness and why new work is admitted or blocked.
+
+    Read-only: it evaluates the installed entitlement locally, never contacts the
+    licensing service, and never returns the signed entitlement, activation
+    tokens, or key material.
+    """
+
+    from app.licensing.admission import admission_decision, evaluate_admission
+    from app.licensing.verify import MODE_DEVELOPMENT
+
+    missing_file = _missing_sqlite_file(ctx)
+    if missing_file is not None:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                "The database file does not exist, so license state cannot be evaluated. "
+                "Checks do not create database files."
+            ),
+            remediation=(
+                "Start the database or apply migrations, then re-run diagnostics."
+            ),
+            details={"database_file_missing": True, "admission_allowed": False},
+        )
+
+    try:
+        with _engine_scope(ctx) as engine:
+            if not inspect(engine).has_table("app_license_identity"):
+                return ProbeResult(
+                    status="unconfigured",
+                    summary=(
+                        "Licensing tables are not installed; admission enforcement "
+                        "cannot be evaluated until migrations are applied."
+                    ),
+                    remediation=(
+                        "Run the migration service (docker compose run --rm migrate) and "
+                        "then re-run diagnostics."
+                    ),
+                    details={"installed": False, "admission_allowed": False},
+                )
+            with Session(engine) as session:
+                decision = evaluate_admission(session, ctx.settings)
+    except SQLAlchemyError as exc:
+        return _exception_result(
+            ctx,
+            exc,
+            failure_summary="Could not evaluate the local license state.",
+            remediation=(
+                "Confirm the database is reachable and the licensing migration has been "
+                "applied."
+            ),
+        )
+    admission = admission_decision(decision)
+    details = {
+        "status": decision.status,
+        "reason": decision.reason,
+        "mode": decision.mode,
+        "release_eligible": decision.release_eligible,
+        "installation_match": decision.installation_match,
+        "clock_anomaly": decision.clock_anomaly,
+        "admission_allowed": admission.allowed,
+        "expires_at": decision.expires_at.isoformat() if decision.expires_at else None,
+    }
+    if decision.mode == MODE_DEVELOPMENT:
+        return ProbeResult(
+            status="unconfigured",
+            summary=(
+                "Development licensing mode is enabled; licensing is not enforced. "
+                "Never enable ONEONE_LICENSE_DEV_MODE in production."
+            ),
+            details=details,
+        )
+    if admission.allowed:
+        return ProbeResult(
+            status="healthy",
+            summary="An active, release-eligible license admits new sessions and dials.",
+            details=details,
+        )
+    return ProbeResult(
+        status="failed",
+        summary=f"New AI sessions and outbound dials are blocked: {decision.message}",
+        remediation=(
+            "Activate or renew a pass with a deployment administrator "
+            "(POST /api/v1/license/activate). Login, data, exports and administration "
+            "remain available."
+        ),
+        details=details,
+        error=decision.reason,
+    )
+
+
 def _spec(
     identifier: str,
     component: str,
@@ -1149,6 +1240,13 @@ def default_checks(*, include_external: bool = False) -> list[CheckSpec]:
         ),
         _spec("REDIS-001", "redis", "Redis connectivity", check_redis),
         _spec("STORAGE-001", "storage", "Knowledge storage accessibility", check_storage),
+        _spec(
+            "LICENSE-001",
+            "licensing",
+            "License readiness and admission",
+            check_license,
+            depends_on=("DB-001", "SCHEMA-001"),
+        ),
         _spec(
             "VOICE-001",
             "voice",

@@ -7,6 +7,7 @@ from uuid import uuid4
 from sqlmodel import Session
 
 from app.evaluation_policy import EvaluationPolicy, evaluation_policy
+from app.licensing.admission import LicenseAdmissionError
 from app.models import Agent, AgentTest, TestRun, ToolCall, utcnow
 from app.runtime import (
     RuntimeProviderError,
@@ -221,6 +222,11 @@ def evaluate_test(
             completed_at=completed_at,
             created_at=completed_at,
         )
+    except LicenseAdmissionError:
+        # New execution is not licensed. Surface the stable admission error to
+        # the caller instead of recording a generic failed run.
+        session.rollback()
+        raise
     except Exception:  # noqa: BLE001 - never expose upstream exception bodies or secrets
         session.rollback()
         completed_at = utcnow()

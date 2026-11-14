@@ -60,6 +60,7 @@ this disposable test database, never a customer database.
 
 For wire-level proxy checks, run a verification backend on 8100 using that restricted
 database role, `ONEONE_AUTO_CREATE_TABLES=false`, a disposable `ONEONE_SECRET_KEY`,
+`ONEONE_LICENSE_DEV_MODE=true` (the disposable installation has no signed entitlement),
 `ONEONE_FRONTEND_URL=http://127.0.0.1:3101` and the test Redis. In another shell start
 Next dev with `ONEONE_API_URL=http://127.0.0.1:8100/api/v1`,
 `ONEONE_NEXT_DIST_DIR=.next-verification` and `--hostname 127.0.0.1 --port 3101`. Then run:
@@ -126,6 +127,30 @@ stopped, confirm the document/job remains `queued`, start `knowledge-worker`, an
 completed job with one installed index. Stop Redis during submission to confirm the API still
 returns the accepted job and the recovery loop publishes it after Redis returns. Never run
 these checks against customer data or a customer database.
+
+## Runtime license admission
+
+`tests/test_licensing.py` covers the shared evaluator, administration boundary and the
+runtime admission contract: missing/expired/malformed/wrong-installation/release-ineligible
+entitlements, clock anomaly, licensing-service outage, retries that cannot create an
+admitted session, reconnect tickets for an existing session, active-session continuity after
+expiry, gated evaluations and public channels, and post-expiry management. `tests/
+test_campaigns.py`, `test_telephony.py`, `test_call_control.py` and `test_diagnostics.py`
+cover campaign pause/explicit resume, individual dial rechecks, inbound fallback and
+`LICENSE-001`. Deterministic tests use `ONEONE_LICENSE_DEV_MODE=true` as the explicit
+development fallback; enforcement tests disable it and install signed entitlements with the
+test key.
+
+```powershell
+cd backend
+uv run pytest tests/test_licensing.py tests/test_campaigns.py tests/test_telephony.py `
+  tests/test_call_control.py tests/test_diagnostics.py tests/test_license_migration.py -p no:cacheprovider
+```
+
+Harnesses that create sessions through the API must set `ONEONE_LICENSE_DEV_MODE=true`
+(they are disposable development installations). `scripts/smoke_voice_workers.py` sets it
+for its containers; for `scripts/smoke_same_origin.py`, add it to the verification backend
+environment.
 
 ## Dedicated voice workers
 

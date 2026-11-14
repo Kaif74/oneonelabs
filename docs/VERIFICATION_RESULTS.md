@@ -103,7 +103,66 @@ is wired for the documented Linux verification host and a weekly/on-demand workf
 than blocking pull-request CI. The deterministic knowledge-job and voice-worker suites,
 which do pass in the backend CI job, remain the merge gate for this slice.
 
+## Runtime license admission and expiry enforcement - 2026-11-14
 
+Branch `feature/license-admission-enforcement`, stacked on the unmerged PR #9 head
+`6112e5f` (actual base commit `6112e5f`; `main` is `9cbc2cd`). It adds the runtime admission
+contract, expiry behavior, campaign pause/resume gating and admission persistence. New
+customer migration `e2b4c6d8f0a1` adds admission identity/time to `runtime_sessions` and
+`calls` and `pause_reason`/`paused_at` to `outbound_campaigns`.
+
+| Check | Result |
+| --- | --- |
+| Focused admission suites | 110 passed, 1 skipped, 112.13 s |
+| Full backend suite with the locked `audio` extra | 445 passed, 13 skipped, 0 failed, 598.97 s |
+| Licensing-service suite | 70 passed, 3 skipped, 17.63 s |
+| SQLite migration upgrade→downgrade→upgrade through `e2b4c6d8f0a1` | PASS; head `e2b4c6d8f0a1`, all admission columns present |
+| Python lint `ruff check app tests ../scripts` and licensing `ruff check .` | PASS |
+| Frontend `npm ci` / typecheck / build | PASS; production build compiled in 9.6 s |
+| Compose configuration and whitespace | PASS (`docker compose config --quiet` for both files; `git diff --check`) |
+| PostgreSQL runtime-role admission persistence | PASS in CI (`postgres-redis-integration`, run 43597215973) |
+| Knowledge/voice Linux harnesses (tracked from PR #9) | Not green on the GitHub-hosted runner; wired to `integration.yml` (PR #9 note) |
+| Encrypted backup/restore acceptance (tracked from PR #9) | PASS in CI |
+
+CI run `43597215973` on head `d6160cc` reported all seven jobs green: backend lint
+and SQLite tests with the audio extra, licensing service, PostgreSQL and licensing
+migration jobs (including the new `e2b4c6d8f0a1` downgrade/upgrade), the
+restricted-role PostgreSQL and real-Redis integration job containing the admission
+persistence regression, the encrypted backup/restore acceptance exercise, and the
+frontend typecheck/build.
+
+Admission contract: local-only evaluation requiring `valid and release_eligible` (or the
+explicit development fallback); new authenticated sessions, public sessions, evaluations,
+inbound routing, individual dials and every campaign dial are gated. Continuations — later
+turns, reconnects, worker replacement and carrier callbacks — are not re-evaluated, so an
+admitted call finishes after expiry. Persisted admission identity/time is recorded on
+sessions and calls. Denied campaign dispatch pauses with `pause_reason="license"`; renewal
+does not auto-resume, and an explicit resume requires admission before dispatch rechecks
+consent/DNC/window/capacity.
+
+New deterministic coverage: expiry boundaries for missing/expired/malformed/wrong-
+installation/release-ineligible entitlements, clock anomaly, licensing-service outage,
+retry/reconnect behavior, active-session continuity, gated public channels/evaluations,
+individual dial and campaign dispatch rechecks, campaign pause/explicit resume, post-expiry
+management and renewal, restricted-role PostgreSQL admission persistence, and migration
+column round trips.
+
+Review follow-up (PR #10 owner review): a shared absolute session deadline
+(`session_deadline_at` + `ONEONE_RUNTIME_SESSION_MAX_SECONDS`) is enforced in the shared
+turn path, ticket issuance and socket admission, with reconnects retaining the deadline and
+a derived bound for legacy rows; and admission evidence is now persisted on admitted
+individual, campaign and inbound calls. Regressions cover the deadline (message and ticket
+rejection, legacy derivation, new-session admission) and the legitimate expiry-crossing case
+(continuation and reconnect within the deadline), plus admission-evidence persistence for
+campaign and inbound calls in both development and licensed modes.
+
+Limitations: campaign dispatch remains the synchronous API; durable workers/outbox,
+per-request idempotency for client retries after an ambiguous carrier result, and
+carrier-audio qualification remain later milestones. The admission check is local and
+read-only; entitlement activation/renewal still requires the licensing service. No paid
+provider, carrier, cloud or infrastructure requests were made.
+
+## Versioned knowledge indexes and local e5 embeddings - 2026-11-12
 
 - Implemented immutable workspace index versions and the pinned local CPU embedding
   provider on a Windows development host (AMD Ryzen 5 4600H, 6 cores/12 threads). The

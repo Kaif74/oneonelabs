@@ -94,6 +94,7 @@ _CONFIG_FIELDS = (
     "knowledge_job_retention_days",
     "knowledge_dispatch_grace_seconds",
     "knowledge_recovery_interval_seconds",
+    "runtime_session_max_seconds",
     "embedding_dimensions",
     "embedding_model",
     "llm_model",

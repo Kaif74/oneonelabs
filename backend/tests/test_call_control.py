@@ -46,6 +46,19 @@ from app.models import (
 )
 from app.publication import AgentPublication, AgentRelease
 from app.security import encrypt_secret
+from tests.test_licensing import (
+    _install_entitlement,
+    licensing,  # noqa: F401 - pytest discovers the fixture
+    real_now,
+)
+
+
+@pytest.fixture()
+def license_service(request):
+    """Reuse the signed-entitlement fixture from the licensing suite."""
+
+    return request.getfixturevalue("licensing")
+
 
 WORKSPACE_ID = "ws_demo"
 ACCOUNT_SID = "AC" + "0" * 32
@@ -459,6 +472,10 @@ def test_create_inbound_call_creates_one_call_and_is_idempotent(
     assert first.routing_reason == "Assigned agent is not published"
     assert first.call.status == "missed"
     assert first.twiml == FALLBACK_TWIML
+    # Admission is evaluated once for inbound routing and persisted on the call
+    # (development fallback persists the check time with no entitlement id).
+    assert first.call.admission_checked_at is not None
+    assert first.call.admission_entitlement_id is None
 
     with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
         calls = session.exec(
@@ -517,6 +534,89 @@ def test_create_inbound_call_creates_one_call_and_is_idempotent(
         number = session.get(PhoneNumber, "pn_01")
         assert number is not None
         assert number.inbound == 313  # not double counted
+
+
+def test_inbound_routing_falls_back_when_license_inactive(
+    engine: Engine, twilio_workspace: dict[str, Any], published_agent: None, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    get_settings.cache_clear()
+    result = create_inbound_call(
+        engine,
+        account_sid=ACCOUNT_SID,
+        credentials=twilio_workspace["credentials"],
+        registration=twilio_workspace["verified"],
+        params=_inbound_params("CA_license_block"),
+    )
+    # Even with a published agent, an inactive installation license routes the
+    # call to the configured spoken fallback instead of admitting a session.
+    assert result.routing_reason == "OneOne access is not active"
+    assert result.call.status == "missed"
+    assert "<Say" in result.twiml
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        event = session.exec(
+            select(CarrierEvent).where(
+                CarrierEvent.event_key == inbound_event_key(ACCOUNT_SID, "CA_license_block")
+            )
+        ).one()
+        assert event.normalized["routing"] == "fallback"
+        assert event.normalized["routing_reason"] == "OneOne access is not active"
+
+
+def test_inbound_call_persists_licensing_admission_evidence(
+    engine: Engine, twilio_workspace: dict[str, Any], published_agent: None, license_service
+) -> None:
+    _install_entitlement(engine, license_service, base=real_now(), entitlement_id="ent_inbound")
+    result = create_inbound_call(
+        engine,
+        account_sid=ACCOUNT_SID,
+        credentials=twilio_workspace["credentials"],
+        registration=twilio_workspace["verified"],
+        params=_inbound_params("CA_license_evidence"),
+    )
+    assert result.routing_reason == "Agent"
+    assert result.call.status == "in_progress"
+    assert result.call.admission_entitlement_id == "ent_inbound"
+    assert result.call.admission_checked_at is not None
+
+
+def test_active_inbound_call_finishes_after_license_expiry(
+    engine: Engine, twilio_workspace: dict[str, Any], published_agent: None, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    created = create_inbound_call(
+        engine,
+        account_sid=ACCOUNT_SID,
+        credentials=twilio_workspace["credentials"],
+        registration=twilio_workspace["verified"],
+        params=_inbound_params("CA_active_finish"),
+    )
+    assert created.routing_reason == "Agent"
+    assert created.call.status == "in_progress"
+
+    # Access expires while the call is active; the status callback still applies
+    # and the already-admitted call finishes normally.
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    get_settings.cache_clear()
+    result = record_status_callback(
+        engine,
+        account=twilio_workspace["account"],
+        params={
+            "CallSid": "CA_active_finish",
+            "AccountSid": ACCOUNT_SID,
+            "CallStatus": "completed",
+            "CallDuration": "42",
+        },
+    )
+    assert result.outcome == "applied"
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        call = session.get(Call, created.call.id)
+        assert call.status == "completed"
+        assert call.duration_sec == 42
+        assert call.ended_at is not None
 
 
 # ---------------------------------------------------------------------------

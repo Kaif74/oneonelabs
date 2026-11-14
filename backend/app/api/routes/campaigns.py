@@ -29,6 +29,12 @@ from app.compliance import (
     is_on_dnc,
     normalize_phone,
 )
+from app.licensing.admission import (
+    admission_error,
+    evaluate_admission,
+    require_admission,
+)
+from app.licensing.verify import LicenseDecision, decision_allows_admission
 from app.models import (
     Agent,
     Call,
@@ -95,6 +101,39 @@ def validate_window(start: int, end: int) -> None:
         )
 
 
+LICENSE_PAUSE_REASON = "license"
+
+
+def _pause_for_license(
+    session: Session, campaign: OutboundCampaign, *, reason: str = LICENSE_PAUSE_REASON
+) -> None:
+    """Persist a license-related pause so queued work stays blocked."""
+
+    campaign.status = "paused"
+    campaign.pause_reason = reason[:40]
+    campaign.paused_at = utcnow()
+    campaign.updated_at = utcnow()
+    session.add(campaign)
+    session.commit()
+
+
+def _require_campaign_admission(
+    session: Session, campaign: OutboundCampaign, *, action: str
+) -> LicenseDecision:
+    """Recheck local admission before a campaign dial; pause the campaign if denied.
+
+    The check happens immediately before the carrier request and performs no
+    network I/O, so a licensing-service outage cannot admit a dial. The accepted
+    decision is returned so callers persist admission evidence on the call.
+    """
+
+    decision = evaluate_admission(session)
+    if not decision_allows_admission(decision):
+        _pause_for_license(session, campaign)
+        raise admission_error(decision, action=action)
+    return decision
+
+
 def campaign_payload(
     session: Session, campaign: OutboundCampaign, agents: dict[str, Agent]
 ) -> dict[str, object]:
@@ -117,6 +156,8 @@ def campaign_payload(
         "max_attempts": campaign.max_attempts,
         "retry_delays_minutes": campaign.retry_delays_minutes,
         "consent_confirmed": campaign.consent_confirmed,
+        "pause_reason": campaign.pause_reason,
+        "paused_at": campaign.paused_at,
         "dnc_synced_at": campaign.dnc_synced_at,
         "created_at": campaign.created_at,
         "updated_at": campaign.updated_at,
@@ -409,6 +450,7 @@ def run_campaign(
                 f"{campaign.calling_window_start}:00 and {campaign.calling_window_end}:00."
             ),
         )
+    _require_campaign_admission(session, campaign, action="Run a campaign")
 
     contacts = session.exec(
         select(CampaignContact).where(CampaignContact.campaign_id == campaign.id)
@@ -464,6 +506,9 @@ def run_campaign(
                 break
         # Persist the call before dialing so an early status callback can be
         # reconciled by ``call_id`` instead of being dropped.
+        contact_admission = _require_campaign_admission(
+            session, campaign, action="Dial a campaign contact"
+        )
         call = mark_pending_outbound_call(
             session,
             number,
@@ -474,6 +519,9 @@ def run_campaign(
                 f"Contact {contact.name or contact.phone}."
             ),
             account_sid=credentials.account_sid if credentials is not None else "",
+            admission_entitlement_id=contact_admission.entitlement_id,
+            admission_expires_at=contact_admission.expires_at,
+            admission_checked_at=utcnow(),
         )
         session.commit()
         try:
@@ -759,6 +807,19 @@ def update_campaign(
     for field, value in data.items():
         setattr(campaign, field, value.strip() if isinstance(value, str) else value)
 
+    if "status" in data:
+        # A direct status change must not bypass the resume gating: starting a
+        # campaign requires admission, and pausing records a manual reason so a
+        # license pause is distinguishable. Consent/DNC/window are rechecked at
+        # dispatch time.
+        if data["status"] == "running":
+            require_admission(session, action="Resume a campaign")
+            campaign.pause_reason = ""
+            campaign.paused_at = None
+        elif data["status"] == "paused":
+            campaign.pause_reason = "manual"
+            campaign.paused_at = utcnow()
+
     if campaign.completed >= campaign.contacts and campaign.contacts > 0:
         campaign.status = "completed"
     campaign.updated_at = utcnow()
@@ -782,6 +843,8 @@ def pause_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRe
     if campaign.status != "running":
         raise HTTPException(status_code=409, detail="Only running campaigns can be paused")
     campaign.status = "paused"
+    campaign.pause_reason = "manual"
+    campaign.paused_at = utcnow()
     campaign.updated_at = utcnow()
     session.add(campaign)
     session.commit()
@@ -798,7 +861,13 @@ def resume_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignR
         )
     if campaign.completed >= campaign.contacts and campaign.contacts > 0:
         raise HTTPException(status_code=409, detail="Campaign has no remaining contacts")
+    # Resuming is an explicit, authorized action. Renewal never runs this
+    # automatically; consent, DNC, destination, calling-window and capacity are
+    # rechecked again at dispatch time.
+    require_admission(session, action="Resume a campaign")
     campaign.status = "running"
+    campaign.pause_reason = ""
+    campaign.paused_at = None
     campaign.start_date = campaign.start_date or utcnow()
     campaign.updated_at = utcnow()
     session.add(campaign)
@@ -883,6 +952,9 @@ def dial_campaign(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     now = utcnow()
+    admission = _require_campaign_admission(
+        session, campaign, action="Dial a campaign contact"
+    )
     # Persist the call before dialing so an early status callback reconciles by
     # ``call_id``. An ambiguous dial failure must not be retried automatically.
     call = mark_pending_outbound_call(
@@ -895,6 +967,9 @@ def dial_campaign(
             f"Attempt {campaign.completed + 1} of {campaign.contacts}."
         ),
         account_sid=credentials.account_sid if credentials is not None else "",
+        admission_entitlement_id=admission.entitlement_id,
+        admission_expires_at=admission.expires_at,
+        admission_checked_at=now,
     )
     session.commit()
     try:

@@ -115,6 +115,21 @@ class LicenseDecision:
         }
 
 
+def decision_allows_admission(decision: LicenseDecision) -> bool:
+    """Return whether local license state admits new AI work.
+
+    The explicit development fallback is admitted (it is refused in production
+    by configuration validation). Otherwise both a time-valid entitlement and
+    release eligibility are required, so an expired, malformed,
+    wrong-installation, release-ineligible, or clock-anomalous decision never
+    admits new sessions or dials.
+    """
+
+    if decision.mode == MODE_DEVELOPMENT:
+        return True
+    return bool(decision.valid and decision.release_eligible)
+
+
 def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None

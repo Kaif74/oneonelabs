@@ -554,6 +554,9 @@ class RuntimeStatus(BaseModel):
     tts_provider: str = "unavailable"
     active_sessions: int
     total_sessions: int
+    license_admitted: bool = True
+    license_reason: str = ""
+    license_message: str = ""
 
 
 PhoneProvider = Literal["Twilio", "Telnyx", "SIP trunk"]
@@ -1013,6 +1016,8 @@ class CampaignRead(BaseModel):
     max_attempts: int
     retry_delays_minutes: list[int]
     consent_confirmed: bool
+    pause_reason: str = ""
+    paused_at: datetime | None = None
     dnc_synced_at: datetime | None
     created_at: datetime
     updated_at: datetime

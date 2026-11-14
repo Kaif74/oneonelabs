@@ -383,6 +383,9 @@ tokens, token hashes, or key material. Example:
 {
   "mode": "licensed",
   "licensed": true,
+  "admission_allowed": true,
+  "admission_reason": "active",
+  "admission_message": "License is active.",
   "status": "active",
   "reason": "active",
   "message": "License is active",
@@ -482,42 +485,91 @@ expired renewal, concurrent renewals, outage verification, clock anomalies,
 key rotation, restart, backup restore, administrator authorization, secret
 absence, and migration upgrade/downgrade/upgrade on SQLite and PostgreSQL.
 
-## Integration guide: future admission checks
+## Runtime admission and expiry enforcement
 
-Call the shared local evaluator before admitting new licensed work. It performs
-no network I/O, so it works during service outages:
+New AI work is admitted only through `backend/app/licensing/admission.py`, which
+wraps the pure local evaluator. Admission requires `decision.valid` **and**
+`decision.release_eligible`, except for the explicit development fallback
+(`ONEONE_LICENSE_DEV_MODE=true`, refused in production). It performs no network
+I/O, so a licensing-service outage neither admits nor blocks new work by itself;
+the last locally verified entitlement decides.
 
-```python
-from app.licensing.service import evaluate_local_license
+Admission is evaluated **once, when new work is created**:
 
-decision = evaluate_local_license(session, settings)
-admitted = decision.valid and decision.release_eligible
-```
-
-Planned call sites and behaviour:
-
-| Call site | On `not admitted` |
+| Entry point | Behaviour when not admitted |
 | --- | --- |
-| Preview/browser session creation | Reject with `403` and `decision.reason`; do not open a worker |
-| Inbound carrier call | Reject or play a configured unavailable message; do not admit a worker |
-| Outbound campaign dispatch | Mark the campaign `paused` with a license reason; do not dial |
-| Active calls | Let them finish normally; do not terminate mid-call |
-| Login, data export, recordings, settings | Keep available |
-| Campaigns after renewal | Require an explicit resume action; do not auto-resume |
+| Authenticated runtime session (`POST /api/v1/runtime/sessions`, preview or live) | `403` `{detail, code, reason, retryable}` before any session/conversation row is created. |
+| Public web channel session (`POST /api/v1/public/channels/{id}/sessions`) | `403` with the same stable body. |
+| Scripted evaluation (`POST /api/v1/tests/{id}/run`, batch run) | `403`; no runtime session or provider call is created. |
+| Inbound carrier call (`/telephony/twilio/inbound`) | The call is recorded as `missed` and TwiML returns the configured human destination or spoken unavailable message; no AI session is admitted. |
+| Individual outbound dial (`/telephony/numbers/{id}/test-call`) | Rechecked immediately before the carrier request; `403` and no call row/carrier request. |
+| Campaign dispatch (`/campaigns/{id}/run`, `/campaigns/{id}/dial`) | Rechecked before every dial; the campaign is set `paused` with `pause_reason="license"` and no carrier request is made. |
 
-Every call site must use the same function. Do not read the entitlement blob
-directly in routes or workers, do not duplicate date math, and do not call the
-licensing service from admission paths.
+Continuations are deliberately **not** re-evaluated for licensing: a later turn
+on an admitted session, a browser reconnect through a new one-use ticket, a
+worker replacement, or a carrier status callback all continue the existing
+session. Expiry therefore stops new sessions and dials while active calls finish
+normally.
 
-When enforcement lands, add a startup check that logs (without secrets) the
-current status and a metric for `license_expired`, `license_invalid`, and
-`clock_anomaly` decisions.
+Every continuation is still bounded by an **absolute session deadline** persisted
+at admission (`runtime_sessions.session_deadline_at`, `ONEONE_RUNTIME_SESSION_MAX_SECONDS`,
+default 900 s). The same bound is enforced in the shared turn path
+(`process_message`), the authenticated and public message endpoints, connection-ticket
+issuance, socket admission and voice workers; reconnects keep the original deadline.
+Legacy rows without the column derive the same bound from `created_at`. A session
+admitted while licensed may cross entitlement expiry but cannot run past its
+supported lifetime: an eight-day-old session is rejected even if its pass
+expired only recently.
+
+Persisted admission identity:
+
+* `runtime_sessions.admission_entitlement_id`, `admission_expires_at`,
+  `admission_checked_at` and `session_deadline_at` record the entitlement that
+  admitted the session and its absolute lifetime bound.
+* `calls.admission_entitlement_id`, `admission_expires_at` and
+  `admission_checked_at` record the entitlement rechecked immediately before
+  every admitted outbound dial (individual and campaign) and the entitlement
+  evaluated for each admitted inbound call.
+* Nothing stores the signed entitlement blob; entitlement signatures and clock
+  observation remain in the licensing tables.
+
+Campaigns:
+
+* A denied dispatch pauses the campaign (`status="paused"`,
+  `pause_reason="license"`, `paused_at`) and blocks queued work.
+* Renewal does **not** resume campaigns. `POST /campaigns/{id}/resume` (or a
+  `PATCH` to `running`) is an explicit authorized action that requires admission,
+  then clears the pause reason. Consent, DNC, destination, calling-window,
+  capacity and license are rechecked again at dispatch.
+* Durable campaign workers/outbox are still a later milestone; the current
+  dispatch API is synchronous, so the pause is applied on the first blocked
+  dispatch attempt after expiry.
+
+API error body:
+`{"detail": "...", "code": "license_expired", "reason": "expired", "retryable": true}`.
+Stable admission codes are `license_missing`, `license_expired`,
+`license_clock_anomaly`, `license_not_yet_valid`,
+`license_installation_mismatch`, `license_release_ineligible`,
+`license_unverifiable`, and `license_invalid`.
+
+Management surfaces stay available after expiry: authentication, agents,
+knowledge, conversations, call records/recordings, exports, settings, status,
+activation, renewal and administrator recovery are not gated. The status
+endpoint reports `admission_allowed`, `admission_reason` and
+`admission_message`; `/api/v1/runtime/status` reports `license_admitted`,
+`license_reason` and `license_message`. The diagnostics command adds a
+read-only `LICENSE-001` check with the same non-secret fields.
+
+Customer cloud/provider charges can continue after OneOne access expires:
+provider accounts, carrier numbers, telephony minutes, model tokens and storage
+are billed by those vendors independently of the OneOne pass. Expiry stops new
+OneOne AI sessions and dials; it does not cancel or refund vendor charges.
 
 ## Deliberately out of scope
 
 * Checkout, merchant integration, prices, receipts, subscriptions, and refunds.
 * Self-serve pass purchase or plan changes.
-* Runtime admission enforcement, campaign pause/resume behaviour, and
-  cluster-wide license state.
+* Durable campaign workers/outbox (the synchronous dispatch API is gated and
+  pauses), and cluster-wide license state.
 * Hardware binding or tamper-proof clock attestation.
 * Serving private keys or the admin API from the customer installation.

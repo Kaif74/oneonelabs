@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.limits import acquire_socket, release_socket, shared_limit
 from app.models import ConnectionTicket, RuntimeSession, utcnow
+from app.session_lifecycle import session_deadline_expired
 
 PROTOCOL = "oneone.runtime.v1"
 
@@ -39,6 +40,8 @@ def issue_ticket(session, principal, request, session_id: str, transport: str) -
         raise HTTPException(404, "Runtime session not found")
     if runtime.status != "active":
         raise HTTPException(409, "This session has ended")
+    if session_deadline_expired(runtime):
+        raise HTTPException(409, "This session has reached its maximum duration")
     token = secrets.token_urlsafe(32)
     session.add(
         ConnectionTicket(
@@ -82,6 +85,7 @@ def authorize_socket(websocket: WebSocket, session_id: str, transport: str) -> s
             or ticket.auth_hash != token_hash(token)
             or ticket.used_at is not None
             or as_utc(ticket.expires_at) <= utcnow()
+            or session_deadline_expired(runtime)
         ):
             return None
         if not acquire_socket(session_id, ticket.token_hash):

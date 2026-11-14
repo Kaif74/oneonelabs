@@ -502,3 +502,70 @@ def test_postgres_carrier_tables_are_workspace_scoped(pg_engine):
             session.delete(session.get(Workspace, a))
             session.delete(session.get(Workspace, b))
             session.commit()
+
+
+def test_postgres_runtime_role_persists_license_admission_fields(pg_engine):
+    """The runtime role can persist and read admission identity under its workspace."""
+
+    suffix = uuid4().hex
+    ws = f"ws_adm_{suffix}"
+    other = f"ws_adm_other_{suffix}"
+    agent = f"agent_adm_{suffix}"
+    conv = f"conv_adm_{suffix}"
+    runtime_id = f"rt_adm_{suffix}"
+    with Session(pg_engine) as session:
+        session.add_all(
+            [
+                Workspace(id=ws, name="Admission", slug=ws),
+                Workspace(id=other, name="Other", slug=other),
+            ]
+        )
+        session.commit()
+        session.add(Agent(id=agent, workspace_id=ws, name="Admission agent"))
+        session.commit()
+        session.add(Conversation(id=conv, workspace_id=ws, agent_id=agent, agent_name="Admission"))
+        session.commit()
+    try:
+        with TenantSession(pg_engine, workspace_id=ws) as session:
+            session.add(
+                RuntimeSession(
+                    id=runtime_id,
+                    workspace_id=ws,
+                    agent_id=agent,
+                    conversation_id=conv,
+                    status="active",
+                    admission_entitlement_id="ent_pg_admission",
+                    admission_checked_at=utcnow(),
+                )
+            )
+            session.commit()
+        with pg_engine.connect() as connection:
+            stored = connection.execute(
+                text(
+                    "SELECT admission_entitlement_id, admission_checked_at "
+                    "FROM runtime_sessions WHERE id = :id"
+                ),
+                {"id": runtime_id},
+            ).one()
+            assert stored[0] == "ent_pg_admission"
+            assert stored[1] is not None
+        # Another tenant's scoped session cannot read the admitted session row.
+        with TenantSession(pg_engine, workspace_id=other) as session:
+            assert session.get(RuntimeSession, runtime_id) is None
+        # The runtime role may not reassign the workspace of an admitted session.
+        with TenantSession(pg_engine, workspace_id=ws) as session:
+            runtime = session.get(RuntimeSession, runtime_id)
+            runtime.workspace_id = other
+            with pytest.raises(RuntimeError, match="reassignment rejected"):
+                session.flush()
+            session.rollback()
+    finally:
+        with Session(pg_engine) as session:
+            session.delete(session.get(RuntimeSession, runtime_id))
+            session.commit()
+            session.delete(session.get(Conversation, conv))
+            session.delete(session.get(Agent, agent))
+            session.commit()
+            session.delete(session.get(Workspace, ws))
+            session.delete(session.get(Workspace, other))
+            session.commit()

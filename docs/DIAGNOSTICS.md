@@ -88,6 +88,7 @@ Status meanings:
 | `SCHEMA-001` | database | Reads the Alembic revision and compares it with the image's migration head. Never applies migrations. | `DB-001` |
 | `REDIS-001` | redis | `PING` and optional `INFO server`. Production without Redis is `failed`; development without Redis is `unconfigured`. | — |
 | `STORAGE-001` | storage | Knowledge storage root exists, is a directory, and is readable/writable/executable for the service user; reports free space. Does not create a probe file. | — |
+| `LICENSE-001` | licensing | Local license admission state: status, reason, mode, release eligibility, installation match, clock anomaly, whether new sessions/dials are admitted, and entitlement expiry. Local evaluation only; never returns the signed entitlement, activation tokens, or keys. | `DB-001`, `SCHEMA-001` |
 | `VOICE-001` | voice | Registered worker count, capacity, active counts, draining state, and heartbeat freshness from the shared Redis registry. | `CONFIG-001`, `CONFIG-002`, `REDIS-001` |
 | `KNOWLEDGE-001` | knowledge | Bounded Celery liveness ping plus `knowledge` queue depth, durable job counts, oldest queued age, and expired leases. | `DB-001`, `SCHEMA-001`, `REDIS-001` |
 | `EXTERNAL-001` | external | Optional `--external` DNS + TCP 443 reachability of allowlisted provider hosts within a bounded budget. No HTTP request, credential, or billable call. | `CONFIG-001` |
@@ -109,6 +110,8 @@ queue/lease evidence.
 | `SCHEMA-001` failed | Uninitialized schema or application/image ahead of the database. | Back up, stop writes, and run `docker compose run --rm migrate`. |
 | `REDIS-001` unavailable/failed | Redis stopped or `ONEONE_REDIS_URL` wrong. In production this is required. | `docker compose ps redis`, `docker compose logs redis`. |
 | `STORAGE-001` failed | Missing knowledge volume/directory or wrong permissions. | Mount `knowledge_storage` in Compose or create a private writable directory. Never erase the volume to fix one job. |
+| `LICENSE-001` failed | New AI sessions and outbound dials are blocked because the local entitlement is missing, expired, malformed, installation-mismatched, release-ineligible or clock-anomalous. | Activate or renew a pass with a deployment administrator (`POST /api/v1/license/activate`). Login, data, exports and administration remain available. |
+| `LICENSE-001` unconfigured | Development licensing mode is enabled, the licensing tables are not migrated, or no administrator is designated in production. | Never enable `ONEONE_LICENSE_DEV_MODE` in production. Apply migrations and designate `ONEONE_LICENSE_ADMIN_EMAILS`. |
 | `VOICE-001` unavailable | No worker registered. | `docker compose logs voice-worker-a voice-worker-b voice-recovery`. |
 | `VOICE-001` failed "stale heartbeats" | Worker cannot reach Redis or is stopped. | Restart workers; verify `ONEONE_REDIS_URL` and heartbeat logs. |
 | `VOICE-001` failed "draining" | All workers draining for an upgrade. | Wait for calls to end or start replacement workers. |
@@ -187,10 +190,13 @@ Synthetic reports are checked in at:
 - [`docs/diagnostics/sample-healthy-report.json`](diagnostics/sample-healthy-report.json)
 - [`docs/diagnostics/sample-degraded-report.json`](diagnostics/sample-degraded-report.json)
 
+The checked-in samples were captured before `LICENSE-001` was added; a current
+report includes that read-only licensing check with the fields described above.
+
 ## Remaining integration work
 
-- Integrating licensing and backup/restore component adapters once those
-  branches settle.
+- Extending health coverage for carrier media and durable campaign dispatch as
+  those milestones land.
 - Adding an optional download endpoint behind the existing deployment
   administrator boundary. This slice intentionally provides only a local
   operator CLI.

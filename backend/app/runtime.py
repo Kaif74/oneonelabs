@@ -2,7 +2,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -236,6 +236,14 @@ def start_session(
     *,
     channel_id: str | None = None,
 ) -> tuple[RuntimeSession, Conversation]:
+    # Admission is evaluated once, at the moment a new session is created. Later
+    # turns, reconnects and worker replacement continue the already-admitted
+    # session and deliberately do not call this, so expiry never terminates an
+    # active call.
+    from app.licensing.admission import record_admission, require_admission
+
+    admission = require_admission(session, action="Start a new AI session")
+
     if agent.status == "paused" and not payload.preview:
         raise RuntimeSessionError(
             "Agent is paused. Start a preview session or activate the agent first."
@@ -279,6 +287,9 @@ def start_session(
     with execution_config(snapshot):
         workflow = load_workflow(session, agent.id)
     workflow_state = initial_state(workflow) if workflow is not None else {}
+    session_deadline_at = now + timedelta(
+        seconds=get_settings().runtime_session_max_seconds
+    )
     transcript: list[dict[str, Any]] = []
     if agent.first_message.strip():
         transcript.append(_transcript_item("agent", agent.first_message, 0))
@@ -318,9 +329,11 @@ def start_session(
         user_email=payload.user_email,
         turn_count=0,
         workflow_state=workflow_state,
+        session_deadline_at=session_deadline_at,
         created_at=now,
         updated_at=now,
     )
+    record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
     session.commit()
@@ -702,6 +715,10 @@ def _process_message(
 ) -> RuntimeReply:
     if runtime.status != "active":
         raise RuntimeSessionError("This session has ended")
+    from app.session_lifecycle import session_deadline_expired
+
+    if session_deadline_expired(runtime):
+        raise RuntimeSessionError("This session has reached its maximum duration")
 
     conversation = session.get(Conversation, runtime.conversation_id)
     if conversation is None:

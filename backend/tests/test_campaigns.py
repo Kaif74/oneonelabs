@@ -1,4 +1,19 @@
+import pytest
 from fastapi.testclient import TestClient
+from sqlmodel import Session
+
+from tests.test_licensing import (
+    _install_entitlement,
+    licensing,  # noqa: F401 - pytest discovers the fixture
+    real_now,
+)
+
+
+@pytest.fixture()
+def license_service(request):
+    """Reuse the signed-entitlement fixture from the licensing suite."""
+
+    return request.getfixturevalue("licensing")
 
 
 def test_list_campaigns_stats_and_filters(client: TestClient) -> None:
@@ -119,9 +134,10 @@ def test_campaign_lifecycle(client: TestClient) -> None:
 
 
 def test_campaign_dial_logs_call_and_updates_progress(
-    client: TestClient, monkeypatch
+    client: TestClient, engine, monkeypatch
 ) -> None:
     from app.carrier import DialResult
+    from app.models import Call
 
     monkeypatch.setattr(
         "app.api.routes.campaigns.place_outbound_call",
@@ -157,6 +173,13 @@ def test_campaign_dial_logs_call_and_updates_progress(
     assert call["to_number"] == "+1 (415) 555-0123"
     assert call["provider_call_id"] == "CA_campaign_test"
     assert call["duration_sec"] == 0
+
+    # Admission evidence is persisted on the admitted campaign call (development
+    # fallback here, so the timestamp is set and no entitlement id exists).
+    with Session(engine) as session:
+        stored = session.get(Call, call["id"])
+    assert stored.admission_checked_at is not None
+    assert stored.admission_entitlement_id is None
 
     calls = client.get("/api/v1/campaigns/camp_01/calls")
     assert calls.status_code == 200
@@ -485,3 +508,94 @@ def test_campaign_validation(client: TestClient) -> None:
         },
     )
     assert bad_status.status_code == 422
+
+
+def test_campaign_dispatch_pauses_and_resume_requires_license(
+    client: TestClient, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    created = client.post(
+        "/api/v1/campaigns",
+        json={
+            "id": "camp_license",
+            "name": "License gate",
+            "agent_id": "lead-qualification-agent",
+            "status": "running",
+            "contacts": 5,
+            "consent_confirmed": True,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["status"] == "running"
+    assert created.json()["pause_reason"] == ""
+
+    # Access expires: the next dispatch is blocked and the campaign is paused
+    # with a persisted license reason.
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    get_settings.cache_clear()
+    blocked = client.post("/api/v1/campaigns/camp_license/run", json={})
+    assert blocked.status_code == 403
+    assert blocked.json()["code"] == "license_missing"
+    paused = client.get("/api/v1/campaigns/camp_license").json()
+    assert paused["status"] == "paused"
+    assert paused["pause_reason"] == "license"
+
+    # Duplicate/retried blocked requests do not create calls or drift state.
+    # The first block paused the campaign, so later retries are rejected as
+    # not-running (409) rather than reaching the license check again.
+    for _ in range(2):
+        retry = client.post("/api/v1/campaigns/camp_license/run", json={})
+        assert retry.status_code in {403, 409}
+    retried = client.get("/api/v1/campaigns/camp_license").json()
+    assert retried["status"] == "paused"
+    assert retried["pause_reason"] == "license"
+    assert retried["completed"] == 0
+
+    # Starting an execution while unlicensed is refused, including via PATCH.
+    assert client.post("/api/v1/campaigns/camp_license/resume").status_code == 403
+    patched = client.patch(
+        "/api/v1/campaigns/camp_license", json={"status": "running"}
+    )
+    assert patched.status_code == 403
+
+    # "Renewal" restores admission but must not auto-resume the campaign.
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "true")
+    get_settings.cache_clear()
+    still_paused = client.get("/api/v1/campaigns/camp_license").json()
+    assert still_paused["status"] == "paused"
+    assert still_paused["pause_reason"] == "license"
+
+    resumed = client.post("/api/v1/campaigns/camp_license/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "running"
+    assert resumed.json()["pause_reason"] == ""
+
+
+def test_campaign_dial_persists_licensing_admission_evidence(
+    client: TestClient, engine, license_service, monkeypatch
+) -> None:
+    from app.carrier import DialResult
+    from app.models import Call
+
+    _install_entitlement(
+        engine, license_service, base=real_now(), entitlement_id="ent_campaign"
+    )
+    monkeypatch.setattr(
+        "app.api.routes.campaigns.place_outbound_call",
+        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
+            provider_call_id="CA_campaign_license",
+            from_number=number.number,
+            to_number=to_number,
+        ),
+    )
+    dialed = client.post(
+        "/api/v1/campaigns/camp_01/dial",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
+    assert dialed.status_code == 200, dialed.text
+    call_id = dialed.json()["call"]["id"]
+    with Session(engine) as session:
+        stored = session.get(Call, call_id)
+    assert stored.admission_entitlement_id == "ent_campaign"
+    assert stored.admission_checked_at is not None

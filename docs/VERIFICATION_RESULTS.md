@@ -544,3 +544,7 @@ as recorded in `IMPLEMENTATION_STATUS.md`.
   backup/restore checks run through the PR CI gate before merge.
 - Tests use synthetic credentials and provider adapters. Live carrier and noisy-speech
   qualification remain open.
+
+- The first full CI run exposed a wall-clock-dependent campaign licensing test after
+  its calling window closed. The test now fixes the calling-window hour explicitly;
+  production calling-window behavior is unchanged.

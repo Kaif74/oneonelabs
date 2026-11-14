@@ -18,8 +18,8 @@ voice-worker prerequisite. GitHub reported zero open pull requests in the curren
 | Shared runtime and voice workers | [PR #3](https://github.com/Kaif74/oneonelabs/pull/3), following the workflow and publication work | Real browser microphone journeys, English/Hindi speech, provider failures and measured concurrency |
 | Versioned knowledge and local CPU e5 | [PR #8](https://github.com/Kaif74/oneonelabs/pull/8) | Merged-schema PostgreSQL isolation/migrations, Linux worker execution and recovery across restore |
 | Twilio call control | [PR #4](https://github.com/Kaif74/oneonelabs/pull/4) | Authorized carrier media, shared voice-worker execution, real calls and remaining call controls |
-| Licensing foundation | [PR #6](https://github.com/Kaif74/oneonelabs/pull/6) | Runtime admission/expiry enforcement, setup administrator boundary, campaign renewal behavior and purchase flow |
-| Encrypted local backup/restore | [PR #5](https://github.com/Kaif74/oneonelabs/pull/5) | Installation binding, new index-job quarantine, off-host S3 delivery and merged-version recovery acceptance |
+| Licensing foundation | [PR #6](https://github.com/Kaif74/oneonelabs/pull/6) | Runtime admission/expiry enforcement, campaign renewal behavior and purchase flow. The deployment-administrator boundary is implemented in the integration-hardening slice. |
+| Encrypted local backup/restore | [PR #5](https://github.com/Kaif74/oneonelabs/pull/5) | Off-host S3 delivery and merged-version recovery acceptance. Installation identity binding and index-build quarantine are implemented in the integration-hardening slice. |
 | Diagnostics and support bundles | [PR #7](https://github.com/Kaif74/oneonelabs/pull/7) | Extend health coverage as licensing, index jobs and production carrier media are integrated |
 
 These merges establish implementation progress. Each checkpoint in
@@ -28,6 +28,12 @@ The fresh merged-baseline audit passed 408 backend tests with 12 skips and 70 se
 licensing-service tests with three skips. Frontend types and documented Python lint passed.
 PostgreSQL/Redis, optional audio, Windows-specific skips and release builds still require
 the integration checks below.
+
+The `feature/integration-hardening` slice then added the deployment-administrator boundary,
+index-build backup consistency and installation-identity recovery, with focused regressions
+and CI coverage for the PostgreSQL runtime role, real Redis, both worker harnesses and
+backup/restore acceptance. Its measured results are recorded in
+[verification results](VERIFICATION_RESULTS.md).
 
 ## Milestone 0
 
@@ -149,17 +155,23 @@ are integrated.
 verification, safe inspection, retention and restoration to a fresh PostgreSQL target.
 Archives contain a PostgreSQL custom dump, filesystem knowledge storage, the application
 encryption key and selected configuration. The implementation uses age through `pyrage`,
-authenticates artifacts and quarantines the original runtime/document-job/call/campaign
+authenticates artifacts and quarantines the original runtime/document-job/index-build-job/call/campaign
 in-flight states on restore. A disposable PostgreSQL restore exercise verified login,
-published releases, retrieval, stored files and provider credential decryption.
+published releases, retrieval, stored files, provider credential decryption, preserved
+installation identity/entitlement/clock state and index-build quarantine.
 
-Remaining integration work includes capture-time installation identity and target checks,
-quarantine/consistency handling for `knowledge_index_jobs` introduced by the parallel index
-branch, and license/clock recovery acceptance. The current quarantine code handles
-`knowledge_jobs`; separate index-build jobs need explicit coverage. Provider-side recording
-URLs are backed up as database data. Media capture and private recording storage still need
-implementation. Automated off-host S3 delivery, scheduling and AWS restore acceptance remain
-open. See [backup and restoration](BACKUP_RESTORE.md).
+The integration-hardening slice added: capture-time installation identity with a
+post-dump race check; an authenticated manifest identity/clock/entitlement section; a
+restore identity-binding check that refuses a different target identity before any
+destructive step (or performs an explicit replacement with `--allow-identity-change`);
+document **and** index-build job counts in preflight; and quarantine of captured index jobs
+and half-built versions while preserving ready versions, the active pointer and
+release/session references.
+
+Remaining integration work includes off-host S3 delivery and cloud restore acceptance.
+Provider-side recording URLs are backed up as database data. Media capture and private
+recording storage still need implementation. Automated off-host S3 delivery, scheduling and
+AWS restore acceptance remain open. See [backup and restoration](BACKUP_RESTORE.md).
 
 ## Versioned knowledge indexes and local embeddings
 
@@ -223,13 +235,12 @@ is part of this first product.
   SQLite, including restricted-role tests for the new knowledge, licensing and carrier data.
 - Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
   against this combined schema. Prior branch counts describe different snapshots.
-- Extend backup preflight/quarantine to index-build jobs and verify pinned index references,
-  installation identity, entitlement and clock observation after restoration. Define
-  migration/recovery behavior without automatically replaying business work.
-- Make the installation administrator boundary explicit and fail closed in production.
-  The current license-administrator dependency accepts a workspace owner when the optional
-  email allowlist is empty. Public signup creates workspace owners, so this needs a
-  deployment-wide authority rule before customer rollout.
+- [x] Extend backup preflight/quarantine to index-build jobs and verify pinned index
+  references, installation identity, entitlement and clock observation after restoration.
+  Interrupted work is never replayed automatically; an operator explicitly rebuilds.
+- [x] Make the installation administrator boundary explicit and fail closed in production.
+  License administration is now a deployment-wide email allowlist, independent of workspace
+  ownership; an empty configuration returns `503 admin_unconfigured` in production.
 
 Gate is a reproducible combined baseline, tenant isolation, and successful restoration of
 all newly merged durable state.

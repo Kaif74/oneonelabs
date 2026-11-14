@@ -35,7 +35,62 @@
   rerun. Earlier slice-specific evidence is preserved below. No paid infrastructure
   or provider requests were made.
 
-## Versioned knowledge indexes and local e5 embeddings — 2026-11-12
+## Integration hardening — administration, index-build backup consistency, identity recovery — 2026-11-14
+
+Branch `feature/integration-hardening` (base `f9b3cc6`, the unmerged implementation-plan
+refresh on `9cbc2cd`) adds the deployment-administrator boundary, index-build backup
+consistency and installation-identity recovery. No new database migration is required; the
+schema head remains `b6f3a9c1d4e7`.
+
+| Check | Result |
+| --- | --- |
+| Focused backup + license suites | 88 passed, 2 skipped, 146.29 s |
+| Full backend suite (locked `audio` extra) | 423 passed, 11 skipped, 0 failed, 494.28 s |
+| Licensing-service suite | 70 passed, 3 skipped, 8.36 s |
+| SQLite migration upgrade→downgrade→upgrade | PASS; head `b6f3a9c1d4e7` |
+| Python lint `ruff check app tests ../scripts` / licensing `ruff check .` | PASS |
+| Frontend `npm ci`, `npm run typecheck`, `npm run build` | PASS; build compiled in 13.1 s |
+| Compose configuration and whitespace checks | PASS (`docker compose config --quiet` for both files; `git diff --check`) |
+| PostgreSQL runtime-role and real-Redis CI job | Added; not runnable on this host (no Docker daemon) |
+| Knowledge-worker and two-worker voice CI job | Added; not runnable on this host |
+| Encrypted backup/restore acceptance CI job | Added; not runnable on this host |
+| Local CPU e5 real-model check | Not rerun in this slice; backend/frontend unchanged in that path |
+
+The full audio-backed suite initially reported one failure:
+`test_knowledge_jobs.py::test_celery_worker_loads_the_knowledge_task_in_a_fresh_process`
+exceeded its 15-second subprocess timeout under full-suite load. The Celery import
+succeeds in about 4.3 seconds in isolation, so this is a pre-existing load-sensitive
+timeout, not a functional regression; the guard was widened to 60 seconds (the same
+treatment previously given to the voice backpressure guard) and the complete suite then
+passed with zero failures.
+
+New deterministic regressions in this slice:
+
+- `backend/tests/test_licensing.py`: a designated deployment administrator is authorized; an
+  allowlisted administrator keeps authority across a workspace switch; a viewer is denied
+  even when allowlisted; an unlisted workspace owner is denied; production with an empty
+  allowlist fails closed with `503 admin_unconfigured` while status stays readable; a
+  workspace API-key principal is refused; administration remains available after a pass has
+  expired.
+- `backend/tests/test_backup_database.py`: quarantine fails captured index-build jobs and
+  clears their leases, fails and empties `building` index versions, clears the workspace
+  build pointer, and leaves ready versions and their rows untouched.
+- `backend/tests/test_backup_format.py`: the manifest records and summarizes installation
+  identity/entitlement metadata, accepts legacy consistency dictionaries without the new
+  index-build counts, and rejects malformed identity metadata.
+- `backend/tests/test_backup_service.py`: an identity mismatch is rejected before any target
+  change unless `--allow-identity-change` is explicit; identity binding ignores clock
+  observation churn; the restored-identity validator enforces identity, backward-clock,
+  entitlement-pointer and replacement-pointer rules.
+- `scripts/smoke_backup_restore.py`: seeds a licensing identity, a synthetic entitlement, a
+  ready index version and an interrupted build; refuses an identity mismatch; and proves the
+  identity/entitlement/clock state is preserved and the interrupted build quarantined.
+
+Limitations: this host has no Docker daemon and no local PostgreSQL/Redis, so the
+container-backed harnesses, restricted-role PostgreSQL tests and backup/restore acceptance
+run in CI only. No paid provider, carrier, cloud or infrastructure requests were made.
+
+
 
 - Implemented immutable workspace index versions and the pinned local CPU embedding
   provider on a Windows development host (AMD Ryzen 5 4600H, 6 cores/12 threads). The

@@ -245,6 +245,15 @@ def _seed_quarantine_fixture(url: str) -> None:
         "CREATE TABLE knowledge_jobs (id TEXT PRIMARY KEY, status TEXT, error TEXT, "
         "claim_token TEXT, locked_by TEXT, lease_expires_at TEXT, dispatched_at TEXT, "
         "finished_at TEXT, updated_at TEXT)",
+        "CREATE TABLE knowledge_index_jobs (id TEXT PRIMARY KEY, status TEXT, error TEXT, "
+        "claim_token TEXT, locked_by TEXT, lease_expires_at TEXT, dispatched_at TEXT, "
+        "finished_at TEXT, updated_at TEXT)",
+        "CREATE TABLE knowledge_index_versions (id TEXT PRIMARY KEY, status TEXT, "
+        "failure_reason TEXT, failed_at TEXT, updated_at TEXT)",
+        "CREATE TABLE knowledge_index_documents (id TEXT PRIMARY KEY, version_id TEXT)",
+        "CREATE TABLE knowledge_index_chunks (id TEXT PRIMARY KEY, version_id TEXT)",
+        "CREATE TABLE knowledge_indexes (workspace_id TEXT PRIMARY KEY, "
+        "building_job_id TEXT, updated_at TEXT)",
         "CREATE TABLE calls (id TEXT PRIMARY KEY, status TEXT, ended_at TEXT, outcome TEXT)",
         "CREATE TABLE outbound_campaigns (id TEXT PRIMARY KEY, status TEXT, updated_at TEXT)",
         "CREATE TABLE campaign_contacts (id TEXT PRIMARY KEY, status TEXT, last_call_id TEXT)",
@@ -266,6 +275,39 @@ def _seed_quarantine_fixture(url: str) -> None:
                 "('job_1','queued','','tok','w',NULL,NULL,NULL,NULL),"
                 "('job_2','running','','tok','w','2026-01-01T00:00:00Z',NULL,NULL,NULL),"
                 "('job_3','completed','',NULL,NULL,NULL,NULL,NULL,NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_index_jobs VALUES "
+                "('kij_1','queued','','tok','w',NULL,NULL,NULL,NULL),"
+                "('kij_2','running','','tok','w','2026-01-01T00:00:00Z',NULL,NULL,NULL),"
+                "('kij_3','completed','',NULL,NULL,NULL,NULL,NULL,NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_index_versions VALUES "
+                "('kiv_building','building','','',NULL),"
+                "('kiv_ready','ready','',NULL,NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_index_documents VALUES "
+                "('kid_build','kiv_building'),('kid_ready','kiv_ready')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_index_chunks VALUES "
+                "('kic_build','kiv_building'),('kic_ready','kiv_ready')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_indexes VALUES "
+                "('ws_1','kij_1',NULL),('ws_2',NULL,NULL)"
             )
         )
         connection.execute(
@@ -297,6 +339,9 @@ def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
     counts = quarantine_restored_database(url)
     assert counts["runtime_sessions"] == 1
     assert counts["knowledge_jobs"] == 2
+    assert counts["knowledge_index_jobs"] == 2
+    assert counts["knowledge_index_versions"] == 1
+    assert counts["knowledge_indexes"] == 1
     assert counts["calls"] == 1
     assert counts["outbound_campaigns"] == 1
     assert counts["campaign_contacts"] == 1
@@ -315,6 +360,43 @@ def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
         assert [row[0] for row in jobs] == ["failed", "failed", "completed"]
         assert jobs[0][2] is None
         assert "Interrupted by backup restore" in jobs[0][1]
+
+        index_jobs = connection.execute(
+            text(
+                "SELECT id, status, claim_token, lease_expires_at, dispatched_at "
+                "FROM knowledge_index_jobs ORDER BY id"
+            )
+        ).all()
+        # Interrupted index builds fail and lose their lease so recovery cannot
+        # resume them; a terminal build is left untouched.
+        assert [(row[0], row[1]) for row in index_jobs] == [
+            ("kij_1", "failed"),
+            ("kij_2", "failed"),
+            ("kij_3", "completed"),
+        ]
+        assert all(row[2] is None and row[3] is None and row[4] is None for row in index_jobs[:2])
+
+        versions = connection.execute(
+            text("SELECT id, status FROM knowledge_index_versions ORDER BY id")
+        ).all()
+        assert versions == [("kiv_building", "failed"), ("kiv_ready", "ready")]
+        # A half-built version loses its copied rows; the ready version keeps them.
+        assert connection.execute(
+            text("SELECT count(*) FROM knowledge_index_documents WHERE version_id = 'kiv_building'")
+        ).scalar() == 0
+        assert connection.execute(
+            text("SELECT count(*) FROM knowledge_index_chunks WHERE version_id = 'kiv_building'")
+        ).scalar() == 0
+        assert connection.execute(
+            text("SELECT count(*) FROM knowledge_index_documents WHERE version_id = 'kiv_ready'")
+        ).scalar() == 1
+        assert connection.execute(
+            text("SELECT count(*) FROM knowledge_index_chunks WHERE version_id = 'kiv_ready'")
+        ).scalar() == 1
+        assert connection.execute(
+            text("SELECT building_job_id FROM knowledge_indexes WHERE workspace_id = 'ws_1'")
+        ).scalar() is None
+
         calls = connection.execute(text("SELECT status, outcome FROM calls ORDER BY id")).all()
         assert calls[0] == ("interrupted", "Interrupted by restore")
         assert calls[1] == ("completed", "Completed")
@@ -334,6 +416,9 @@ def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
     assert second["runtime_sessions"] == 0
     assert second["calls"] == 0
     assert second["knowledge_jobs"] == 0
+    assert second["knowledge_index_jobs"] == 0
+    assert second["knowledge_index_versions"] == 0
+    assert second["knowledge_indexes"] == 0
 
 
 def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
@@ -346,6 +431,9 @@ def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
     assert counts == {
         "runtime_sessions": 0,
         "knowledge_jobs": 0,
+        "knowledge_index_jobs": 0,
+        "knowledge_index_versions": 0,
+        "knowledge_indexes": 0,
         "calls": 0,
         "campaign_contacts": 0,
         "outbound_campaigns": 0,

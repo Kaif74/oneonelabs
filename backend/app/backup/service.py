@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -35,9 +35,11 @@ from app.backup.database import (
     dump_database,
     ensure_fresh_target,
     grant_runtime_role,
+    installation_identity,
     migration_revision,
     normalize_database_url,
     restore_database,
+    rewrite_installation_identity,
     server_info,
     wait_for_idle,
 )
@@ -56,6 +58,7 @@ from app.backup.quarantine import quarantine_restored_database
 logger = logging.getLogger("oneone.backup")
 
 _NAME_RE = re.compile(r"^oneone-backup-(\d{8}T\d{6}Z)-([0-9a-f]{8})\.oneone$")
+_INSTALLATION_RE = re.compile(r"^inst_[0-9a-f]{32}$")
 _COUNT_TABLES = (
     "workspaces",
     "users",
@@ -64,6 +67,9 @@ _COUNT_TABLES = (
     "agent_publications",
     "knowledge_documents",
     "knowledge_chunks",
+    "knowledge_indexes",
+    "knowledge_index_jobs",
+    "knowledge_index_versions",
     "conversations",
     "runtime_sessions",
     "provider_connections",
@@ -130,6 +136,8 @@ class RestoreOptions:
     runtime_role: str | None = None
     allow_credential_check_failures: bool = False
     pg_restore: str | None = None
+    expected_installation_id: str | None = None
+    allow_identity_change: bool = False
 
 
 def _sha256_file(path: Path) -> str:
@@ -253,6 +261,45 @@ def _secret_key() -> str:
             "application encryption material stored inside the encrypted payload"
         )
     return secret
+
+
+def _identity_binding(identity: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    """Return the values that must not move while a capture is in progress.
+
+    Clock observation deliberately advances on ordinary status reads, so it is
+    not part of the binding. The installation identity and the current
+    entitlement identity are.
+    """
+
+    record = identity or {}
+    entitlement = record.get("entitlement") or {}
+    return record.get("id"), entitlement.get("id")
+
+
+def _installation_section(
+    label: str, identity: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Build the manifest installation section; never includes secrets."""
+
+    section: dict[str, Any] = {"label": label, "id": (identity or {}).get("id")}
+    if identity is not None:
+        section["identity"] = {
+            key: value for key, value in identity.items() if key != "id"
+        }
+    return section
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    candidate = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _database_evidence(database_url: str) -> dict[str, Any]:
@@ -413,6 +460,8 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
             f"(active runtime sessions={activity.active_runtime_sessions}, "
             f"queued knowledge jobs={activity.queued_knowledge_jobs}, "
             f"running knowledge jobs={activity.running_knowledge_jobs}, "
+            f"queued knowledge index builds={activity.queued_knowledge_index_jobs}, "
+            f"running knowledge index builds={activity.running_knowledge_index_jobs}, "
             f"in-progress calls={activity.in_progress_calls}, "
             f"running campaigns={activity.running_campaigns}). "
             "Stop writers and let work settle, or pass --allow-in-flight to capture; "
@@ -421,6 +470,7 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
 
     server = server_info(database_url)
     revision = migration_revision(database_url)
+    identity = installation_identity(database_url)
     version = _application_version()
     started = time.monotonic()
 
@@ -435,6 +485,14 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
             raise CaptureError(
                 "The database migration revision changed during capture; stop all writers "
                 "and retry the backup"
+            )
+        # The installation identity and current entitlement are part of the
+        # archive's identity binding; refuse a capture that raced a rotation or
+        # activation. Ordinary clock observation is excluded on purpose.
+        if _identity_binding(installation_identity(database_url)) != _identity_binding(identity):
+            raise CaptureError(
+                "The installation identity or current entitlement changed during capture; "
+                "stop all writers and retry the backup"
             )
         # Capture evidence from the same settled database state as the dump.
         verification = _database_evidence(database_url)
@@ -472,7 +530,7 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
             },
             configuration=_installation_configuration(),
             consistency=consistency,
-            installation={"label": label, "id": None},
+            installation=_installation_section(label, identity),
             verification=verification,
         )
         bundle = create_bundle(
@@ -565,6 +623,7 @@ def create_backup(options: CreateOptions) -> dict[str, Any]:
                 "dump_seconds": dump_info.duration_seconds,
             },
             "consistency": consistency,
+            "installation": {"id": (identity or {}).get("id")},
             "artifacts": summary["artifacts"],
             "verification": {
                 "counts": verification["counts"],
@@ -899,6 +958,76 @@ def _compare_verification(manifest: dict[str, Any], restored: dict[str, Any]) ->
     return warnings
 
 
+def _validate_restored_identity(
+    manifest: dict[str, Any],
+    restored_identity: dict[str, Any] | None,
+    *,
+    archived_id: str | None,
+    expected_id: str | None,
+    replaced: bool,
+) -> dict[str, Any]:
+    """Verify restored installation/license identity and clock consistency.
+
+    A same-identity recovery must keep the archived identity and never move the
+    monotonic clock observation backwards. A replacement must adopt the expected
+    identity and must not retain the previous entitlement pointer, so a restore
+    or identity change cannot reset an expired pass or extend access.
+    """
+
+    restored_id = (restored_identity or {}).get("id")
+    if archived_id is None:
+        return {
+            "source_id": None,
+            "expected_id": expected_id,
+            "restored_id": restored_id,
+            "action": "unbound",
+        }
+
+    expected_restored = expected_id if replaced else archived_id
+    if restored_id != expected_restored:
+        raise RestoreError(
+            "The restored installation identity "
+            f"({restored_id or 'none'}) does not match the expected identity "
+            f"({expected_restored}); drop and recreate the target and retry"
+        )
+
+    archived_clock = (
+        (manifest.get("installation") or {}).get("identity") or {}
+    ).get("last_observed_at")
+    if not replaced and archived_clock is not None:
+        before = _parse_timestamp(archived_clock)
+        after = _parse_timestamp((restored_identity or {}).get("last_observed_at"))
+        if before is not None and (after is None or after < before):
+            raise RestoreError(
+                "The restored license clock observation moved backwards; refusing to "
+                "risk extending an expired pass. Restore from a consistent archive."
+            )
+
+    archived_entitlement = (
+        (manifest.get("installation") or {}).get("identity") or {}
+    ).get("entitlement") or {}
+    if not replaced and archived_entitlement.get("id") is not None:
+        restored_entitlement = (restored_identity or {}).get("entitlement") or {}
+        if restored_entitlement.get("id") != archived_entitlement["id"]:
+            raise RestoreError(
+                "The restored current entitlement does not match the backup manifest; "
+                "drop and recreate the target and retry"
+            )
+
+    if replaced and (restored_identity or {}).get("entitlement") is not None:
+        raise RestoreError(
+            "A replacement restore retained the previous entitlement pointer; drop "
+            "and recreate the target and retry"
+        )
+
+    return {
+        "source_id": archived_id,
+        "expected_id": expected_id,
+        "restored_id": restored_id,
+        "action": "replaced" if replaced else "preserved",
+    }
+
+
 def _install_staged_storage(stage: Path, target: Path) -> None:
     """Move an extracted staging tree into the target directory.
 
@@ -944,6 +1073,14 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
     storage_stage.mkdir(mode=0o700)
     secret_stage = restore_root / "application-secret-key"
     bundle_path = restore_root / "bundle.bundle"
+    identity_warnings: list[str] = []
+    replace_identity = False
+    archived_id: str | None = None
+    expected_id = options.expected_installation_id
+    if expected_id is not None and not _INSTALLATION_RE.match(expected_id):
+        raise CompatibilityError(
+            "--expected-installation-id must look like inst_ followed by 32 hex characters"
+        )
     started = time.monotonic()
     try:
         decrypt_container(archive, passphrase, bundle_path)
@@ -965,6 +1102,26 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
                     f"The backup migration revision {revision} is not known to this "
                     "installation; restore with matching application tooling"
                 )
+
+            # Identity binding is validated before anything destructive runs. An
+            # archive with no identity predates the licensing slice and is
+            # restored through the documented compatibility path.
+            archived_id = (manifest.get("installation") or {}).get("id")
+            if archived_id is None:
+                if expected_id is not None:
+                    identity_warnings.append(
+                        "The archive predates installation identity metadata; the "
+                        "expected identity was not applied. Rotate or activate after "
+                        "restore if this target needs a distinct identity."
+                    )
+            elif expected_id is not None and expected_id != archived_id:
+                if not options.allow_identity_change:
+                    raise CompatibilityError(
+                        f"The archive belongs to installation {archived_id}, but this "
+                        f"target expects {expected_id}. Pass --allow-identity-change to "
+                        "restore it as a replacement installation."
+                    )
+                replace_identity = True
 
             ensure_fresh_target(database_url)
             knowledge_artifact = reader.artifact("knowledge-storage")
@@ -1007,6 +1164,17 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
                 if migration_revision(database_url) != head:
                     raise RestoreError("Schema upgrade did not reach the expected head revision")
             quarantine_counts = quarantine_restored_database(database_url)
+            if replace_identity and archived_id is not None and expected_id is not None:
+                rewritten = rewrite_installation_identity(
+                    database_url,
+                    installation_id=expected_id,
+                    previous_installation_id=archived_id,
+                )
+                if rewritten != 1:
+                    raise RestoreError(
+                        "The restored installation identity could not be replaced; drop "
+                        "and recreate the target and retry"
+                    )
             if options.runtime_role:
                 grant_runtime_role(database_url, options.runtime_role)
 
@@ -1015,6 +1183,13 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
 
         restored = _verify_restored(database_url, secret_key, storage_dir, manifest)
         verification_warnings = _compare_verification(manifest, restored)
+        identity_report = _validate_restored_identity(
+            manifest,
+            installation_identity(database_url),
+            archived_id=archived_id,
+            expected_id=expected_id,
+            replaced=replace_identity,
+        )
         if restored["credentials"]["failed"] and not options.allow_credential_check_failures:
             raise RestoreError(
                 "The installation was restored but some stored credentials could not be "
@@ -1033,6 +1208,8 @@ def restore_archive(options: RestoreOptions) -> dict[str, Any]:
                 "restore_seconds": restore_info.duration_seconds,
             },
             "quarantine": quarantine_counts,
+            "installation": identity_report,
+            "identity_warnings": identity_warnings,
             "storage": {
                 "path": str(storage_dir),
                 "file_count": tree.file_count,

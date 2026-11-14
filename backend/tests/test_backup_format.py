@@ -39,6 +39,8 @@ def _consistency() -> dict[str, object]:
         "active_runtime_sessions": 0,
         "queued_knowledge_jobs": 0,
         "running_knowledge_jobs": 0,
+        "queued_knowledge_index_jobs": 0,
+        "running_knowledge_index_jobs": 0,
         "in_progress_calls": 0,
         "running_campaigns": 0,
         "captured_at": "2026-11-12T00:00:00Z",
@@ -342,6 +344,70 @@ def test_unicode_and_space_paths_round_trip(tmp_path: Path) -> None:
     decrypt_container(archive, PASSPHRASE, output)
     with BundleReader(output) as reader:
         assert reader.verify_all()["artifact_count"] == 4
+
+
+def _valid_artifacts() -> list[dict[str, object]]:
+    names = [
+        ("database", "pg_dump_custom", "database/oneone.dump"),
+        ("knowledge-storage", "tar_gz_tree", "files/knowledge-storage.tar.gz"),
+        ("secrets/application-secret-key", "secret_file", "secrets/application-secret-key"),
+        ("configuration", "json", "configuration/installation.json"),
+    ]
+    return [
+        {"name": name, "kind": kind, "path": path, "size": 1, "sha256": "a" * 64}
+        for name, kind, path in names
+    ]
+
+
+def test_manifest_records_and_summarizes_installation_identity() -> None:
+    manifest = _manifest(
+        installation={
+            "label": "site-a",
+            "id": "inst_" + "a" * 32,
+            "identity": {
+                "last_observed_at": "2026-11-12T00:00:00Z",
+                "clock_anomaly_at": None,
+                "rotated_at": None,
+                "previous_installation_id": None,
+                "entitlement": {
+                    "id": "ent_" + "b" * 32,
+                    "installation_id": "inst_" + "a" * 32,
+                    "days": 7,
+                    "release": "oneone-1",
+                    "expires_at": "2026-11-19T00:00:00Z",
+                },
+            },
+        }
+    )
+    manifest["artifacts"] = _valid_artifacts()
+    validate_manifest(manifest)
+    summary = summarize_manifest(manifest)
+    assert summary["installation"]["id"] == "inst_" + "a" * 32
+    assert summary["installation"]["identity"]["entitlement"]["days"] == 7
+    # The manifest never carries a signed entitlement or any key material.
+    assert "signed_entitlement" not in json.dumps(manifest)
+
+
+def test_manifest_accepts_legacy_consistency_without_index_counts() -> None:
+    legacy = _consistency()
+    legacy.pop("queued_knowledge_index_jobs")
+    legacy.pop("running_knowledge_index_jobs")
+    manifest = _manifest(consistency=legacy)
+    manifest["artifacts"] = _valid_artifacts()
+    validate_manifest(manifest)
+
+
+def test_manifest_rejects_malformed_installation_identity() -> None:
+    manifest = _manifest(installation={"label": "x", "id": "inst_bad", "identity": []})
+    manifest["artifacts"] = _valid_artifacts()
+    with pytest.raises(ManifestError):
+        validate_manifest(manifest)
+    bad_count = _consistency()
+    bad_count["running_knowledge_index_jobs"] = -1
+    bad = _manifest(consistency=bad_count)
+    bad["artifacts"] = _valid_artifacts()
+    with pytest.raises(ManifestError):
+        validate_manifest(bad)
 
 
 def test_passphrase_policy() -> None:

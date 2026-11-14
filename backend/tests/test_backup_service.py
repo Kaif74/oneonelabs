@@ -34,7 +34,18 @@ PASSPHRASE = "correct horse battery staple"
 SECRET_KEY = "unit-test-installation-secret-key-value"
 
 
-def _manifest(revision: str, created_at: str) -> dict[str, object]:
+def _manifest(
+    revision: str,
+    created_at: str,
+    *,
+    installation_id: str | None = None,
+    last_observed_at: str | None = None,
+) -> dict[str, object]:
+    installation: dict[str, object] = {"label": "unit"}
+    if installation_id is not None:
+        installation["id"] = installation_id
+    if last_observed_at is not None:
+        installation["identity"] = {"last_observed_at": last_observed_at}
     return build_manifest(
         application_version="0.1.0",
         database={
@@ -49,11 +60,13 @@ def _manifest(revision: str, created_at: str) -> dict[str, object]:
             "active_runtime_sessions": 0,
             "queued_knowledge_jobs": 0,
             "running_knowledge_jobs": 0,
+            "queued_knowledge_index_jobs": 0,
+            "running_knowledge_index_jobs": 0,
             "in_progress_calls": 0,
             "running_campaigns": 0,
             "captured_at": created_at,
         },
-        installation={"label": "unit"},
+        installation=installation,
         created_at=created_at,
     )
 
@@ -64,6 +77,8 @@ def _make_archive(
     revision: str = "d2f8b0c4e6a3",
     created_at: str = "2026-11-12T00:00:00Z",
     name: str | None = None,
+    installation_id: str | None = None,
+    last_observed_at: str | None = None,
 ) -> Path:
     import tarfile
 
@@ -81,7 +96,12 @@ def _make_archive(
     (staged / "configuration.json").write_bytes(b"{}")
     bundle = create_bundle(
         staged / "bundle",
-        _manifest(revision, created_at),
+        _manifest(
+            revision,
+            created_at,
+            installation_id=installation_id,
+            last_observed_at=last_observed_at,
+        ),
         [
             BundleArtifact(
                 "database",
@@ -334,6 +354,7 @@ def test_restore_quarantines_and_writes_secret_key(
     monkeypatch.setattr(service_module, "migration_revision", lambda _url: "d2f8b0c4e6a3")
     monkeypatch.setattr(service_module, "quarantine_restored_database", lambda _url: {"calls": 1})
     monkeypatch.setattr(service_module, "grant_runtime_role", lambda *a, **k: None)
+    monkeypatch.setattr(service_module, "installation_identity", lambda _url: None)
     monkeypatch.setattr(
         service_module,
         "_verify_restored",
@@ -360,6 +381,185 @@ def test_restore_quarantines_and_writes_secret_key(
 
 class SimpleRestore:
     duration_seconds = 0.1
+
+
+def _database_url_file(tmp_path: Path) -> Path:
+    path = tmp_path / "database-url"
+    path.write_text(
+        "postgresql+psycopg://oneone:unused@127.0.0.1:1/oneone\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_restore_rejects_identity_mismatch_before_touching_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.backup import service as service_module
+
+    archive = _make_archive(tmp_path, installation_id="inst_" + "a" * 32)
+    monkeypatch.setattr(
+        service_module, "_alembic_head", lambda: ("d2f8b0c4e6a3", {"d2f8b0c4e6a3"})
+    )
+    reached = {"fresh": False}
+    monkeypatch.setattr(
+        service_module,
+        "ensure_fresh_target",
+        lambda _url: reached.__setitem__("fresh", True),
+    )
+    options = RestoreOptions(
+        archive=archive,
+        storage_dir=tmp_path / "restore-storage",
+        secret_key_out=tmp_path / "restore-secrets" / "oneone-secret-key",
+        database_url_file=_database_url_file(tmp_path),
+        passphrase_file=_passphrase_file(tmp_path),
+        expected_installation_id="inst_" + "b" * 32,
+    )
+    with pytest.raises(CompatibilityError):
+        service.restore_archive(options)
+    assert reached["fresh"] is False
+
+
+def test_restore_identity_change_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.backup import service as service_module
+
+    archive = _make_archive(tmp_path, installation_id="inst_" + "a" * 32)
+    monkeypatch.setattr(
+        service_module, "_alembic_head", lambda: ("d2f8b0c4e6a3", {"d2f8b0c4e6a3"})
+    )
+
+    def reached(_url: str) -> None:
+        raise RuntimeError("reached target validation")
+
+    monkeypatch.setattr(service_module, "ensure_fresh_target", reached)
+    options = RestoreOptions(
+        archive=archive,
+        storage_dir=tmp_path / "restore-storage",
+        secret_key_out=tmp_path / "restore-secrets" / "oneone-secret-key",
+        database_url_file=_database_url_file(tmp_path),
+        passphrase_file=_passphrase_file(tmp_path),
+        expected_installation_id="inst_" + "b" * 32,
+        allow_identity_change=True,
+    )
+    with pytest.raises(RuntimeError, match="reached target validation"):
+        service.restore_archive(options)
+
+
+def test_identity_binding_ignores_clock_observation() -> None:
+    first = {
+        "id": "inst_" + "a" * 32,
+        "last_observed_at": "2026-11-12T00:00:00Z",
+        "entitlement": {"id": "ent_1"},
+    }
+    second = dict(first, last_observed_at="2026-11-13T00:00:00Z")
+    assert service._identity_binding(first) == ("inst_" + "a" * 32, "ent_1")
+    assert service._identity_binding(first) == service._identity_binding(second)
+    assert service._identity_binding(None) == (None, None)
+
+
+def test_installation_section_omits_identity_when_unavailable() -> None:
+    assert service._installation_section("label", None) == {"label": "label", "id": None}
+    section = service._installation_section(
+        "label",
+        {
+            "id": "inst_" + "a" * 32,
+            "last_observed_at": "2026-11-12T00:00:00Z",
+            "entitlement": {"id": "ent_1"},
+        },
+    )
+    assert section["id"] == "inst_" + "a" * 32
+    assert section["identity"]["last_observed_at"] == "2026-11-12T00:00:00Z"
+    assert "id" not in section["identity"]
+
+
+def test_validate_restored_identity_rules() -> None:
+    archived = "inst_" + "a" * 32
+    entitlement_id = "ent_" + "c" * 32
+    manifest = {
+        "installation": {
+            "id": archived,
+            "identity": {
+                "last_observed_at": "2026-11-12T00:00:00Z",
+                "entitlement": {"id": entitlement_id},
+            },
+        }
+    }
+
+    preserved = service._validate_restored_identity(
+        manifest,
+        {
+            "id": archived,
+            "last_observed_at": "2026-11-12T00:00:00Z",
+            "entitlement": {"id": entitlement_id},
+        },
+        archived_id=archived,
+        expected_id=None,
+        replaced=False,
+    )
+    assert preserved["action"] == "preserved"
+
+    with pytest.raises(RestoreError):
+        service._validate_restored_identity(
+            manifest,
+            {"id": "inst_" + "b" * 32},
+            archived_id=archived,
+            expected_id=None,
+            replaced=False,
+        )
+
+    with pytest.raises(RestoreError):
+        service._validate_restored_identity(
+            manifest,
+            {
+                "id": archived,
+                "last_observed_at": "2026-11-01T00:00:00Z",
+                "entitlement": {"id": entitlement_id},
+            },
+            archived_id=archived,
+            expected_id=None,
+            replaced=False,
+        )
+
+    with pytest.raises(RestoreError):
+        service._validate_restored_identity(
+            manifest,
+            {
+                "id": archived,
+                "last_observed_at": "2026-11-12T00:00:00Z",
+                "entitlement": {"id": "ent_" + "d" * 32},
+            },
+            archived_id=archived,
+            expected_id=None,
+            replaced=False,
+        )
+
+    replaced = service._validate_restored_identity(
+        manifest,
+        {"id": "inst_" + "b" * 32, "last_observed_at": "2026-11-12T00:00:00Z"},
+        archived_id=archived,
+        expected_id="inst_" + "b" * 32,
+        replaced=True,
+    )
+    assert replaced["action"] == "replaced"
+
+    with pytest.raises(RestoreError):
+        service._validate_restored_identity(
+            manifest,
+            {"id": "inst_" + "b" * 32, "entitlement": {"id": "ent_1"}},
+            archived_id=archived,
+            expected_id="inst_" + "b" * 32,
+            replaced=True,
+        )
+
+    unbound = service._validate_restored_identity(
+        {"installation": {"id": None}},
+        {"id": archived},
+        archived_id=None,
+        expected_id=None,
+        replaced=False,
+    )
+    assert unbound["action"] == "unbound"
 
 
 def test_verify_restored_counts_credentials_without_exposing_them(tmp_path: Path) -> None:

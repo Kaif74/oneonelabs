@@ -119,6 +119,15 @@ class Settings(BaseSettings):
     # audio path. It is disabled unless explicitly enabled with a shared token.
     telephony_legacy_media_enabled: bool = False
     twilio_request_timeout_seconds: float = Field(default=10, ge=1, le=60)
+    # Production carrier media. The stream URL is derived from
+    # ONEONE_TELEPHONY_PUBLIC_BASE_URL unless explicitly overridden.
+    telephony_media_url: str = ""
+    telephony_media_token_ttl_seconds: int = Field(default=120, ge=15, le=900)
+    # End a carrier call after this many seconds without inbound audio or active
+    # playback. Configurable silence prompts require the worker TTS prompt API
+    # and are documented as a follow-up; zero disables the monitor.
+    telephony_silence_timeout_seconds: int = Field(default=30, ge=0, le=600)
+    telephony_dtmf_enabled: bool = True
 
     # Customer-side license verification. Remote calls are disabled when the
     # service URL is empty; local verification keeps working during outages.

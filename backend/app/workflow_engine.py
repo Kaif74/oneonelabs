@@ -153,7 +153,7 @@ class ConditionEvaluation:
 def load_workflow(session: Session, agent_id: str) -> AgentWorkflow | None:
     config = current_config.get()
     if config is not None:
-        item = config["workflow"]
+        item = config.get("workflow")
         return AgentWorkflow(**item) if item and item["nodes"] else None
     workflow = session.exec(select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)).first()
     if workflow is None or not workflow.nodes:

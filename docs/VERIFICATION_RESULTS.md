@@ -120,9 +120,16 @@ customer migration `e2b4c6d8f0a1` adds admission identity/time to `runtime_sessi
 | Python lint `ruff check app tests ../scripts` and licensing `ruff check .` | PASS |
 | Frontend `npm ci` / typecheck / build | PASS; production build compiled in 9.6 s |
 | Compose configuration and whitespace | PASS (`docker compose config --quiet` for both files; `git diff --check`) |
-| PostgreSQL runtime-role admission persistence | In CI (`postgres-redis-integration`) |
+| PostgreSQL runtime-role admission persistence | PASS in CI (`postgres-redis-integration`, run 43597215973) |
 | Knowledge/voice Linux harnesses (tracked from PR #9) | Not green on the GitHub-hosted runner; wired to `integration.yml` (PR #9 note) |
-| Encrypted backup/restore acceptance (tracked from PR #9) | PASS in PR #9 CI |
+| Encrypted backup/restore acceptance (tracked from PR #9) | PASS in CI |
+
+CI run `43597215973` on head `d6160cc` reported all seven jobs green: backend lint
+and SQLite tests with the audio extra, licensing service, PostgreSQL and licensing
+migration jobs (including the new `e2b4c6d8f0a1` downgrade/upgrade), the
+restricted-role PostgreSQL and real-Redis integration job containing the admission
+persistence regression, the encrypted backup/restore acceptance exercise, and the
+frontend typecheck/build.
 
 Admission contract: local-only evaluation requiring `valid and release_eligible` (or the
 explicit development fallback); new authenticated sessions, public sessions, evaluations,

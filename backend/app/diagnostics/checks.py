@@ -334,12 +334,26 @@ def check_optional_integrations(ctx: DiagnosticContext) -> ProbeResult:
         "telnyx_api_key_present": telnyx_key,
         "telnyx_public_key_present": telnyx_public,
         "telephony_webhook_base_url_present": bool(settings.telephony_webhook_base_url),
+        "telephony_public_base_url_present": bool(settings.telephony_canonical_base_url),
         "telephony_voice_url_present": bool(settings.telephony_voice_url),
+        "telephony_media_url_overridden": bool(settings.telephony_media_url),
         "telephony_media_token_present": bool(settings.telephony_media_token),
+        "telephony_media_token_ttl_seconds": settings.telephony_media_token_ttl_seconds,
+        "telephony_silence_timeout_seconds": settings.telephony_silence_timeout_seconds,
+        "telephony_dtmf_enabled": bool(settings.telephony_dtmf_enabled),
+        "telephony_media_signing_secret_present": bool(
+            settings.voice_worker_secret or settings.secret_key
+        ),
     }
     partial: list[str] = []
     if twilio_sid != twilio_token:
         partial.append("Twilio account SID and auth token must be set together")
+    if settings.telephony_media_url and not settings.telephony_media_url.startswith(
+        ("ws://", "wss://")
+    ):
+        partial.append("ONEONE_TELEPHONY_MEDIA_URL must be a ws(s) URL")
+    if settings.telephony_legacy_media_enabled and not settings.telephony_media_token:
+        partial.append("Legacy carrier media requires ONEONE_TELEPHONY_MEDIA_TOKEN")
     if partial:
         return ProbeResult(
             status="failed",

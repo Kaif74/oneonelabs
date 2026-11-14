@@ -533,6 +533,28 @@ Persisted admission identity:
 * Nothing stores the signed entitlement blob; entitlement signatures and clock
   observation remain in the licensing tables.
 
+Carrier media (Twilio Media Streams):
+
+* The admitted runtime conversation is created once, at call setup — for inbound
+  calls inside `create_inbound_call` (only when routing succeeds) and for
+  individual outbound Twilio calls inside `_dial` before the carrier request. The
+  call stores `runtime_session_id` and `conversation_id`.
+* Media authorization (`backend/app/carrier_media.py`) validates the short-lived,
+  single-use stream token and every stored binding, then checks that the runtime
+  session is still `active` and within its original absolute deadline. It never
+  calls `start_session`, never re-evaluates entitlement and never resets the
+  deadline. A call admitted while licensed therefore connects its media after
+  entitlement expiry and continues for its original authorized lifetime.
+* Legacy or unsupported sessions without persisted `admission_checked_at` evidence
+  are rejected at media connect unless `ONEONE_LICENSE_DEV_MODE=true`. A media
+  connection can never create a new unlicensed session.
+* A definitively rejected outbound dial ends its admitted session; an ambiguous
+  dial keeps it for a possible late media connection and is never redialed.
+* Carrier sessions share the same workspace cap (default 2), installation ceiling
+  (default 10) and absolute deadline as browser sessions. Media admission reuses
+  the worker registry/ownership path, so browser and carrier capacity are
+  accounted together.
+
 Campaigns:
 
 * A denied dispatch pauses the campaign (`status="paused"`,

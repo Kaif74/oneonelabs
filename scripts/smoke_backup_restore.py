@@ -503,6 +503,13 @@ def tool(
         name,
         "--network",
         network,
+    ]
+    if hasattr(os, "getuid"):
+        # The tool image runs as root by default; files it writes into the
+        # bind-mounted backup and restore directories would otherwise be
+        # root-owned and unreadable by the host process that checks them.
+        command += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    command += [
         "--entrypoint",
         "python",
         *sum((["-v", mount] for mount in mounts), []),

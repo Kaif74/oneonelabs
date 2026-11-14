@@ -111,7 +111,7 @@ def main():
         sockets.append(ws)
         return ws
 
-    def until(ws, event_type, timeout=25):
+    def until(ws, event_type, timeout=60):
         deadline = time.monotonic() + timeout
         events, pcm = [], 0
         while time.monotonic() < deadline:
@@ -167,7 +167,7 @@ def main():
                 "oneone-voice-review:local",
                 *command[1:],
             )
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             try:
                 if (

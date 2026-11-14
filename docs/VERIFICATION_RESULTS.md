@@ -90,6 +90,12 @@ Limitations: this host has no Docker daemon and no local PostgreSQL/Redis, so th
 container-backed harnesses, restricted-role PostgreSQL tests and backup/restore acceptance
 run in CI only. No paid provider, carrier, cloud or infrastructure requests were made.
 
+The CI harnesses needed two portability fixes that the Windows-only runs had not exposed:
+the backup/restore harness now runs the tool container as the invoking user on POSIX so the
+bind-mounted archive and restored key are readable by the host process, and the
+knowledge-worker and voice-worker harnesses use startup timeouts appropriate to a cold
+two-core CI runner instead of the original development-host budget.
+
 
 
 - Implemented immutable workspace index versions and the pinned local CPU embedding

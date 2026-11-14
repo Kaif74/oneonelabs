@@ -603,6 +603,10 @@ class TwilioMediaStreamIO:
                     "mark": {"name": f"oneone.audio.{self._mark_counter}"},
                 }
             )
+        elif event_type == "audio.completed":
+            # Playback has drained; measure silence from the end of the reply.
+            self.playing = False
+            self.last_inbound_at = time.monotonic()
         elif event_type == "session.ended":
             self.outcome = self.outcome or "ended"
             await self.close(code=1000)

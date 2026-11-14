@@ -9,6 +9,7 @@ request is made.
 from __future__ import annotations
 
 import base64
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -578,6 +579,46 @@ def test_silence_monitor_closes_idle_session(monkeypatch):
     asyncio.run(carrier_media._monitor(io))
     assert io.silence_exceeded is True
     assert io.closed is True
+
+
+def test_playback_completion_resets_the_silence_window():
+    import asyncio
+    import time
+
+    class FakeSocket:
+        def __init__(self):
+            self.sent: list[str] = []
+
+        async def send_text(self, data):
+            self.sent.append(data)
+
+    socket = FakeSocket()
+    io = carrier_media.TwilioMediaStreamIO(
+        socket,
+        stream_sid="MZ",
+        engine=None,
+        target=carrier_media.MediaTarget(
+            call_id="call_1",
+            session_id="rt_1",
+            conversation_id="conv_1",
+            workspace_id="ws_demo",
+            call_sid="CA_1",
+            stream_sid="MZ",
+            release_id="",
+            generation=0,
+            deadline=None,
+        ),
+        sample_rate=16000,
+        silence_timeout_seconds=1,
+    )
+    asyncio.run(io.send_json({"type": "audio.started"}))
+    assert io.playing is True
+    io.last_inbound_at -= 30
+    asyncio.run(io.send_json({"type": "audio.completed"}))
+    assert io.playing is False
+    assert time.monotonic() - io.last_inbound_at < 1
+    events = [json.loads(item)["event"] for item in socket.sent]
+    assert events == ["mark"]
 
 
 # ---------------------------------------------------------------------------

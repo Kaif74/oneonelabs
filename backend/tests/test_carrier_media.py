@@ -440,6 +440,7 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
         call = session.get(Call, result.call.id)
         runtime = session.get(RuntimeSession, result.call.runtime_session_id)
     assert call.status == "completed"
+    assert call.outcome == "Completed"
     assert runtime.status == "ended"
     # DTMF was recorded as a bounded typed event.
     with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:

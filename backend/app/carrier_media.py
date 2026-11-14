@@ -768,9 +768,16 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
     finally:
         monitor.cancel()
         await io.close()
-        outcome = "Silence timeout" if io.silence_exceeded else (io.outcome or "Completed")
-        if outcome == "deadline":
+        if io.silence_exceeded:
+            outcome = "Silence timeout"
+        elif io.outcome == "deadline":
             outcome = "Session deadline reached"
+        elif io.outcome == "disconnect":
+            outcome = "Caller disconnected"
+        elif io.outcome == "error":
+            outcome = "Media error"
+        else:
+            outcome = "Completed"
         finalize_carrier_call(engine, target, outcome=outcome)
 
 

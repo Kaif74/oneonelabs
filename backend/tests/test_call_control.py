@@ -519,6 +519,72 @@ def test_create_inbound_call_creates_one_call_and_is_idempotent(
         assert number.inbound == 313  # not double counted
 
 
+def test_inbound_routing_falls_back_when_license_inactive(
+    engine: Engine, twilio_workspace: dict[str, Any], published_agent: None, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    get_settings.cache_clear()
+    result = create_inbound_call(
+        engine,
+        account_sid=ACCOUNT_SID,
+        credentials=twilio_workspace["credentials"],
+        registration=twilio_workspace["verified"],
+        params=_inbound_params("CA_license_block"),
+    )
+    # Even with a published agent, an inactive installation license routes the
+    # call to the configured spoken fallback instead of admitting a session.
+    assert result.routing_reason == "OneOne access is not active"
+    assert result.call.status == "missed"
+    assert "<Say" in result.twiml
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        event = session.exec(
+            select(CarrierEvent).where(
+                CarrierEvent.event_key == inbound_event_key(ACCOUNT_SID, "CA_license_block")
+            )
+        ).one()
+        assert event.normalized["routing"] == "fallback"
+        assert event.normalized["routing_reason"] == "OneOne access is not active"
+
+
+def test_active_inbound_call_finishes_after_license_expiry(
+    engine: Engine, twilio_workspace: dict[str, Any], published_agent: None, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    created = create_inbound_call(
+        engine,
+        account_sid=ACCOUNT_SID,
+        credentials=twilio_workspace["credentials"],
+        registration=twilio_workspace["verified"],
+        params=_inbound_params("CA_active_finish"),
+    )
+    assert created.routing_reason == "Agent"
+    assert created.call.status == "in_progress"
+
+    # Access expires while the call is active; the status callback still applies
+    # and the already-admitted call finishes normally.
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    get_settings.cache_clear()
+    result = record_status_callback(
+        engine,
+        account=twilio_workspace["account"],
+        params={
+            "CallSid": "CA_active_finish",
+            "AccountSid": ACCOUNT_SID,
+            "CallStatus": "completed",
+            "CallDuration": "42",
+        },
+    )
+    assert result.outcome == "applied"
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        call = session.get(Call, created.call.id)
+        assert call.status == "completed"
+        assert call.duration_sec == 42
+        assert call.ended_at is not None
+
+
 # ---------------------------------------------------------------------------
 # 6. Status callbacks
 # ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@ from app.embeddings import (
     EmbeddingUnavailableError,
     warm_embedding_model,
 )
+from app.licensing.admission import LicenseAdmissionError
 from app.observability import record_request, render_metrics
 
 logger = logging.getLogger("oneone.api")
@@ -219,6 +220,21 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail, "code": exc.code},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(LicenseAdmissionError)
+    async def _license_admission_error(_request: Request, exc: LicenseAdmissionError):
+        # Stable, actionable 403 for new AI sessions and outbound dials that are
+        # not licensed. Never includes the signed entitlement.
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.detail,
+                "code": exc.code,
+                "reason": exc.reason,
+                "retryable": exc.retryable,
+            },
             headers={"Cache-Control": "no-store"},
         )
 

@@ -330,6 +330,14 @@ def _routing_failure(session: Session, number: PhoneNumber) -> str | None:
         return "Assigned agent is unavailable"
     if agent.status == "paused":
         return "Assigned agent is paused"
+    from app.licensing.admission import evaluate_admission
+    from app.licensing.verify import decision_allows_admission
+
+    if not decision_allows_admission(evaluate_admission(session)):
+        # An expired or unavailable installation license routes inbound calls to
+        # the configured spoken message or human destination instead of starting
+        # a new AI session.
+        return "OneOne access is not active"
     pointer = session.get(AgentPublication, agent.id)
     release = session.get(AgentRelease, pointer.release_id) if pointer else None
     if release is None or release.agent_id != agent.id:
@@ -697,6 +705,9 @@ def mark_pending_outbound_call(
     agent_id: str | None,
     summary: str,
     account_sid: str = "",
+    admission_entitlement_id: str | None = None,
+    admission_expires_at: datetime | None = None,
+    admission_checked_at: datetime | None = None,
 ) -> Call:
     now = utcnow()
     call = Call(
@@ -716,6 +727,9 @@ def mark_pending_outbound_call(
         carrier_account_sid=account_sid,
         carrier_request_state="pending",
         carrier_requested_at=now,
+        admission_entitlement_id=admission_entitlement_id,
+        admission_expires_at=admission_expires_at,
+        admission_checked_at=admission_checked_at,
         started_at=now,
     )
     session.add(call)

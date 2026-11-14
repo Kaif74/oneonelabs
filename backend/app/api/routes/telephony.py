@@ -424,6 +424,12 @@ def _dial(
         except CarrierUnavailableError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    # Recheck local admission immediately before the carrier request. The check
+    # performs no network I/O, so a licensing-service outage cannot admit a dial.
+    from app.licensing.admission import require_admission
+
+    admission = require_admission(session, action="Place an outbound call")
+
     # Persist the call before the carrier request so a status callback that
     # races the API response can be reconciled by call id.
     call = mark_pending_outbound_call(
@@ -433,6 +439,9 @@ def _dial(
         agent_id=number.agent_id,
         summary=f"Outbound call placed via {number.provider}.",
         account_sid=credentials.account_sid if credentials is not None else "",
+        admission_entitlement_id=admission.entitlement_id,
+        admission_expires_at=admission.expires_at,
+        admission_checked_at=utcnow(),
     )
     session.commit()
 

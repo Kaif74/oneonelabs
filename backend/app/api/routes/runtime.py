@@ -77,6 +77,10 @@ def summary_payload(runtime: RuntimeSession, agent: Agent) -> RuntimeSessionSumm
 @router.get("/status", response_model=RuntimeStatus)
 def runtime_status(session: WorkspaceSessionDep) -> RuntimeStatus:
     settings = get_settings()
+    from app.licensing.admission import evaluate_admission
+    from app.licensing.verify import decision_allows_admission
+
+    admission = evaluate_admission(session)
     total = session.exec(select(func.count()).select_from(RuntimeSession)).one()
     active = session.exec(
         select(func.count()).select_from(RuntimeSession).where(RuntimeSession.status == "active")
@@ -117,6 +121,9 @@ def runtime_status(session: WorkspaceSessionDep) -> RuntimeStatus:
         tts_provider=str(audio["tts_provider"]),
         active_sessions=active,
         total_sessions=total,
+        license_admitted=decision_allows_admission(admission),
+        license_reason=admission.reason,
+        license_message=admission.message,
     )
 
 

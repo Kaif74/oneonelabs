@@ -811,6 +811,13 @@ class Call(SQLModel, table=True):
     carrier_requested_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
+    admission_entitlement_id: str | None = Field(default=None, max_length=64, index=True)
+    admission_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    admission_checked_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     last_carrier_event_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
@@ -963,6 +970,10 @@ class OutboundCampaign(SQLModel, table=True):
         sa_column=Column(JSON, nullable=False),
     )
     consent_confirmed: bool = Field(default=False)
+    pause_reason: str = Field(default="", max_length=40)
+    paused_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     dnc_synced_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
@@ -1115,6 +1126,13 @@ class RuntimeSession(SQLModel, table=True):
     )
     release_id: str | None = Field(default=None, max_length=64)
     knowledge_index_version_id: str | None = Field(default=None, max_length=64, index=True)
+    admission_entitlement_id: str | None = Field(default=None, max_length=64)
+    admission_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    admission_checked_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     execution_snapshot: dict[str, Any] = Field(
         default_factory=dict, sa_column=Column(JSON, nullable=False)
     )

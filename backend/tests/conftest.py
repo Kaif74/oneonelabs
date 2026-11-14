@@ -40,6 +40,10 @@ def isolated_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("ONEONE_SECRET_KEY", "test-only-encryption-key-do-not-deploy")
     monkeypatch.setenv("ONEONE_REDIS_URL", "")
     monkeypatch.setenv("ONEONE_ENVIRONMENT", "development")
+    # Development licensing fallback so the deterministic suite can create
+    # sessions and dials without a signed entitlement. Tests that exercise
+    # enforcement set ONEONE_LICENSE_DEV_MODE=false explicitly.
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "true")
     monkeypatch.setenv("ONEONE_ALLOW_UNPUBLISHED_AGENTS", "true")
     monkeypatch.setenv("ONEONE_EMBEDDING_PROVIDER", "")
     monkeypatch.setenv("ONEONE_EMBEDDING_BASE_URL", "")

@@ -236,6 +236,14 @@ def start_session(
     *,
     channel_id: str | None = None,
 ) -> tuple[RuntimeSession, Conversation]:
+    # Admission is evaluated once, at the moment a new session is created. Later
+    # turns, reconnects and worker replacement continue the already-admitted
+    # session and deliberately do not call this, so expiry never terminates an
+    # active call.
+    from app.licensing.admission import record_admission, require_admission
+
+    admission = require_admission(session, action="Start a new AI session")
+
     if agent.status == "paused" and not payload.preview:
         raise RuntimeSessionError(
             "Agent is paused. Start a preview session or activate the agent first."
@@ -321,6 +329,7 @@ def start_session(
         created_at=now,
         updated_at=now,
     )
+    record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
     session.commit()

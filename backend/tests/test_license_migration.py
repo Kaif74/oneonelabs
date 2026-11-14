@@ -36,6 +36,31 @@ def _table_names(url: str) -> set[str]:
         engine.dispose()
 
 
+ADMISSION_COLUMNS = {
+    "runtime_sessions": {
+        "admission_entitlement_id",
+        "admission_expires_at",
+        "admission_checked_at",
+    },
+    "calls": {
+        "admission_entitlement_id",
+        "admission_expires_at",
+        "admission_checked_at",
+    },
+    "outbound_campaigns": {"pause_reason", "paused_at"},
+}
+
+
+def _columns(url: str, table: str) -> set[str]:
+    engine = create_engine(url)
+    try:
+        if table not in set(inspect(engine).get_table_names()):
+            return set()
+        return {column["name"] for column in inspect(engine).get_columns(table)}
+    finally:
+        engine.dispose()
+
+
 def _exercise(monkeypatch, url: str) -> None:
     monkeypatch.setenv("ONEONE_DATABASE_URL", url)
     monkeypatch.setenv("ONEONE_AUTO_CREATE_TABLES", "false")
@@ -47,10 +72,18 @@ def _exercise(monkeypatch, url: str) -> None:
         )
         command.upgrade(config, "head")
         assert LICENSE_TABLES <= _table_names(url)
+        for table, columns in ADMISSION_COLUMNS.items():
+            assert columns <= _columns(url, table), f"{table} is missing admission columns"
         command.downgrade(config, PRE_LICENSE_REVISION)
         assert not (LICENSE_TABLES & _table_names(url))
+        for table, columns in ADMISSION_COLUMNS.items():
+            assert not (columns & _columns(url, table)), (
+                f"{table} retained admission columns after downgrade"
+            )
         command.upgrade(config, "head")
         assert LICENSE_TABLES <= _table_names(url)
+        for table, columns in ADMISSION_COLUMNS.items():
+            assert columns <= _columns(url, table)
     finally:
         get_settings.cache_clear()
 

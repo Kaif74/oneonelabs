@@ -30,7 +30,11 @@ from app.licensing.installation import (
 )
 from app.licensing.keys import PublicKeyError, load_public_keys
 from app.licensing.store import get_current_entitlement, persist_entitlement
-from app.licensing.verify import LicenseDecision, evaluate_entitlement
+from app.licensing.verify import (
+    LicenseDecision,
+    decision_allows_admission,
+    evaluate_entitlement,
+)
 from app.models import AppLicenseIdentity, LicenseEntitlement
 
 logger = logging.getLogger("oneone.licensing.service")
@@ -60,6 +64,9 @@ class LicenseStatus:
         payload.update(
             {
                 "licensed": decision.valid,
+                "admission_allowed": decision_allows_admission(decision),
+                "admission_reason": decision.reason,
+                "admission_message": decision.message,
                 "installation_id": self.installation_id,
                 "required_release": self.required_release,
                 "seconds_remaining": seconds_remaining,

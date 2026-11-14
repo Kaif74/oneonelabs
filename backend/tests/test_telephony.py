@@ -257,6 +257,27 @@ def test_test_call_places_a_real_carrier_request(client: TestClient, monkeypatch
     assert unknown_conversation.status_code == 422
 
 
+def test_individual_dial_rechecks_license_before_carrier(client: TestClient, monkeypatch) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("ONEONE_LICENSE_DEV_MODE", "false")
+    get_settings.cache_clear()
+    called = {"count": 0}
+
+    def forbidden(*_args, **_kwargs):
+        called["count"] += 1
+        raise AssertionError("the carrier must not be contacted while unlicensed")
+
+    monkeypatch.setattr("app.api.routes.telephony.place_outbound_call", forbidden)
+    response = client.post(
+        "/api/v1/telephony/numbers/pn_02/test-call",
+        json={"to_number": "+1 (415) 555-0123"},
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "license_missing"
+    assert called["count"] == 0
+
+
 def test_release_removes_call_history(client: TestClient) -> None:
     created = client.post(
         "/api/v1/telephony/numbers",

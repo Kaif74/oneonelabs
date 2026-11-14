@@ -34,7 +34,7 @@ from app.licensing.admission import (
     evaluate_admission,
     require_admission,
 )
-from app.licensing.verify import decision_allows_admission
+from app.licensing.verify import LicenseDecision, decision_allows_admission
 from app.models import (
     Agent,
     Call,
@@ -119,17 +119,19 @@ def _pause_for_license(
 
 def _require_campaign_admission(
     session: Session, campaign: OutboundCampaign, *, action: str
-) -> None:
+) -> LicenseDecision:
     """Recheck local admission before a campaign dial; pause the campaign if denied.
 
     The check happens immediately before the carrier request and performs no
-    network I/O, so a licensing-service outage cannot admit a dial.
+    network I/O, so a licensing-service outage cannot admit a dial. The accepted
+    decision is returned so callers persist admission evidence on the call.
     """
 
     decision = evaluate_admission(session)
     if not decision_allows_admission(decision):
         _pause_for_license(session, campaign)
         raise admission_error(decision, action=action)
+    return decision
 
 
 def campaign_payload(
@@ -504,7 +506,9 @@ def run_campaign(
                 break
         # Persist the call before dialing so an early status callback can be
         # reconciled by ``call_id`` instead of being dropped.
-        _require_campaign_admission(session, campaign, action="Dial a campaign contact")
+        contact_admission = _require_campaign_admission(
+            session, campaign, action="Dial a campaign contact"
+        )
         call = mark_pending_outbound_call(
             session,
             number,
@@ -515,6 +519,9 @@ def run_campaign(
                 f"Contact {contact.name or contact.phone}."
             ),
             account_sid=credentials.account_sid if credentials is not None else "",
+            admission_entitlement_id=contact_admission.entitlement_id,
+            admission_expires_at=contact_admission.expires_at,
+            admission_checked_at=utcnow(),
         )
         session.commit()
         try:
@@ -945,7 +952,9 @@ def dial_campaign(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     now = utcnow()
-    _require_campaign_admission(session, campaign, action="Dial a campaign contact")
+    admission = _require_campaign_admission(
+        session, campaign, action="Dial a campaign contact"
+    )
     # Persist the call before dialing so an early status callback reconciles by
     # ``call_id``. An ambiguous dial failure must not be retried automatically.
     call = mark_pending_outbound_call(
@@ -958,6 +967,9 @@ def dial_campaign(
             f"Attempt {campaign.completed + 1} of {campaign.contacts}."
         ),
         account_sid=credentials.account_sid if credentials is not None else "",
+        admission_entitlement_id=admission.entitlement_id,
+        admission_expires_at=admission.expires_at,
+        admission_checked_at=now,
     )
     session.commit()
     try:

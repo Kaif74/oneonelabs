@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     provider_allowed_hosts: list[str] = ["api.openai.com", "api.deepgram.com"]
     allow_installation_llm: bool = False
     allow_unpublished_agents: bool = False
+    # Absolute lifetime of a runtime session, applied to every continuation path
+    # (HTTP/voice turns, public messages, ticket issuance, socket admission and
+    # workers). Reconnects retain the original deadline; a session admitted while
+    # licensed may continue past entitlement expiry only within this bound.
+    runtime_session_max_seconds: int = Field(default=900, ge=60, le=86400)
 
     llm_base_url: str = ""
     llm_api_key: str = ""

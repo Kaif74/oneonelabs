@@ -27,6 +27,15 @@ def upgrade() -> None:
         "runtime_sessions",
         sa.Column("admission_checked_at", sa.DateTime(timezone=True), nullable=True),
     )
+    op.add_column(
+        "runtime_sessions",
+        sa.Column("session_deadline_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.create_index(
+        "ix_runtime_sessions_session_deadline_at",
+        "runtime_sessions",
+        ["session_deadline_at"],
+    )
 
     op.add_column(
         "calls",
@@ -73,3 +82,7 @@ def downgrade() -> None:
     op.drop_column("runtime_sessions", "admission_checked_at")
     op.drop_column("runtime_sessions", "admission_expires_at")
     op.drop_column("runtime_sessions", "admission_entitlement_id")
+    op.drop_index(
+        "ix_runtime_sessions_session_deadline_at", table_name="runtime_sessions"
+    )
+    op.drop_column("runtime_sessions", "session_deadline_at")

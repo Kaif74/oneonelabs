@@ -33,6 +33,8 @@ from app.carrier import (
 from app.compliance import normalize_phone
 from app.core.config import get_settings
 from app.core.db import TenantSession
+from app.licensing.admission import evaluate_admission
+from app.licensing.verify import LicenseDecision, decision_allows_admission
 from app.models import (
     Agent,
     Call,
@@ -320,29 +322,40 @@ def resolve_outbound_credentials(
     return legacy
 
 
-def _routing_failure(session: Session, number: PhoneNumber) -> str | None:
+def evaluate_inbound_routing(
+    session: Session, number: PhoneNumber
+) -> tuple[str | None, LicenseDecision]:
+    """Return the inbound routing failure (or ``None``) and the admission decision.
+
+    The license decision is evaluated once and returned even when an earlier
+    routing check fails, so the caller can persist admission evidence on the
+    created call.
+    """
+
+    decision = evaluate_admission(session)
     if number.status != "active":
-        return "Phone number is not active"
+        return "Phone number is not active", decision
     if not number.agent_id:
-        return "No agent is assigned"
+        return "No agent is assigned", decision
     agent = session.get(Agent, number.agent_id)
     if agent is None:
-        return "Assigned agent is unavailable"
+        return "Assigned agent is unavailable", decision
     if agent.status == "paused":
-        return "Assigned agent is paused"
-    from app.licensing.admission import evaluate_admission
-    from app.licensing.verify import decision_allows_admission
-
-    if not decision_allows_admission(evaluate_admission(session)):
+        return "Assigned agent is paused", decision
+    if not decision_allows_admission(decision):
         # An expired or unavailable installation license routes inbound calls to
         # the configured spoken message or human destination instead of starting
         # a new AI session.
-        return "OneOne access is not active"
+        return "OneOne access is not active", decision
     pointer = session.get(AgentPublication, agent.id)
     release = session.get(AgentRelease, pointer.release_id) if pointer else None
     if release is None or release.agent_id != agent.id:
-        return "Assigned agent is not published"
-    return None
+        return "Assigned agent is not published", decision
+    return None, decision
+
+
+def _routing_failure(session: Session, number: PhoneNumber) -> str | None:
+    return evaluate_inbound_routing(session, number)[0]
 
 
 def _inbound_twiml(number: PhoneNumber, *, reason: str | None) -> str:
@@ -383,6 +396,9 @@ def _create_call_row(
     outcome: str,
     summary: str,
     now: datetime,
+    admission_entitlement_id: str | None = None,
+    admission_expires_at: datetime | None = None,
+    admission_checked_at: datetime | None = None,
 ) -> Call:
     return Call(
         id=f"call_{uuid4().hex}",
@@ -403,6 +419,9 @@ def _create_call_row(
         carrier_account_sid=account_sid,
         carrier_request_state="none",
         carrier_requested_at=None,
+        admission_entitlement_id=admission_entitlement_id,
+        admission_expires_at=admission_expires_at,
+        admission_checked_at=admission_checked_at,
         last_carrier_event_at=now,
         started_at=now,
         ended_at=now if is_terminal(status) else None,
@@ -460,7 +479,7 @@ def create_inbound_call(
                 raise CarrierVerificationError(
                     "Inbound number does not match its verified registration"
                 )
-            reason = _routing_failure(session, number)
+            reason, decision = evaluate_inbound_routing(session, number)
             agent = session.get(Agent, number.agent_id) if number.agent_id else None
             available = reason is None and agent is not None
             if available:
@@ -482,6 +501,9 @@ def create_inbound_call(
                 outcome=outcome,
                 summary=summary,
                 now=received_at,
+                admission_entitlement_id=decision.entitlement_id,
+                admission_expires_at=decision.expires_at,
+                admission_checked_at=received_at,
             )
             event = CarrierEvent(
                 id=f"ce_{uuid4().hex}",

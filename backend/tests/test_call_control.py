@@ -46,6 +46,19 @@ from app.models import (
 )
 from app.publication import AgentPublication, AgentRelease
 from app.security import encrypt_secret
+from tests.test_licensing import (
+    _install_entitlement,
+    licensing,  # noqa: F401 - pytest discovers the fixture
+    real_now,
+)
+
+
+@pytest.fixture()
+def license_service(request):
+    """Reuse the signed-entitlement fixture from the licensing suite."""
+
+    return request.getfixturevalue("licensing")
+
 
 WORKSPACE_ID = "ws_demo"
 ACCOUNT_SID = "AC" + "0" * 32
@@ -459,6 +472,10 @@ def test_create_inbound_call_creates_one_call_and_is_idempotent(
     assert first.routing_reason == "Assigned agent is not published"
     assert first.call.status == "missed"
     assert first.twiml == FALLBACK_TWIML
+    # Admission is evaluated once for inbound routing and persisted on the call
+    # (development fallback persists the check time with no entitlement id).
+    assert first.call.admission_checked_at is not None
+    assert first.call.admission_entitlement_id is None
 
     with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
         calls = session.exec(
@@ -546,6 +563,23 @@ def test_inbound_routing_falls_back_when_license_inactive(
         ).one()
         assert event.normalized["routing"] == "fallback"
         assert event.normalized["routing_reason"] == "OneOne access is not active"
+
+
+def test_inbound_call_persists_licensing_admission_evidence(
+    engine: Engine, twilio_workspace: dict[str, Any], published_agent: None, license_service
+) -> None:
+    _install_entitlement(engine, license_service, base=real_now(), entitlement_id="ent_inbound")
+    result = create_inbound_call(
+        engine,
+        account_sid=ACCOUNT_SID,
+        credentials=twilio_workspace["credentials"],
+        registration=twilio_workspace["verified"],
+        params=_inbound_params("CA_license_evidence"),
+    )
+    assert result.routing_reason == "Agent"
+    assert result.call.status == "in_progress"
+    assert result.call.admission_entitlement_id == "ent_inbound"
+    assert result.call.admission_checked_at is not None
 
 
 def test_active_inbound_call_finishes_after_license_expiry(

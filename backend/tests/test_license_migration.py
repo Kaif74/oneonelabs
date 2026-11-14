@@ -41,6 +41,7 @@ ADMISSION_COLUMNS = {
         "admission_entitlement_id",
         "admission_expires_at",
         "admission_checked_at",
+        "session_deadline_at",
     },
     "calls": {
         "admission_entitlement_id",

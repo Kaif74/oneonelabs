@@ -895,8 +895,55 @@ def test_active_session_continues_after_expiry(client, licensing, engine):
     # later with a provider error, which proves admission was not re-evaluated.
     assert message.status_code in {200, 503}, message.text
     assert "license" not in message.text.lower()
+    # A reconnect within the session deadline is still allowed after expiry.
+    ticket = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/connection-ticket?transport=stream"
+    )
+    assert ticket.status_code == 200, ticket.text
     ended = client.post(f"/api/v1/runtime/sessions/{session_id}/end", json={})
     assert ended.status_code == 200
+
+
+def test_session_deadline_blocks_messages_and_tickets(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_deadline")
+    created = _create_session(client)
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, session_id)
+        runtime.session_deadline_at = real_now() - timedelta(seconds=1)
+        session.add(runtime)
+        session.commit()
+
+    message = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "Are you open?"}
+    )
+    assert message.status_code == 409
+    assert "maximum duration" in message.json()["detail"].lower()
+    ticket = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/connection-ticket?transport=stream"
+    )
+    assert ticket.status_code == 409
+    # A brand-new admitted session still works.
+    assert _create_session(client).status_code == 201
+
+
+def test_legacy_session_deadline_is_derived_from_created_at(client, licensing, engine):
+    _install_entitlement(engine, licensing, base=real_now(), entitlement_id="ent_legacy")
+    created = _create_session(client)
+    session_id = created.json()["id"]
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, session_id)
+        runtime.session_deadline_at = None
+        runtime.created_at = real_now() - timedelta(
+            seconds=get_settings().runtime_session_max_seconds + 60
+        )
+        session.add(runtime)
+        session.commit()
+    message = client.post(
+        f"/api/v1/runtime/sessions/{session_id}/messages", json={"text": "Are you open?"}
+    )
+    assert message.status_code == 409
 
 
 def test_reconnect_ticket_continues_but_new_session_is_blocked(client, licensing, engine):

@@ -2,7 +2,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -287,6 +287,9 @@ def start_session(
     with execution_config(snapshot):
         workflow = load_workflow(session, agent.id)
     workflow_state = initial_state(workflow) if workflow is not None else {}
+    session_deadline_at = now + timedelta(
+        seconds=get_settings().runtime_session_max_seconds
+    )
     transcript: list[dict[str, Any]] = []
     if agent.first_message.strip():
         transcript.append(_transcript_item("agent", agent.first_message, 0))
@@ -326,6 +329,7 @@ def start_session(
         user_email=payload.user_email,
         turn_count=0,
         workflow_state=workflow_state,
+        session_deadline_at=session_deadline_at,
         created_at=now,
         updated_at=now,
     )
@@ -711,6 +715,10 @@ def _process_message(
 ) -> RuntimeReply:
     if runtime.status != "active":
         raise RuntimeSessionError("This session has ended")
+    from app.session_lifecycle import session_deadline_expired
+
+    if session_deadline_expired(runtime):
+        raise RuntimeSessionError("This session has reached its maximum duration")
 
     conversation = session.get(Conversation, runtime.conversation_id)
     if conversation is None:

@@ -242,6 +242,17 @@ Backups:
   customer database. Previously issued entitlements remain valid offline for
   their full remaining term, even if the service is down.
 
+The encrypted customer backup records the source installation id and the
+observed entitlement/clock metadata in its authenticated manifest, and refuses
+a restore whose target declares a different identity unless
+`--allow-identity-change` is passed. A same-identity recovery preserves the
+identity, the entitlement signature and the monotonic `last_observed_at`
+high-water mark. A replacement restore adopts the target identity, clears the
+entitlement pointer, and keeps the clock observation, so it can never reset an
+expired pass or extend one silently. See
+[backup and restoration](BACKUP_RESTORE.md). Private licensing signing keys are
+never written to a customer backup.
+
 Server loss or migration:
 
 1. If the customer database survives, the installation identity and entitlement
@@ -263,17 +274,47 @@ keeps old entitlement rows for audit but clears the current pointer.
 
 ## Deployment-administrator boundary
 
-The customer API uses the existing workspace role model:
+License state and the installation identity are **installation-global**, so
+administration is a deployment-wide authority, never a workspace role on its
+own. The customer API exposes:
 
 * `GET /api/v1/license/status` — any authenticated member.
-* `POST /api/v1/license/activate` — `owner` role.
-* `POST /api/v1/license/renew` — `owner` role.
-* `POST /api/v1/license/installation/rotate` — `owner` role.
+* `POST /api/v1/license/activate` — deployment administrator.
+* `POST /api/v1/license/renew` — deployment administrator.
+* `POST /api/v1/license/installation/rotate` — deployment administrator.
 
-If `ONEONE_LICENSE_ADMIN_EMAILS` is non-empty, the authenticated owner's email
-must also be in that allowlist. This is the explicit deployment-administrator
-boundary for installations with more than one workspace owner. On a
-single-workspace pilot, the owner is the deployment administrator.
+A deployment administrator is an authenticated account whose email appears in
+`ONEONE_LICENSE_ADMIN_EMAILS` (a JSON array of addresses). The account must
+also hold at least the `admin` role in the workspace that its session currently
+selects, and must not act through a workspace API key. The strongest workspace
+owner cannot administer the installation unless it is designated.
+
+Authority is deliberately **not** derived from `owner` when the allowlist is
+empty:
+
+* With `ONEONE_LICENSE_ADMIN_EMAILS` set, a non-listed account (even a
+  workspace owner) is denied `403 not_authorized`.
+* With the allowlist empty, production answers `503 admin_unconfigured` and
+  performs no state change. This is the fail-closed rule that stops a public
+  signup — which becomes a workspace owner — from becoming the installation
+  administrator.
+* Development only: with no administrator configured, the historical
+  workspace-owner fallback is retained so existing local flows and single-host
+  development keep working. It is not a production boundary.
+
+Designation and lifecycle:
+
+1. **Initial designation** — before the first activation, set
+   `ONEONE_LICENSE_ADMIN_EMAILS` to the operator account(s) and restart the
+   backend. Ensure the account exists and holds at least `admin` in the
+   workspace it will use.
+2. **Replacement** — edit the allowlist to the replacement address and
+   restart. Authority does not persist anywhere else, so removing an address
+   removes that account's administration immediately.
+3. **Recovery** — if the only administrator account is lost, an operator with
+   environment access sets the allowlist to a recovered account and restarts.
+   There is no self-service escalation path, and the public signup flow never
+   grants installation administration.
 
 The licensing service's `/admin/v1` API uses a separate bearer token,
 `ONEONE_LICENSE_ADMIN_TOKEN`, compared in constant time. It is not a customer
@@ -281,8 +322,13 @@ credential, is never accepted by the customer API, and must not be placed in
 the customer image or browser bundle. For pilots the CLI is the recommended
 issuance path.
 
-Non-owners cannot activate, renew, replace the installation identity, or issue
-passes. The customer API never accepts an administrator token.
+Non-designated accounts cannot activate, renew, or replace the installation
+identity. Management endpoints stay available after a pass expires so an
+operator can renew; only runtime admission is a later enforcement slice.
+Designation by email remains weaker than a verified, user-id-bound setup flow:
+email ownership is not verified, so register the administrator account before
+listing its address. A protected first-owner setup wizard belongs to a later
+milestone.
 
 ## Service API
 
@@ -367,7 +413,8 @@ Errors use `{"detail": "...", "code": "..."}` with `400`, `401`, `403`, `409`,
 `410`, `422`, or `503` and never echo the submitted token. Stable codes
 include `invalid_token`, `pass_revoked`, `installation_mismatch`,
 `renewal_required`, `activation_required`, `verification_failed`,
-`service_unavailable`, `confirmation_required`, and `not_authorized`.
+`service_unavailable`, `confirmation_required`, `admin_unconfigured`, and
+`not_authorized`.
 License responses carry `Cache-Control: no-store`.
 
 ## Startup

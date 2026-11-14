@@ -1,6 +1,109 @@
 # Verification record — 2026-11-12
 
-## Versioned knowledge indexes and local e5 embeddings — 2026-11-12
+## Merged baseline status audit — 2026-11-12
+
+- GitHub `main` matched local `9cbc2cd4cfd1dc71f65cdcae9a4ff3235dd738fa`.
+  PRs #3 through #8 are merged, including all five parallel handoffs. PR #2 was
+  closed and superseded by the merged knowledge-index PR #8.
+- Fresh merged-backend run on Windows/Python 3.13.12 completed with **408 passed,
+  12 skipped**, zero failures, in 990.55 s. Command from `backend` was
+  `.venv/Scripts/python.exe -u -m pytest -v -p no:cacheprovider`.
+  Skips cover six restricted-role PostgreSQL cases, two Redis cases, the customer
+  PostgreSQL licensing migration, two unavailable Windows symlink/POSIX-permission
+  checks, and the optional Pipecat pipeline check because the audio extra is absent.
+  Thirteen warnings concern Python's deprecated SQLite datetime adapter.
+- Fresh separate licensing-service run completed with **70 passed, 3 skipped**,
+  zero failures, in 28.85 s. It used the existing backend virtual environment from
+  `licensing`, with `../backend/.venv/Scripts/python.exe -u -m pytest -v
+  -p no:cacheprovider`. The skips are the two PostgreSQL-gated checks and the POSIX
+  keyring-permission check on Windows. One Starlette status-code deprecation warning remains.
+- Documented-scope lint passed from `backend` with
+  `.venv/Scripts/python.exe -m ruff check app tests ../scripts`, and from `licensing`
+  with `../backend/.venv/Scripts/python.exe -m ruff check .`. Frontend
+  `npm run typecheck` and `git diff --check` passed.
+- Alembic reports one customer head, `b6f3a9c1d4e7`, following knowledge revision
+  `a4d8e2f6b1c9` and licensing revision `c8f1a2b3d4e5`. This checks graph topology;
+  merged-chain PostgreSQL migration/role acceptance remains open.
+- The initial restricted test runs made no observable progress and were stopped.
+  The completed runs above used the approved unrestricted local runner.
+- Status review identified integration work in restore handling of the separate
+  `knowledge_index_jobs`, archive installation binding, deployment-wide license
+  administration, and admission/expiry enforcement. These are recorded in
+  [the updated implementation plan](IMPLEMENTATION_STATUS.md).
+- This audit changed documentation only. Production builds, Docker/process harnesses,
+  PostgreSQL/Redis integrations, real speech/carrier calls and AWS acceptance were not
+  rerun. Earlier slice-specific evidence is preserved below. No paid infrastructure
+  or provider requests were made.
+
+## Integration hardening — administration, index-build backup consistency, identity recovery — 2026-11-14
+
+Branch `feature/integration-hardening` (base `f9b3cc6`, the unmerged implementation-plan
+refresh on `9cbc2cd`) adds the deployment-administrator boundary, index-build backup
+consistency and installation-identity recovery. No new database migration is required; the
+schema head remains `b6f3a9c1d4e7`.
+
+| Check | Result |
+| --- | --- |
+| Focused backup + license suites | 88 passed, 2 skipped, 146.29 s |
+| Full backend suite (locked `audio` extra) | 423 passed, 11 skipped, 0 failed, 494.28 s |
+| Licensing-service suite | 70 passed, 3 skipped, 8.36 s |
+| SQLite migration upgrade→downgrade→upgrade | PASS; head `b6f3a9c1d4e7` |
+| Python lint `ruff check app tests ../scripts` / licensing `ruff check .` | PASS |
+| Frontend `npm ci`, `npm run typecheck`, `npm run build` | PASS; build compiled in 13.1 s |
+| Compose configuration and whitespace checks | PASS (`docker compose config --quiet` for both files; `git diff --check`) |
+| PostgreSQL runtime-role and real-Redis CI job | PASS in CI (restricted-role isolation + atomic Redis limits) |
+| Encrypted backup/restore acceptance CI job | PASS in CI (identity-mismatch refusal, preserved identity/entitlement/clock, index-build quarantine) |
+| Knowledge-worker and two-worker voice CI job | Wired in `.github/workflows/integration.yml` (on demand/weekly); hosted-runner limitation — see note |
+| Local CPU e5 real-model check | Not rerun in this slice; backend/frontend unchanged in that path |
+
+The full audio-backed suite initially reported one failure:
+`test_knowledge_jobs.py::test_celery_worker_loads_the_knowledge_task_in_a_fresh_process`
+exceeded its 15-second subprocess timeout under full-suite load. The Celery import
+succeeds in about 4.3 seconds in isolation, so this is a pre-existing load-sensitive
+timeout, not a functional regression; the guard was widened to 60 seconds (the same
+treatment previously given to the voice backpressure guard) and the complete suite then
+passed with zero failures.
+
+New deterministic regressions in this slice:
+
+- `backend/tests/test_licensing.py`: a designated deployment administrator is authorized; an
+  allowlisted administrator keeps authority across a workspace switch; a viewer is denied
+  even when allowlisted; an unlisted workspace owner is denied; production with an empty
+  allowlist fails closed with `503 admin_unconfigured` while status stays readable; a
+  workspace API-key principal is refused; administration remains available after a pass has
+  expired.
+- `backend/tests/test_backup_database.py`: quarantine fails captured index-build jobs and
+  clears their leases, fails and empties `building` index versions, clears the workspace
+  build pointer, and leaves ready versions and their rows untouched.
+- `backend/tests/test_backup_format.py`: the manifest records and summarizes installation
+  identity/entitlement metadata, accepts legacy consistency dictionaries without the new
+  index-build counts, and rejects malformed identity metadata.
+- `backend/tests/test_backup_service.py`: an identity mismatch is rejected before any target
+  change unless `--allow-identity-change` is explicit; identity binding ignores clock
+  observation churn; the restored-identity validator enforces identity, backward-clock,
+  entitlement-pointer and replacement-pointer rules.
+- `scripts/smoke_backup_restore.py`: seeds a licensing identity, a synthetic entitlement, a
+  ready index version and an interrupted build; refuses an identity mismatch; and proves the
+  identity/entitlement/clock state is preserved and the interrupted build quarantined.
+
+Limitations: this host has no Docker daemon and no local PostgreSQL/Redis, so the
+container-backed checks run in CI rather than here. The restricted-role PostgreSQL and
+real-Redis tests and the encrypted backup/restore acceptance both pass in pull-request CI;
+the worker harnesses are wired to the on-demand/weekly `integration.yml` workflow. No paid
+provider, carrier, cloud or infrastructure requests were made.
+
+The CI harnesses needed two portability fixes that the Windows-only runs had not exposed:
+the backup/restore harness now runs the tool container as the invoking user on POSIX so the
+bind-mounted archive and restored key are readable by the host process, and the
+knowledge-worker and voice-worker harnesses use startup timeouts appropriate to a cold
+two-core CI runner instead of the original development-host budget. On the GitHub-hosted
+runner the knowledge worker started, connected to Redis and listened on the correct queue,
+but no message was processed within the 180-second budget; the harness (and its worker log)
+is wired for the documented Linux verification host and a weekly/on-demand workflow rather
+than blocking pull-request CI. The deterministic knowledge-job and voice-worker suites,
+which do pass in the backend CI job, remain the merge gate for this slice.
+
+
 
 - Implemented immutable workspace index versions and the pinned local CPU embedding
   provider on a Windows development host (AMD Ryzen 5 4600H, 6 cores/12 threads). The

@@ -244,7 +244,7 @@ Package `backend/app/licensing/`, route `backend/app/api/routes/license.py`.
 | `license_clock_tolerance_seconds` | `300` | backward-clock and `nbf` tolerance |
 | `license_http_timeout_seconds` | `10` | activation/renewal timeout |
 | `license_dev_mode` | `false` | explicit development fallback; refused in production |
-| `license_admin_emails` | `[]` | optional owner allowlist for license administration |
+| `license_admin_emails` | `[]` | deployment-wide administrator allowlist; production fails closed (`503 admin_unconfigured`) while empty |
 
 Public keys are loaded once (cached) and never written to logs. If no keys are
 configured, a locally stored entitlement cannot be verified: status is

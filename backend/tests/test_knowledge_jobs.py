@@ -39,7 +39,7 @@ def test_celery_worker_loads_the_knowledge_task_in_a_fresh_process():
         ],
         check=True,
         capture_output=True,
-        timeout=15,
+        timeout=60,
     )
 
 

@@ -1,10 +1,39 @@
-# Implementation status — 2026-11-11
+# Implementation status and remaining plan — 2026-11-12
 
-This is a development baseline and the first BYOK browser-runtime foundation. No release
-or cloud/provider/carrier certification is claimed. The product boundaries are Linux
+This is the merged development baseline for the BYOK browser runtime, knowledge indexes,
+Twilio call control, licensing foundation, diagnostics and portable backup tooling.
+The product boundaries are Linux
 x86-64 CPU hosting, customer-owned provider/carrier accounts, 7-day/30-day activation
 passes, English/Hindi and India/US qualification, and an eventual target of 10 simultaneous
 calls. Those are targets until the corresponding acceptance exercises pass.
+
+## Current merged baseline
+
+GitHub `main` was checked at `9cbc2cd4cfd1dc71f65cdcae9a4ff3235dd738fa` on
+2026-11-12. All five parallel implementation handoffs have merged, together with the
+voice-worker prerequisite. GitHub reported zero open pull requests in the current list.
+
+| Delivered slice | Merged work | Remaining qualification or integration |
+| --- | --- | --- |
+| Shared runtime and voice workers | [PR #3](https://github.com/Kaif74/oneonelabs/pull/3), following the workflow and publication work | Real browser microphone journeys, English/Hindi speech, provider failures and measured concurrency |
+| Versioned knowledge and local CPU e5 | [PR #8](https://github.com/Kaif74/oneonelabs/pull/8) | Merged-schema PostgreSQL isolation/migrations, Linux worker execution and recovery across restore |
+| Twilio call control | [PR #4](https://github.com/Kaif74/oneonelabs/pull/4) | Authorized carrier media, shared voice-worker execution, real calls and remaining call controls |
+| Licensing foundation | [PR #6](https://github.com/Kaif74/oneonelabs/pull/6) | Runtime admission/expiry enforcement, campaign renewal behavior and purchase flow. The deployment-administrator boundary is implemented in the integration-hardening slice. |
+| Encrypted local backup/restore | [PR #5](https://github.com/Kaif74/oneonelabs/pull/5) | Off-host S3 delivery and merged-version recovery acceptance. Installation identity binding and index-build quarantine are implemented in the integration-hardening slice. |
+| Diagnostics and support bundles | [PR #7](https://github.com/Kaif74/oneonelabs/pull/7) | Extend health coverage as licensing, index jobs and production carrier media are integrated |
+
+These merges establish implementation progress. Each checkpoint in
+[verification results](VERIFICATION_RESULTS.md) describes its tested revision and environment.
+The fresh merged-baseline audit passed 408 backend tests with 12 skips and 70 separate
+licensing-service tests with three skips. Frontend types and documented Python lint passed.
+PostgreSQL/Redis, optional audio, Windows-specific skips and release builds still require
+the integration checks below.
+
+The `feature/integration-hardening` slice then added the deployment-administrator boundary,
+index-build backup consistency and installation-identity recovery, with focused regressions
+and CI coverage for the PostgreSQL runtime role, real Redis, both worker harnesses and
+backup/restore acceptance. Its measured results are recorded in
+[verification results](VERIFICATION_RESULTS.md).
 
 ## Milestone 0
 
@@ -40,7 +69,8 @@ subscriptions or infrastructure were purchased.
       Nova-3/Flux transport, bounded queues/timeouts/input rate and interruption controls.
 - [x] Deterministic speech conversation, knowledge citations, tool execution and persisted
       session results; real HTTP/WebSocket proxy handshake tested.
-- [ ] Browser visual/microphone journey: the browser automation host is disconnected.
+- [ ] Browser visual/microphone journey. Earlier checkpoints could not exercise this;
+      check current browser availability before the next acceptance run.
 - [ ] Real bounded English/Hindi conversation, code-switching/noise and interruption timing.
 - [x] Workspace-owned Twilio accounts (create/list/rename/test/rotate/revoke) with encrypted
       credentials, number ownership verified through the Twilio REST API, signature-verified
@@ -85,13 +115,10 @@ caller can retry. A successful `end_call` still ends the session. Runtime replie
 reads and evaluation turn evidence expose the same bounded state, including transition
 history, waiting reasons and limit diagnostics.
 
-This work covers deterministic text/runtime behaviour. It does not qualify English/Hindi
-speech, audio interruption, carrier transfer or telephony latency. A PostgreSQL
-restricted-role regression for workflow persistence exists but was not executed in this
-environment because neither a Docker daemon nor a local PostgreSQL server was available;
-SQLite migration up/down/up and the deterministic backend suite passed. The frontend
-typecheck and production build passed; the repository has no lint script or ESLint
-dependency, so `npm run lint` could not be run.
+Deterministic workflow, migration and frontend checks passed at their recorded checkpoints.
+The subsequent voice-worker checkpoint ran the full backend suite with local PostgreSQL
+and Redis. The consolidated migration chain and full integration suite must be checked
+again after the parallel merges. Real speech and carrier acceptance remain open.
 
 ## Installation diagnostics (partial)
 
@@ -118,9 +145,33 @@ sections, tool version, collection time, limits, and omitted information. It exc
 provider credentials, session/activation tokens, signing keys, database/Redis connection
 strings, customer prompts/transcripts/recordings, uploaded sources, raw environment dumps,
 and unstructured logs. Optional logs must be bounded structured JSONL. See
-[installation diagnostics](DIAGNOSTICS.md). This completes the diagnostic slice of
-Milestone 4; signed versioned images, the installer/CloudFormation path, the protected
-setup wizard, licensing, and off-host encrypted backup/restore remain outstanding.
+[installation diagnostics](DIAGNOSTICS.md). This completes the initial diagnostic slice
+of Milestone 4. Its health checks need extension as the new index and licensing components
+are integrated.
+
+## Encrypted local backup and restoration
+
+`python -m app.backup` and the Compose `backup` profile provide encrypted archive creation,
+verification, safe inspection, retention and restoration to a fresh PostgreSQL target.
+Archives contain a PostgreSQL custom dump, filesystem knowledge storage, the application
+encryption key and selected configuration. The implementation uses age through `pyrage`,
+authenticates artifacts and quarantines the original runtime/document-job/index-build-job/call/campaign
+in-flight states on restore. A disposable PostgreSQL restore exercise verified login,
+published releases, retrieval, stored files, provider credential decryption, preserved
+installation identity/entitlement/clock state and index-build quarantine.
+
+The integration-hardening slice added: capture-time installation identity with a
+post-dump race check; an authenticated manifest identity/clock/entitlement section; a
+restore identity-binding check that refuses a different target identity before any
+destructive step (or performs an explicit replacement with `--allow-identity-change`);
+document **and** index-build job counts in preflight; and quarantine of captured index jobs
+and half-built versions while preserving ready versions, the active pointer and
+release/session references.
+
+Remaining integration work includes off-host S3 delivery and cloud restore acceptance.
+Provider-side recording URLs are backed up as database data. Media capture and private
+recording storage still need implementation. Automated off-host S3 delivery, scheduling and
+AWS restore acceptance remain open. See [backup and restoration](BACKUP_RESTORE.md).
 
 ## Versioned knowledge indexes and local embeddings
 
@@ -163,9 +214,9 @@ not production sizing or latency guarantees.
 
 | Milestone | Required work still outstanding |
 | --- | --- |
-| 2 — Execution | Real speech/provider failure, cancellation and capacity qualification. Separate voice workers, validated workflows, durable ingestion, shared text evaluations, immutable publication/session pinning, pinned local CPU e5 and workspace-owned versioned 768-dimensional indexes are implemented. Real English/Hindi e5 text ingestion/retrieval passed; two-worker voice admission, tool/retrieval conversation, interruption, draining and process-kill checks pass with deterministic providers. Docker/PostgreSQL release checks and ten-call/voice quality qualification remain open. |
+| 2 — Execution | Core execution, local CPU e5 and immutable knowledge-index references are implemented. Remaining work covers combined PostgreSQL/Redis/Linux verification, real browser voice, English/Hindi speech and provider-failure qualification, latency and the two-hour ten-call soak. Audio evaluations remain future work beyond the implemented scripted text evaluator. |
 | 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); session-specific carrier-media authorization and carrier-audio qualification; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
-| 4 — Installation | Versioned signed images; idempotent image-based installer; CloudFormation; protected single-use first-owner/setup administrator; domain/license/provider/routing/diagnostic wizard; private S3/instance-role access; encrypted off-host backup/restore; worker draining, schema-aware upgrade/recovery and redacted diagnostics; independent handoff. Redacted local diagnostics and support bundles are implemented (see [installation diagnostics](DIAGNOSTICS.md)); versioned signed images, the installer/CloudFormation path, the setup wizard, licensing, and encrypted off-host backup/restore remain. |
+| 4 — Installation | Local diagnostics/support bundles, manual encrypted local backup/restore and voice-worker draining are implemented. Remaining work covers cross-feature restore correctness, automated off-host backups/retention, signed versioned images, an idempotent image-based installer, CloudFormation, protected single-use first-owner setup, the browser setup wizard, private S3/instance roles, schema-aware upgrades/recovery and independent customer installation/restore exercises. |
 | 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment, receipts, and runtime admission enforcement — expiry must stop new preview/inbound sessions and outbound dispatch, let active calls finish, keep login/data/export available, and require an explicit campaign resume after renewal. |
 
 Live checkout requires merchant eligibility, selected gateway and owner-approved prices.
@@ -173,6 +224,86 @@ Administrative pilot issuance precedes it. A credible paid-pilot commitment with
 acceptance criteria is required before storefront/broad-release work. No per-minute platform
 billing, GPU deployment, source distribution, white-labeling, additional clouds or channels
 is part of this first product.
+
+## Next implementation sequence
+
+### 1. Verify and integrate the combined baseline
+
+- Run the complete backend and licensing suites on the exact merged revision with their
+  required extras. Re-run frontend types/build, lint, image builds and Compose checks.
+- Verify the linear customer migration chain through `b6f3a9c1d4e7` on PostgreSQL and
+  SQLite, including restricted-role tests for the new knowledge, licensing and carrier data.
+- Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
+  against this combined schema. Prior branch counts describe different snapshots.
+- [x] Extend backup preflight/quarantine to index-build jobs and verify pinned index
+  references, installation identity, entitlement and clock observation after restoration.
+  Interrupted work is never replayed automatically; an operator explicitly rebuilds.
+- [x] Make the installation administrator boundary explicit and fail closed in production.
+  License administration is now a deployment-wide email allowlist, independent of workspace
+  ownership; an empty configuration returns `503 admin_unconfigured` in production.
+
+Gate is a reproducible combined baseline, tenant isolation, and successful restoration of
+all newly merged durable state.
+
+### 2. Enforce access-pass admission and expiry
+
+- Use the existing local entitlement evaluator at new preview/API execution, inbound AI
+  admission and every outbound dispatch. Keep verification local during service outages.
+- Preserve already-admitted calls through expiry. Keep login, data, recordings, export,
+  renewal and management available. Route expired inbound calls to the configured fallback.
+- Block queued campaign work at expiry and require explicit resume after renewal, with
+  eligibility checks repeated. Show that customer cloud/provider charges continue.
+- Test races at admission/expiry, renewal replay, clock anomalies, outages and restoration.
+
+Gate is consistent expiry behavior across every admission path with active-call continuity.
+
+### 3. Complete production Twilio media and call controls
+
+- Bind authenticated carrier media to the verified account, call, workspace and assigned
+  published release, then route it through the dedicated worker pool.
+- Implement carrier codec/framing, playback interruption, DTMF, silence handling, transfer,
+  transfer failure and disconnect cleanup using the shared execution engine.
+- Apply the default 15-minute duration, workspace limit of two and installation capacity
+  across browser and carrier sessions. Preserve the current signed callback/dedup rules.
+- Qualify inbound support and individual outbound calls with deterministic transport tests,
+  then bounded real Twilio tests. Implement and qualify Exotel before domestic India certification.
+
+Gate is repeatable real inbound/outbound calling with safe media authorization and cleanup.
+
+### 4. Deliver durable campaigns and private recordings
+
+- Move dispatch to durable workers/outbox records with campaign/contact/call relationships,
+  attempt history, crash recovery and ambiguous carrier-result reconciliation.
+- Require explicit consent evidence. Recheck consent, DNC, destination permissions, calling
+  windows, capacity and license status immediately before each dial.
+- Implement disclosure/consent-gated capture, private playback, retention, deletion and export.
+  Extend backup/storage support to the resulting media.
+
+Gate is zero duplicate dispatch in failure tests and complete consent/recording lifecycle checks.
+
+### 5. Package installation and operational recovery
+
+- Deliver signed versioned Linux x86-64 images, an image-based Compose installer and AWS
+  CloudFormation. Measure final CPU/RAM sizing on the proposed host.
+- Build protected first-owner setup and the domain/HTTPS, activation, providers, number
+  routing and diagnostic-call wizard while retaining public signup.
+- Complete private S3/instance-role access, encrypted off-host backup scheduling/retention,
+  tested restore, pre-upgrade backups, draining, migrations and schema-aware recovery.
+- Exercise fresh installation, upgrade and restore with an independent technical user.
+
+Gate is a documented customer handoff completed without developer edits.
+
+### 6. Complete qualification and commercial readiness
+
+- Run the English/Hindi speech scenarios, interruption/provider-failure tests and two-hour
+  mixed-call soak. Publish measured limits against the acceptance targets below.
+- Clear release-image/model/dependency redistribution obligations and verify actual account
+  entitlements. Agree a capped budget before real AWS/carrier acceptance.
+- Define pilot acceptance criteria and support scope. Add verified-payment issuance,
+  receipts and live checkout after merchant/gateway/price and paid-pilot gates are satisfied.
+
+Speech qualification can start alongside the integration work. Installer and carrier work
+can proceed in isolated branches once their shared contracts are agreed.
 
 ## Acceptance checklist
 

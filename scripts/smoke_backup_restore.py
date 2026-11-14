@@ -31,6 +31,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +47,8 @@ SECRET_KEY = "synthetic-installation-secret-key-0123456789"
 PASSPHRASE = "synthetic recovery passphrase value"
 LOGIN_EMAIL = "operator@example.invalid"
 LOGIN_PASSWORD = "Synthetic-Password-123"
+INSTALLATION_ID = "inst_" + "a" * 32
+ENTITLEMENT_ID = "ent_" + "b" * 32
 
 
 def log(message: str) -> None:
@@ -133,12 +136,19 @@ def seed_source(port: int, storage_dir: Path, workspace_id: str, agent_id: str) 
     from app.models import (
         Agent,
         AgentConnection,
+        AppLicenseIdentity,
         Call,
         CampaignContact,
         Conversation,
         KnowledgeChunk,
         KnowledgeDocument,
+        KnowledgeIndex,
+        KnowledgeIndexChunk,
+        KnowledgeIndexDocument,
+        KnowledgeIndexJob,
+        KnowledgeIndexVersion,
         KnowledgeJob,
+        LicenseEntitlement,
         OutboundCampaign,
         PhoneNumber,
         ProviderConnection,
@@ -228,6 +238,124 @@ def seed_source(port: int, storage_dir: Path, workspace_id: str, agent_id: str) 
             KnowledgeChunk(
                 workspace_id=workspace_id,
                 document_id="doc_acceptance",
+                ordinal=0,
+                text="Cancellation is free up to 48 hours before arrival.",
+                tokens=10,
+                embedding=None,
+            )
+        )
+        session.commit()
+
+        # Installation identity and a synthetic entitlement: the archive must
+        # bind to this identity and preserve the entitlement/clock state.
+        observed_at = datetime.now(UTC).replace(microsecond=0)
+        session.add(
+            AppLicenseIdentity(
+                id="installation",
+                installation_id=INSTALLATION_ID,
+                current_entitlement_id=ENTITLEMENT_ID,
+                last_observed_at=observed_at,
+                created_at=observed_at,
+                updated_at=observed_at,
+            )
+        )
+        session.commit()
+        session.add(
+            LicenseEntitlement(
+                id=ENTITLEMENT_ID,
+                installation_id=INSTALLATION_ID,
+                pass_id="pass_" + "c" * 32,
+                key_id="lic-acceptance",
+                days=7,
+                release="oneone-1",
+                signed_entitlement="synthetic.signed.entitlement.payload",
+                issued_at=observed_at,
+                not_before=observed_at,
+                expires_at=observed_at + timedelta(days=7),
+                received_at=observed_at,
+            )
+        )
+        session.commit()
+
+        # One ready immutable version plus one interrupted build. Restore must
+        # preserve the ready version/active pointer and quarantine the build.
+        session.add(
+            KnowledgeIndex(
+                workspace_id=workspace_id,
+                active_version_id="kiv_ready",
+                building_job_id="kij_running",
+                active_version_stale=False,
+                source_generation=1,
+                created_at=observed_at,
+                updated_at=observed_at,
+            )
+        )
+        session.commit()
+        session.add(
+            KnowledgeIndexVersion(
+                id="kiv_ready",
+                workspace_id=workspace_id,
+                status="ready",
+                provider="lexical",
+                chunking={"chunker": "oneone-unicode-v1"},
+                source_manifest=[],
+                document_count=1,
+                chunk_count=1,
+                token_count=10,
+                created_by="usr_acceptance",
+                created_at=observed_at,
+                ready_at=observed_at,
+                updated_at=observed_at,
+            )
+        )
+        session.add(
+            KnowledgeIndexVersion(
+                id="kiv_building",
+                workspace_id=workspace_id,
+                status="building",
+                provider="lexical",
+                chunking={"chunker": "oneone-unicode-v1"},
+                source_manifest=[],
+                created_by="usr_acceptance",
+                created_at=observed_at,
+                updated_at=observed_at,
+            )
+        )
+        session.commit()
+        session.add(
+            KnowledgeIndexJob(
+                id="kij_running",
+                workspace_id=workspace_id,
+                version_id="kiv_building",
+                status="running",
+                reason="source_change",
+                source_generation=1,
+                attempts=1,
+                claim_token="claim_acceptance",
+                locked_by="acceptance-worker",
+                lease_expires_at=observed_at + timedelta(minutes=15),
+                started_at=observed_at,
+                created_at=observed_at,
+                updated_at=observed_at,
+            )
+        )
+        session.commit()
+        session.add(
+            KnowledgeIndexDocument(
+                id="kid_build",
+                workspace_id=workspace_id,
+                version_id="kiv_building",
+                source_document_id="doc_acceptance",
+                name="Cancellation policy",
+            )
+        )
+        session.commit()
+        session.add(
+            KnowledgeIndexChunk(
+                workspace_id=workspace_id,
+                version_id="kiv_building",
+                index_document_id="kid_build",
+                source_document_id="doc_acceptance",
                 ordinal=0,
                 text="Cancellation is free up to 48 hours before arrival.",
                 tokens=10,
@@ -375,6 +503,13 @@ def tool(
         name,
         "--network",
         network,
+    ]
+    if hasattr(os, "getuid"):
+        # The tool image runs as root by default; files it writes into the
+        # bind-mounted backup and restore directories would otherwise be
+        # root-owned and unreadable by the host process that checks them.
+        command += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    command += [
         "--entrypoint",
         "python",
         *sum((["-v", mount] for mount in mounts), []),
@@ -423,9 +558,17 @@ def main() -> int:
     backup_dir = temp_root / "backups ünïcode"
     storage_dir = temp_root / "source storage"
     restore_storage = temp_root / "restored storage"
+    restore_root_dir = temp_root / "restore root"
     secrets_dir = temp_root / "backup secrets"
     restore_secrets = temp_root / "restore secrets"
-    for directory in (backup_dir, storage_dir, secrets_dir, restore_secrets):
+    for directory in (
+        backup_dir,
+        storage_dir,
+        restore_storage,
+        restore_root_dir,
+        secrets_dir,
+        restore_secrets,
+    ):
         directory.mkdir(parents=True, exist_ok=True)
     passphrase_file = secrets_dir / "passphrase"
     write_private(passphrase_file, PASSPHRASE + "\n")
@@ -554,6 +697,7 @@ def main() -> int:
         verified = json.loads(verify.stdout)
         assert verified["verified"] is True
         assert verified["deep"]["entries"] > 0
+        assert verified["manifest"]["installation"]["id"] == INSTALLATION_ID, verified["manifest"]
         log(f"backup verified; dump TOC entries={verified['deep']['entries']}")
 
         public = tool(
@@ -616,17 +760,17 @@ def main() -> int:
         log("truncated and tampered archives rejected")
 
         restore_started = time.time()
-        restore_result = tool(
-            f"oneone-backup-restore-{suffix}",
+        mismatch = tool(
+            f"oneone-backup-restore-mismatch-{suffix}",
             [
                 "restore",
                 f"/backups/{archive_name}",
                 "--storage-dir",
-                "/app/knowledge-storage",
+                "/restore/knowledge-storage",
                 "--secret-key-out",
-                "/restore-secrets/oneone-secret-key",
-                "--runtime-role",
-                "oneone_app",
+                "/restore-secrets/mismatch-key",
+                "--expected-installation-id",
+                "inst_" + "d" * 32,
                 "--passphrase-file",
                 "/backup-secrets/passphrase",
                 "--json",
@@ -634,13 +778,53 @@ def main() -> int:
             network=network,
             mounts=[
                 f"{backup_dir}:/backups",
-                f"{restore_storage}:/app/knowledge-storage",
+                f"{restore_root_dir}:/restore",
+                f"{restore_storage}:/restore/knowledge-storage",
                 f"{secrets_dir}:/backup-secrets:ro",
                 f"{restore_secrets}:/restore-secrets",
             ],
             extra_env={
                 "ONEONE_DATABASE_URL": f"postgresql+psycopg://oneone:{DB_PASSWORD}@{target_container}:5432/oneone",
-                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/app/knowledge-storage",
+                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/restore/knowledge-storage",
+            },
+            check=False,
+        )
+        assert mismatch.returncode == 2, mismatch.stderr
+        assert not any(restore_storage.iterdir()), "mismatch attempt touched the target storage"
+        assert not list(
+            restore_root_dir.glob(".oneone-*")
+        ), "mismatch attempt left restore staging"
+        assert not (restore_secrets / "mismatch-key").exists()
+        log("installation identity mismatch refused before target changes")
+
+        restore_result = tool(
+            f"oneone-backup-restore-{suffix}",
+            [
+                "restore",
+                f"/backups/{archive_name}",
+                "--storage-dir",
+                "/restore/knowledge-storage",
+                "--secret-key-out",
+                "/restore-secrets/oneone-secret-key",
+                "--runtime-role",
+                "oneone_app",
+                "--expected-installation-id",
+                INSTALLATION_ID,
+                "--passphrase-file",
+                "/backup-secrets/passphrase",
+                "--json",
+            ],
+            network=network,
+            mounts=[
+                f"{backup_dir}:/backups",
+                f"{restore_root_dir}:/restore",
+                f"{restore_storage}:/restore/knowledge-storage",
+                f"{secrets_dir}:/backup-secrets:ro",
+                f"{restore_secrets}:/restore-secrets",
+            ],
+            extra_env={
+                "ONEONE_DATABASE_URL": f"postgresql+psycopg://oneone:{DB_PASSWORD}@{target_container}:5432/oneone",
+                "ONEONE_KNOWLEDGE_STORAGE_DIR": "/restore/knowledge-storage",
             },
         )
         restore_seconds = round(time.time() - restore_started, 2)
@@ -707,6 +891,44 @@ def main() -> int:
                     "WHERE id = 'pc_acceptance'"
                 )
             ).scalar()
+
+            # Installation identity and entitlement survive a same-installation
+            # recovery, and the interrupted index build is quarantined.
+            assert connection.execute(
+                text(
+                    "SELECT installation_id FROM app_license_identity "
+                    "WHERE id = 'installation'"
+                )
+            ).scalar() == INSTALLATION_ID
+            assert connection.execute(
+                text(
+                    "SELECT current_entitlement_id FROM app_license_identity "
+                    "WHERE id = 'installation'"
+                )
+            ).scalar() == ENTITLEMENT_ID
+            assert connection.execute(
+                text("SELECT signed_entitlement FROM app_license_entitlements WHERE id = :id"),
+                {"id": ENTITLEMENT_ID},
+            ).scalar() == "synthetic.signed.entitlement.payload"
+            assert connection.execute(
+                text(
+                    "SELECT last_observed_at FROM app_license_identity "
+                    "WHERE id = 'installation'"
+                )
+            ).scalar() is not None
+            assert connection.execute(
+                text("SELECT status FROM knowledge_index_versions WHERE id = 'kiv_ready'")
+            ).scalar() == "ready"
+            assert connection.execute(
+                text("SELECT status FROM knowledge_index_versions WHERE id = 'kiv_building'")
+            ).scalar() == "failed"
+            assert connection.execute(
+                text("SELECT status FROM knowledge_index_jobs WHERE id = 'kij_running'")
+            ).scalar() == "failed"
+            assert connection.execute(
+                text("SELECT building_job_id FROM knowledge_indexes WHERE workspace_id = :ws"),
+                {"ws": workspace_id},
+            ).scalar() is None
         engine.dispose()
         import base64
 
@@ -800,6 +1022,9 @@ def main() -> int:
         log("knowledge retrieval returned the restored document")
 
         restore_payload = json.loads(restore_result.stdout)
+        assert restore_payload["installation"]["action"] == "preserved", restore_payload[
+            "installation"
+        ]
         report = {
             "backup_archive": archive_name,
             "backup_bytes": created["archive_size_bytes"],
@@ -809,6 +1034,7 @@ def main() -> int:
             "stored_files": restore_payload["storage"]["file_count"],
             "stored_bytes": restore_payload["storage"]["total_bytes"],
             "quarantine": restore_payload["quarantine"],
+            "installation": restore_payload["installation"],
             "verification_warnings": restore_payload.get("verification_warnings", []),
         }
         log("report: " + json.dumps(report, sort_keys=True))

@@ -20,8 +20,14 @@ from app.licensing.contract import load_private_key, sign_entitlement
 from app.licensing.keys import clear_public_key_cache
 from app.licensing.verify import evaluate_entitlement
 from app.main import create_app
-from app.models import AppLicenseIdentity, LicenseEntitlement
-from tests.conftest import DEMO_WORKSPACE_ID, TEST_PASSWORD, VIEWER_EMAIL
+from app.models import AppLicenseIdentity, LicenseEntitlement, User, Workspace
+from tests.conftest import (
+    ACME_WORKSPACE_ID,
+    DEMO_WORKSPACE_ID,
+    OWNER_EMAIL,
+    TEST_PASSWORD,
+    VIEWER_EMAIL,
+)
 
 KID = "lic-test"
 RELEASE = "oneone-1"
@@ -559,6 +565,85 @@ def test_admin_allowlist_restricts_owner(client, licensing, monkeypatch):
     response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "M" * 43})
     assert response.status_code == 403
     assert response.json()["code"] == "not_authorized"
+
+
+def test_designated_administrator_is_authorized(client, licensing, monkeypatch):
+    monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", json.dumps([OWNER_EMAIL]))
+    get_settings.cache_clear()
+    licensing.handler.base = real_now()
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "N" * 43})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "active"
+
+
+def test_designated_administrator_works_across_workspaces(client, licensing, monkeypatch):
+    # Authority is deployment-wide: an allowlisted account keeps acting after it
+    # switches to a workspace where it is only an admin, not the owner.
+    monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", json.dumps([OWNER_EMAIL]))
+    get_settings.cache_clear()
+    switch = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switch.status_code == 200, switch.text
+    assert switch.json()["role"] == "admin"
+    licensing.handler.base = real_now()
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "R" * 43})
+    assert response.status_code == 200, response.text
+
+
+def test_viewer_is_denied_even_when_allowlisted(
+    client, viewer_client, licensing, monkeypatch
+):
+    monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", json.dumps([VIEWER_EMAIL]))
+    get_settings.cache_clear()
+    response = viewer_client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "O" * 43}
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "not_authorized"
+
+
+def test_production_without_administrator_fails_closed(client, licensing, monkeypatch):
+    # An owner session must not become the installation administrator by
+    # default in production. Status stays readable.
+    monkeypatch.setenv("ONEONE_ENVIRONMENT", "production")
+    monkeypatch.setenv("ONEONE_LICENSE_SERVICE_URL", "https://license.example.invalid")
+    monkeypatch.setenv("ONEONE_LICENSE_ADMIN_EMAILS", "[]")
+    get_settings.cache_clear()
+    response = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "P" * 43})
+    assert response.status_code == 503
+    assert response.json()["code"] == "admin_unconfigured"
+    assert client.get("/api/v1/license/status").status_code == 200
+
+
+def test_api_key_principal_cannot_administer(engine, licensing):
+    from app.api.routes.license import LicenseApiError, license_administrator
+    from app.auth import Principal
+
+    with Session(engine) as session:
+        user = session.get(User, "usr_inni")
+        workspace = session.get(Workspace, DEMO_WORKSPACE_ID)
+    principal = Principal(
+        user=user, workspace=workspace, role="owner", api_key_id="key_unit"
+    )
+    with pytest.raises(LicenseApiError) as error:
+        license_administrator(principal)
+    assert error.value.status_code == 403
+
+
+def test_administration_remains_available_after_pass_expiry(client, licensing):
+    # An expired pass keeps login, status and administration available so the
+    # owner can renew; only runtime admission is a later enforcement slice.
+    licensing.handler.base = real_now() - timedelta(days=8)
+    activated = client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "Q" * 43}
+    )
+    assert activated.status_code == 200, activated.text
+    assert activated.json()["status"] == "expired"
+
+    rotated = client.post(
+        "/api/v1/license/installation/rotate",
+        json={"confirm": "rotate-installation-identity"},
+    )
+    assert rotated.status_code == 200, rotated.text
 
 
 def test_rotate_installation_requires_confirmation_and_retires_identity(

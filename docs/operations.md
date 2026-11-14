@@ -2,10 +2,14 @@
 
 ## Configuration and ownership
 
-Public signup creates a workspace owner, not an installation administrator. This build
-does not yet expose installation setup or licensing administration. Do not infer an
-installation-admin privilege from the first public signup. Bootstrap environment variables
-remain optional development provisioning, not the planned protected single-use setup wizard.
+Public signup creates a workspace owner, not an installation administrator. Do not
+infer installation-admin privilege from the first public signup or from any
+workspace role. Installation license administration and installation-identity
+changes are a deployment-wide authority designated by the
+`ONEONE_LICENSE_ADMIN_EMAILS` allowlist; production fails closed with
+`503 admin_unconfigured` while it is empty. A protected first-owner setup wizard
+remains a later milestone. Bootstrap environment variables remain optional
+development provisioning, not that wizard.
 
 The browser calls same-origin `/api/v1`. Only Caddy publishes ports in Compose; PostgreSQL,
 Redis, backend HTTP and management routes remain private. Set the public hostname/origin
@@ -193,8 +197,13 @@ environment files, authorization headers or customer content in diagnostics.
 process-local and private through Caddy; set `ONEONE_METRICS_TOKEN` for direct scraping.
 Encrypted local backup/restore tooling is available through `python -m app.backup` and the
 Compose `backup` service; it supports PostgreSQL custom-format dumps, the private knowledge
-storage tree and the installation encryption key. AWS S3 off-host delivery, instance-role
-qualification and diagnostic-bundle automation remain unimplemented. See
+storage tree and the installation encryption key. Capture records the source installation
+identity and refuses a racing identity rotation; restore validates target compatibility
+before any destructive step, quarantines document and index-build jobs, and preserves the
+installation identity, entitlement and clock state under the documented recovery rules. A
+replacement restore for a different installation requires `--allow-identity-change`.
+AWS S3 off-host delivery, instance-role qualification and diagnostic-bundle automation
+remain unimplemented. See
 [encrypted backup and restoration](BACKUP_RESTORE.md).
 A local installation-diagnostics command and redacted support-bundle generator are
 available for operators; off-host backup automation is still not implemented.
@@ -363,9 +372,17 @@ versions and versions referenced by releases or any runtime session are skipped.
 uv run python -m app.knowledge_jobs cleanup
 ```
 
-The recovery loop now scans both document and index jobs. Back up the database and
+The recovery loop scans both document and index jobs. Back up the database and
 `knowledge_storage` together; the model cache is reproducible from the pinned revisions and
 hashes, but keeping a verified copy shortens cold starts and supports offline recovery.
+
+Encrypted backup preflight treats a queued or running index build as in-flight work, so a
+consistent capture drains the `knowledge-worker` (which serves both job kinds) first.
+Restore quarantines captured index-build jobs and half-built versions: jobs fail and lose
+their lease, `building` versions lose their copied rows and the workspace build pointer is
+cleared, while ready versions, the active pointer and release/session references are
+preserved. Recovery never resumes a quarantined build; an operator explicitly requests a new
+build with `POST /api/v1/knowledge/indexes/build` once the workspace is serving again.
 
 Schema revision `a4d8e2f6b1c9` adds the index tables, identity columns and ready-version
 triggers. Existing releases/sessions are not rewritten and keep schema-1 inline snapshots;
@@ -491,7 +508,26 @@ is available in CI.
 
 The pass licensing service is separate from the customer installation. See
 [LICENSING.md](LICENSING.md) for the signed format, activation/renewal
-semantics, clock policy, and the future admission hook.
+semantics, clock policy, the deployment-administrator boundary, and the future
+admission hook.
+
+### Installation administration
+
+License administration is deployment-wide. Set `ONEONE_LICENSE_ADMIN_EMAILS` to
+the JSON array of designated administrator addresses:
+
+```dotenv
+ONEONE_LICENSE_ADMIN_EMAILS=["owner@example.com"]
+```
+
+The designated account must also hold at least the `admin` role in the
+workspace its session selects, and must not use a workspace API key. A workspace
+owner that is not listed is denied. With the allowlist empty, production answers
+`503 admin_unconfigured` for activation, renewal, and identity rotation; status
+stays readable and login/data remain available. Development keeps the
+historical workspace-owner fallback so existing local flows keep working. To
+replace or recover an administrator, edit the allowlist and restart the
+backend. See [LICENSING.md](LICENSING.md) for the full lifecycle.
 
 ### Key custody
 

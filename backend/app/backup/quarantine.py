@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from sqlalchemy import bindparam, create_engine, inspect, text
 from sqlalchemy.engine import Engine
 
+from app.backup.database import normalize_database_url
 from app.backup.errors import DatabaseToolError
 
 _RESTORE_ERROR = "Interrupted by backup restore; review and retry manually"
@@ -34,11 +35,14 @@ def quarantine_restored_database(
 ) -> dict[str, int]:
     """Neutralize captured in-flight state; returns affected row counts."""
 
-    engine = create_engine(database_url, pool_pre_ping=True)
+    engine = create_engine(normalize_database_url(database_url), pool_pre_ping=True)
     timestamp = now or datetime.now(UTC)
     counts = {
         "runtime_sessions": 0,
         "knowledge_jobs": 0,
+        "knowledge_index_jobs": 0,
+        "knowledge_index_versions": 0,
+        "knowledge_indexes": 0,
         "calls": 0,
         "campaign_contacts": 0,
         "outbound_campaigns": 0,
@@ -99,6 +103,115 @@ def quarantine_restored_database(
                     params,
                 )
                 counts["knowledge_jobs"] = int(result.rowcount or 0)
+
+            # Index-build jobs are a separate durable lifecycle. Failing them
+            # clears their lease and stops the recovery loop from ever
+            # republishing captured work; a workspace whose build was
+            # interrupted is rebuilt only through an explicit operator action.
+            if "knowledge_index_jobs" in tables and "status" in columns["knowledge_index_jobs"]:
+                assignments = ["status = 'failed'"]
+                index_job_params: dict[str, object] = {
+                    "now": timestamp,
+                    "error": _RESTORE_ERROR,
+                }
+                if "error" in columns["knowledge_index_jobs"]:
+                    assignments.append("error = :error")
+                if "finished_at" in columns["knowledge_index_jobs"]:
+                    assignments.append("finished_at = COALESCE(finished_at, :now)")
+                if "updated_at" in columns["knowledge_index_jobs"]:
+                    assignments.append("updated_at = :now")
+                for clear in (
+                    "claim_token",
+                    "locked_by",
+                    "lease_expires_at",
+                    "dispatched_at",
+                ):
+                    if clear in columns["knowledge_index_jobs"]:
+                        assignments.append(f"{clear} = NULL")
+                result = connection.execute(
+                    text(
+                        "UPDATE knowledge_index_jobs SET "
+                        + ", ".join(assignments)
+                        + " WHERE status IN ('queued', 'running')"
+                    ),
+                    index_job_params,
+                )
+                counts["knowledge_index_jobs"] = int(result.rowcount or 0)
+
+            # Discard half-built immutable versions so no partial version is
+            # ever activated, then release the workspace build pointer. Ready
+            # versions, the active pointer and release/session references are
+            # left untouched.
+            if (
+                "knowledge_index_versions" in tables
+                and "status" in columns["knowledge_index_versions"]
+            ):
+                building_ids = [
+                    str(row[0])
+                    for row in connection.execute(
+                        text(
+                            "SELECT id FROM knowledge_index_versions "
+                            "WHERE status = 'building'"
+                        )
+                    ).all()
+                ]
+                if building_ids:
+                    if "knowledge_index_chunks" in tables and "version_id" in columns[
+                        "knowledge_index_chunks"
+                    ]:
+                        connection.execute(
+                            text(
+                                "DELETE FROM knowledge_index_chunks "
+                                "WHERE version_id IN :version_ids"
+                            ).bindparams(bindparam("version_ids", expanding=True)),
+                            {"version_ids": building_ids},
+                        )
+                    if "knowledge_index_documents" in tables and "version_id" in columns[
+                        "knowledge_index_documents"
+                    ]:
+                        connection.execute(
+                            text(
+                                "DELETE FROM knowledge_index_documents "
+                                "WHERE version_id IN :version_ids"
+                            ).bindparams(bindparam("version_ids", expanding=True)),
+                            {"version_ids": building_ids},
+                        )
+                    assignments = ["status = 'failed'"]
+                    version_params: dict[str, object] = {
+                        "now": timestamp,
+                        "error": _RESTORE_ERROR,
+                    }
+                    if "failure_reason" in columns["knowledge_index_versions"]:
+                        assignments.append("failure_reason = :error")
+                    if "failed_at" in columns["knowledge_index_versions"]:
+                        assignments.append("failed_at = COALESCE(failed_at, :now)")
+                    if "updated_at" in columns["knowledge_index_versions"]:
+                        assignments.append("updated_at = :now")
+                    result = connection.execute(
+                        text(
+                            "UPDATE knowledge_index_versions SET "
+                            + ", ".join(assignments)
+                            + " WHERE id IN :version_ids"
+                        ).bindparams(bindparam("version_ids", expanding=True)),
+                        {**version_params, "version_ids": building_ids},
+                    )
+                    counts["knowledge_index_versions"] = int(result.rowcount or 0)
+
+            if "knowledge_indexes" in tables and "building_job_id" in columns[
+                "knowledge_indexes"
+            ]:
+                assignments = ["building_job_id = NULL"]
+                if "updated_at" in columns["knowledge_indexes"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE knowledge_indexes SET "
+                        + ", ".join(assignments)
+                        + " WHERE building_job_id IS NOT NULL"
+                    ),
+                    {"now": timestamp},
+                )
+                counts["knowledge_indexes"] = int(result.rowcount or 0)
 
             interrupted_call_ids: list[str] = []
             if "calls" in tables and {"status", "ended_at"} <= columns["calls"]:

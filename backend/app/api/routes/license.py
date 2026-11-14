@@ -1,10 +1,14 @@
 """Authenticated customer license status and administration endpoints.
 
 The status endpoint is readable by any authenticated member. Activation,
-renewal, and installation-identity rotation are restricted to the deployment
-administrator: a workspace owner, optionally narrowed by
-``ONEONE_LICENSE_ADMIN_EMAILS``. Responses never include activation tokens,
-token hashes, private keys, or the signed entitlement blob.
+renewal, and installation-identity rotation are restricted to a deployment
+administrator. Administration is *deployment-wide*: authority comes from the
+``ONEONE_LICENSE_ADMIN_EMAILS`` allowlist, never from a workspace role on its
+own. Production fails closed with ``503 admin_unconfigured`` while that
+allowlist is empty. In development only, an installation with no configured
+administrator keeps the historical workspace-owner behaviour for local use.
+Responses never include activation tokens, token hashes, private keys, or the
+signed entitlement blob.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import PrincipalDep, SessionDep
-from app.auth import Principal
+from app.auth import ROLE_RANK, Principal
 from app.core.config import get_settings
 from app.licensing import client
 from app.licensing.service import (
@@ -55,20 +59,62 @@ class RotateRequest(BaseModel):
 
 
 def license_administrator(principal: PrincipalDep) -> Principal:
-    """Explicit deployment-administrator boundary for license administration."""
+    """Explicit deployment-wide boundary for installation administration.
 
+    License state is installation-global, so authority must not be derived from
+    membership in whichever workspace the session happens to select. A
+    deployment administrator is an authenticated account whose email is listed
+    in ``ONEONE_LICENSE_ADMIN_EMAILS``. The account must still hold at least the
+    ``admin`` role in the current workspace, and may not act through a
+    workspace API key.
+
+    When no administrator is configured, production fails closed so a public
+    signup cannot become the installation administrator by becoming a workspace
+    owner. Development keeps the historical workspace-owner fallback so
+    existing local flows and installations keep working.
+    """
+
+    settings = get_settings()
+    if principal.api_key_id is not None:
+        raise LicenseApiError(
+            403,
+            "not_authorized",
+            "Installation administration requires an interactive user session, "
+            "not a workspace API key",
+        )
+    if ROLE_RANK.get(principal.role, 0) < ROLE_RANK["admin"]:
+        raise LicenseApiError(
+            403,
+            "not_authorized",
+            "Only a workspace owner or administrator may administer the installation license",
+        )
+
+    allowlist = set(settings.license_admin_emails)
+    email = principal.user.email.strip().lower()
+    if allowlist:
+        if email not in allowlist:
+            raise LicenseApiError(
+                403,
+                "not_authorized",
+                "This account is not a designated installation administrator",
+            )
+        return principal
+
+    if settings.is_production:
+        # Fail closed: an unconfigured deployment administrator must never be
+        # inferred from a self-service workspace owner.
+        raise LicenseApiError(
+            503,
+            "admin_unconfigured",
+            "Installation administration is not configured; set "
+            "ONEONE_LICENSE_ADMIN_EMAILS to designate a deployment administrator",
+        )
     if principal.role != "owner":
         raise LicenseApiError(
             403,
             "not_authorized",
-            "Only a workspace owner may administer the installation license",
-        )
-    allowlist = set(get_settings().license_admin_emails)
-    if allowlist and principal.user.email.strip().lower() not in allowlist:
-        raise LicenseApiError(
-            403,
-            "not_authorized",
-            "This account is not a designated license administrator",
+            "Only a workspace owner may administer the installation license "
+            "while no deployment administrator is configured",
         )
     return principal
 

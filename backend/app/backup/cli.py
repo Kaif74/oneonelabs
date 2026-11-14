@@ -206,6 +206,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not fail the restore when a stored credential cannot be decrypted.",
     )
     restore.add_argument(
+        "--expected-installation-id",
+        default=None,
+        help=(
+            "Assert the deployment identity this target should run (inst_<32 hex>). A "
+            "mismatch with the archive fails unless --allow-identity-change is given."
+        ),
+    )
+    restore.add_argument(
+        "--allow-identity-change",
+        action="store_true",
+        help=(
+            "Restore an archive from a different installation as a replacement: adopt "
+            "--expected-installation-id and clear the old entitlement pointer."
+        ),
+    )
+    restore.add_argument(
         "--pg-restore",
         default=None,
         help="Path to pg_restore (default: ONEONE_PG_RESTORE or PATH).",
@@ -342,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
                     runtime_role=args.runtime_role,
                     allow_credential_check_failures=args.allow_credential_check_failures,
                     pg_restore=args.pg_restore,
+                    expected_installation_id=args.expected_installation_id,
+                    allow_identity_change=args.allow_identity_change,
                 )
             )
         elif args.command == "preflight":

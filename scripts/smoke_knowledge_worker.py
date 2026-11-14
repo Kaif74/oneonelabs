@@ -100,7 +100,10 @@ def main():
             return job.id, document.id
 
     def wait_completed(job_id):
-        deadline = time.monotonic() + 40
+        # The worker image imports Celery, the ORM and the embedding stack; a
+        # cold CI runner can take well over a minute. Keep a generous budget and
+        # surface the worker log if it still does not finish.
+        deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             with TenantSession(engine, workspace_id=workspace_id) as session:
                 job = session.get(KnowledgeJob, job_id)
@@ -108,7 +111,11 @@ def main():
                 if job.status == "completed":
                     return job.attempts
             time.sleep(0.25)
-        raise AssertionError("Worker did not complete the job within 40 seconds")
+        try:
+            print(docker("logs", container), file=sys.stderr)
+        except Exception:  # noqa: BLE001 - diagnostics only
+            pass
+        raise AssertionError("Worker did not complete the job within 180 seconds")
 
     with tempfile.TemporaryDirectory(prefix="oneone-worker-smoke-") as directory:
         os.environ["ONEONE_KNOWLEDGE_STORAGE_DIR"] = directory
@@ -185,7 +192,7 @@ def main():
                 source_url=f"http://host.docker.internal:{server.server_port}/source",
             )
             assert publish_job(killed_job, workspace_id)
-            assert started.wait(20), "Worker did not start the controlled URL fetch"
+            assert started.wait(60), "Worker did not start the controlled URL fetch"
             docker("kill", container)
             with TenantSession(engine, workspace_id=workspace_id) as session:
                 job = session.get(KnowledgeJob, killed_job)

@@ -23,7 +23,7 @@ jobs:
   backend:
     name: Backend lint and tests (SQLite)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: backend
@@ -44,7 +44,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --extra audio
 
       - name: Ruff
         run: uv run ruff check app tests
@@ -299,3 +299,109 @@ jobs:
           # Public build-time URL only; no secrets are baked into the bundle.
           NEXT_PUBLIC_ONEONE_API_URL: http://localhost:8000/api/v1
         run: npm run build
+
+  postgres-redis-integration:
+    name: PostgreSQL runtime role and Redis integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: oneone_test
+          POSTGRES_USER: oneone_migration
+          POSTGRES_PASSWORD: local-verification-only
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U oneone_migration -d oneone_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 56379:6379
+    env:
+      ONEONE_ENVIRONMENT: test
+      ONEONE_SECRET_KEY: ci-only-secret-key-not-for-production-0000
+      ONEONE_AUTO_CREATE_TABLES: "false"
+      ONEONE_DATABASE_URL: postgresql+psycopg://oneone_migration:local-verification-only@127.0.0.1:55432/oneone_test
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Apply migrations and provision the runtime role
+        run: |
+          uv run alembic upgrade head
+          uv run python - <<'PY'
+          import os
+
+          from sqlalchemy import create_engine
+
+          sql = open("tests/provision_test_role.sql", encoding="utf-8").read()
+          engine = create_engine(os.environ["ONEONE_DATABASE_URL"])
+          with engine.begin() as connection:
+              connection.exec_driver_sql(sql)
+          engine.dispose()
+          print("runtime role provisioned")
+          PY
+
+      - name: Migration upgrade/downgrade/upgrade on PostgreSQL
+        run: |
+          uv run alembic downgrade -1
+          uv run alembic upgrade head
+
+      - name: Restricted-role PostgreSQL and real Redis tests
+        env:
+          ONEONE_TEST_DATABASE_URL: postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test
+          ONEONE_TEST_REDIS_URL: redis://127.0.0.1:56379/0
+        run: uv run pytest tests/test_postgres_isolation.py tests/test_shared_limits.py -p no:cacheprovider
+
+  backup-restore-acceptance:
+    name: Encrypted backup and restore acceptance (disposable Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run disposable PostgreSQL backup/restore acceptance
+        working-directory: .
+        run: backend/.venv/bin/python scripts/smoke_backup_restore.py

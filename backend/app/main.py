@@ -129,6 +129,12 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    if settings.is_production and not settings.license_admin_emails:
+        logger.warning(
+            "ONEONE_LICENSE_ADMIN_EMAILS is empty in production; installation "
+            "license administration will fail closed until a deployment "
+            "administrator is designated"
+        )
 
     app = FastAPI(
         title=settings.app_name,

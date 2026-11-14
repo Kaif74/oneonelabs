@@ -124,6 +124,12 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         "running_campaigns",
     ):
         _non_negative_int(consistency.get(key), f"consistency.{key}")
+    # Index-build counts were added after the first format. Older archives do
+    # not carry them, so they are validated only when present and default to
+    # zero elsewhere.
+    for key in ("queued_knowledge_index_jobs", "running_knowledge_index_jobs"):
+        if consistency.get(key) is not None:
+            _non_negative_int(consistency.get(key), f"consistency.{key}")
 
     configuration = manifest.get("configuration")
     if not isinstance(configuration, dict):
@@ -136,6 +142,29 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         _text(installation.get("id"), "installation.id")
     if installation.get("label") is not None:
         _text(installation.get("label"), "installation.label", allow_empty=True)
+    identity = installation.get("identity")
+    if identity is not None:
+        if not isinstance(identity, dict):
+            raise ManifestError("Manifest installation.identity must be an object")
+        for key in ("last_observed_at", "clock_anomaly_at", "rotated_at"):
+            if identity.get(key) is not None:
+                _text(identity.get(key), f"installation.identity.{key}")
+        if identity.get("previous_installation_id") is not None:
+            _text(
+                identity.get("previous_installation_id"),
+                "installation.identity.previous_installation_id",
+            )
+        entitlement = identity.get("entitlement")
+        if entitlement is not None:
+            if not isinstance(entitlement, dict):
+                raise ManifestError("Manifest installation.identity.entitlement must be an object")
+            if entitlement.get("id") is not None:
+                _text(entitlement.get("id"), "installation.identity.entitlement.id")
+            if entitlement.get("expires_at") is not None:
+                _text(
+                    entitlement.get("expires_at"),
+                    "installation.identity.entitlement.expires_at",
+                )
 
     verification = manifest.get("verification")
     if verification is not None and not isinstance(verification, dict):
@@ -223,6 +252,7 @@ def summarize_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         "installation": {
             "label": installation.get("label"),
             "id": installation.get("id"),
+            "identity": installation.get("identity"),
         },
         "database": {
             "engine": database.get("engine"),
@@ -236,6 +266,8 @@ def summarize_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                 "active_runtime_sessions",
                 "queued_knowledge_jobs",
                 "running_knowledge_jobs",
+                "queued_knowledge_index_jobs",
+                "running_knowledge_index_jobs",
                 "in_progress_calls",
                 "running_campaigns",
                 "captured_at",

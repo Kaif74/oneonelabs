@@ -47,10 +47,17 @@ A `.oneone` archive has three layers:
      model names
 
 The manifest records the application version, PostgreSQL server/client versions, the
-**dynamically read** `alembic_version` revision, capture timestamps, activity counts,
-artifact sizes and SHA-256 digests, expected row counts, published-release IDs/digests and
-a bounded sample of stored-file digests. Integrity is authenticated at the container layer,
-and each artifact is size- and SHA-256-checked again on read.
+**dynamically read** `alembic_version` revision, capture timestamps, activity counts
+(including document-job and index-build jobs), artifact sizes and SHA-256 digests, expected
+row counts, published-release IDs/digests and a bounded sample of stored-file digests. When
+the installation has a licensing identity, the manifest also records the source
+`installation.id` and non-secret clock/entitlement metadata (last observation, anomaly,
+rotation and current entitlement id/expiry). Integrity is authenticated at the container
+layer, and each artifact is size- and SHA-256-checked again on read.
+
+Identity metadata is non-secret: it carries no signed entitlement, activation token, public
+or private key. The signed entitlement and the clock state travel inside the database dump.
+Licensing-service private signing keys are never part of a customer backup.
 
 Environment-only secrets are **not** copied: database passwords, Redis URL, SMTP
 credentials, Twilio/Telnyx keys, the voice-worker service secret and any licensing-signing
@@ -91,10 +98,13 @@ window: stop API admission first, drain voice sessions and let in-flight knowled
 finish, then capture. No new API write is accepted while the dump runs.
 
 `create` refuses to run when `runtime_sessions.status='active'`, `knowledge_jobs.status`
-is `queued`/`running`, a call is `in_progress` or an `outbound_campaigns` row is `running`.
+is `queued`/`running`, `knowledge_index_jobs.status` is `queued`/`running`, a call is
+`in_progress` or an `outbound_campaigns` row is `running`.
 `--allow-in-flight` captures anyway and records the counts. Restore quarantines captured
 in-flight work **unconditionally**, whether or not the flag was used; the flag only relaxes
-the capture-time gate and downgrades row-count/release drift to warnings.
+the capture-time gate and downgrades row-count/release drift to warnings. Capture also
+re-reads the installation identity after the dump and refuses the archive if an identity
+rotation or activation raced the capture.
 
 Recommended sequence (Compose):
 
@@ -105,7 +115,8 @@ docker compose stop frontend backend
 # 2. Drain voice workers; SIGTERM stops admission and lets active calls finish.
 docker compose stop -t 180 voice-worker-a voice-worker-b
 
-# 3. Let knowledge jobs finish, then stop the workers and recovery loop.
+# 3. Let document and index-build jobs finish, then stop the workers and recovery loop.
+#    knowledge-worker serves both job kinds; no separate index worker exists.
 docker compose stop -t 600 knowledge-worker knowledge-recovery
 
 # 4. Confirm the database is idle and capture.
@@ -197,11 +208,15 @@ Copy-Item .env.example .env.restore
 docker compose -p oneone-restore --env-file .env.restore up -d db
 
 # 3. Restore the archive. The target DB must be empty.
+#    --expected-installation-id asserts the intended deployment identity; a
+#    mismatch fails before anything is changed unless --allow-identity-change
+#    is also passed for an explicit replacement.
 docker compose -p oneone-restore --env-file .env.restore --profile backup run --rm backup restore `
   "/backups/<archive>.oneone" `
   --storage-dir /app/knowledge-storage `
   --secret-key-out /restore-secrets/oneone-secret-key `
   --runtime-role oneone_app `
+  --expected-installation-id inst_<source installation id> `
   --passphrase-file /backup-secrets/passphrase --json
 
 # 4. Load the restored application key and start the target stack.
@@ -217,22 +232,56 @@ and provider-credential decryption. If a stored credential cannot be decrypted i
 the failure (counts only) and exits non-zero while telling the operator to confirm the
 application is using the restored key.
 
+## Installation identity and recovery contract
+
+The archive is bound to the source installation:
+
+| Situation | Behaviour |
+| --- | --- |
+| Archive has an identity, no `--expected-installation-id` | Fresh recovery of the same installation: the identity, signed entitlement and clock high-water mark are restored unchanged. |
+| `--expected-installation-id` matches the archive | Same as above, with an explicit assertion; the report records `action="preserved"`. |
+| `--expected-installation-id` differs, without `--allow-identity-change` | Exit 2 (`CompatibilityError`) **before** any target change. |
+| `--expected-installation-id` differs, with `--allow-identity-change` | Explicit replacement: the restored database is pointed at the expected identity, `previous_installation_id` records the archive identity, the entitlement pointer is cleared and the clock observation is preserved. The report records `action="replaced"`. |
+| Archive predates identity metadata | Restored through the compatibility path with a warning; `--expected-installation-id` is not applied. |
+
+Invariants preserved by both paths:
+
+* the signed entitlement rows are never rewritten, so an offline entitlement keeps its
+  original signature;
+* `last_observed_at` never moves backwards, and a replacement keeps the high-water mark, so
+  a restore or identity change cannot reset an expired pass or extend one;
+* a replacement clears the old entitlement pointer so the previous pass cannot verify under
+  the new identity;
+* private licensing signing keys are never read, recorded or restored.
+
 Restored in-flight work is quarantined, never replayed:
 
 | Captured state | Restored state |
 | --- | --- |
 | `runtime_sessions.status='active'` | `ended`, `ended_at` set, voice ownership cleared |
 | `knowledge_jobs` `queued`/`running` | `failed` with "Interrupted by backup restore; review and retry manually" |
+| `knowledge_index_jobs` `queued`/`running` | `failed`, lease/claim/dispatch cleared |
+| `knowledge_index_versions.status='building'` | `failed`; copied document/chunk rows removed |
+| `knowledge_indexes.building_job_id` | cleared; ready versions and the active pointer untouched |
 | `calls.status='in_progress'` | `interrupted`, `ended_at` set |
 | `outbound_campaigns.status='running'` | `paused` |
 | dialing campaign contacts | `interrupted` (not eligible for automatic redial) |
 | active conversations | `outcome='Interrupted by restore'` when still "In progress" |
 
 The knowledge recovery loop only republishes `queued`/`running` rows, so a restored
-installation cannot automatically repeat indexing, tool calls or outbound dispatch.
+installation cannot automatically repeat indexing, an index build, tool calls or outbound
+dispatch. A workspace whose build was interrupted keeps serving its previous ready version
+(or the live draft) and is rebuilt only when an operator requests a new build.
 
 ## Compatibility
 
+Identity and format compatibility:
+
+- An archive captured from a licensing-capable installation records
+  `installation.id`. Restoring it into a target that declares a different
+  identity requires `--allow-identity-change`, which performs an explicit
+  replacement (see above). An archive with no identity metadata is a legacy
+  format and restores through the documented compatibility path with a warning.
 - `backup_format_version` must be `1`; unknown container or manifest versions are rejected.
 - The migration revision is read from `alembic_version` at capture time, never hard-coded.
   Restore accepts an exact revision match by default. If the archive is from a known
@@ -241,13 +290,8 @@ installation cannot automatically repeat indexing, tool calls or outbound dispat
 - `pg_dump`/`pg_restore` major must match the PostgreSQL server major. The released image
   installs client 16 for the Compose PostgreSQL 16 database; install the matching client
   major for other deployments.
-- Target database, migration head and storage requirements are checked before any change.
-
-Known limitation: an archive is not bound to a specific installation identity. Restoring a
-backup captured from installation A into a fresh target provisioned for installation B
-succeeds without a warning, so operators must confirm the archive and target belong to the
-same deployment. A capture-time installation identifier with a restore mismatch refusal is
-planned.
+- Target database, migration head and storage requirements are checked before any change;
+  identity compatibility is checked before the destructive restore as well.
 
 ## Retention
 
@@ -279,6 +323,10 @@ Budget approximately:
 | Missing/corrupt artifact | Exit 4 during verification |
 | Unsupported format/container version | Exit 2 before decryption |
 | Unknown or newer migration revision | Exit 2 before target changes |
+| Archive identity differs and `--allow-identity-change` is absent | Exit 2 (`CompatibilityError`) before target changes |
+| Archive has no identity metadata | Legacy compatibility path; restore continues with a warning |
+| Restored clock observation moved backwards | Exit 5 after restore; drop and recreate the target and use a consistent archive |
+| Replacement restore retained the old entitlement pointer | Exit 5 after restore; drop and recreate the target and retry |
 | Target database not empty | Exit 5, existing data untouched |
 | Insufficient storage | Exit 1 before extraction, with the required/free byte counts |
 | Preflight not ready | Exit 6 when runtime/knowledge work or dispatch-capable calls/campaigns remain |
@@ -326,9 +374,11 @@ backend/.venv/Scripts/python.exe scripts/smoke_backup_restore.py
 ```
 
 The harness creates two `pgvector/pgvector:pg16` containers on a private network, migrates
-and seeds synthetic content, creates and verifies an encrypted archive, exercises wrong
-credentials/truncation/tampering, restores into a fresh target and proves login, agent
-configuration, published-release identity, knowledge retrieval, conversations,
-stored-file integrity and encrypted provider-credential usability. It prints measured
-sizes and durations and cleans up unless `--keep` is passed. See
-[verification notes](VERIFICATION.md) for recorded results.
+and seeds synthetic content (including a licensing identity, a synthetic entitlement, a
+ready index version and an interrupted index build), creates and verifies an encrypted
+archive, exercises wrong credentials/truncation/tampering and an identity-mismatch refusal,
+restores into a fresh target and proves login, agent configuration, published-release
+identity, knowledge retrieval, conversations, stored-file integrity, encrypted
+provider-credential usability, preserved installation identity/entitlement/clock state, and
+index-build quarantine. It prints measured sizes and durations and cleans up unless
+`--keep` is passed. See [verification notes](VERIFICATION.md) for recorded results.

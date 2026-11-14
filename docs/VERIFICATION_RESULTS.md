@@ -23,6 +23,13 @@ silence and cleanup. New customer migration `f3c5d7e9a1b2` adds
 | Linux two-worker voice harness (Docker/WSL2) | PASS on two consecutive runs: two-worker assignment/capacity, conversation, interruption, drain beyond lease, worker kill |
 | Real Twilio inbound/outbound calls | Not run; requires a capped budget, live credentials and a public stream URL |
 
+PR CI run
+[43633570558](https://github.com/Kaif74/oneonelabs/actions/runs/43633570558) reported
+all seven jobs green: backend lint and SQLite tests with the audio extra, licensing
+service, PostgreSQL runtime-role/Redis integration, PostgreSQL pgvector migrations,
+licensing PostgreSQL migrations, encrypted backup/restore acceptance and frontend
+typecheck/build.
+
 The knowledge-worker harness initially failed in three stages, which produced fixes:
 `process_job` could not complete because `knowledge_index_jobs` was inserted before
 its parent `knowledge_index_versions` row on PostgreSQL (SQLite tests do not enforce

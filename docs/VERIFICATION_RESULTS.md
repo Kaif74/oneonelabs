@@ -52,8 +52,8 @@ schema head remains `b6f3a9c1d4e7`.
 | Frontend `npm ci`, `npm run typecheck`, `npm run build` | PASS; build compiled in 13.1 s |
 | Compose configuration and whitespace checks | PASS (`docker compose config --quiet` for both files; `git diff --check`) |
 | PostgreSQL runtime-role and real-Redis CI job | PASS in CI (restricted-role isolation + atomic Redis limits) |
-| Knowledge-worker and two-worker voice CI job | Wired in `.github/workflows/integration.yml` (on demand/weekly); not green on the GitHub-hosted runner — see note |
-| Encrypted backup/restore acceptance CI job | Added to PR CI (see note) |
+| Encrypted backup/restore acceptance CI job | PASS in CI (identity-mismatch refusal, preserved identity/entitlement/clock, index-build quarantine) |
+| Knowledge-worker and two-worker voice CI job | Wired in `.github/workflows/integration.yml` (on demand/weekly); hosted-runner limitation — see note |
 | Local CPU e5 real-model check | Not rerun in this slice; backend/frontend unchanged in that path |
 
 The full audio-backed suite initially reported one failure:
@@ -87,8 +87,10 @@ New deterministic regressions in this slice:
   identity/entitlement/clock state is preserved and the interrupted build quarantined.
 
 Limitations: this host has no Docker daemon and no local PostgreSQL/Redis, so the
-container-backed harnesses, restricted-role PostgreSQL tests and backup/restore acceptance
-run in CI only. No paid provider, carrier, cloud or infrastructure requests were made.
+container-backed checks run in CI rather than here. The restricted-role PostgreSQL and
+real-Redis tests and the encrypted backup/restore acceptance both pass in pull-request CI;
+the worker harnesses are wired to the on-demand/weekly `integration.yml` workflow. No paid
+provider, carrier, cloud or infrastructure requests were made.
 
 The CI harnesses needed two portability fixes that the Windows-only runs had not exposed:
 the backup/restore harness now runs the tool container as the invoking user on POSIX so the

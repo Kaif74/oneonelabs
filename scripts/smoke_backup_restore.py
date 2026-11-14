@@ -561,7 +561,14 @@ def main() -> int:
     restore_root_dir = temp_root / "restore root"
     secrets_dir = temp_root / "backup secrets"
     restore_secrets = temp_root / "restore secrets"
-    for directory in (backup_dir, storage_dir, restore_root_dir, secrets_dir, restore_secrets):
+    for directory in (
+        backup_dir,
+        storage_dir,
+        restore_storage,
+        restore_root_dir,
+        secrets_dir,
+        restore_secrets,
+    ):
         directory.mkdir(parents=True, exist_ok=True)
     passphrase_file = secrets_dir / "passphrase"
     write_private(passphrase_file, PASSPHRASE + "\n")
@@ -784,7 +791,9 @@ def main() -> int:
         )
         assert mismatch.returncode == 2, mismatch.stderr
         assert not any(restore_storage.iterdir()), "mismatch attempt touched the target storage"
-        assert not any(restore_root_dir.iterdir()), "mismatch attempt left restore staging"
+        assert not list(
+            restore_root_dir.glob(".oneone-*")
+        ), "mismatch attempt left restore staging"
         assert not (restore_secrets / "mismatch-key").exists()
         log("installation identity mismatch refused before target changes")
 

@@ -1,4 +1,4 @@
-# Implementation status and remaining plan — 2026-11-12
+# Implementation status and remaining plan — 2026-11-14
 
 This is the merged development baseline for the BYOK browser runtime, knowledge indexes,
 Twilio call control, licensing foundation, diagnostics and portable backup tooling.
@@ -9,9 +9,10 @@ calls. Those are targets until the corresponding acceptance exercises pass.
 
 ## Current merged baseline
 
-GitHub `main` was checked at `9cbc2cd4cfd1dc71f65cdcae9a4ff3235dd738fa` on
-2026-11-12. All five parallel implementation handoffs have merged, together with the
-voice-worker prerequisite. GitHub reported zero open pull requests in the current list.
+GitHub `main` was checked at `e71aefb8a34537203d87c03f687d58185d196c2c` on
+2026-11-14. It includes merged PR #9 (integration hardening) and PR #10
+(license-admission enforcement). The `feature/twilio-voice-media` slice described
+below starts at exactly that commit.
 
 | Delivered slice | Merged work | Remaining qualification or integration |
 | --- | --- | --- |
@@ -39,6 +40,18 @@ The stacked `feature/license-admission-enforcement` slice (base: PR #9 head `611
 adds runtime admission and expiry enforcement. It introduces customer migration
 `e2b4c6d8f0a1`, which adds admission identity/time columns to `runtime_sessions` and `calls`
 and `pause_reason`/`paused_at` to `outbound_campaigns`.
+
+The `feature/twilio-voice-media` slice (base: `e71aefb`) adds the production carrier
+media path. Migration `f3c5d7e9a1b2` adds `calls.runtime_session_id` and its index.
+The new `app/carrier_media.py` mints a short-lived, HMAC-signed, single-use
+authorization into `<Connect><Stream>` `customParameters`; the stream endpoint
+validates the token plus the stored account/call/workspace/number/session/release
+binding before any provider execution, then bridges μ-law audio to
+`voice_gateway.relay_voice_session` (worker pool) or `deepgram_audio.stream_deepgram`
+(single-process fallback). Inbound calls create their one admitted `Phone` session in
+`create_inbound_call`; individual outbound Twilio calls create theirs in `_dial`
+before the carrier request. The browser protocol is unchanged and the legacy
+`/twilio/media` bridge remains disabled by default.
 
 ## Milestone 0
 
@@ -238,8 +251,11 @@ is part of this first product.
   required extras. Re-run frontend types/build, lint, image builds and Compose checks.
 - Verify the linear customer migration chain through `b6f3a9c1d4e7` on PostgreSQL and
   SQLite, including restricted-role tests for the new knowledge, licensing and carrier data.
-- Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
-  against this combined schema. Prior branch counts describe different snapshots.
+- [x] Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
+  against this combined schema. On 2026-11-15 the disposable PostgreSQL/Redis services,
+  restricted-role integration tests, the Linux knowledge-worker harness and the two-worker
+  voice harness passed on Docker/WSL2; the harness runs also fixed a PostgreSQL index-job
+  insert-order bug. Prior branch counts describe different snapshots.
 - [x] Extend backup preflight/quarantine to index-build jobs and verify pinned index
   references, installation identity, entitlement and clock observation after restoration.
   Interrupted work is never replayed automatically; an operator explicitly rebuilds.
@@ -273,18 +289,63 @@ Gate is consistent expiry behavior across every admission path with active-call 
 Durable campaign workers/outbox remain in sequence 4; the synchronous dispatch API pauses on
 the first blocked attempt after expiry.
 
-### 3. Complete production Twilio media and call controls
+### 3. Production Twilio media and call controls — implemented, real-carrier qualification pending
 
-- Bind authenticated carrier media to the verified account, call, workspace and assigned
-  published release, then route it through the dedicated worker pool.
-- Implement carrier codec/framing, playback interruption, DTMF, silence handling, transfer,
-  transfer failure and disconnect cleanup using the shared execution engine.
-- Apply the default 15-minute duration, workspace limit of two and installation capacity
-  across browser and carrier sessions. Preserve the current signed callback/dedup rules.
-- Qualify inbound support and individual outbound calls with deterministic transport tests,
-  then bounded real Twilio tests. Implement and qualify Exotel before domestic India certification.
+- [x] Bind authenticated carrier media to the verified account, call, workspace, number,
+  runtime session, pinned release and ownership generation. A short-lived
+  (`ONEONE_TELEPHONY_MEDIA_TOKEN_TTL_SECONDS`, default 120 s), HMAC-SHA256-signed,
+  single-use token is carried only in the `<Connect><Stream>` `customParameters`;
+  no carrier account credentials or reusable service secret appears in the URL or the
+  browser. Signed TwiML/callback signatures and event dedupe are unchanged.
+- [x] Route carrier audio through the dedicated worker pool via
+  `voice_gateway.relay_voice_session`, reusing assignment, ownership fencing,
+  generation floors, workspace (default 2) and installation (default 10) capacity,
+  cancellation and finalization. With workers disabled the same stream runs through
+  the single-process Deepgram path. Twilio μ-law 8 kHz is converted to mono PCM16 at
+  the pipeline rate, sliced into 20 ms μ-law chunks, mapped to `clear` on
+  interruption and `mark` on playback start; DTMF is typed, bounded
+  (`MAX_DTMF_DIGITS=32`, `0-9*#ABCD`) and recorded to the conversation transcript.
+- [x] Preserve license admission across setup: the session is created (and admission
+  evidence persisted) once, at call setup. Media validation never calls
+  `start_session`, never re-evaluates entitlement, and never resets the absolute
+  session deadline. Sessions without persisted admission evidence are rejected unless
+  `ONEONE_LICENSE_DEV_MODE` is enabled; calls whose session has ended, whose call is
+  terminal, or whose deadline passed are rejected explicitly.
+- [x] Inbound and individual outbound execution create exactly one runtime
+  conversation per admitted call with the published release, knowledge version and
+  tools pinned. Outbound Twilio TwiML defaults to the built-in
+  `/api/v1/telephony/twilio/voice` endpoint (a configured
+  `ONEONE_TELEPHONY_VOICE_URL` still overrides); callback-before-dial races and
+  duplicate deliveries continue through the existing dedupe/ambiguity machinery.
+  Expired or unavailable inbound routing uses the configured human destination, then
+  the spoken fallback.
+- [x] Interruption clears queued Twilio playback (`clear`), DTMF is supported with a
+  documented bounded interface, silent calls disconnect after
+  `ONEONE_TELEPHONY_SILENCE_TIMEOUT_SECONDS` (default 30 s; 0 disables), and human
+  transfer uses the carrier call update with a spoken fallback. Transfer outcomes are
+  persisted without raw carrier responses.
+- [x] Enforce the original absolute session deadline across setup, reconnects, workers
+  and carrier media. Transport and ownership are released when the deadline passes.
+- [x] Cleanup covers caller disconnect, carrier `stop`/error, provider failure, worker
+  death, gateway loss, expired ownership, Redis/database outages and slow consumers:
+  the adapter closes the socket, the call is finalized once, the runtime session is
+  ended once, committed transcripts and workflow state are preserved, and a
+  definitively rejected outbound dial ends its admitted session. Ambiguous dials keep
+  the session for a possible late media connection and are never redialed.
+- [x] Deterministic transport coverage (24 tests in `backend/tests/test_carrier_media.py`)
+  exercises token issue/verify/tamper/expiry/single-use, all target bindings,
+  cross-workspace and replay rejection, TwiML, codec, websocket audio in/out,
+  interruption, DTMF bounds, silence, transfer success/failure, relay failure
+  finalization, pinned-release conversation with knowledge/tool/workflow execution,
+  license expiry between setup and media, and shared workspace/installation capacity.
+- [ ] Real Twilio qualification (inbound support and individual outbound audio,
+  interruption, DTMF, silence, transfer, disconnect) requires a separately agreed
+  capped budget and credentials; it has not been run.
+- [ ] Recording, durable campaign dispatch, Exotel and checkout remain in later
+  milestones.
 
 Gate is repeatable real inbound/outbound calling with safe media authorization and cleanup.
+Deterministic transport tests pass; the real-carrier gate is outstanding.
 
 ### 4. Deliver durable campaigns and private recordings
 

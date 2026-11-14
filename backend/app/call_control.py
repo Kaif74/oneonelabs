@@ -42,6 +42,7 @@ from app.models import (
     CarrierEvent,
     CarrierNumber,
     PhoneNumber,
+    RuntimeSession,
     utcnow,
 )
 from app.publication import AgentPublication, AgentRelease
@@ -358,10 +359,23 @@ def _routing_failure(session: Session, number: PhoneNumber) -> str | None:
     return evaluate_inbound_routing(session, number)[0]
 
 
-def _inbound_twiml(number: PhoneNumber, *, reason: str | None) -> str:
+def _inbound_twiml(
+    number: PhoneNumber,
+    *,
+    reason: str | None,
+    call: Call | None = None,
+    runtime: RuntimeSession | None = None,
+) -> str:
     settings = get_settings()
     config = number.carrier_config if isinstance(number.carrier_config, dict) else {}
     if reason is None:
+        if call is not None and runtime is not None and runtime.status == "active":
+            try:
+                from app.carrier_media import media_twiml_for_session
+
+                return media_twiml_for_session(settings, call=call, runtime=runtime)
+            except Exception as exc:  # noqa: BLE001 - fall back to routing below
+                logger.info("Carrier media unavailable for inbound call: %s", type(exc).__name__)
         voice_url = settings.telephony_voice_url.strip()
         if voice_url:
             separator = "&" if "?" in voice_url else "?"
@@ -384,6 +398,28 @@ def _inbound_twiml(number: PhoneNumber, *, reason: str | None) -> str:
     return f"<Response><Say voice=\"alice\">{escape(message)}</Say><Hangup/></Response>"
 
 
+def _start_call_session(
+    session: Session, agent: Agent, *, from_number: str, commit: bool = True
+) -> RuntimeSession:
+    """Create the single admitted runtime conversation for an inbound call."""
+
+    from app.runtime import start_session
+    from app.schemas import RuntimeSessionCreate
+
+    runtime, _conversation = start_session(
+        session,
+        agent,
+        RuntimeSessionCreate(
+            agent_id=agent.id,
+            channel="Phone",
+            user_name=from_number.strip() or "Caller",
+            preview=False,
+        ),
+        commit=commit,
+    )
+    return runtime
+
+
 def _create_call_row(
     number: PhoneNumber,
     *,
@@ -399,6 +435,8 @@ def _create_call_row(
     admission_entitlement_id: str | None = None,
     admission_expires_at: datetime | None = None,
     admission_checked_at: datetime | None = None,
+    runtime_session_id: str | None = None,
+    conversation_id: str | None = None,
 ) -> Call:
     return Call(
         id=f"call_{uuid4().hex}",
@@ -414,7 +452,8 @@ def _create_call_row(
         cost=0,
         summary=summary,
         recording_url="",
-        conversation_id=None,
+        conversation_id=conversation_id,
+        runtime_session_id=runtime_session_id,
         provider_call_id=call_sid,
         carrier_account_sid=account_sid,
         carrier_request_state="none",
@@ -457,11 +496,16 @@ def create_inbound_call(
         number = session.get(PhoneNumber, call.phone_number_id)
         if number is None:
             return None
+        runtime = (
+            session.get(RuntimeSession, call.runtime_session_id)
+            if call.runtime_session_id
+            else None
+        )
         reason = _routing_failure(session, number)
         return InboundCallResult(
             call=call,
             created=False,
-            twiml=_inbound_twiml(number, reason=reason),
+            twiml=_inbound_twiml(number, reason=reason, call=call, runtime=runtime),
             routing_reason=reason or "Agent",
         )
 
@@ -482,6 +526,20 @@ def create_inbound_call(
             reason, decision = evaluate_inbound_routing(session, number)
             agent = session.get(Agent, number.agent_id) if number.agent_id else None
             available = reason is None and agent is not None
+            runtime: RuntimeSession | None = None
+            if available:
+                try:
+                    runtime = _start_call_session(
+                        session, agent, from_number=params.get("From", ""), commit=False
+                    )
+                except Exception as exc:  # noqa: BLE001 - route to fallback instead
+                    session.rollback()
+                    logger.info(
+                        "Inbound call media session unavailable: %s", type(exc).__name__
+                    )
+                    runtime = None
+                    available = False
+                    reason = "Voice media is unavailable"
             if available:
                 call_status = ACTIVE_CALL_STATUS
                 outcome = "Ringing"
@@ -504,6 +562,8 @@ def create_inbound_call(
                 admission_entitlement_id=decision.entitlement_id,
                 admission_expires_at=decision.expires_at,
                 admission_checked_at=received_at,
+                runtime_session_id=runtime.id if runtime is not None else None,
+                conversation_id=runtime.conversation_id if runtime is not None else None,
             )
             event = CarrierEvent(
                 id=f"ce_{uuid4().hex}",
@@ -534,7 +594,7 @@ def create_inbound_call(
             return InboundCallResult(
                 call=call,
                 created=True,
-                twiml=_inbound_twiml(number, reason=reason),
+                twiml=_inbound_twiml(number, reason=reason, call=call, runtime=runtime),
                 routing_reason=reason or "Agent",
             )
     except IntegrityError:

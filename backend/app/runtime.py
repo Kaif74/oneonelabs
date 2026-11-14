@@ -122,7 +122,7 @@ def _transcript_item(
 def _agent_guardrails(session: Session, agent_id: str) -> list[Guardrail]:
     config = current_config.get()
     if config is not None:
-        return [Guardrail(**item) for item in config["guardrails"]]
+        return [Guardrail(**item) for item in config.get("guardrails", [])]
     return list(
         session.exec(
             select(Guardrail)
@@ -135,7 +135,7 @@ def _agent_guardrails(session: Session, agent_id: str) -> list[Guardrail]:
 def _agent_procedures(session: Session, agent_id: str) -> list[Procedure]:
     config = current_config.get()
     if config is not None:
-        return [Procedure(**item) for item in config["procedures"]]
+        return [Procedure(**item) for item in config.get("procedures", [])]
     return list(
         session.exec(
             select(Procedure)
@@ -235,6 +235,7 @@ def start_session(
     payload: RuntimeSessionCreate,
     *,
     channel_id: str | None = None,
+    commit: bool = True,
 ) -> tuple[RuntimeSession, Conversation]:
     # Admission is evaluated once, at the moment a new session is created. Later
     # turns, reconnects and worker replacement continue the already-admitted
@@ -279,7 +280,7 @@ def start_session(
             raise RuntimeSessionError("Pinned knowledge index version is unavailable")
     elif release is not None:
         pinned_version_id = release.knowledge_index_version_id
-    agent = Agent(**{**agent.model_dump(), **snapshot["agent"]})
+    agent = Agent(**{**agent.model_dump(), **snapshot.get("agent", {})})
 
     now = utcnow()
     end_user = _upsert_end_user(session, payload)
@@ -336,7 +337,10 @@ def start_session(
     record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     session.refresh(conversation)
     session.refresh(runtime)
     return runtime, conversation
@@ -700,7 +704,7 @@ def process_message(session, runtime, agent, text, on_delta=None, check_cancelle
             raise RuntimeSessionError(
                 "Legacy session has no pinned configuration; start a new session"
             )
-        agent = Agent(**{**agent.model_dump(), **runtime.execution_snapshot["agent"]})
+        agent = Agent(**{**agent.model_dump(), **runtime.execution_snapshot.get("agent", {})})
         with execution_config(runtime.execution_snapshot):
             return _process_message(session, runtime, agent, text, on_delta, check_cancelled)
 

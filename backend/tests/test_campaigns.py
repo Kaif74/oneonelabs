@@ -513,6 +513,7 @@ def test_campaign_validation(client: TestClient) -> None:
 def test_campaign_dispatch_pauses_and_resume_requires_license(
     client: TestClient, monkeypatch
 ) -> None:
+    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
     from app.core.config import get_settings
 
     created = client.post(

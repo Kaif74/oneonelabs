@@ -503,12 +503,115 @@ SID. Treat account SIDs as installation-scoped secret identifiers, and recover a
 mis-registered SID through operator-level database access until per-workspace account
 ownership is implemented.
 
-The legacy Twilio Media Streams WebSocket is a private development path, not the production
-carrier-audio path. It stays disabled unless `ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED=true`
-and a non-empty `ONEONE_TELEPHONY_MEDIA_TOKEN` are both set; enabling the flag without a
-token fails startup. Carrier audio is not qualified: real Twilio network verification, live
-number-ownership checks and end-to-end audio remain unverified because no live Twilio account
-is available in CI.
+### Production carrier media (Twilio Media Streams)
+
+Inbound and individual outbound Twilio calls exchange real audio through the same
+dedicated voice-worker pool as browser audio. The path is:
+
+```text
+Twilio voice webhook / outbound dial
+  -> TwiML <Connect><Stream url="wss://.../api/v1/telephony/twilio/stream">
+       customParameters: token (signed, short-lived, single use), call_id
+  -> API validates token + stored bindings
+  -> voice_gateway.relay_voice_session  (worker pool)
+     or deepgram_audio.stream_deepgram  (single-process fallback)
+  -> shared runtime turn: pinned release, knowledge, tools, workflows, guardrails
+```
+
+Routing requirements:
+
+- Set `ONEONE_TELEPHONY_PUBLIC_BASE_URL` to the exact externally visible origin.
+  The stream URL is derived from it (`https://` becomes `wss://`) and must be
+  reachable from Twilio. Override with `ONEONE_TELEPHONY_MEDIA_URL` only when the
+  media host differs; it must be a `ws(s)` URL.
+- The reverse proxy must pass WebSocket upgrades for
+  `/api/v1/telephony/twilio/stream` unchanged. The bundled Caddyfile only blocks
+  the legacy `/api/v1/telephony/twilio/media` path; the production stream path is
+  proxied to the API like any other `/api/v1/*` request.
+- Outbound Twilio calls use `/api/v1/telephony/twilio/voice?call_id=...` as the
+  `Url` when `ONEONE_TELEPHONY_VOICE_URL` is empty. Inbound calls emit the stream
+  TwiML directly from the signed inbound webhook response.
+
+Authorization uses a short-lived (`ONEONE_TELEPHONY_MEDIA_TOKEN_TTL_SECONDS`,
+default 120 seconds), HMAC-SHA256-signed, single-use token bound to the verified
+Twilio account, call SID, workspace, phone number, call, runtime session, pinned
+release and ownership generation. The token travels only in the stream custom
+parameters; carrier credentials and the signing secret never appear in URLs or
+browser responses. The signing secret is `ONEONE_VOICE_WORKER_SECRET` when set,
+otherwise `ONEONE_SECRET_KEY`. Single-use tracking uses the shared Redis registry
+when `ONEONE_REDIS_URL` is set (required when running more than one API replica);
+without Redis it is process-local. The stream endpoint validates every binding and the
+persisted license-admission evidence before any provider execution, rejects
+forged, replayed, expired, cross-workspace, mismatched, terminal-call and
+duplicate-owner connections, and closes with the codes below. Keep the worker
+management ports private; only the API is publicly reachable.
+
+| Close code | Meaning |
+| --- | --- |
+| 4400 | Malformed handshake, unsupported audio format or handshake timeout |
+| 4403 | Media authorization/secret missing or audio disabled |
+| 4404 | Unknown call/session/number target |
+| 4409 | Expired or already-used token, stale generation, ended session or terminal call |
+| 1011 | Unhandled provider/transport failure (call finalized with an operator-safe outcome) |
+
+Behavior and environment:
+
+- Call setup creates exactly one admitted runtime conversation per call
+  (`calls.runtime_session_id`, `calls.conversation_id`) so media attaches to a
+  licensed session. Admission is never re-evaluated and the absolute session
+  deadline is never reset by a media connection. Sessions without persisted
+  admission evidence are rejected unless `ONEONE_LICENSE_DEV_MODE=true`. The
+  workspace cap (default 2) and installation ceiling (default 10) are shared with
+  browser sessions; effective concurrency is also bounded by live worker slots.
+- Audio is Twilio G.711 μ-law 8 kHz mono. The adapter decodes to mono PCM16 at the
+  pipeline rate and re-encodes outbound audio into 20 ms μ-law frames. Audio
+  events are never sent to the browser; the browser protocol is unchanged.
+- Caller interruption sends `audio.interrupted` through the worker path and the
+  adapter emits Twilio `clear`, so queued playback cannot resume. Playback start
+  emits a `mark`.
+- DTMF (`0-9*#ABCD`) is recorded as typed transcript entries, capped at 32 digits
+  per call; other digits are ignored. Disable with
+  `ONEONE_TELEPHONY_DTMF_ENABLED=false`.
+- A call with no inbound audio and no active playback disconnects after
+  `ONEONE_TELEPHONY_SILENCE_TIMEOUT_SECONDS` (default 30, `0` disables). Audible
+  silence prompts need a worker TTS prompt API and are not implemented yet.
+- The original absolute runtime-session deadline (`ONEONE_RUNTIME_SESSION_MAX_SECONDS`)
+  is enforced during media; reaching it closes the transport and finalizes the
+  call and session once.
+- `POST /api/v1/telephony/calls/{call_id}/transfer` updates the live Twilio call to
+  `<Dial>` the destination from the request or the number's configured
+  `human_destination`, then plays the configured spoken fallback if that fails.
+  The call outcome is persisted as `Transferred` or `Transfer failed`; raw carrier
+  responses are never stored or returned. An unavailable or expired inbound route
+  still uses the same human/spoken fallback path at webhook time.
+- On caller disconnect, carrier `stop`/error, provider failure, worker death,
+  gateway loss, expired ownership or a database/Redis outage the adapter closes
+  the socket, finalizes the call once and ends the runtime session once. Committed
+  transcripts and workflow state are preserved. Business tools are never replayed
+  and an ambiguous outbound dial is never redialed automatically.
+
+Apply migration `f3c5d7e9a1b2` before enabling carrier media. The API and worker
+services share the same image and migration command:
+
+```sh
+docker compose run --rm backend alembic upgrade head
+docker compose up -d --build backend voice-worker-a voice-worker-b voice-recovery
+docker compose logs -f backend voice-worker-a voice-worker-b
+```
+
+Diagnostics: `python -m app.diagnostics` (or the support bundle) reports telephony
+configuration without secret values. A rejected stream is logged at
+`oneone.carrier_media` with the call id and an operator-safe reason; media
+authorization details are never logged. The deterministic transport suite covers
+this path, but real Twilio qualification (live inbound/outbound audio, network
+interruption, DTMF, transfer, disconnect) still requires a capped budget and
+credentials and has not been run.
+
+The legacy Twilio Media Streams WebSocket is a private development path, not the
+production carrier-audio path. It stays disabled unless
+`ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED=true` and a non-empty
+`ONEONE_TELEPHONY_MEDIA_TOKEN` are both set; enabling the flag without a token
+fails startup. The production path above does not use it.
 ## Licensing
 
 The pass licensing service is separate from the customer installation. See
@@ -618,3 +721,23 @@ recording consent and license-expiry routing pass Milestone 3/5 acceptance, and 
 Twilio verification and carrier-audio qualification complete. New campaigns default to
 unconfirmed consent, including the creation UI. Consent evidence and durable dispatch remain
 release blockers.
+
+
+### Carrier media review hardening
+
+The built-in voice TwiML endpoint requires a valid Twilio signature and matching
+AccountSid/CallSid. Signed early outbound requests can reconcile a pending carrier SID.
+The media handshake validates the signature against the configured public stream URL
+(converted to its HTTP(S) equivalent), the account binding and the single-use grant.
+Reverse proxies must preserve the signature header and the configured public URL.
+
+Carrier connections acquire a shared socket lease. Worker assignment generations are
+reported to the adapter and checked under a database row lock during finalization.
+Rejected competing connections and stale generations cannot end the live owner's call.
+Inbound call/event and runtime creation commit together, so deduplication failure also
+rolls back the new conversation and runtime.
+
+Silence timing uses PCM energy with an RMS threshold of 250 on signed 16-bit samples.
+Silent media packets keep transport reception active without resetting speech silence.
+Playback completion resets the response window. This detector requires real noise and
+voice qualification, and audible silence prompts remain a later enhancement.

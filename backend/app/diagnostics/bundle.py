@@ -155,6 +155,26 @@ def public_config(settings: Any, redactor: SecretRedactor) -> dict[str, Any]:
                 getattr(settings, "voice_reaper_interval_seconds", 0)
             ),
         },
+        "carrier_media": {
+            "public_base_url_present": bool(
+                getattr(settings, "telephony_canonical_base_url", "")
+            ),
+            "media_url_overridden": bool(getattr(settings, "telephony_media_url", "")),
+            "media_token_ttl_seconds": int(
+                getattr(settings, "telephony_media_token_ttl_seconds", 0)
+            ),
+            "silence_timeout_seconds": int(
+                getattr(settings, "telephony_silence_timeout_seconds", 0)
+            ),
+            "dtmf_enabled": bool(getattr(settings, "telephony_dtmf_enabled", False)),
+            "signing_secret_present": bool(
+                getattr(settings, "voice_worker_secret", "")
+                or getattr(settings, "secret_key", "")
+            ),
+            "legacy_media_enabled": bool(
+                getattr(settings, "telephony_legacy_media_enabled", False)
+            ),
+        },
         "integrations_present": {
             "llm": bool(getattr(settings, "llm_configured", False)),
             "embedding": bool(getattr(settings, "embedding_configured", False)),

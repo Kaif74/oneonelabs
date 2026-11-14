@@ -1,4 +1,54 @@
-# Verification record — 2026-11-12
+# Verification record — 2026-11-15
+
+## Production Twilio carrier media and call controls — 2026-11-15
+
+Branch `feature/twilio-voice-media`, created from actual base
+`e71aefb8a34537203d87c03f687d58185d196c2c` (merged PRs #9 and #10). It adds the
+production Media Streams path, inbound/outbound session binding, transfer, DTMF,
+silence and cleanup. New customer migration `f3c5d7e9a1b2` adds
+`calls.runtime_session_id` and its index.
+
+| Check | Result |
+| --- | --- |
+| Focused carrier-media suite | 26 passed, 0 failed (`tests/test_carrier_media.py`) |
+| Full backend suite (Windows/Python 3.13, audio extra absent) | 471 passed, 13 skipped, 0 failed, 669.88 s |
+| Licensing-service suite | 70 passed, 3 skipped, 11.14 s |
+| Restricted-role PostgreSQL + real Redis integration | 11 passed (`test_postgres_isolation.py`, `test_shared_limits.py`) |
+| PostgreSQL migration upgrade→downgrade→upgrade through `f3c5d7e9a1b2` | PASS; column and index present at head, absent after downgrade |
+| SQLite migration upgrade→downgrade→upgrade | PASS; column absent after downgrade, present after re-upgrade |
+| Python lint `ruff check app tests ../scripts` and licensing `ruff check .` | PASS |
+| Frontend `npm ci`, `npm run typecheck`, `npm run build` | PASS; production build completed |
+| Compose configuration (`docker compose config --quiet`, both files) | PASS |
+| Linux knowledge-worker harness (Docker/WSL2) | PASS: queued upload, private source, Unicode indexing, duplicate delivery, process kill, lease recovery |
+| Linux two-worker voice harness (Docker/WSL2) | PASS on two consecutive runs: two-worker assignment/capacity, conversation, interruption, drain beyond lease, worker kill |
+| Real Twilio inbound/outbound calls | Not run; requires a capped budget, live credentials and a public stream URL |
+
+PR CI run
+[43633570558](https://github.com/Kaif74/oneonelabs/actions/runs/43633570558) reported
+all seven jobs green: backend lint and SQLite tests with the audio extra, licensing
+service, PostgreSQL runtime-role/Redis integration, PostgreSQL pgvector migrations,
+licensing PostgreSQL migrations, encrypted backup/restore acceptance and frontend
+typecheck/build.
+
+The knowledge-worker harness initially failed in three stages, which produced fixes:
+`process_job` could not complete because `knowledge_index_jobs` was inserted before
+its parent `knowledge_index_versions` row on PostgreSQL (SQLite tests do not enforce
+this foreign key) — the version is now flushed first; a successful run then left
+index rows blocking workspace cleanup — the harness removes them; the voice harness
+published before building the ingested index — it now processes and activates the
+index build. The first voice run also hit a startup race where the second session saw
+`worker_capacity`; the readiness gate now requires both workers to report free
+capacity, and two consecutive runs passed.
+
+Concurrency exercised: two simultaneous browser audio sessions, one on each of two
+workers at capacity 1, plus capacity rejection and drain/kill recovery. Carrier
+capacity sharing is verified deterministically through the shared registry/admission
+path; real simultaneous carrier calls were not exercised.
+
+Carrier-media evidence is deterministic transport coverage: synthetic call/session
+state, signed tokens and deterministic speech adapters. It does not qualify real
+Twilio audio, network interruption, DTMF delivery, transfer or billing. The manual
+carrier checklist is in [VERIFICATION.md](VERIFICATION.md#carrier-media-twilio).
 
 ## Merged baseline status audit — 2026-11-12
 
@@ -481,3 +531,20 @@ Browser visual/microphone testing remains unavailable because the automation hos
 disconnected. No real provider/carrier calls or AWS resources were used. Actual speech
 quality, latency, concurrency, calling, installation and licensing acceptance remain open
 as recorded in `IMPLEMENTATION_STATUS.md`.
+
+
+## Carrier media review fixes � 2026-11-15
+
+- Focused carrier-media, call-control and telephony suite passed **60 tests** in 77.28 s.
+- Added regressions for unsigned TwiML and WebSocket requests, signed TwiML issuance,
+  competing-owner rejection, generation-fenced finalization, continuous silent packets,
+  transactional rollback after inbound deduplication failure and early outbound SID binding.
+- Existing media transport tests now authenticate their simulated Twilio handshakes.
+- Python lint and whitespace checks passed. Full regression, migration, frontend and
+  backup/restore checks run through the PR CI gate before merge.
+- Tests use synthetic credentials and provider adapters. Live carrier and noisy-speech
+  qualification remain open.
+
+- The first full CI run exposed a wall-clock-dependent campaign licensing test after
+  its calling window closed. The test now fixes the calling-window hour explicitly;
+  production calling-window behavior is unchanged.

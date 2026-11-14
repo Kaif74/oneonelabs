@@ -22,7 +22,7 @@ _local_lock = threading.Lock()
 _local_sockets: dict[str, tuple[str, float]] = {}
 
 
-def acquire_socket(session_id: str, token: str) -> bool:
+def acquire_socket(session_id: str, token: str, *, ttl_seconds: int = 930) -> bool:
     settings = get_settings()
     if settings.redis_url:
         try:
@@ -31,7 +31,7 @@ def acquire_socket(session_id: str, token: str) -> bool:
                     f"oneone:socket:{session_id}",
                     token,
                     nx=True,
-                    ex=930,
+                    ex=ttl_seconds,
                 )
             )
         except RedisError:
@@ -42,7 +42,7 @@ def acquire_socket(session_id: str, token: str) -> bool:
         existing = _local_sockets.get(session_id)
         if existing and existing[1] > time.monotonic():
             return False
-        _local_sockets[session_id] = (token, time.monotonic() + 930)
+        _local_sockets[session_id] = (token, time.monotonic() + ttl_seconds)
         return True
 
 

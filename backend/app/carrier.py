@@ -362,10 +362,11 @@ def _twilio_dial(
     base = _webhook_base()
     voice_url = settings.telephony_voice_url.strip()
     if not voice_url:
-        raise CarrierUnavailableError(
-            "Set ONEONE_TELEPHONY_VOICE_URL to the public media gateway TwiML endpoint "
-            "before placing Twilio calls."
-        )
+        # Default to the built-in carrier media TwiML endpoint, which starts a
+        # Twilio Media Stream bound to this call's admitted runtime session.
+        voice_url = f"{base}/api/v1/telephony/twilio/voice"
+        if call_id:
+            voice_url = f"{voice_url}?{urlencode({'call_id': call_id})}"
     status_url = f"{base}/api/v1/telephony/twilio/status"
     if call_id:
         status_url = f"{status_url}?{urlencode({'call_id': call_id})}"

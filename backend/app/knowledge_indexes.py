@@ -188,6 +188,10 @@ def _new_build_job(
     index.rebuild_requested = False
     index.updated_at = now
     session.add(version)
+    # PostgreSQL enforces the version foreign key immediately, and the unit of
+    # work does not infer insert ordering between these two mappers, so persist
+    # the parent version before the job references it.
+    session.flush()
     session.add(job)
     session.add(index)
     session.flush()

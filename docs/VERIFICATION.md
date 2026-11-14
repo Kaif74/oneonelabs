@@ -179,10 +179,46 @@ draining and killing a worker during a turn. It verifies persisted results and c
 up its own containers and workspace. It refuses any database except `oneone_test`
 under `oneone_app` and uses the local test Redis. Fake provider keys are intentional.
 
+On the documented Docker/WSL2 Linux environment (2026-11-15) the knowledge-worker and
+two-worker voice harnesses both pass. Enabling them exposed a PostgreSQL-only
+insert-order failure in index-job creation, fixed by flushing the version before the
+job, and three harness gaps: index rows were not cleaned up after a successful run,
+the voice fixture never built/activated its ingested index before publishing, and
+readiness checked worker registration but not free capacity. The readiness gate now
+requires both workers to report free capacity, removing a startup race.
+
 The fixture emits simulated transcriptions and audio and measures one deterministic
 conversation at a time across two open audio sessions. The printed timings and sampled
 container resource usage describe that local run. English/Hindi voice quality, production
 latency, ten concurrent calls and a two-hour soak remain acceptance work.
+
+## Carrier media (Twilio)
+
+`tests/test_carrier_media.py` exercises the production Media Streams path with synthetic
+state and deterministic speech adapters: token issue/verification/tamper/expiry/single
+use, target-binding rejection (account, call SID, workspace, number, session, release,
+generation), terminal calls, missing admission evidence, expired deadlines, cross-workspace
+and replay rejection, TwiML and μ-law/PCM16 codec, websocket audio in/out with `mark` and
+interruption `clear`, bounded DTMF, silence, transfer success/failure, relay failure
+cleanup, pinned-release conversation execution with knowledge/tool/workflow and persisted
+call/conversation linkage, license expiry between setup and media, outbound session
+binding/default media URL, shared browser/carrier capacity, and diagnostics configuration.
+
+Run it with the normal backend environment:
+
+```powershell
+cd backend
+.venv/Scripts/python.exe -m pytest tests/test_carrier_media.py -p no:cacheprovider
+```
+
+Real Twilio qualification is separate and requires a capped budget, live credentials and a
+publicly reachable stream URL. Before running it, verify the manual checklist:
+inbound support call audio in both directions; individual outbound call audio; barge-in
+while the agent speaks (queued playback stops and no stale audio resumes); DTMF digits
+appear once in the transcript; silence disconnect and the session deadline; transfer to a
+human and the spoken fallback; caller hangup finalizing the call and ending the session;
+and a replayed or mismatched stream rejected before provider execution. These checks have
+not been run against the real carrier.
 
 ## Encrypted backup and restoration
 

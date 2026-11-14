@@ -686,6 +686,11 @@ class TestCallRequest(BaseModel):
     to_number: str = Field(min_length=3, max_length=40)
 
 
+class CallTransferRequest(BaseModel):
+    to_number: str | None = Field(default=None, min_length=3, max_length=40)
+    fallback_message: str | None = Field(default=None, max_length=500)
+
+
 class CampaignDialRequest(BaseModel):
     to_number: str = Field(min_length=3, max_length=40)
 

@@ -83,7 +83,7 @@ Status meanings:
 | `APP-001` | application | Application version, optional build version/commit, Python, platform, environment. | — |
 | `CONFIG-001` | configuration | Presence of the installation encryption key, Redis when required, voice worker secret when voice routing is enabled, and bootstrap completeness. Reports presence only. | — |
 | `CONFIG-002` | configuration | Ownership lease exceeds three heartbeat intervals, workspace cap does not exceed the installation cap, and the drain window is at least one heartbeat. | `CONFIG-001` |
-| `INTEGRATIONS-001` | configuration | Optional LLM, embedding, email, and carrier configuration presence/consistency (for example, Twilio SID and token must be set together). | — |
+| `INTEGRATIONS-001` | configuration | Optional LLM, embedding, email, and carrier configuration presence/consistency (for example, Twilio SID and token must be set together, and a carrier media URL override must be `ws(s)`). | - |
 | `DB-001` | database | `SELECT 1` connectivity, bounded by a connect timeout. Reports backend and server version only. | — |
 | `SCHEMA-001` | database | Reads the Alembic revision and compares it with the image's migration head. Never applies migrations. | `DB-001` |
 | `REDIS-001` | redis | `PING` and optional `INFO server`. Production without Redis is `failed`; development without Redis is `unconfigured`. | — |
@@ -192,11 +192,15 @@ Synthetic reports are checked in at:
 
 The checked-in samples were captured before `LICENSE-001` was added; a current
 report includes that read-only licensing check with the fields described above.
+`INTEGRATIONS-001` now also reports carrier-media configuration presence
+(public base URL, media URL override, token TTL, silence timeout, DTMF flag and
+signing-secret presence) and fails when a media URL override is not `ws(s)`.
 
 ## Remaining integration work
 
-- Extending health coverage for carrier media and durable campaign dispatch as
-  those milestones land.
+- Extending health coverage for live carrier media sessions and durable campaign
+  dispatch as those milestones land. Call-level media outcomes are recorded on the
+  call and logged under `oneone.carrier_media`.
 - Adding an optional download endpoint behind the existing deployment
   administrator boundary. This slice intentionally provides only a local
   operator CLI.

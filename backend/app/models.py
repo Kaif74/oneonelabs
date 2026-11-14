@@ -805,6 +805,7 @@ class Call(SQLModel, table=True):
     summary: str = Field(default="", sa_column=Column(Text, nullable=False))
     recording_url: str = Field(default="", sa_column=Column(Text, nullable=False))
     conversation_id: str | None = Field(default=None, max_length=64, index=True)
+    runtime_session_id: str | None = Field(default=None, max_length=64, index=True)
     provider_call_id: str = Field(default="", max_length=120, index=True)
     carrier_account_sid: str = Field(default="", max_length=64, index=True)
     carrier_request_state: str = Field(default="none", max_length=16, index=True)

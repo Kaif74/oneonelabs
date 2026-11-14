@@ -139,7 +139,7 @@ def published_agent(engine: Engine) -> None:
                 agent_id="hotel-reservation-agent",
                 label="unit-test release",
                 digest="0" * 64,
-                snapshot={},
+                snapshot={"agent": {}},
                 created_by="usr_inni",
             )
         )

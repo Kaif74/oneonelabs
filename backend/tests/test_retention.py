@@ -7,8 +7,13 @@ from app.core.db import TenantSession
 from app.models import (
     Agent,
     Call,
+    CampaignAttempt,
+    CampaignContact,
+    CampaignDispatchJob,
+    CampaignDispatchRun,
     Conversation,
     Issue,
+    OutboundCampaign,
     PhoneNumber,
     RuntimeSession,
     Tool,
@@ -150,3 +155,128 @@ def test_run_retention_applies_each_workspace_policy(engine: Engine) -> None:
     again = run_retention(engine, now=now)
     assert again[DEMO_WORKSPACE_ID]["conversations"] == 0
     assert again[ACME_WORKSPACE_ID]["conversations"] == 0
+
+
+def test_retention_cleans_terminal_dispatch_but_keeps_ambiguous(engine: Engine) -> None:
+    now = utcnow()
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        agent = session.exec(select(Agent)).first()
+        assert agent
+        session.add(
+            OutboundCampaign(
+                id="camp_retention",
+                workspace_id=DEMO_WORKSPACE_ID,
+                name="Retention campaign",
+                agent_id=agent.id,
+                status="paused",
+                consent_confirmed=True,
+                consent_source="test",
+                consent_confirmed_at=now,
+            )
+        )
+        contact_terminal = CampaignContact(
+            workspace_id=DEMO_WORKSPACE_ID,
+            campaign_id="camp_retention",
+            phone="4155550200",
+            status="completed",
+        )
+        contact_ambiguous = CampaignContact(
+            workspace_id=DEMO_WORKSPACE_ID,
+            campaign_id="camp_retention",
+            phone="4155550201",
+            status="ambiguous",
+        )
+        session.add(contact_terminal)
+        session.add(contact_ambiguous)
+        session.flush()
+        terminal_contact_id = contact_terminal.id
+        ambiguous_contact_id = contact_ambiguous.id
+        session.add(
+            CampaignDispatchRun(
+                id="cdr_old",
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id="camp_retention",
+                action="run",
+                status="completed",
+                idempotency_key="old-request",
+                request_hash="hash",
+                response_status=202,
+                response_body={},
+                requested_at=now - timedelta(days=30),
+                created_at=now - timedelta(days=30),
+                updated_at=now - timedelta(days=30),
+            )
+        )
+        session.add(
+            CampaignDispatchJob(
+                id="cdj_terminal",
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id="camp_retention",
+                run_id="cdr_old",
+                contact_id=terminal_contact_id,
+                status="terminal",
+                eligible_at=now - timedelta(days=400),
+                created_at=now - timedelta(days=400),
+                updated_at=now - timedelta(days=400),
+            )
+        )
+        session.add(
+            CampaignDispatchJob(
+                id="cdj_ambiguous",
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id="camp_retention",
+                contact_id=ambiguous_contact_id,
+                status="ambiguous",
+                eligible_at=now - timedelta(days=400),
+                created_at=now - timedelta(days=400),
+                updated_at=now - timedelta(days=400),
+            )
+        )
+        session.flush()
+        session.add(
+            CampaignAttempt(
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id="camp_retention",
+                contact_id=terminal_contact_id,
+                job_id="cdj_terminal",
+                attempt_number=1,
+                status="terminal",
+                created_at=now - timedelta(days=400),
+                updated_at=now - timedelta(days=400),
+            )
+        )
+        session.add(
+            CampaignAttempt(
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id="camp_retention",
+                contact_id=ambiguous_contact_id,
+                job_id="cdj_ambiguous",
+                attempt_number=1,
+                status="ambiguous",
+                created_at=now - timedelta(days=400),
+                updated_at=now - timedelta(days=400),
+            )
+        )
+        session.commit()
+
+    results = run_retention(engine, now=now)
+    dispatch = results[DEMO_WORKSPACE_ID]["dispatch"]
+    assert dispatch == {"runs": 1, "jobs": 1, "attempts": 1}
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(CampaignDispatchRun, "cdr_old") is None
+        assert session.get(CampaignDispatchJob, "cdj_terminal") is None
+        assert session.get(CampaignDispatchJob, "cdj_ambiguous") is not None
+        attempts = session.exec(select(CampaignAttempt)).all()
+        assert [attempt.status for attempt in attempts] == ["ambiguous"]
+        # Ambiguous attempts and their contact/campaign records survive for
+        # operator reconciliation.
+        assert session.get(OutboundCampaign, "camp_retention") is not None
+        assert session.get(CampaignContact, ambiguous_contact_id) is not None
+
+    again = run_retention(engine, now=now)
+    assert again[DEMO_WORKSPACE_ID]["dispatch"] == {
+        "runs": 0,
+        "jobs": 0,
+        "attempts": 0,
+    }

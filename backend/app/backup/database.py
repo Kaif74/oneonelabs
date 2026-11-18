@@ -71,6 +71,7 @@ class ActivitySnapshot:
     running_knowledge_jobs: int
     queued_knowledge_index_jobs: int
     running_knowledge_index_jobs: int
+    active_campaign_jobs: int
     in_progress_calls: int
     running_campaigns: int
 
@@ -82,6 +83,7 @@ class ActivitySnapshot:
             and self.running_knowledge_jobs == 0
             and self.queued_knowledge_index_jobs == 0
             and self.running_knowledge_index_jobs == 0
+            and self.active_campaign_jobs == 0
         )
 
     @property
@@ -93,6 +95,7 @@ class ActivitySnapshot:
             or self.running_knowledge_jobs
             or self.queued_knowledge_index_jobs
             or self.running_knowledge_index_jobs
+            or self.active_campaign_jobs
         )
 
     def as_dict(self) -> dict[str, int | bool]:
@@ -102,6 +105,7 @@ class ActivitySnapshot:
             "running_knowledge_jobs": self.running_knowledge_jobs,
             "queued_knowledge_index_jobs": self.queued_knowledge_index_jobs,
             "running_knowledge_index_jobs": self.running_knowledge_index_jobs,
+            "active_campaign_jobs": self.active_campaign_jobs,
             "in_progress_calls": self.in_progress_calls,
             "running_campaigns": self.running_campaigns,
             "idle": self.idle,
@@ -403,6 +407,7 @@ def activity_snapshot(database_url: str) -> ActivitySnapshot:
         "running_knowledge_jobs": 0,
         "queued_knowledge_index_jobs": 0,
         "running_knowledge_index_jobs": 0,
+        "active_campaign_jobs": 0,
         "in_progress_calls": 0,
         "running_campaigns": 0,
     }
@@ -459,6 +464,22 @@ def activity_snapshot(database_url: str) -> ActivitySnapshot:
                             "WHERE status = :status"
                         ),
                         {"status": "running"},
+                    ).scalar()
+                    or 0
+                )
+            # Campaign dispatch jobs are durable writers: a queued or in-flight
+            # job can still create a call, attempt row or carrier request after
+            # the dump starts. They must quiesce for a consistent capture.
+            if _table_exists(connection, "campaign_dispatch_jobs") and _column_exists(
+                connection, "campaign_dispatch_jobs", "status"
+            ):
+                counts["active_campaign_jobs"] = int(
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM campaign_dispatch_jobs "
+                            "WHERE status IN "
+                            "('queued','claimed','dialing','accepted','ambiguous')"
+                        )
                     ).scalar()
                     or 0
                 )

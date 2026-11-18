@@ -636,6 +636,10 @@ def apply_carrier_status(
         call.provider_call_id = call_sid
     if account_sid and not call.carrier_account_sid:
         call.carrier_account_sid = account_sid
+    if call.carrier_request_state in {"pending", "ambiguous"}:
+        # A signature-validated callback proves the carrier owns this call, so a
+        # dial response that was lost can be reconciled from the callback alone.
+        call.carrier_request_state = "accepted"
     call.last_carrier_event_at = received_at
 
     if call.status in TERMINAL_CALL_STATUSES:
@@ -771,7 +775,31 @@ def record_status_callback(
         ).one()
         changed = apply_carrier_status(locked, normalized, received_at=received_at)
         session.add(locked)
+        campaign_outcome = ""
+        campaign_workspace = locked.workspace_id
+        if locked.campaign_attempt_id:
+            from app.campaign_dispatch import sync_attempt_for_call
+
+            campaign_outcome = sync_attempt_for_call(
+                session, locked, received_at=received_at
+            )
+        elif is_terminal(locked.status) and locked.voice_reservation_id:
+            # A non-campaign outbound call that ends before media connects must
+            # release its reservation rather than hold capacity until the TTL.
+            from app.outbound_calls import release_prepared_reservation_id
+
+            release_prepared_reservation_id(
+                locked.voice_reservation_id, locked.workspace_id
+            )
         session.commit()
+        if campaign_outcome.startswith("terminal:"):
+            next_job_id = campaign_outcome.split(":", 1)[1]
+            try:
+                from app.campaign_queue import publish_job
+
+                publish_job(next_job_id, campaign_workspace)
+            except Exception:  # noqa: BLE001 - recovery republishes queued rows
+                pass
         return StatusResult(
             outcome="applied" if changed else "ignored",
             call_id=locked.id,
@@ -790,10 +818,13 @@ def mark_pending_outbound_call(
     admission_entitlement_id: str | None = None,
     admission_expires_at: datetime | None = None,
     admission_checked_at: datetime | None = None,
+    campaign_id: str | None = None,
+    campaign_attempt_id: int | None = None,
+    call_id: str | None = None,
 ) -> Call:
     now = utcnow()
     call = Call(
-        id=f"call_{uuid4().hex}",
+        id=call_id or f"call_{uuid4().hex}",
         phone_number_id=number.id,
         agent_id=agent_id,
         direction="outbound",
@@ -808,6 +839,8 @@ def mark_pending_outbound_call(
         provider_call_id="",
         carrier_account_sid=account_sid,
         carrier_request_state="pending",
+        campaign_id=campaign_id,
+        campaign_attempt_id=campaign_attempt_id,
         carrier_requested_at=now,
         admission_entitlement_id=admission_entitlement_id,
         admission_expires_at=admission_expires_at,

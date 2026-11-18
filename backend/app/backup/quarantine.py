@@ -44,6 +44,8 @@ def quarantine_restored_database(
         "knowledge_index_versions": 0,
         "knowledge_indexes": 0,
         "calls": 0,
+        "campaign_dispatch_jobs": 0,
+        "campaign_attempts": 0,
         "campaign_contacts": 0,
         "outbound_campaigns": 0,
         "conversations": 0,
@@ -260,8 +262,90 @@ def quarantine_restored_database(
                 )
                 counts["campaign_contacts"] += int(result.rowcount or 0)
 
+            # Campaign dispatch is another durable writer. A restored attempt
+            # may have reached the carrier before the backup was captured, so
+            # it becomes ambiguous instead of being retried automatically. The
+            # matching job is blocked for explicit operator review and resume.
+            active_attempt_contact_ids: list[int] = []
+            if "campaign_attempts" in tables and "status" in columns["campaign_attempts"]:
+                if "contact_id" in columns["campaign_attempts"]:
+                    active_attempt_contact_ids = [
+                        int(row[0])
+                        for row in connection.execute(
+                            text(
+                                "SELECT DISTINCT contact_id FROM campaign_attempts "
+                                "WHERE status IN "
+                                "('claimed','dialing','accepted','ambiguous')"
+                            )
+                        ).all()
+                    ]
+                assignments = ["status = 'ambiguous'"]
+                attempt_params: dict[str, object] = {"now": timestamp}
+                if "error" in columns["campaign_attempts"]:
+                    assignments.append("error = :error")
+                    attempt_params["error"] = _RESTORE_ERROR
+                if "updated_at" in columns["campaign_attempts"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE campaign_attempts SET "
+                        + ", ".join(assignments)
+                        + " WHERE status IN ('claimed','dialing','accepted')"
+                    ),
+                    attempt_params,
+                )
+                counts["campaign_attempts"] = int(result.rowcount or 0)
+
+            if active_attempt_contact_ids and "campaign_contacts" in tables and {
+                "status",
+            } <= columns["campaign_contacts"]:
+                assignments = ["status = 'ambiguous'"]
+                if "updated_at" in columns["campaign_contacts"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE campaign_contacts SET "
+                        + ", ".join(assignments)
+                        + " WHERE id IN :contact_ids AND status != 'ambiguous'"
+                    ).bindparams(bindparam("contact_ids", expanding=True)),
+                    {"contact_ids": active_attempt_contact_ids, "now": timestamp},
+                )
+                counts["campaign_contacts"] += int(result.rowcount or 0)
+
+            if "campaign_dispatch_jobs" in tables and "status" in columns[
+                "campaign_dispatch_jobs"
+            ]:
+                assignments = ["status = 'blocked'", "pause_reason = 'restore_review'"]
+                job_params: dict[str, object] = {"now": timestamp, "error": _RESTORE_ERROR}
+                if "last_error" in columns["campaign_dispatch_jobs"]:
+                    assignments.append("last_error = :error")
+                if "updated_at" in columns["campaign_dispatch_jobs"]:
+                    assignments.append("updated_at = :now")
+                for clear in (
+                    "claim_token",
+                    "claimed_by",
+                    "lease_expires_at",
+                    "dispatched_at",
+                ):
+                    if clear in columns["campaign_dispatch_jobs"]:
+                        assignments.append(f"{clear} = NULL")
+                result = connection.execute(
+                    text(
+                        "UPDATE campaign_dispatch_jobs SET "
+                        + ", ".join(assignments)
+                        + " WHERE status IN "
+                        "('queued','claimed','dialing','accepted','ambiguous')"
+                    ),
+                    job_params,
+                )
+                counts["campaign_dispatch_jobs"] = int(result.rowcount or 0)
+
             if "outbound_campaigns" in tables and "status" in columns["outbound_campaigns"]:
                 assignments = ["status = 'paused'"]
+                if "pause_reason" in columns["outbound_campaigns"]:
+                    assignments.append("pause_reason = 'restore'")
+                if "paused_at" in columns["outbound_campaigns"]:
+                    assignments.append("paused_at = COALESCE(paused_at, :now)")
                 if "updated_at" in columns["outbound_campaigns"]:
                     assignments.append("updated_at = :now")
                 result = connection.execute(

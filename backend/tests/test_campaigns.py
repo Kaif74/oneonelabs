@@ -1,11 +1,16 @@
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, select
 
+from app.campaign_dispatch import process_job, sync_attempt_for_call
+from app.carrier import DialResult
+from app.models import Call, CampaignDispatchJob
+from tests.conftest import DEMO_WORKSPACE_ID
 from tests.test_licensing import (
     _install_entitlement,
     licensing,  # noqa: F401 - pytest discovers the fixture
-    real_now,
 )
 
 
@@ -14,6 +19,63 @@ def license_service(request):
     """Reuse the signed-entitlement fixture from the licensing suite."""
 
     return request.getfixturevalue("licensing")
+
+
+FIXED_NOW = datetime(2026, 11, 16, 10, 0, tzinfo=UTC)
+
+
+def _patch_clock(monkeypatch, *, hour: int = 10) -> None:
+    """Pin dispatch time so window, leases and eligible_at agree in tests."""
+
+    now = FIXED_NOW.replace(hour=hour)
+    monkeypatch.setattr("app.campaign_dispatch.utcnow", lambda: now)
+    monkeypatch.setattr(
+        "app.campaign_dispatch._current_hour", lambda session, value: hour
+    )
+
+
+def _patch_worker(monkeypatch, *, dialed: list[str] | None = None, hour: int = 10) -> None:
+    """Keep dispatch deterministic: no broker and a fake carrier."""
+
+    _patch_clock(monkeypatch, hour=hour)
+    monkeypatch.setattr("app.campaign_dispatch._publish", lambda *args: True)
+    seen = dialed if dialed is not None else []
+
+    def fake_dial(prepared):
+        seen.append(prepared.call.to_number)
+        return DialResult(
+            provider_call_id=f"CA_test_{len(seen)}",
+            from_number=prepared.number.number,
+            to_number=prepared.call.to_number,
+        )
+
+    monkeypatch.setattr("app.campaign_dispatch.dial_prepared_call", fake_dial)
+
+
+def _drain(
+    engine, monkeypatch, *, dialed: list[str] | None = None, hour: int = 10
+) -> list[dict]:
+    _patch_worker(monkeypatch, dialed=dialed, hour=hour)
+    with Session(engine) as session:
+        jobs = session.exec(
+            select(CampaignDispatchJob).where(
+                CampaignDispatchJob.workspace_id == DEMO_WORKSPACE_ID,
+                CampaignDispatchJob.status.in_(("queued", "claimed")),
+            )
+        ).all()
+        job_ids = [job.id for job in jobs]
+    results = []
+    for job_id in job_ids:
+        results.append(
+            process_job(
+                job_id,
+                DEMO_WORKSPACE_ID,
+                engine=engine,
+                now=FIXED_NOW.replace(hour=hour),
+                publish=lambda *_: True,
+            )
+        )
+    return results
 
 
 def test_list_campaigns_stats_and_filters(client: TestClient) -> None:
@@ -136,92 +198,91 @@ def test_campaign_lifecycle(client: TestClient) -> None:
 def test_campaign_dial_logs_call_and_updates_progress(
     client: TestClient, engine, monkeypatch
 ) -> None:
-    from app.carrier import DialResult
-    from app.models import Call
-
-    monkeypatch.setattr(
-        "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
-            provider_call_id="CA_campaign_test",
-            from_number=number.number,
-            to_number=to_number,
-        ),
-    )
-
+    _patch_clock(monkeypatch)
     missing_number = client.post("/api/v1/campaigns/camp_01/dial", json={})
     assert missing_number.status_code == 422
 
-    dialed = client.post(
+    accepted = client.post(
         "/api/v1/campaigns/camp_01/dial",
         json={"to_number": "+1 (415) 555-0123"},
+        headers={"Idempotency-Key": "dial-progress-1"},
     )
-    assert dialed.status_code == 200
-    body = dialed.json()
-    campaign = body["campaign"]
-    call = body["call"]
+    assert accepted.status_code == 202, accepted.text
+    body = accepted.json()
+    assert body["action"] == "dial"
+    assert body["enqueued"] == 1
+    assert body["campaign"]["completed"] == 268
+
+    dialed: list[str] = []
+    results = _drain(engine, monkeypatch, dialed=dialed)
+    assert results
+    assert dialed == ["4155550123"]
+
+    with Session(engine) as session:
+        call = session.exec(
+            select(Call).where(Call.to_number == "4155550123")
+        ).one()
+        campaign = client.get("/api/v1/campaigns/camp_01").json()
 
     assert campaign["completed"] == 269
-    assert campaign["connected"] == 0
-    assert campaign["connect_rate"] == 0
     assert campaign["status"] == "running"
-
-    assert call["status"] == "in_progress"
-    assert call["outcome"] == "Dialing"
-    assert call["agent_id"] == "lead-qualification-agent"
-    assert call["agent_name"] == "Lead Qualification Agent"
-    assert call["phone_number"] == "+1 (646) 555-0192"
-    assert call["to_number"] == "+1 (415) 555-0123"
-    assert call["provider_call_id"] == "CA_campaign_test"
-    assert call["duration_sec"] == 0
-
-    # Admission evidence is persisted on the admitted campaign call (development
-    # fallback here, so the timestamp is set and no entitlement id exists).
-    with Session(engine) as session:
-        stored = session.get(Call, call["id"])
-    assert stored.admission_checked_at is not None
-    assert stored.admission_entitlement_id is None
+    assert call.status == "in_progress"
+    assert call.outcome == "Dialing"
+    assert call.agent_id == "lead-qualification-agent"
+    assert call.campaign_id == "camp_01"
+    assert call.campaign_attempt_id is not None
+    assert call.admission_checked_at is not None
+    assert call.admission_entitlement_id is None
 
     calls = client.get("/api/v1/campaigns/camp_01/calls")
     assert calls.status_code == 200
     assert calls.json()["total"] == 1
-    assert calls.json()["items"][0]["id"] == call["id"]
+    assert calls.json()["items"][0]["id"] == call.id
 
-    telephony_calls = client.get(
-        "/api/v1/telephony/calls", params={"direction": "outbound"}
-    ).json()
-    assert telephony_calls["total"] == 3
+    replay = client.post(
+        "/api/v1/campaigns/camp_01/dial",
+        json={"to_number": "+1 (415) 555-0123"},
+        headers={"Idempotency-Key": "dial-progress-1"},
+    )
+    assert replay.status_code == 202
+    assert replay.json()["replayed"] is True
+    assert replay.json()["run_id"] == body["run_id"]
 
     not_running = client.post(
         "/api/v1/campaigns/camp_04/dial",
         json={"to_number": "+1 (415) 555-0123"},
     )
     assert not_running.status_code == 409
+    assert not_running.json()["detail"]["code"] == "campaign_not_running"
 
 
-def test_campaign_dial_requires_consent_and_dnc(client: TestClient, monkeypatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(
-        "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, **kwargs: calls.append(to_number),
+def test_campaign_dial_requires_consent_and_dnc(
+    client: TestClient, engine
+) -> None:
+    client.patch(
+        "/api/v1/campaigns/camp_01",
+        json={"consent_confirmed": False, "consent_source": "Previous opt-in"},
     )
-
-    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
     blocked = client.post(
         "/api/v1/campaigns/camp_01/dial",
         json={"to_number": "+1 (415) 555-0123"},
     )
     assert blocked.status_code == 409
-    assert "consent" in blocked.json()["detail"].lower()
+    assert blocked.json()["detail"]["code"] == "consent_withdrawn"
 
-    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": True})
+    client.patch(
+        "/api/v1/campaigns/camp_01",
+        json={"consent_confirmed": True, "consent_source": "Web form"},
+    )
     dnc = client.post(
         "/api/v1/campaigns/camp_01/dial",
         json={"to_number": "+1 (646) 555-0121"},
     )
     assert dnc.status_code == 409
-    assert "do-not-call" in dnc.json()["detail"].lower()
-    assert calls == []
+    assert dnc.json()["detail"]["code"] == "dnc"
 
+    with Session(engine) as session:
+        assert session.exec(select(CampaignDispatchJob)).all() == []
 
 def test_campaign_dnc_crud(client: TestClient) -> None:
     listing = client.get("/api/v1/campaigns/dnc")
@@ -347,24 +408,8 @@ def test_campaign_contact_import_csv(client: TestClient) -> None:
     assert empty.status_code == 422
 
 
-def test_campaign_run_dials_eligible_contacts(client: TestClient, monkeypatch) -> None:
-    from app.carrier import DialResult
-
-    monkeypatch.setattr(
-        "app.api.routes.campaigns._current_hour", lambda session: 10
-    )
-    dialed_numbers: list[str] = []
-
-    def fake_dial(number, to_number, agent_id=None, credentials=None, call_id=None):
-        dialed_numbers.append(to_number)
-        return DialResult(
-            provider_call_id=f"CA_run_{len(dialed_numbers)}",
-            from_number=number.number,
-            to_number=to_number,
-        )
-
-    monkeypatch.setattr("app.api.routes.campaigns.place_outbound_call", fake_dial)
-
+def test_campaign_run_dials_eligible_contacts(client: TestClient, engine, monkeypatch) -> None:
+    _patch_clock(monkeypatch)
     client.post(
         "/api/v1/campaigns/camp_01/contacts",
         json={
@@ -375,26 +420,23 @@ def test_campaign_run_dials_eligible_contacts(client: TestClient, monkeypatch) -
             ]
         },
     )
-    # Added to the list after import: the runner must re-check before dialing.
+    # Added to the list after import: the worker must re-check before dialing.
     client.post(
         "/api/v1/campaigns/dnc",
         json={"phone": "+1 (415) 555-0399", "reason": "Requested removal"},
     )
 
     run = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
-    assert run.status_code == 200, run.text
+    assert run.status_code == 202, run.text
     body = run.json()
-    assert body["dialed"] == 2
+    assert body["enqueued"] == 2
     assert body["skipped"] == 1
-    assert body["failed"] == 0
-    assert body["errors"] == []
-    assert dialed_numbers == ["4155550300", "4155550301"]
-    assert body["campaign"]["contacts"] == 3
-    assert body["campaign"]["completed"] == 2
-    assert body["campaign"]["status"] == "running"
-    assert len(body["calls"]) == 2
-    assert body["calls"][0]["status"] == "in_progress"
-    assert body["calls"][0]["to_number"] == "4155550300"
+    assert body["skip_reasons"] == {"dnc": 1}
+
+    dialed: list[str] = []
+    results = _drain(engine, monkeypatch, dialed=dialed)
+    assert sorted(dialed) == ["4155550300", "4155550301"], results
+    assert all(result["status"] in {"accepted", "terminal"} for result in results)
 
     contacts = client.get("/api/v1/campaigns/camp_01/contacts").json()["items"]
     statuses = {contact["phone"]: contact["status"] for contact in contacts}
@@ -402,61 +444,62 @@ def test_campaign_run_dials_eligible_contacts(client: TestClient, monkeypatch) -
     assert statuses["4155550301"] == "dialed"
     assert statuses["4155550399"] == "dnc"
 
+    dispatch = client.get("/api/v1/campaigns/camp_01/dispatch").json()
+    assert dispatch["progress"]["queued"] == 0
+    assert dispatch["progress"]["accepted"] == 2
+    assert len(dispatch["attempts"]) == 2
+
     calls = client.get("/api/v1/campaigns/camp_01/calls").json()
     assert calls["total"] == 2
 
 
 def test_campaign_run_enforces_window_consent_and_contacts(
-    client: TestClient, monkeypatch
+    client: TestClient, engine, monkeypatch
 ) -> None:
-    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
-    monkeypatch.setattr(
-        "app.api.routes.campaigns.place_outbound_call",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("dial should not be attempted")
-        ),
-    )
-
+    _patch_clock(monkeypatch, hour=10)
     no_contacts = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
     assert no_contacts.status_code == 409
-    assert "Import contacts" in no_contacts.json()["detail"]
+    assert "Import contacts" in no_contacts.json()["detail"]["message"]
 
     client.post(
         "/api/v1/campaigns/camp_01/contacts",
         json={"contacts": [{"phone": "+1 (415) 555-0400"}]},
     )
 
-    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 23)
-    closed = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
-    assert closed.status_code == 409
-    assert "calling window is closed" in closed.json()["detail"].lower()
+    queued = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
+    assert queued.status_code == 202
+    assert queued.json()["enqueued"] == 1
+    # Nothing is dialed synchronously. The job was enqueued inside the window,
+    # then the worker runs after it closes and must requeue it for the next one.
+    _patch_clock(monkeypatch, hour=23)
+    results = _drain(engine, monkeypatch, hour=23)
+    assert results
+    assert results[0]["reason"] == "calling_window"
+    assert client.get("/api/v1/campaigns/camp_01/calls").json()["total"] == 0
 
-    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
+    _patch_clock(monkeypatch, hour=10)
     client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
+    # Pause cancels the queued job; resume skips the contact because consent is
+    # now withdrawn, so the next run reports the explicit skip reason.
+    client.post("/api/v1/campaigns/camp_01/pause")
+    client.post("/api/v1/campaigns/camp_01/resume")
     no_consent = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
-    assert no_consent.status_code == 409
-    assert "consent" in no_consent.json()["detail"].lower()
+    assert no_consent.status_code == 202
+    assert no_consent.json()["enqueued"] == 0
+    assert no_consent.json()["skip_reasons"] == {"consent_withdrawn": 1}
 
-    client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": True})
+    client.patch(
+        "/api/v1/campaigns/camp_01",
+        json={"consent_confirmed": True, "consent_source": "Web form"},
+    )
     client.post("/api/v1/campaigns/camp_01/pause")
     paused = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
     assert paused.status_code == 409
-    assert "must be running" in paused.json()["detail"]
+    assert "must be running" in paused.json()["detail"]["message"]
 
 
-def test_campaign_run_stops_at_max_attempts(client: TestClient, monkeypatch) -> None:
-    from app.carrier import DialResult
-
-    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
-    monkeypatch.setattr(
-        "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
-            provider_call_id="CA_max_attempts",
-            from_number=number.number,
-            to_number=to_number,
-        ),
-    )
-
+def test_campaign_run_stops_at_max_attempts(client: TestClient, engine, monkeypatch) -> None:
+    _patch_clock(monkeypatch)
     client.post(
         "/api/v1/campaigns/camp_01/contacts",
         json={"contacts": [{"phone": "+1 (415) 555-0500", "name": "Once"}]},
@@ -464,8 +507,25 @@ def test_campaign_run_stops_at_max_attempts(client: TestClient, monkeypatch) -> 
     client.patch("/api/v1/campaigns/camp_01", json={"max_attempts": 1})
 
     first = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
-    assert first.status_code == 200, first.text
-    assert first.json()["dialed"] == 1
+    assert first.status_code == 202
+    assert first.json()["enqueued"] == 1
+    _drain(engine, monkeypatch)
+
+    contacts = client.get("/api/v1/campaigns/camp_01/contacts").json()["items"]
+    assert contacts[0]["status"] == "dialed"
+    assert contacts[0]["attempts"] == 1
+
+    # A terminal carrier outcome exhausts the single allowed attempt.
+    with Session(engine) as session:
+        call = session.exec(
+            select(Call).where(Call.to_number == "4155550500")
+        ).one()
+        call.status = "completed"
+        call.outcome = "No answer"
+        call.last_carrier_event_at = FIXED_NOW
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=FIXED_NOW)
+        session.commit()
 
     contacts = client.get("/api/v1/campaigns/camp_01/contacts").json()["items"]
     assert contacts[0]["status"] == "completed"
@@ -473,7 +533,7 @@ def test_campaign_run_stops_at_max_attempts(client: TestClient, monkeypatch) -> 
 
     second = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
     assert second.status_code == 409
-    assert "must be running" in second.json()["detail"]
+    assert second.json()["detail"]["code"] == "campaign_not_running"
     assert client.get("/api/v1/campaigns/camp_01").json()["status"] == "completed"
 
 
@@ -513,7 +573,6 @@ def test_campaign_validation(client: TestClient) -> None:
 def test_campaign_dispatch_pauses_and_resume_requires_license(
     client: TestClient, monkeypatch
 ) -> None:
-    monkeypatch.setattr("app.api.routes.campaigns._current_hour", lambda session: 10)
     from app.core.config import get_settings
 
     created = client.post(
@@ -525,6 +584,7 @@ def test_campaign_dispatch_pauses_and_resume_requires_license(
             "status": "running",
             "contacts": 5,
             "consent_confirmed": True,
+            "consent_source": "Web form",
         },
     )
     assert created.status_code == 201
@@ -576,27 +636,23 @@ def test_campaign_dispatch_pauses_and_resume_requires_license(
 def test_campaign_dial_persists_licensing_admission_evidence(
     client: TestClient, engine, license_service, monkeypatch
 ) -> None:
-    from app.carrier import DialResult
-    from app.models import Call
-
     _install_entitlement(
-        engine, license_service, base=real_now(), entitlement_id="ent_campaign"
+        engine,
+        license_service,
+        base=FIXED_NOW - timedelta(hours=1),
+        entitlement_id="ent_campaign",
     )
-    monkeypatch.setattr(
-        "app.api.routes.campaigns.place_outbound_call",
-        lambda number, to_number, agent_id=None, credentials=None, call_id=None: DialResult(
-            provider_call_id="CA_campaign_license",
-            from_number=number.number,
-            to_number=to_number,
-        ),
-    )
-    dialed = client.post(
+    _patch_clock(monkeypatch)
+    accepted = client.post(
         "/api/v1/campaigns/camp_01/dial",
         json={"to_number": "+1 (415) 555-0123"},
     )
-    assert dialed.status_code == 200, dialed.text
-    call_id = dialed.json()["call"]["id"]
+    assert accepted.status_code == 202, accepted.text
+    _drain(engine, monkeypatch)
+
     with Session(engine) as session:
-        stored = session.get(Call, call_id)
+        stored = session.exec(
+            select(Call).where(Call.to_number == "4155550123")
+        ).one()
     assert stored.admission_entitlement_id == "ent_campaign"
     assert stored.admission_checked_at is not None

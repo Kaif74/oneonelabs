@@ -55,6 +55,19 @@ class Settings(BaseSettings):
     knowledge_dispatch_grace_seconds: int = 30
     knowledge_recovery_interval_seconds: int = 30
 
+    # Durable campaign dispatch. Jobs are database rows; Redis only carries the
+    # job and workspace identifiers. A lease is short because the carrier call
+    # itself is never retried automatically after an ambiguous response.
+    campaign_job_lease_seconds: int = Field(default=120, ge=30, le=900)
+    campaign_recovery_interval_seconds: int = Field(default=30, ge=5, le=300)
+    campaign_dispatch_grace_seconds: int = Field(default=30, ge=5, le=300)
+    campaign_request_retention_days: int = Field(default=7, ge=1, le=90)
+    campaign_record_retention_days: int = Field(default=365, ge=7, le=3650)
+    campaign_capacity_retry_seconds: int = Field(default=15, ge=5, le=300)
+    campaign_ambiguous_hold_seconds: int = Field(default=3600, ge=300, le=86400)
+    campaign_resume_batch_limit: int = Field(default=25, ge=1, le=500)
+    voice_reservation_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+
     login_max_attempts: int = 8
     login_window_seconds: int = 300
     redis_url: str = ""

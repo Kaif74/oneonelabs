@@ -15,7 +15,7 @@ from alembic.script import ScriptDirectory
 from redis import RedisError
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.core.config import Settings, get_settings
 from app.diagnostics import bundle as diagnostic_bundle
@@ -28,7 +28,7 @@ from app.diagnostics.checks import (
 from app.diagnostics.models import CheckResult, DiagnosticReport
 from app.diagnostics.redaction import SecretRedactor
 from app.diagnostics.runner import run_diagnostics
-from app.models import KnowledgeJob
+from app.models import CampaignAttempt, CampaignDispatchJob, KnowledgeJob
 from app.voice_registry import WORKERS_KEY
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
@@ -109,6 +109,8 @@ def migrated_engine(tmp_path: Path) -> Engine:
         connect_args={"check_same_thread": False},
     )
     KnowledgeJob.__table__.create(engine)
+    CampaignDispatchJob.__table__.create(engine)
+    CampaignAttempt.__table__.create(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"
@@ -198,11 +200,11 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
     assert report.overall_status == "healthy"
     assert report.exit_code == 0
     assert report.summary == {
-        "healthy": 9,
+        "healthy": 10,
         "failed": 0,
         "unavailable": 0,
         "unconfigured": 2,
-        "total": 11,
+        "total": 12,
     }
     assert [check.id for check in report.checks] == [
         "APP-001",
@@ -216,6 +218,7 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
         "LICENSE-001",
         "VOICE-001",
         "KNOWLEDGE-001",
+        "CAMPAIGN-001",
     ]
     for check in report.checks:
         assert check.duration_ms >= 0
@@ -484,6 +487,104 @@ def test_knowledge_worker_stopped_is_unavailable(migrated_engine, tmp_path):
     knowledge = _check(report, "KNOWLEDGE-001")
     assert knowledge.status == "unavailable"
     assert "worker may be stopped" in knowledge.summary
+
+
+def test_campaign_dispatch_reports_leases_queue_and_reconciliation(
+    migrated_engine, tmp_path
+):
+    now = FIXED_NOW
+    with Session(migrated_engine) as session:
+        session.add(
+            CampaignDispatchJob(
+                id="cdj_expired",
+                workspace_id="ws_diag",
+                campaign_id="camp_diag",
+                contact_id=1,
+                status="dialing",
+                eligible_at=now - timedelta(minutes=2),
+                lease_expires_at=now - timedelta(seconds=30),
+                created_at=now - timedelta(minutes=2),
+                updated_at=now - timedelta(minutes=1),
+            )
+        )
+        session.commit()
+    settings = _settings(tmp_path)
+    report = _run(settings, migrated_engine, FakeRedis())
+    campaign = _check(report, "CAMPAIGN-001")
+    assert campaign.status == "failed"
+    assert campaign.details["expired_leases"] == 1
+    assert "expired" in campaign.summary
+
+    with Session(migrated_engine) as session:
+        job = session.get(CampaignDispatchJob, "cdj_expired")
+        assert job is not None
+        job.status = "queued"
+        job.lease_expires_at = None
+        job.claimed_by = None
+        job.claim_token = None
+        job.created_at = now - timedelta(minutes=5)
+        job.updated_at = now - timedelta(minutes=5)
+        session.add(job)
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    campaign = _check(report, "CAMPAIGN-001")
+    assert campaign.status == "unavailable"
+    assert campaign.details["stalled_queued"] == 1
+    assert "worker may be stopped" in campaign.summary
+
+    with Session(migrated_engine) as session:
+        job = session.get(CampaignDispatchJob, "cdj_expired")
+        assert job is not None
+        job.status = "accepted"
+        session.add(job)
+        session.add(
+            CampaignAttempt(
+                workspace_id="ws_diag",
+                campaign_id="camp_diag",
+                contact_id=1,
+                job_id="cdj_expired",
+                attempt_number=1,
+                status="ambiguous",
+                created_at=now - timedelta(minutes=3),
+                updated_at=now - timedelta(minutes=3),
+            )
+        )
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    campaign = _check(report, "CAMPAIGN-001")
+    assert campaign.status == "unavailable"
+    assert campaign.details["ambiguous_attempts"] == 1
+    assert "operator reconciliation" in campaign.summary
+
+    with Session(migrated_engine) as session:
+        attempt = session.exec(select(CampaignAttempt)).one()
+        attempt.status = "failed"
+        attempt.updated_at = now
+        job = session.get(CampaignDispatchJob, "cdj_expired")
+        assert job is not None
+        job.status = "blocked"
+        job.pause_reason = "consent"
+        job.updated_at = now
+        session.add(attempt)
+        session.add(job)
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    campaign = _check(report, "CAMPAIGN-001")
+    assert campaign.status == "unavailable"
+    assert campaign.details["blocked_jobs"] == 1
+    assert "blocked" in campaign.summary
+
+    with Session(migrated_engine) as session:
+        job = session.get(CampaignDispatchJob, "cdj_expired")
+        assert job is not None
+        job.status = "terminal"
+        job.pause_reason = ""
+        session.add(job)
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    campaign = _check(report, "CAMPAIGN-001")
+    assert campaign.status == "healthy"
+    assert campaign.details["ambiguous_attempts"] == 0
 
 
 def test_optional_integration_partial_configuration_fails(migrated_engine, tmp_path):

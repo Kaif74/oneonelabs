@@ -1,64 +1,59 @@
 import csv
 import io
-from datetime import UTC, datetime
 from typing import Annotated
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, File, Header, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from app.api.deps import PaginationDep, WorkspaceSessionDep
-from app.call_control import (
-    apply_dial_accepted,
-    mark_call_ambiguous,
-    mark_call_failed,
-    mark_pending_outbound_call,
-    resolve_outbound_credentials,
+from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
+from app.campaign_dispatch import (
+    CampaignDispatchError,
+    EnqueuedDispatch,
+    cancel_campaign_dispatch,
+    dispatch_progress,
+    enqueue_dial,
+    enqueue_run,
+    reconcile_attempt,
 )
-from app.carrier import (
-    CarrierAmbiguousError,
-    CarrierRequestError,
-    CarrierUnavailableError,
-    place_outbound_call,
+from app.campaign_dispatch import (
+    pause_campaign as pause_campaign_dispatch,
 )
-from app.compliance import (
-    DncViolationError,
-    ensure_not_dnc,
-    is_on_dnc,
-    normalize_phone,
+from app.campaign_dispatch import (
+    resume_campaign as resume_campaign_dispatch,
 )
-from app.licensing.admission import (
-    admission_error,
-    evaluate_admission,
-    require_admission,
-)
-from app.licensing.verify import LicenseDecision, decision_allows_admission
+from app.compliance import normalize_phone
 from app.models import (
     Agent,
     Call,
+    CampaignAttempt,
     CampaignContact,
+    CampaignDispatchJob,
     DoNotCallEntry,
     OutboundCampaign,
     PhoneNumber,
-    Workspace,
     utcnow,
 )
 from app.schemas import (
+    CampaignAttemptRead,
+    CampaignAttemptReconcile,
     CampaignCallList,
     CampaignCallRead,
     CampaignContactBulkCreate,
+    CampaignContactConsentUpdate,
     CampaignContactImportResult,
     CampaignContactList,
     CampaignContactRead,
     CampaignCreate,
     CampaignDialRequest,
-    CampaignDialResult,
+    CampaignDispatchAccepted,
+    CampaignDispatchJobRead,
+    CampaignDispatchProgress,
+    CampaignDispatchStatus,
     CampaignList,
     CampaignRead,
     CampaignRunRequest,
-    CampaignRunResult,
     CampaignStats,
     CampaignStatus,
     CampaignUpdate,
@@ -104,36 +99,6 @@ def validate_window(start: int, end: int) -> None:
 LICENSE_PAUSE_REASON = "license"
 
 
-def _pause_for_license(
-    session: Session, campaign: OutboundCampaign, *, reason: str = LICENSE_PAUSE_REASON
-) -> None:
-    """Persist a license-related pause so queued work stays blocked."""
-
-    campaign.status = "paused"
-    campaign.pause_reason = reason[:40]
-    campaign.paused_at = utcnow()
-    campaign.updated_at = utcnow()
-    session.add(campaign)
-    session.commit()
-
-
-def _require_campaign_admission(
-    session: Session, campaign: OutboundCampaign, *, action: str
-) -> LicenseDecision:
-    """Recheck local admission before a campaign dial; pause the campaign if denied.
-
-    The check happens immediately before the carrier request and performs no
-    network I/O, so a licensing-service outage cannot admit a dial. The accepted
-    decision is returned so callers persist admission evidence on the call.
-    """
-
-    decision = evaluate_admission(session)
-    if not decision_allows_admission(decision):
-        _pause_for_license(session, campaign)
-        raise admission_error(decision, action=action)
-    return decision
-
-
 def campaign_payload(
     session: Session, campaign: OutboundCampaign, agents: dict[str, Agent]
 ) -> dict[str, object]:
@@ -156,6 +121,10 @@ def campaign_payload(
         "max_attempts": campaign.max_attempts,
         "retry_delays_minutes": campaign.retry_delays_minutes,
         "consent_confirmed": campaign.consent_confirmed,
+        "consent_source": campaign.consent_source,
+        "consent_confirmed_at": campaign.consent_confirmed_at,
+        "consent_confirmed_by": campaign.consent_confirmed_by,
+        "consent_withdrawn_at": campaign.consent_withdrawn_at,
         "pause_reason": campaign.pause_reason,
         "paused_at": campaign.paused_at,
         "dnc_synced_at": campaign.dnc_synced_at,
@@ -203,25 +172,72 @@ def contact_payload(contact: CampaignContact) -> dict[str, object]:
         "attempts": contact.attempts,
         "last_attempt_at": contact.last_attempt_at,
         "last_call_id": contact.last_call_id,
+        "last_outcome": contact.last_outcome,
+        "next_attempt_at": contact.next_attempt_at,
+        "consent_confirmed": contact.consent_confirmed,
+        "consent_source": contact.consent_source,
+        "consent_confirmed_at": contact.consent_confirmed_at,
+        "consent_confirmed_by": contact.consent_confirmed_by,
+        "consent_note": contact.consent_note,
+        "consent_withdrawn_at": contact.consent_withdrawn_at,
         "created_at": contact.created_at,
         "updated_at": contact.updated_at,
     }
 
 
-def _current_hour(session: Session) -> int:
-    workspace_id = getattr(session, "workspace_id", None)
-    workspace = session.get(Workspace, workspace_id) if workspace_id else None
-    timezone = workspace.timezone if workspace else "UTC"
-    try:
-        zone = ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, ValueError):
-        zone = UTC
-    return datetime.now(zone).hour
+def _dispatch_http_error(exc: CampaignDispatchError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status_code,
+        detail={"code": exc.code, "message": exc.detail},
+    )
 
 
-def _calling_window_open(session: Session, campaign: OutboundCampaign) -> bool:
-    hour = _current_hour(session)
-    return campaign.calling_window_start <= hour < campaign.calling_window_end
+def _accepted_payload(
+    session: Session, campaign: OutboundCampaign, result: EnqueuedDispatch
+) -> CampaignDispatchAccepted:
+    return CampaignDispatchAccepted(
+        run_id=result.run.id,
+        campaign_id=campaign.id,
+        action=result.run.action,
+        status=result.run.status,
+        enqueued=result.enqueued,
+        skipped=result.skipped,
+        job_ids=result.job_ids,
+        skip_reasons=result.skip_reasons,
+        contact_id=(
+            int(result.run.response_body["contact_id"])
+            if result.run.response_body.get("contact_id") is not None
+            else None
+        ),
+        duplicate=result.duplicate,
+        replayed=result.replayed,
+        campaign=campaign_read(session, campaign),
+    )
+
+
+def _attempt_payload(session: Session, attempt: CampaignAttempt) -> CampaignAttemptRead:
+    contact = session.get(CampaignContact, attempt.contact_id)
+    call = session.get(Call, attempt.call_id) if attempt.call_id else None
+    return CampaignAttemptRead(
+        id=attempt.id or 0,
+        campaign_id=attempt.campaign_id,
+        contact_id=attempt.contact_id,
+        phone=contact.phone if contact else "",
+        name=contact.name if contact else "",
+        attempt_number=attempt.attempt_number,
+        status=attempt.status,
+        outcome=attempt.outcome,
+        error=attempt.error,
+        provider_call_id=attempt.provider_call_id,
+        call_id=attempt.call_id,
+        call_status=call.status if call else None,
+        carrier_request_state=call.carrier_request_state if call else None,
+        dialed_at=attempt.dialed_at,
+        accepted_at=attempt.accepted_at,
+        ended_at=attempt.ended_at,
+        reconciled_at=attempt.reconciled_at,
+        reconciled_by=attempt.reconciled_by,
+    )
 
 
 def _refresh_campaign_counts(session: Session, campaign: OutboundCampaign) -> None:
@@ -295,23 +311,6 @@ def _import_contacts(
         dnc=dnc,
         total=total,
     )
-
-
-def _contact_eligible(
-    contact: CampaignContact, campaign: OutboundCampaign, now: datetime
-) -> bool:
-    if contact.status == "pending":
-        return True
-    if contact.status != "dialed" or contact.attempts >= campaign.max_attempts:
-        return False
-    if contact.last_attempt_at is None:
-        return True
-    delays = campaign.retry_delays_minutes or []
-    delay = delays[min(contact.attempts - 1, len(delays) - 1)] if delays else 0
-    last_attempt = contact.last_attempt_at
-    if last_attempt.tzinfo is None:
-        last_attempt = last_attempt.replace(tzinfo=UTC)
-    return (now - last_attempt).total_seconds() >= delay * 60
 
 
 @router.post(
@@ -428,191 +427,75 @@ def delete_contact(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/{campaign_id}/run", response_model=CampaignRunResult)
+@router.post(
+    "/{campaign_id}/contacts/{contact_id}/consent",
+    response_model=CampaignContactRead,
+)
+def update_contact_consent(
+    campaign_id: str,
+    contact_id: int,
+    payload: CampaignContactConsentUpdate,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+) -> CampaignContactRead:
+    """Record explicit per-contact consent evidence, or withdraw it."""
+
+    campaign = get_campaign_or_404(session, campaign_id)
+    contact = session.get(CampaignContact, contact_id)
+    if contact is None or contact.campaign_id != campaign.id:
+        raise HTTPException(status_code=404, detail="Contact not found")
+    now = utcnow()
+    if payload.consent_confirmed:
+        source = payload.consent_source.strip()
+        if not source:
+            raise HTTPException(
+                status_code=422,
+                detail="Consent source is required when confirming consent",
+            )
+        contact.consent_confirmed = True
+        contact.consent_source = source[:80]
+        contact.consent_confirmed_at = now
+        contact.consent_confirmed_by = principal.user.email[:200]
+        contact.consent_withdrawn_at = None
+        contact.consent_note = payload.note[:500]
+    else:
+        contact.consent_confirmed = False
+        contact.consent_withdrawn_at = now
+        contact.consent_confirmed_by = principal.user.email[:200]
+        contact.consent_note = payload.note[:500]
+    contact.updated_at = now
+    session.add(contact)
+    session.commit()
+    session.refresh(contact)
+    return CampaignContactRead(**contact_payload(contact))
+
+
+@router.post(
+    "/{campaign_id}/run",
+    response_model=CampaignDispatchAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 def run_campaign(
     campaign_id: str,
     payload: CampaignRunRequest,
     session: WorkspaceSessionDep,
-) -> CampaignRunResult:
+    principal: PrincipalDep,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", max_length=128)] = "",
+) -> CampaignDispatchAccepted:
+    """Queue eligible contacts and return before any carrier request is made."""
+
     campaign = get_campaign_or_404(session, campaign_id)
-    if campaign.status != "running":
-        raise HTTPException(status_code=409, detail="Campaign must be running to dial")
-    if not campaign.consent_confirmed:
-        raise HTTPException(
-            status_code=409,
-            detail="Confirm calling consent before dialing this campaign",
-        )
-    if not _calling_window_open(session, campaign):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "The calling window is closed. Dialing is allowed between "
-                f"{campaign.calling_window_start}:00 and {campaign.calling_window_end}:00."
-            ),
-        )
-    _require_campaign_admission(session, campaign, action="Run a campaign")
-
-    contacts = session.exec(
-        select(CampaignContact).where(CampaignContact.campaign_id == campaign.id)
-    ).all()
-    if not contacts:
-        raise HTTPException(
-            status_code=409,
-            detail="Import contacts before running this campaign",
-        )
-
-    number = session.exec(
-        select(PhoneNumber)
-        .where(PhoneNumber.status == "active", PhoneNumber.agent_id == campaign.agent_id)
-        .order_by(PhoneNumber.id)
-    ).first()
-    if number is None:
-        number = session.exec(
-            select(PhoneNumber).where(PhoneNumber.status == "active").order_by(PhoneNumber.id)
-        ).first()
-    if number is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Assign an active phone number before running a campaign",
-        )
-
-    now = utcnow()
-    eligible = [
-        contact
-        for contact in contacts
-        if _contact_eligible(contact, campaign, now)
-    ][: payload.limit]
-    dialed = skipped = failed = 0
-    errors: list[str] = []
-    calls: list[CampaignCallRead] = []
-    error_status = status.HTTP_409_CONFLICT
-    agents = agent_lookup(session)
-
-    for contact in eligible:
-        if is_on_dnc(session, contact.phone):
-            contact.status = "dnc"
-            contact.updated_at = now
-            session.add(contact)
-            skipped += 1
-            continue
-        credentials = None
-        if number.provider == "Twilio":
-            try:
-                credentials = resolve_outbound_credentials(session, number)
-            except CarrierUnavailableError as exc:
-                failed += 1
-                errors.append(str(exc))
-                error_status = status.HTTP_409_CONFLICT
-                break
-        # Persist the call before dialing so an early status callback can be
-        # reconciled by ``call_id`` instead of being dropped.
-        contact_admission = _require_campaign_admission(
-            session, campaign, action="Dial a campaign contact"
-        )
-        call = mark_pending_outbound_call(
+    try:
+        result = enqueue_run(
             session,
-            number,
-            to_number=contact.phone,
-            agent_id=campaign.agent_id,
-            summary=(
-                f"Outbound campaign [{campaign.id}] {campaign.name}. "
-                f"Contact {contact.name or contact.phone}."
-            ),
-            account_sid=credentials.account_sid if credentials is not None else "",
-            admission_entitlement_id=contact_admission.entitlement_id,
-            admission_expires_at=contact_admission.expires_at,
-            admission_checked_at=utcnow(),
+            campaign,
+            limit=payload.limit,
+            idempotency_key=idempotency_key,
+            requested_by=principal.user.email,
         )
-        session.commit()
-        try:
-            result = place_outbound_call(
-                number,
-                contact.phone,
-                agent_id=campaign.agent_id,
-                credentials=credentials,
-                call_id=call.id,
-            )
-        except CarrierUnavailableError as exc:
-            session.delete(call)
-            session.commit()
-            failed += 1
-            errors.append(str(exc))
-            error_status = status.HTTP_409_CONFLICT
-            break
-        except CarrierAmbiguousError as exc:
-            mark_call_ambiguous(session, call)
-            session.commit()
-            failed += 1
-            errors.append(
-                f"{exc}. Reference call {call.id}; do not redial automatically."
-            )
-            error_status = status.HTTP_502_BAD_GATEWAY
-            break
-        except CarrierRequestError as exc:
-            mark_call_failed(session, call, "Carrier rejected call")
-            session.commit()
-            failed += 1
-            errors.append(str(exc))
-            error_status = status.HTTP_502_BAD_GATEWAY
-            break
-        if not apply_dial_accepted(session, call, result):
-            session.commit()
-            failed += 1
-            errors.append(
-                f"Carrier identity conflict for call {call.id}; "
-                "manual reconciliation is required."
-            )
-            error_status = status.HTTP_502_BAD_GATEWAY
-            break
-
-        contact.attempts += 1
-        contact.last_attempt_at = now
-        contact.last_call_id = call.id
-        contact.status = (
-            "completed" if contact.attempts >= campaign.max_attempts else "dialed"
-        )
-        contact.updated_at = now
-        session.add(contact)
-        dialed += 1
-        calls.append(
-            CampaignCallRead(
-                **call_payload(call, {number.id: number}, agents)  # type: ignore[arg-type]
-            )
-        )
-        _refresh_campaign_counts(session, campaign)
-        session.commit()
-
-    _refresh_campaign_counts(session, campaign)
-    session.commit()
-    session.refresh(campaign)
-
-    if dialed == 0 and errors:
-        raise HTTPException(status_code=error_status, detail=errors[0])
-
-    if campaign.status == "completed":
-        from app.webhooks import emit_event
-
-        emit_event(
-            session,
-            "campaign.completed",
-            {
-                "campaign_id": campaign.id,
-                "name": campaign.name,
-                "agent_id": campaign.agent_id,
-                "contacts": campaign.contacts,
-                "connected": campaign.connected,
-                "meetings_booked": campaign.meetings_booked,
-            },
-        )
-
-    return CampaignRunResult(
-        campaign=campaign_read(session, campaign),
-        dialed=dialed,
-        skipped=skipped,
-        failed=failed,
-        errors=errors,
-        calls=calls,
-    )
+    except CampaignDispatchError as exc:
+        raise _dispatch_http_error(exc) from exc
+    return _accepted_payload(session, campaign, result)
 
 
 @router.get("", response_model=CampaignList)
@@ -690,9 +573,19 @@ def campaign_stats(session: WorkspaceSessionDep) -> CampaignStats:
 
 
 @router.post("", response_model=CampaignRead, status_code=status.HTTP_201_CREATED)
-def create_campaign(payload: CampaignCreate, session: WorkspaceSessionDep) -> CampaignRead:
+def create_campaign(
+    payload: CampaignCreate,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+) -> CampaignRead:
     agent = validate_agent(session, payload.agent_id)
     validate_window(payload.calling_window_start, payload.calling_window_end)
+    consent_source = payload.consent_source.strip()
+    if payload.consent_confirmed and not consent_source:
+        raise HTTPException(
+            status_code=422,
+            detail="Consent source is required when confirming calling consent",
+        )
 
     campaign_id = payload.id or f"camp_{uuid4().hex}"
     if session.get(OutboundCampaign, campaign_id) is not None:
@@ -700,6 +593,7 @@ def create_campaign(payload: CampaignCreate, session: WorkspaceSessionDep) -> Ca
             status_code=409, detail=f"Campaign '{campaign_id}' already exists"
         )
 
+    now = utcnow()
     campaign = OutboundCampaign(
         id=campaign_id,
         name=payload.name.strip(),
@@ -712,7 +606,11 @@ def create_campaign(payload: CampaignCreate, session: WorkspaceSessionDep) -> Ca
         max_attempts=payload.max_attempts,
         retry_delays_minutes=payload.retry_delays_minutes,
         consent_confirmed=payload.consent_confirmed,
-        dnc_synced_at=utcnow(),
+        consent_source=consent_source,
+        consent_confirmed_at=now if payload.consent_confirmed else None,
+        consent_confirmed_by=principal.user.email if payload.consent_confirmed else "",
+        consent_withdrawn_at=None,
+        dnc_synced_at=now,
     )
     session.add(campaign)
     session.commit()
@@ -793,7 +691,10 @@ def get_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead
 
 @router.patch("/{campaign_id}", response_model=CampaignRead)
 def update_campaign(
-    campaign_id: str, payload: CampaignUpdate, session: WorkspaceSessionDep
+    campaign_id: str,
+    payload: CampaignUpdate,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
 ) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
     data = payload.model_dump(exclude_unset=True)
@@ -804,25 +705,65 @@ def update_campaign(
     end = data.get("calling_window_end", campaign.calling_window_end)
     validate_window(start, end)
 
+    new_status = data.pop("status", None)
+    consent_confirmed = data.pop("consent_confirmed", None)
+    consent_source = data.pop("consent_source", None)
+    now = utcnow()
+    if consent_confirmed is not None:
+        if consent_confirmed:
+            source = (
+                consent_source
+                if consent_source is not None
+                else campaign.consent_source
+            ).strip()
+            if not source:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Consent source is required when confirming calling consent",
+                )
+            campaign.consent_confirmed = True
+            campaign.consent_source = source[:80]
+            campaign.consent_confirmed_at = now
+            campaign.consent_confirmed_by = principal.user.email[:64]
+            campaign.consent_withdrawn_at = None
+        else:
+            campaign.consent_confirmed = False
+            campaign.consent_withdrawn_at = now
+            campaign.consent_confirmed_by = principal.user.email[:64]
+    elif consent_source is not None:
+        if not campaign.consent_confirmed:
+            raise HTTPException(
+                status_code=422,
+                detail="Confirm calling consent before recording a consent source",
+            )
+        campaign.consent_source = consent_source.strip()[:80]
+
     for field, value in data.items():
         setattr(campaign, field, value.strip() if isinstance(value, str) else value)
 
-    if "status" in data:
-        # A direct status change must not bypass the resume gating: starting a
-        # campaign requires admission, and pausing records a manual reason so a
-        # license pause is distinguishable. Consent/DNC/window are rechecked at
-        # dispatch time.
-        if data["status"] == "running":
-            require_admission(session, action="Resume a campaign")
+    if new_status == "running":
+        # A direct status change must not bypass the resume gating. This also
+        # requeues blocked work after an explicit license renewal; every job is
+        # rechecked immediately before dialing.
+        try:
+            resume_campaign_dispatch(
+                session, campaign, requested_by=principal.user.email, now=now
+            )
+        except CampaignDispatchError as exc:
+            raise _dispatch_http_error(exc) from exc
+    elif new_status == "paused":
+        pause_campaign_dispatch(
+            session, campaign, reason="manual", now=now, block_pending=False
+        )
+    elif new_status is not None:
+        campaign.status = new_status
+        if new_status in {"draft", "scheduled"}:
             campaign.pause_reason = ""
             campaign.paused_at = None
-        elif data["status"] == "paused":
-            campaign.pause_reason = "manual"
-            campaign.paused_at = utcnow()
 
     if campaign.completed >= campaign.contacts and campaign.contacts > 0:
         campaign.status = "completed"
-    campaign.updated_at = utcnow()
+    campaign.updated_at = now
     session.add(campaign)
     session.commit()
     session.refresh(campaign)
@@ -832,6 +773,7 @@ def update_campaign(
 @router.delete("/{campaign_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Response:
     campaign = get_campaign_or_404(session, campaign_id)
+    cancel_campaign_dispatch(session, campaign)
     session.delete(campaign)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -842,18 +784,15 @@ def pause_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRe
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status != "running":
         raise HTTPException(status_code=409, detail="Only running campaigns can be paused")
-    campaign.status = "paused"
-    campaign.pause_reason = "manual"
-    campaign.paused_at = utcnow()
-    campaign.updated_at = utcnow()
-    session.add(campaign)
-    session.commit()
+    pause_campaign_dispatch(session, campaign, reason="manual", block_pending=False)
     session.refresh(campaign)
     return campaign_read(session, campaign)
 
 
 @router.post("/{campaign_id}/resume", response_model=CampaignRead)
-def resume_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
+def resume_campaign(
+    campaign_id: str, session: WorkspaceSessionDep, principal: PrincipalDep
+) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status not in ("paused", "scheduled", "draft"):
         raise HTTPException(
@@ -862,16 +801,14 @@ def resume_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignR
     if campaign.completed >= campaign.contacts and campaign.contacts > 0:
         raise HTTPException(status_code=409, detail="Campaign has no remaining contacts")
     # Resuming is an explicit, authorized action. Renewal never runs this
-    # automatically; consent, DNC, destination, calling-window and capacity are
-    # rechecked again at dispatch time.
-    require_admission(session, action="Resume a campaign")
-    campaign.status = "running"
-    campaign.pause_reason = ""
-    campaign.paused_at = None
-    campaign.start_date = campaign.start_date or utcnow()
-    campaign.updated_at = utcnow()
-    session.add(campaign)
-    session.commit()
+    # automatically; consent, DNC, destination, calling-window, attempt limits
+    # and capacity are rechecked again at dispatch time.
+    try:
+        resume_campaign_dispatch(
+            session, campaign, requested_by=principal.user.email
+        )
+    except CampaignDispatchError as exc:
+        raise _dispatch_http_error(exc) from exc
     session.refresh(campaign)
     return campaign_read(session, campaign)
 
@@ -895,6 +832,10 @@ def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Campai
         max_attempts=source.max_attempts,
         retry_delays_minutes=source.retry_delays_minutes,
         consent_confirmed=source.consent_confirmed,
+        consent_source=source.consent_source,
+        consent_confirmed_at=source.consent_confirmed_at,
+        consent_confirmed_by=source.consent_confirmed_by,
+        consent_withdrawn_at=source.consent_withdrawn_at,
         dnc_synced_at=utcnow(),
     )
     session.add(copy)
@@ -903,140 +844,105 @@ def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Campai
     return campaign_read(session, copy)
 
 
-@router.post("/{campaign_id}/dial", response_model=CampaignDialResult)
+@router.post(
+    "/{campaign_id}/dial",
+    response_model=CampaignDispatchAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 def dial_campaign(
     campaign_id: str,
     payload: CampaignDialRequest,
     session: WorkspaceSessionDep,
-) -> CampaignDialResult:
+    principal: PrincipalDep,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", max_length=128)] = "",
+) -> CampaignDispatchAccepted:
+    """Record one durable dial request and return before the carrier call."""
+
     campaign = get_campaign_or_404(session, campaign_id)
-    if campaign.status != "running":
-        raise HTTPException(status_code=409, detail="Campaign must be running to dial")
-    if campaign.completed >= campaign.contacts:
-        campaign.status = "completed"
-        campaign.updated_at = utcnow()
-        session.add(campaign)
-        session.commit()
-        raise HTTPException(status_code=409, detail="Campaign has no remaining contacts")
-    if not campaign.consent_confirmed:
-        raise HTTPException(
-            status_code=409,
-            detail="Confirm calling consent before dialing this campaign",
-        )
-
-    number = session.exec(
-        select(PhoneNumber)
-        .where(PhoneNumber.status == "active", PhoneNumber.agent_id == campaign.agent_id)
-        .order_by(PhoneNumber.id)
-    ).first()
-    if number is None:
-        number = session.exec(
-            select(PhoneNumber).where(PhoneNumber.status == "active").order_by(PhoneNumber.id)
-        ).first()
-    if number is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Assign an active phone number before dialing a campaign",
-        )
-
     try:
-        ensure_not_dnc(session, payload.to_number)
-    except DncViolationError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    credentials = None
-    if number.provider == "Twilio":
-        try:
-            credentials = resolve_outbound_credentials(session, number)
-        except CarrierUnavailableError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    now = utcnow()
-    admission = _require_campaign_admission(
-        session, campaign, action="Dial a campaign contact"
-    )
-    # Persist the call before dialing so an early status callback reconciles by
-    # ``call_id``. An ambiguous dial failure must not be retried automatically.
-    call = mark_pending_outbound_call(
-        session,
-        number,
-        to_number=payload.to_number,
-        agent_id=campaign.agent_id,
-        summary=(
-            f"Outbound campaign [{campaign.id}] {campaign.name}. "
-            f"Attempt {campaign.completed + 1} of {campaign.contacts}."
-        ),
-        account_sid=credentials.account_sid if credentials is not None else "",
-        admission_entitlement_id=admission.entitlement_id,
-        admission_expires_at=admission.expires_at,
-        admission_checked_at=now,
-    )
-    session.commit()
-    try:
-        result = place_outbound_call(
-            number,
-            payload.to_number,
-            agent_id=campaign.agent_id,
-            credentials=credentials,
-            call_id=call.id,
-        )
-    except CarrierUnavailableError as exc:
-        session.delete(call)
-        session.commit()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except CarrierAmbiguousError as exc:
-        mark_call_ambiguous(session, call)
-        session.commit()
-        raise HTTPException(
-            status_code=502,
-            detail=f"{exc}. Reference call {call.id}; do not redial automatically.",
-        ) from exc
-    except CarrierRequestError as exc:
-        mark_call_failed(session, call, "Carrier rejected call")
-        session.commit()
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    if not apply_dial_accepted(session, call, result):
-        session.commit()
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Carrier identity conflict for call {call.id}; "
-                "manual reconciliation is required."
-            ),
-        )
-
-    campaign.completed += 1
-    if campaign.completed >= campaign.contacts:
-        campaign.status = "completed"
-    campaign.updated_at = now
-    session.add(campaign)
-    session.commit()
-    session.refresh(campaign)
-    session.refresh(call)
-    if campaign.status == "completed":
-        from app.webhooks import emit_event
-
-        emit_event(
+        result = enqueue_dial(
             session,
-            "campaign.completed",
-            {
-                "campaign_id": campaign.id,
-                "name": campaign.name,
-                "agent_id": campaign.agent_id,
-                "contacts": campaign.contacts,
-                "connected": campaign.connected,
-                "meetings_booked": campaign.meetings_booked,
-            },
+            campaign,
+            to_number=payload.to_number,
+            idempotency_key=idempotency_key,
+            requested_by=principal.user.email,
         )
+    except CampaignDispatchError as exc:
+        raise _dispatch_http_error(exc) from exc
+    return _accepted_payload(session, campaign, result)
 
-    agents = agent_lookup(session)
-    return CampaignDialResult(
-        campaign=campaign_read(session, campaign),
-        call=CampaignCallRead(
-            **call_payload(call, {number.id: number}, agents)  # type: ignore[arg-type]
-        ),
+
+@router.get("/{campaign_id}/dispatch", response_model=CampaignDispatchStatus)
+def get_campaign_dispatch(
+    campaign_id: str,
+    session: WorkspaceSessionDep,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> CampaignDispatchStatus:
+    campaign = get_campaign_or_404(session, campaign_id)
+    jobs = session.exec(
+        select(CampaignDispatchJob)
+        .where(CampaignDispatchJob.campaign_id == campaign.id)
+        .order_by(CampaignDispatchJob.updated_at.desc(), CampaignDispatchJob.id)
+        .limit(limit)
+    ).all()
+    attempts = session.exec(
+        select(CampaignAttempt)
+        .where(CampaignAttempt.campaign_id == campaign.id)
+        .order_by(CampaignAttempt.created_at.desc(), CampaignAttempt.id.desc())
+        .limit(limit)
+    ).all()
+    return CampaignDispatchStatus(
+        campaign_id=campaign.id,
+        progress=CampaignDispatchProgress(**dispatch_progress(session, campaign)),
+        jobs=[
+            CampaignDispatchJobRead(
+                id=job.id,
+                contact_id=job.contact_id,
+                kind=job.kind,
+                status=job.status,
+                attempt_count=job.attempt_count,
+                eligible_at=job.eligible_at,
+                dispatched_at=job.dispatched_at,
+                pause_reason=job.pause_reason,
+                last_error=job.last_error,
+                updated_at=job.updated_at,
+            )
+            for job in jobs
+        ],
+        attempts=[_attempt_payload(session, attempt) for attempt in attempts],
     )
+
+
+@router.post(
+    "/{campaign_id}/attempts/{attempt_id}/reconcile",
+    response_model=CampaignAttemptRead,
+)
+def reconcile_campaign_attempt(
+    campaign_id: str,
+    attempt_id: int,
+    payload: CampaignAttemptReconcile,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+) -> CampaignAttemptRead:
+    """Resolve an uncertain attempt only with explicit carrier evidence."""
+
+    campaign = get_campaign_or_404(session, campaign_id)
+    attempt = session.get(CampaignAttempt, attempt_id)
+    if attempt is None or attempt.campaign_id != campaign.id:
+        raise HTTPException(status_code=404, detail="Campaign attempt not found")
+    try:
+        reconcile_attempt(
+            session,
+            attempt,
+            resolution=payload.resolution,
+            provider_call_id=payload.provider_call_id,
+            note=payload.note,
+            actor=principal.user.email,
+        )
+    except CampaignDispatchError as exc:
+        raise _dispatch_http_error(exc) from exc
+    session.refresh(attempt)
+    return _attempt_payload(session, attempt)
 
 
 @router.get("/{campaign_id}/calls", response_model=CampaignCallList)

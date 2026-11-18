@@ -16,14 +16,14 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, func, inspect
+from sqlalchemy import create_engine, func, inspect, or_
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
@@ -34,6 +34,7 @@ from app.diagnostics.identity import build_identity
 from app.diagnostics.models import CheckStatus
 from app.diagnostics.redaction import SecretRedactor, redact_dsn, sanitize_hostname
 from app.limits import redis_client
+from app.models import CampaignAttempt, CampaignDispatchJob
 from app.voice_registry import WORKERS_KEY
 
 QUEUE_NAME = "knowledge"
@@ -802,6 +803,171 @@ def check_voice_workers(ctx: DiagnosticContext) -> ProbeResult:
     )
 
 
+def check_campaign_dispatch(ctx: DiagnosticContext) -> ProbeResult:
+    """Report durable campaign queue, lease and reconciliation health.
+
+    This probe is read-only. It never claims, requeues or dials work; it only
+    surfaces jobs that need a recovery pass or explicit operator reconciliation.
+    """
+
+    missing = _missing_sqlite_file(ctx)
+    if missing is not None:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                "Campaign dispatch state cannot be read because the SQLite database "
+                "file is missing."
+            ),
+            remediation="Initialize the development database before checking campaign workers.",
+            details={"database_available": False, "schema_ready": False},
+        )
+    now = ctx.now()
+    try:
+        with _engine_scope(ctx) as engine:
+            inspector = inspect(engine)
+            if not inspector.has_table(
+                "campaign_dispatch_jobs"
+            ) or not inspector.has_table("campaign_attempts"):
+                return ProbeResult(
+                    status="failed",
+                    summary="Campaign dispatch tables are missing.",
+                    remediation=(
+                        "Apply the latest database migrations before enabling campaign "
+                        "workers."
+                    ),
+                    details={"schema_ready": False},
+                )
+            with Session(engine) as session:
+                job_counts = {
+                    str(status): int(count)
+                    for status, count in session.exec(
+                        select(CampaignDispatchJob.status, func.count()).group_by(
+                            CampaignDispatchJob.status
+                        )
+                    ).all()
+                }
+                attempt_counts = {
+                    str(status): int(count)
+                    for status, count in session.exec(
+                        select(CampaignAttempt.status, func.count()).group_by(
+                            CampaignAttempt.status
+                        )
+                    ).all()
+                }
+                expired = int(
+                    session.exec(
+                        select(func.count())
+                        .select_from(CampaignDispatchJob)
+                        .where(
+                            CampaignDispatchJob.status.in_(("claimed", "dialing")),
+                            or_(
+                                CampaignDispatchJob.lease_expires_at.is_(None),
+                                CampaignDispatchJob.lease_expires_at < now,
+                            ),
+                        )
+                    ).one()
+                    or 0
+                )
+                grace = timedelta(
+                    seconds=max(1, int(ctx.settings.campaign_dispatch_grace_seconds))
+                )
+                stalled_queued = int(
+                    session.exec(
+                        select(func.count())
+                        .select_from(CampaignDispatchJob)
+                        .where(
+                            CampaignDispatchJob.status == "queued",
+                            CampaignDispatchJob.eligible_at <= now,
+                            CampaignDispatchJob.created_at < now - grace,
+                            or_(
+                                CampaignDispatchJob.dispatched_at.is_(None),
+                                CampaignDispatchJob.dispatched_at < now - grace,
+                            ),
+                        )
+                    ).one()
+                    or 0
+                )
+    except Exception as exc:  # noqa: BLE001 - surfaced as a bounded probe
+        return _exception_result(
+            ctx,
+            exc,
+            failure_summary="Could not read campaign dispatch health.",
+            remediation=(
+                "Verify database connectivity and the campaign dispatch migration, then "
+                "rerun diagnostics."
+            ),
+        )
+
+    details = {
+        "jobs": job_counts,
+        "attempts": attempt_counts,
+        "expired_leases": expired,
+        "stalled_queued": stalled_queued,
+        "ambiguous_attempts": attempt_counts.get("ambiguous", 0),
+        "blocked_jobs": job_counts.get("blocked", 0),
+    }
+    if expired:
+        return ProbeResult(
+            status="failed",
+            summary=(
+                f"{expired} campaign dispatch lease(s) expired; recovery has not "
+                "reconciled them."
+            ),
+            remediation=(
+                "Start campaign-recovery or run `python -m app.campaign_recovery`, then "
+                "review ambiguous attempts before dialing again."
+            ),
+            details=details,
+        )
+    if stalled_queued:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                f"{stalled_queued} eligible campaign job(s) have not been dispatched; "
+                "the campaign worker may be stopped."
+            ),
+            remediation=(
+                "Start campaign-worker, confirm queue depth falls, and check the worker "
+                "logs and Redis connectivity."
+            ),
+            details=details,
+        )
+    if details["ambiguous_attempts"]:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                f"{details['ambiguous_attempts']} campaign attempt(s) have an uncertain "
+                "carrier outcome and need operator reconciliation."
+            ),
+            remediation=(
+                "Use GET /api/v1/campaigns/{id}/dispatch and reconcile each attempt with "
+                "carrier evidence before retrying."
+            ),
+            details=details,
+        )
+    if details["blocked_jobs"]:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                f"{details['blocked_jobs']} campaign job(s) are blocked pending consent, "
+                "license, capacity or restore review."
+            ),
+            remediation=(
+                "Review the campaign pause reason, correct the blocking condition, and "
+                "explicitly resume the campaign."
+            ),
+            details=details,
+        )
+    return ProbeResult(
+        status="healthy",
+        summary=(
+            f"Campaign dispatch is idle or progressing; jobs {job_counts or {}}, "
+            f"attempts {attempt_counts or {}}."
+        ),
+        details=details,
+    )
+
+
 def _as_utc(value: Any) -> datetime | None:
     if isinstance(value, str):
         try:
@@ -1274,6 +1440,13 @@ def default_checks(*, include_external: bool = False) -> list[CheckSpec]:
             "Knowledge worker and queue readiness",
             check_knowledge_workers,
             depends_on=("DB-001", "SCHEMA-001", "REDIS-001"),
+        ),
+        _spec(
+            "CAMPAIGN-001",
+            "campaigns",
+            "Durable campaign dispatch and reconciliation",
+            check_campaign_dispatch,
+            depends_on=("DB-001", "SCHEMA-001"),
         ),
     ]
     if include_external:

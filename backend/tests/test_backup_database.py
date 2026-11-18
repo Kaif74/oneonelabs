@@ -255,8 +255,15 @@ def _seed_quarantine_fixture(url: str) -> None:
         "CREATE TABLE knowledge_indexes (workspace_id TEXT PRIMARY KEY, "
         "building_job_id TEXT, updated_at TEXT)",
         "CREATE TABLE calls (id TEXT PRIMARY KEY, status TEXT, ended_at TEXT, outcome TEXT)",
-        "CREATE TABLE outbound_campaigns (id TEXT PRIMARY KEY, status TEXT, updated_at TEXT)",
-        "CREATE TABLE campaign_contacts (id TEXT PRIMARY KEY, status TEXT, last_call_id TEXT)",
+        "CREATE TABLE outbound_campaigns (id TEXT PRIMARY KEY, status TEXT, pause_reason TEXT, "
+        "paused_at TEXT, updated_at TEXT)",
+        "CREATE TABLE campaign_contacts (id INTEGER PRIMARY KEY, status TEXT, "
+        "last_call_id TEXT, updated_at TEXT)",
+        "CREATE TABLE campaign_dispatch_jobs (id TEXT PRIMARY KEY, status TEXT, "
+        "pause_reason TEXT, last_error TEXT, claim_token TEXT, claimed_by TEXT, "
+        "lease_expires_at TEXT, dispatched_at TEXT, updated_at TEXT)",
+        "CREATE TABLE campaign_attempts (id INTEGER PRIMARY KEY, status TEXT, error TEXT, "
+        "contact_id INTEGER, updated_at TEXT)",
         "CREATE TABLE conversations (id TEXT PRIMARY KEY, outcome TEXT, updated_at TEXT)",
     ]
     with engine.begin() as connection:
@@ -317,11 +324,33 @@ def _seed_quarantine_fixture(url: str) -> None:
                 "('call_2','completed',NULL,'Completed')"
             )
         )
-        connection.execute(text("INSERT INTO outbound_campaigns VALUES ('camp_1','running',NULL)"))
+        connection.execute(
+            text(
+                "INSERT INTO outbound_campaigns VALUES "
+                "('camp_1','running',NULL,NULL,NULL)"
+            )
+        )
         connection.execute(
             text(
                 "INSERT INTO campaign_contacts VALUES "
-                "('cc_1','dialed','call_1'),('cc_2','pending',NULL),('cc_3','completed','call_2')"
+                "(1,'dialed','call_1',NULL),(2,'pending',NULL,NULL),"
+                "(3,'completed','call_2',NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO campaign_dispatch_jobs VALUES "
+                "('cdj_queued','queued','','','tok','worker',NULL,NULL,NULL),"
+                "('cdj_dialing','dialing','','','tok','worker',NULL,NULL,NULL),"
+                "('cdj_accepted','accepted','','','tok','worker',NULL,NULL,NULL),"
+                "('cdj_terminal','terminal','','',NULL,NULL,NULL,NULL,NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO campaign_attempts VALUES "
+                "(1,'dialing','',1,NULL),(2,'claimed','',2,NULL),"
+                "(3,'terminal','',3,NULL)"
             )
         )
         connection.execute(
@@ -344,7 +373,9 @@ def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
     assert counts["knowledge_indexes"] == 1
     assert counts["calls"] == 1
     assert counts["outbound_campaigns"] == 1
-    assert counts["campaign_contacts"] == 1
+    assert counts["campaign_contacts"] == 3
+    assert counts["campaign_dispatch_jobs"] == 3
+    assert counts["campaign_attempts"] == 2
     assert counts["conversations"] == 1
 
     engine = create_engine(url)
@@ -403,10 +434,36 @@ def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
         contacts = connection.execute(
             text("SELECT status FROM campaign_contacts ORDER BY id")
         ).all()
-        assert [row[0] for row in contacts] == ["interrupted", "pending", "completed"]
+        # Contacts attached to an uncertain restored attempt become ambiguous;
+        # the interrupted-call mapping also runs, but ambiguity wins because it
+        # is applied last. A terminal contact is untouched.
+        assert [row[0] for row in contacts] == ["ambiguous", "ambiguous", "completed"]
+        jobs = connection.execute(
+            text(
+                "SELECT id, status, pause_reason, claim_token, lease_expires_at "
+                "FROM campaign_dispatch_jobs ORDER BY id"
+            )
+        ).all()
+        assert jobs == [
+            ("cdj_accepted", "blocked", "restore_review", None, None),
+            ("cdj_dialing", "blocked", "restore_review", None, None),
+            ("cdj_queued", "blocked", "restore_review", None, None),
+            ("cdj_terminal", "terminal", "", None, None),
+        ]
+        attempts = connection.execute(
+            text("SELECT id, status, error FROM campaign_attempts ORDER BY id")
+        ).all()
+        assert [row[:2] for row in attempts] == [
+            (1, "ambiguous"),
+            (2, "ambiguous"),
+            (3, "terminal"),
+        ]
+        assert "Interrupted by backup restore" in attempts[0][2]
         assert connection.execute(
-            text("SELECT status FROM outbound_campaigns WHERE id = 'camp_1'")
-        ).scalar() == "paused"
+            text(
+                "SELECT status, pause_reason FROM outbound_campaigns WHERE id = 'camp_1'"
+            )
+        ).one() == ("paused", "restore")
         assert connection.execute(
             text("SELECT outcome FROM conversations WHERE id = 'conv_1'")
         ).scalar() == "Interrupted by restore"
@@ -419,6 +476,10 @@ def test_quarantine_marks_captured_in_flight_work(tmp_path: Path) -> None:
     assert second["knowledge_index_jobs"] == 0
     assert second["knowledge_index_versions"] == 0
     assert second["knowledge_indexes"] == 0
+    assert second["campaign_dispatch_jobs"] == 0
+    assert second["campaign_attempts"] == 0
+    assert second["campaign_contacts"] == 0
+    assert second["outbound_campaigns"] == 0
 
 
 def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
@@ -435,6 +496,8 @@ def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
         "knowledge_index_versions": 0,
         "knowledge_indexes": 0,
         "calls": 0,
+        "campaign_dispatch_jobs": 0,
+        "campaign_attempts": 0,
         "campaign_contacts": 0,
         "outbound_campaigns": 0,
         "conversations": 0,

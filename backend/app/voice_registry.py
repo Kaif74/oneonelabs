@@ -18,14 +18,19 @@ from app.limits import redis_client
 
 WORKERS_KEY = "oneone:voice:workers"
 INSTALLATION_SESSIONS_KEY = "oneone:voice:installation:sessions"
+INSTALLATION_RESERVATIONS_KEY = "oneone:voice:installation:reservations"
 GENERATION_KEY = "oneone:voice:generation"
 PROOF_PREFIX = "oneone:voice:proof:"
+RESERVATION_PREFIX = "oneone:voice:reservation:"
 
 _ADMIT = """
 local session_key = KEYS[1]
 local workspace_key = KEYS[2]
 local installation_key = KEYS[3]
 local generation_key = KEYS[4]
+local reservation_key = KEYS[5]
+local workspace_reservations_key = KEYS[6]
+local installation_reservations_key = KEYS[7]
 local now = tonumber(ARGV[1])
 local lease = tonumber(ARGV[2])
 local workspace_limit = tonumber(ARGV[3])
@@ -38,13 +43,25 @@ local floor = tonumber(ARGV[9 + worker_count] or '0')
 if redis.call('EXISTS', session_key) == 1 then
   return {0, 'already_owned', 0, ''}
 end
-redis.call('ZREMRANGEBYSCORE', workspace_key, '-inf', now)
-if redis.call('ZCARD', workspace_key) >= workspace_limit then
-  return {0, 'workspace_capacity', 0, ''}
-end
-redis.call('ZREMRANGEBYSCORE', installation_key, '-inf', now)
-if redis.call('ZCARD', installation_key) >= installation_limit then
-  return {0, 'installation_capacity', 0, ''}
+local reserved = redis.call('EXISTS', reservation_key)
+if reserved == 1 then
+  local reserved_workspace = redis.call('HGET', reservation_key, 'workspace_id') or ''
+  if reserved_workspace ~= workspace_id then
+    return {0, 'reservation_conflict', 0, ''}
+  end
+else
+  redis.call('ZREMRANGEBYSCORE', workspace_key, '-inf', now)
+  redis.call('ZREMRANGEBYSCORE', workspace_reservations_key, '-inf', now)
+  if redis.call('ZCARD', workspace_key)
+      + redis.call('ZCARD', workspace_reservations_key) >= workspace_limit then
+    return {0, 'workspace_capacity', 0, ''}
+  end
+  redis.call('ZREMRANGEBYSCORE', installation_key, '-inf', now)
+  redis.call('ZREMRANGEBYSCORE', installation_reservations_key, '-inf', now)
+  if redis.call('ZCARD', installation_key)
+      + redis.call('ZCARD', installation_reservations_key) >= installation_limit then
+    return {0, 'installation_capacity', 0, ''}
+  end
 end
 local best_id = ''
 local best_count = -1
@@ -76,6 +93,11 @@ if tonumber(redis.call('GET', generation_key) or '0') < floor then
 end
 local generation = redis.call('INCR', generation_key)
 local lease_until = now + lease
+if reserved == 1 then
+  redis.call('ZREM', workspace_reservations_key, session_id)
+  redis.call('ZREM', installation_reservations_key, session_id)
+  redis.call('DEL', reservation_key)
+end
 redis.call('ZADD', 'oneone:voice:worker:' .. best_id .. ':sessions', lease_until, session_id)
 redis.call('ZADD', workspace_key, lease_until, session_id)
 redis.call('ZADD', installation_key, lease_until, session_id)
@@ -92,6 +114,93 @@ redis.call(
 )
 redis.call('PEXPIRE', session_key, lease)
 return {1, best_id, generation, best_url}
+"""
+
+_RESERVE = """
+local session_key = KEYS[1]
+local reservation_key = KEYS[2]
+local workspace_reservations_key = KEYS[3]
+local installation_reservations_key = KEYS[4]
+local workspace_key = KEYS[5]
+local installation_key = KEYS[6]
+local now = tonumber(ARGV[1])
+local lease = tonumber(ARGV[2])
+local workspace_limit = tonumber(ARGV[3])
+local installation_limit = tonumber(ARGV[4])
+local reservation_id = ARGV[5]
+local workspace_id = ARGV[6]
+if redis.call('EXISTS', session_key) == 1 then
+  return {1, 'already_owned'}
+end
+if redis.call('EXISTS', reservation_key) == 1 then
+  local reserved_workspace = redis.call('HGET', reservation_key, 'workspace_id') or ''
+  if reserved_workspace ~= workspace_id then
+    return {0, 'reservation_conflict'}
+  end
+  local expires_at = now + lease
+  redis.call('HSET', reservation_key, 'expires_at', expires_at)
+  redis.call('ZADD', workspace_reservations_key, expires_at, reservation_id)
+  redis.call('ZADD', installation_reservations_key, expires_at, reservation_id)
+  redis.call('PEXPIRE', reservation_key, lease)
+  redis.call('PEXPIRE', workspace_reservations_key, lease * 2)
+  redis.call('PEXPIRE', installation_reservations_key, lease * 2)
+  return {1, 'reserved'}
+end
+redis.call('ZREMRANGEBYSCORE', workspace_key, '-inf', now)
+redis.call('ZREMRANGEBYSCORE', workspace_reservations_key, '-inf', now)
+if redis.call('ZCARD', workspace_key)
+    + redis.call('ZCARD', workspace_reservations_key) >= workspace_limit then
+  return {0, 'workspace_capacity'}
+end
+redis.call('ZREMRANGEBYSCORE', installation_key, '-inf', now)
+redis.call('ZREMRANGEBYSCORE', installation_reservations_key, '-inf', now)
+if redis.call('ZCARD', installation_key)
+    + redis.call('ZCARD', installation_reservations_key) >= installation_limit then
+  return {0, 'installation_capacity'}
+end
+local expires_at = now + lease
+redis.call('ZADD', workspace_reservations_key, expires_at, reservation_id)
+redis.call('ZADD', installation_reservations_key, expires_at, reservation_id)
+redis.call(
+  'HSET', reservation_key,
+  'workspace_id', workspace_id,
+  'expires_at', expires_at
+)
+redis.call('PEXPIRE', reservation_key, lease)
+redis.call('PEXPIRE', workspace_reservations_key, lease * 2)
+redis.call('PEXPIRE', installation_reservations_key, lease * 2)
+return {1, 'reserved'}
+"""
+
+_EXTEND_RESERVATION = """
+local reservation_key = KEYS[1]
+local workspace_reservations_key = KEYS[2]
+local installation_reservations_key = KEYS[3]
+local now = tonumber(ARGV[1])
+local lease = tonumber(ARGV[2])
+local reservation_id = ARGV[3]
+if redis.call('EXISTS', reservation_key) == 0 then
+  return 0
+end
+local expires_at = now + lease
+redis.call('HSET', reservation_key, 'expires_at', expires_at)
+redis.call('ZADD', workspace_reservations_key, expires_at, reservation_id)
+redis.call('ZADD', installation_reservations_key, expires_at, reservation_id)
+redis.call('PEXPIRE', reservation_key, lease)
+redis.call('PEXPIRE', workspace_reservations_key, lease * 2)
+redis.call('PEXPIRE', installation_reservations_key, lease * 2)
+return 1
+"""
+
+_RELEASE_RESERVATION = """
+local reservation_key = KEYS[1]
+local workspace_reservations_key = KEYS[2]
+local installation_reservations_key = KEYS[3]
+local reservation_id = ARGV[1]
+redis.call('DEL', reservation_key)
+redis.call('ZREM', workspace_reservations_key, reservation_id)
+redis.call('ZREM', installation_reservations_key, reservation_id)
+return 1
 """
 
 _RENEW = """
@@ -181,9 +290,16 @@ class _LocalSession:
     lease_until: float
 
 
+@dataclass
+class _LocalReservation:
+    workspace_id: str
+    expires_at: float
+
+
 _local_lock = threading.RLock()
 _local_workers: dict[str, _LocalWorker] = {}
 _local_sessions: dict[str, _LocalSession] = {}
+_local_reservations: dict[str, _LocalReservation] = {}
 _local_proofs: dict[str, float] = {}
 _local_generation = 0
 
@@ -219,6 +335,26 @@ def _workspace_sessions_key(workspace_id: str) -> str:
 
 def _session_key(session_id: str) -> str:
     return f"oneone:voice:session:{session_id}"
+
+
+def _reservation_key(reservation_id: str) -> str:
+    return RESERVATION_PREFIX + reservation_id
+
+
+def _workspace_reservations_key(workspace_id: str) -> str:
+    return f"oneone:voice:workspace:{workspace_id}:reservations"
+
+
+def reservation_reason(reason: str) -> str:
+    """Map a registry reason to an operator-safe capacity message."""
+
+    return {
+        "already_owned": "This voice session is already connected",
+        "reservation_conflict": "The capacity reservation belongs to another workspace",
+        "workspace_capacity": "Voice capacity reached for this workspace",
+        "installation_capacity": "Voice capacity reached for this installation",
+        "worker_capacity": "No voice worker capacity is available",
+    }.get(reason, "Voice capacity is unavailable")
 
 
 def _redis():
@@ -343,6 +479,130 @@ def list_workers(*, stale_after_seconds: float = 20) -> list[WorkerRecord]:
         ]
 
 
+def reserve_voice_capacity(
+    reservation_id: str,
+    workspace_id: str,
+    *,
+    workspace_limit: int,
+    installation_limit: int,
+    lease_seconds: int,
+) -> None:
+    """Atomically reserve a workspace/installation voice slot before dialing.
+
+    Pending and ringing carrier calls consume a slot even before media connects.
+    The reservation is transferred to worker ownership by ``admit_voice_session``
+    without counting the same call twice. Reservations expire if media never
+    connects so a lost call cannot hold capacity forever.
+    """
+
+    if workspace_limit < 1 or installation_limit < 1:
+        raise VoiceRegistryError("Voice capacity limits must be positive")
+    settings = _registry_settings()
+    lease_ms = max(5, lease_seconds) * 1000
+    now = _now_ms()
+    if settings.redis_url:
+        try:
+            result = redis_client(settings.redis_url).eval(
+                _RESERVE,
+                6,
+                _session_key(reservation_id),
+                _reservation_key(reservation_id),
+                _workspace_reservations_key(workspace_id),
+                INSTALLATION_RESERVATIONS_KEY,
+                _workspace_sessions_key(workspace_id),
+                INSTALLATION_SESSIONS_KEY,
+                now,
+                lease_ms,
+                workspace_limit,
+                installation_limit,
+                reservation_id,
+                workspace_id,
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice capacity service is unavailable") from exc
+        if not result or int(result[0]) != 1:
+            reason = _text(result[1]) if result and len(result) > 1 else "workspace_capacity"
+            raise VoiceAdmissionError(reason)
+        return
+    with _local_lock:
+        _prune_local(now / 1000)
+        if reservation_id in _local_sessions:
+            return
+        existing = _local_reservations.get(reservation_id)
+        if existing is not None:
+            if existing.workspace_id != workspace_id:
+                raise VoiceAdmissionError("reservation_conflict")
+            existing.expires_at = now / 1000 + max(5, lease_seconds)
+            return
+        workspace_count = sum(
+            1 for item in _local_sessions.values() if item.workspace_id == workspace_id
+        ) + sum(
+            1 for item in _local_reservations.values() if item.workspace_id == workspace_id
+        )
+        if workspace_count >= workspace_limit:
+            raise VoiceAdmissionError("workspace_capacity")
+        if len(_local_sessions) + len(_local_reservations) >= installation_limit:
+            raise VoiceAdmissionError("installation_capacity")
+        _local_reservations[reservation_id] = _LocalReservation(
+            workspace_id=workspace_id,
+            expires_at=now / 1000 + max(5, lease_seconds),
+        )
+
+
+def extend_voice_reservation(
+    reservation_id: str, workspace_id: str, *, lease_seconds: int
+) -> bool:
+    """Extend an ambiguous call's capacity hold after a crash or timeout."""
+
+    settings = _registry_settings()
+    lease_ms = max(5, lease_seconds) * 1000
+    now = _now_ms()
+    if settings.redis_url:
+        try:
+            return bool(
+                redis_client(settings.redis_url).eval(
+                    _EXTEND_RESERVATION,
+                    3,
+                    _reservation_key(reservation_id),
+                    _workspace_reservations_key(workspace_id),
+                    INSTALLATION_RESERVATIONS_KEY,
+                    now,
+                    lease_ms,
+                    reservation_id,
+                )
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice capacity service is unavailable") from exc
+    with _local_lock:
+        item = _local_reservations.get(reservation_id)
+        if item is None:
+            return False
+        item.expires_at = now / 1000 + max(5, lease_seconds)
+        return True
+
+
+def release_voice_reservation(reservation_id: str, workspace_id: str) -> bool:
+    """Release a reservation that never became a worker-owned session."""
+
+    settings = _registry_settings()
+    if settings.redis_url:
+        try:
+            return bool(
+                redis_client(settings.redis_url).eval(
+                    _RELEASE_RESERVATION,
+                    3,
+                    _reservation_key(reservation_id),
+                    _workspace_reservations_key(workspace_id),
+                    INSTALLATION_RESERVATIONS_KEY,
+                    reservation_id,
+                )
+            )
+        except RedisError as exc:
+            raise VoiceRegistryUnavailable("Voice capacity service is unavailable") from exc
+    with _local_lock:
+        return _local_reservations.pop(reservation_id, None) is not None
+
+
 def admit_voice_session(
     session_id: str,
     workspace_id: str,
@@ -369,11 +629,14 @@ def admit_voice_session(
         try:
             result = redis_client(settings.redis_url).eval(
                 _ADMIT,
-                4,
+                7,
                 _session_key(session_id),
                 _workspace_sessions_key(workspace_id),
                 INSTALLATION_SESSIONS_KEY,
                 GENERATION_KEY,
+                _reservation_key(session_id),
+                _workspace_reservations_key(workspace_id),
+                INSTALLATION_RESERVATIONS_KEY,
                 now,
                 lease_ms,
                 workspace_limit,
@@ -400,13 +663,19 @@ def admit_voice_session(
         _prune_local(now / 1000)
         if session_id in _local_sessions:
             raise VoiceAdmissionError("already_owned")
-        workspace_count = sum(
-            1 for item in _local_sessions.values() if item.workspace_id == workspace_id
-        )
-        if workspace_count >= workspace_limit:
-            raise VoiceAdmissionError("workspace_capacity")
-        if len(_local_sessions) >= installation_limit:
-            raise VoiceAdmissionError("installation_capacity")
+        reservation = _local_reservations.get(session_id)
+        if reservation is not None and reservation.workspace_id != workspace_id:
+            raise VoiceAdmissionError("reservation_conflict")
+        if reservation is None:
+            workspace_count = sum(
+                1 for item in _local_sessions.values() if item.workspace_id == workspace_id
+            ) + sum(
+                1 for item in _local_reservations.values() if item.workspace_id == workspace_id
+            )
+            if workspace_count >= workspace_limit:
+                raise VoiceAdmissionError("workspace_capacity")
+            if len(_local_sessions) + len(_local_reservations) >= installation_limit:
+                raise VoiceAdmissionError("installation_capacity")
         best: tuple[int, str, _LocalWorker] | None = None
         for worker_id in candidates:
             worker = _local_workers.get(worker_id)
@@ -423,6 +692,8 @@ def admit_voice_session(
                 best = (active, worker_id, worker)
         if best is None:
             raise VoiceAdmissionError("worker_capacity")
+        if reservation is not None:
+            _local_reservations.pop(session_id, None)
         global _local_generation
         _local_generation = max(_local_generation, generation_floor) + 1
         generation = _local_generation
@@ -574,6 +845,9 @@ def _prune_local(now: float) -> None:
     for session_id, item in list(_local_sessions.items()):
         if item.lease_until <= now:
             _local_sessions.pop(session_id, None)
+    for reservation_id, item in list(_local_reservations.items()):
+        if item.expires_at <= now:
+            _local_reservations.pop(reservation_id, None)
     for jti, expires_at in list(_local_proofs.items()):
         if expires_at <= now:
             _local_proofs.pop(jti, None)
@@ -584,5 +858,6 @@ def reset_local_voice_registry() -> None:
     with _local_lock:
         _local_workers.clear()
         _local_sessions.clear()
+        _local_reservations.clear()
         _local_proofs.clear()
         _local_generation = 0

@@ -16,10 +16,8 @@ from app.call_control import (
     create_inbound_call,
     mark_call_ambiguous,
     mark_call_failed,
-    mark_pending_outbound_call,
     record_status_callback,
     resolve_carrier_account,
-    resolve_outbound_credentials,
     resolve_verified_inbound_number,
 )
 from app.carrier import (
@@ -32,8 +30,8 @@ from app.carrier import (
     twilio_callback_url,
     validate_twilio_signature,
 )
-from app.compliance import DncViolationError, ensure_not_dnc
 from app.core.config import get_settings
+from app.licensing.admission import LicenseAdmissionError
 from app.models import (
     Agent,
     Call,
@@ -425,84 +423,41 @@ def _discard_call_session(session: Session, call: Call, *, outcome: str) -> None
 
 
 def _dial(session: Session, number: PhoneNumber, to_number: str) -> Call:
-    try:
-        ensure_not_dnc(session, to_number)
-    except DncViolationError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    credentials = None
-    if number.provider == "Twilio":
-        try:
-            credentials = resolve_outbound_credentials(session, number)
-        except CarrierUnavailableError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    # Recheck local admission immediately before the carrier request. The check
-    # performs no network I/O, so a licensing-service outage cannot admit a dial.
-    from app.licensing.admission import require_admission
-
-    admission = require_admission(session, action="Place an outbound call")
-
-    # Persist the call before the carrier request so a status callback that
-    # races the API response can be reconciled by call id.
-    call = mark_pending_outbound_call(
-        session,
-        number,
-        to_number=to_number,
-        agent_id=number.agent_id,
-        summary=f"Outbound call placed via {number.provider}.",
-        account_sid=credentials.account_sid if credentials is not None else "",
-        admission_entitlement_id=admission.entitlement_id,
-        admission_expires_at=admission.expires_at,
-        admission_checked_at=utcnow(),
+    from app.outbound_calls import (
+        OutboundSetupError,
+        dial_prepared_call,
+        discard_prepared_call,
+        prepare_outbound_call,
     )
-    session.commit()
-
-    if number.agent_id and number.provider == "Twilio":
-        # Bind exactly one admitted runtime conversation to the call before the
-        # carrier request, so the media handshake attaches to a licensed session
-        # instead of creating one. Only Twilio has a carrier media transport in
-        # this milestone; other providers keep their existing dial behavior.
-        from app.call_control import _start_call_session
-        from app.models import Agent
-
-        agent = session.get(Agent, number.agent_id)
-        if agent is None:
-            session.delete(call)
-            session.commit()
-            raise HTTPException(
-                status_code=409, detail="The selected number's agent is unavailable"
-            )
-        try:
-            runtime = _start_call_session(session, agent, from_number=to_number)
-        except Exception as exc:  # noqa: BLE001 - no media session, no dial
-            session.delete(call)
-            session.commit()
-            raise HTTPException(
-                status_code=409,
-                detail="The selected agent cannot start an outbound call right now",
-            ) from exc
-        call.runtime_session_id = runtime.id
-        call.conversation_id = runtime.conversation_id
-        session.add(call)
-        session.commit()
 
     try:
-        result = place_outbound_call(
-            number,
-            to_number,
+        prepared = prepare_outbound_call(
+            session,
+            number=number,
+            to_number=to_number,
             agent_id=number.agent_id,
-            credentials=credentials,
-            call_id=call.id,
+            summary=f"Outbound call placed via {number.provider}.",
         )
+    except OutboundSetupError as exc:
+        # The licensing handler owns the stable 403 shape (top-level ``code``
+        # and ``reason``); re-raise the domain error instead of flattening it.
+        if isinstance(exc.original, LicenseAdmissionError):
+            raise exc.original from exc
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    call = prepared.call
+    try:
+        result = dial_prepared_call(prepared, dialer=place_outbound_call)
     except CarrierUnavailableError as exc:
-        _discard_call_session(session, call, outcome="Outbound call unavailable")
-        session.delete(call)
+        discard_prepared_call(
+            session, prepared, outcome="Outbound call unavailable", delete_call=True
+        )
         session.commit()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CarrierAmbiguousError as exc:
-        # The request may have been accepted; keep the admitted session so a
-        # late media connection can still attach, and never redial.
+        # The request may have been accepted; keep the admitted session and the
+        # capacity reservation so a late media connection can still attach, and
+        # never redial.
         mark_call_ambiguous(session, call)
         session.commit()
         raise HTTPException(
@@ -510,7 +465,7 @@ def _dial(session: Session, number: PhoneNumber, to_number: str) -> Call:
             detail=(f"{exc}. Reference call {call.id}; do not redial automatically."),
         ) from exc
     except CarrierRequestError as exc:
-        _discard_call_session(session, call, outcome="Carrier rejected call")
+        discard_prepared_call(session, prepared, outcome="Carrier rejected call")
         mark_call_failed(session, call, "Carrier rejected call")
         session.commit()
         raise HTTPException(status_code=502, detail=str(exc)) from exc

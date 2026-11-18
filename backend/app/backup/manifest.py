@@ -127,7 +127,11 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     # Index-build counts were added after the first format. Older archives do
     # not carry them, so they are validated only when present and default to
     # zero elsewhere.
-    for key in ("queued_knowledge_index_jobs", "running_knowledge_index_jobs"):
+    for key in (
+        "queued_knowledge_index_jobs",
+        "running_knowledge_index_jobs",
+        "active_campaign_jobs",
+    ):
         if consistency.get(key) is not None:
             _non_negative_int(consistency.get(key), f"consistency.{key}")
 
@@ -268,6 +272,7 @@ def summarize_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                 "running_knowledge_jobs",
                 "queued_knowledge_index_jobs",
                 "running_knowledge_index_jobs",
+                "active_campaign_jobs",
                 "in_progress_calls",
                 "running_campaigns",
                 "captured_at",

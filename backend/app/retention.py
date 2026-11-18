@@ -6,8 +6,10 @@ Run this from cron, a systemd timer, or a platform scheduler:
 
 It deletes conversations older than each workspace's ``retention_days`` and the
 runtime sessions and tool calls attached to them. Calls and issues are kept but
-unlinked. Nothing else is deleted. The command is idempotent and prints a JSON
-summary of per-workspace counts.
+unlinked. It also removes expired campaign dispatch request records and terminal
+job/attempt history; ambiguous attempts and their calls are retained for
+reconciliation. The command is idempotent and prints a JSON summary of
+per-workspace counts.
 """
 
 from __future__ import annotations
@@ -121,7 +123,10 @@ def run_retention(
             counts = purge_expired_conversations(
                 session, retention_days=retention_days, now=now
             )
-        if counts["conversations"]:
+            from app.campaign_dispatch import cleanup_dispatch_records
+
+            counts["dispatch"] = cleanup_dispatch_records(session, now=now)
+        if counts["conversations"] or any(counts["dispatch"].values()):
             logger.info(
                 "retention workspace=%s deleted=%s",
                 workspace_id,

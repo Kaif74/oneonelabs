@@ -184,14 +184,15 @@ Production requires `ONEONE_REDIS_URL`. Authentication, public traffic and ticke
 fail closed on Redis failure. Session turn locks prevent parallel execution for the same
 runtime session; socket leases prevent two browser transports owning that session. Dev-only
 memory fallback does not provide cross-process coordination. The runtime remains unqualified
-for multi-replica failover, certified ten-call concurrency or durable runtime/campaign
-dispatch. Knowledge ingestion jobs are durable (see below); that does not make runtime turns
-or campaign execution durable.
+for multi-replica failover and certified ten-call concurrency. Knowledge ingestion and
+campaign dispatch are durable (see below); that does not make individual runtime turns or
+non-campaign outbound calls durable.
 
 Preview sockets are bounded to 15 minutes. LLM turns have a 120-second bridge timeout with
 bounded upstream read timeouts; cancellation prevents finalizing a cancelled turn, but an
 already-executed tool can have effects. Do not retry non-idempotent tools blindly after a
-network failure. Complete durable tool/campaign idempotency is a later release gate.
+network failure. Complete durable tool idempotency remains a later release gate; campaign
+dispatch idempotency is covered in the campaign section below.
 
 Logs use route paths/request IDs, not request bodies. Tickets are subprotocol values, not
 URL parameters; keep WebSocket header logging disabled at proxies. Validation errors omit
@@ -612,6 +613,144 @@ production carrier-audio path. It stays disabled unless
 `ONEONE_TELEPHONY_LEGACY_MEDIA_ENABLED=true` and a non-empty
 `ONEONE_TELEPHONY_MEDIA_TOKEN` are both set; enabling the flag without a token
 fails startup. The production path above does not use it.
+## Campaign dispatch
+
+Campaign start/resume/dial is durable. `POST /api/v1/campaigns/{id}/run` and
+`POST /api/v1/campaigns/{id}/dial` record the request, queue one job per eligible
+contact and return `202` before any carrier request. `POST /api/v1/campaigns/{id}/resume`
+is the explicit authorized action that un-pauses a campaign; license renewal never
+resumes it automatically. The worker rechecks every precondition immediately before
+each dial:
+
+* campaign `status == "running"` and no pause reason;
+* contact consent evidence (source and timestamp) not withdrawn, with the campaign
+  flag used only as a documented legacy fallback;
+* DNC and destination permissions;
+* calling window in the campaign timezone;
+* attempt limit and persisted retry delay;
+* license admission;
+* workspace (default 2) and installation (default 10) voice capacity.
+
+### Queue, worker and recovery processes
+
+Compose runs three relevant services:
+
+| Service | Command | Purpose |
+| --- | --- | --- |
+| `backend` | API | Enqueues jobs and serves dispatch status/reconciliation |
+| `campaign-worker` | `celery -A app.celery_app:celery_app worker --queues=campaign --concurrency=2 --prefetch-multiplier=1` | Claims jobs and performs the shared outbound call setup |
+| `campaign-recovery` | `python -m app.campaign_recovery --loop --heartbeat-file ...` | Re-publishes queued work, requeues expired pre-dial claims, marks expired in-flight dials ambiguous |
+
+```sh
+docker compose run --rm backend alembic upgrade head
+docker compose up -d --build backend campaign-worker campaign-recovery
+docker compose logs -f backend campaign-worker campaign-recovery
+```
+
+The worker is a normal Celery prefork worker with `acks_late`, `reject_on_worker_lost`
+and `prefetch_multiplier=1`; it drains on `SIGTERM` within the 60-second stop grace
+period. The recovery loop writes a heartbeat file used by its container health check.
+Do not scale the recovery loop to multiple replicas without reviewing the row-level
+compare-and-update behavior; the worker itself may be scaled.
+
+Broker messages carry only the job id and workspace id. Contact numbers, consent
+evidence, carrier errors and attempt history stay in PostgreSQL. A missing broker
+message is recovered by the loop; a duplicate delivery is a no-op because the job row
+is the source of truth.
+
+### Job and attempt states
+
+`CampaignDispatchJob` moves `queued -> claimed -> dialing -> accepted -> terminal`, or
+`queued/claimed -> cancelled/blocked`, or `dialing -> ambiguous`. `CampaignAttempt`
+follows the same shape and keeps attempt history after terminal completion. Terminal
+attempt state is absorbing; duplicate, reordered and late callbacks update carrier
+metadata without reopening it.
+
+`dialing` is the in-flight boundary. Pause, cancellation, consent withdrawal, DNC
+changes and license expiry cancel `queued` and `claimed` work and invalidate claims,
+but cannot undo a carrier request that may already have been sent. A crash after the
+call row is committed is therefore ambiguous, not safely retryable.
+
+### Ambiguous calls and operator reconciliation
+
+Twilio's `POST /Calls` has no documented idempotency key, so a retry after a timeout
+could place a second call. An ambiguous attempt is never redialed automatically. Its
+capacity reservation is held for `ONEONE_CAMPAIGN_AMBIGUOUS_HOLD_SECONDS` (default
+3600). To reconcile, compare the attempt's `to_number`, `from_number` and dial time
+with the Twilio Console or the REST call list (`To`, `From`, `StartTime`), then call:
+
+```http
+POST /api/v1/campaigns/{campaign_id}/attempts/{attempt_id}/reconcile
+{"resolution": "no_call" | "call_placed" | "cancelled", "provider_call_id": "CA...", "note": "..."}
+```
+
+`no_call` proves no carrier call exists, releases the hold and safely retries subject
+to the attempt limit. `call_placed` attaches the carrier SID and leaves the lifecycle
+to signed callbacks. `cancelled` stops the contact without another dial. Record the
+evidence in `note`; the endpoint requires a management role and is workspace-scoped.
+
+### Idempotency and retention
+
+`run`, `dial` and `resume` accept an optional `Idempotency-Key` header. The scope is
+workspace + campaign + action + key. A replay with the same request payload returns
+the stored response and `replayed=true`; a different payload returns `409`
+`idempotency_conflict`. Request rows are retained for
+`ONEONE_CAMPAIGN_REQUEST_RETENTION_DAYS` (default 7). Terminal job/attempt history is
+retained for `ONEONE_CAMPAIGN_RECORD_RETENTION_DAYS` (default 365); ambiguous attempts
+and their calls are retained until an operator resolves them.
+
+### Capacity
+
+Campaign calls share the browser/voice registry limits. The shared outbound setup
+reserves capacity *before* creating the call row, using the runtime session id (or a
+generated call id) as the reservation id. Admission promotes that reservation without
+double counting. A terminal or rejected call releases it; an ambiguous call extends
+it. A capacity denial leaves the job `queued` and retries after
+`ONEONE_CAMPAIGN_CAPACITY_RETRY_SECONDS` (default 15). The configured worker-pool
+ceiling still applies, so effective concurrency is the lower of the registry and live
+worker slots.
+
+### Pause, cancellation, license and restore
+
+* `POST /campaigns/{id}/pause` cancels queued/claimed jobs and records the pause
+  reason. In-flight `dialing` work is left to finish or become ambiguous.
+* License denial pauses the campaign with `pause_reason="license"` and blocks pending
+  work. Renewal requires an explicit authorized `resume`; the worker then rechecks
+  consent, DNC, window, capacity and license before the next dial.
+* Restore quarantine marks active dispatch jobs `blocked` with
+  `pause_reason="restore_review"`, active attempts ambiguous, matching contacts
+  ambiguous, and running campaigns paused. Restored jobs never dial until an operator
+  reviews them and explicitly resumes the campaign.
+* Deleting a campaign cancels its pending dispatch first.
+
+### Status and diagnostics
+
+`GET /api/v1/campaigns/{id}/dispatch` returns queue progress, recent jobs and attempts,
+including pause reasons, carrier state and reconciliation metadata. The campaign UI
+shows queued work, progress, uncertainty and actionable failures, and exposes the
+reconcile action to managers.
+
+`python -m app.diagnostics` adds `CAMPAIGN-001`, which reports expired leases, stalled
+queued jobs, ambiguous attempts and blocked jobs. It never creates a database file and
+never changes dispatch state. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
+
+### Environment
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ONEONE_CAMPAIGN_JOB_LEASE_SECONDS` | 120 | Claim lease; must exceed a normal setup+carrier request |
+| `ONEONE_CAMPAIGN_RECOVERY_INTERVAL_SECONDS` | 30 | Recovery loop interval |
+| `ONEONE_CAMPAIGN_DISPATCH_GRACE_SECONDS` | 30 | Grace before re-publishing queued jobs |
+| `ONEONE_CAMPAIGN_REQUEST_RETENTION_DAYS` | 7 | Idempotency request retention |
+| `ONEONE_CAMPAIGN_RECORD_RETENTION_DAYS` | 365 | Terminal job/attempt retention |
+| `ONEONE_CAMPAIGN_CAPACITY_RETRY_SECONDS` | 15 | Capacity retry delay |
+| `ONEONE_CAMPAIGN_AMBIGUOUS_HOLD_SECONDS` | 3600 | Ambiguous capacity hold |
+| `ONEONE_CAMPAIGN_RESUME_BATCH_LIMIT` | 25 | Jobs requeued per resume batch |
+| `ONEONE_VOICE_RESERVATION_TTL_SECONDS` | 300 | Pending reservation expiry |
+
+Real Twilio campaign qualification (dial, callback ordering, billing) still requires
+a separately agreed capped budget, credentials and a publicly reachable media URL.
+
 ## Licensing
 
 The pass licensing service is separate from the customer installation. See
@@ -719,8 +858,9 @@ public Caddy route rejects that legacy media WebSocket with 503; browser tickets
 authorize carrier streams. Do not expose carrier routes for customer calling until transfer,
 recording consent and license-expiry routing pass Milestone 3/5 acceptance, and until live
 Twilio verification and carrier-audio qualification complete. New campaigns default to
-unconfirmed consent, including the creation UI. Consent evidence and durable dispatch remain
-release blockers.
+unconfirmed consent, including the creation UI. Consent evidence and durable dispatch are
+implemented; private recordings and real-carrier campaign qualification remain release
+blockers.
 
 
 ### Carrier media review hardening

@@ -48,8 +48,9 @@ A `.oneone` archive has three layers:
 
 The manifest records the application version, PostgreSQL server/client versions, the
 **dynamically read** `alembic_version` revision, capture timestamps, activity counts
-(including document-job and index-build jobs), artifact sizes and SHA-256 digests, expected
-row counts, published-release IDs/digests and a bounded sample of stored-file digests. When
+(including document-job, index-build and active campaign-dispatch jobs), artifact sizes and
+SHA-256 digests, expected row counts, published-release IDs/digests and a bounded sample of
+stored-file digests. When
 the installation has a licensing identity, the manifest also records the source
 `installation.id` and non-secret clock/entitlement metadata (last observation, anomaly,
 rotation and current entitlement id/expiry). Integrity is authenticated at the container
@@ -99,7 +100,8 @@ finish, then capture. No new API write is accepted while the dump runs.
 
 `create` refuses to run when `runtime_sessions.status='active'`, `knowledge_jobs.status`
 is `queued`/`running`, `knowledge_index_jobs.status` is `queued`/`running`, a call is
-`in_progress` or an `outbound_campaigns` row is `running`.
+`in_progress`, an `outbound_campaigns` row is `running`, or a campaign dispatch job is
+`queued`/`claimed`/`dialing`/`accepted`/`ambiguous`.
 `--allow-in-flight` captures anyway and records the counts. Restore quarantines captured
 in-flight work **unconditionally**, whether or not the flag was used; the flag only relaxes
 the capture-time gate and downgrades row-count/release drift to warnings. Capture also
@@ -264,14 +266,21 @@ Restored in-flight work is quarantined, never replayed:
 | `knowledge_index_versions.status='building'` | `failed`; copied document/chunk rows removed |
 | `knowledge_indexes.building_job_id` | cleared; ready versions and the active pointer untouched |
 | `calls.status='in_progress'` | `interrupted`, `ended_at` set |
-| `outbound_campaigns.status='running'` | `paused` |
-| dialing campaign contacts | `interrupted` (not eligible for automatic redial) |
+| `outbound_campaigns.status='running'` | `paused`, `pause_reason='restore'` |
+| `campaign_dispatch_jobs` `queued`/`claimed`/`dialing`/`accepted`/`ambiguous` | `blocked`, `pause_reason='restore_review'`, claim/lease cleared |
+| active campaign attempts | `ambiguous`; terminal attempts unchanged |
+| contacts with an active attempt | `ambiguous` (not eligible for automatic redial) |
+| `campaign_contacts.status='in_progress'` | `interrupted` (legacy state) |
 | active conversations | `outcome='Interrupted by restore'` when still "In progress" |
 
 The knowledge recovery loop only republishes `queued`/`running` rows, so a restored
 installation cannot automatically repeat indexing, an index build, tool calls or outbound
 dispatch. A workspace whose build was interrupted keeps serving its previous ready version
-(or the live draft) and is rebuilt only when an operator requests a new build.
+(or the live draft) and is rebuilt only when an operator requests a new build. Campaign
+recovery likewise never re-publishes blocked jobs or ambiguous attempts: an operator must
+review the carrier state and explicitly resume the campaign before restored work can dial.
+Quarantine is idempotent; a repeated restore pass does not double-count or reopen terminal
+records.
 
 ## Compatibility
 

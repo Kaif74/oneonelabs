@@ -10,11 +10,16 @@ import type {
   AnalyticsStat,
   AnalyticsSummary,
   Campaign,
+  CampaignAttempt,
+  CampaignAttemptResolution,
   CampaignCall,
   CampaignContact,
   CampaignContactImportResult,
   CampaignContactStatus,
-  CampaignRunResult,
+  CampaignDispatchAccepted,
+  CampaignDispatchJob,
+  CampaignDispatchProgress,
+  CampaignDispatchStatus,
   CampaignStats,
   CampaignStatus,
   Channel,
@@ -110,6 +115,14 @@ async function parseError(response: Response): Promise<string> {
     if (typeof payload.detail === "string" && payload.detail.trim()) {
       return payload.detail;
     }
+    if (
+      payload.detail &&
+      typeof payload.detail === "object" &&
+      "message" in payload.detail &&
+      typeof (payload.detail as { message?: unknown }).message === "string"
+    ) {
+      return (payload.detail as { message: string }).message;
+    }
   } catch {
     // Non-JSON error body.
   }
@@ -122,6 +135,7 @@ export async function request<T>(
     method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     body?: unknown;
     formData?: FormData;
+    headers?: Record<string, string>;
     timeoutMs?: number;
   } = {}
 ): Promise<T> {
@@ -139,8 +153,12 @@ export async function request<T>(
         cache: "no-store",
         headers:
           options.formData === undefined && options.body !== undefined
-            ? { ...context.headers, "Content-Type": "application/json" }
-            : context.headers,
+            ? {
+                ...context.headers,
+                ...options.headers,
+                "Content-Type": "application/json",
+              }
+            : { ...context.headers, ...options.headers },
         credentials: context.credentials,
         body:
           options.formData ??
@@ -174,9 +192,10 @@ function apiSend<T>(
   path: string,
   method: "POST" | "PATCH" | "PUT" | "DELETE",
   body?: unknown,
-  timeoutMs = REQUEST_TIMEOUT_MS
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  headers?: Record<string, string>
 ): Promise<T> {
-  return request<T>(path, { method, body, timeoutMs });
+  return request<T>(path, { method, body, timeoutMs, headers });
 }
 
 function apiUpload<T>(
@@ -497,6 +516,12 @@ interface ApiCampaign {
   max_attempts: number;
   retry_delays_minutes: number[];
   consent_confirmed: boolean;
+  consent_source: string;
+  consent_confirmed_at: string | null;
+  consent_confirmed_by: string;
+  consent_withdrawn_at: string | null;
+  pause_reason: string;
+  paused_at: string | null;
   dnc_synced_at: string | null;
   created_at: string;
   updated_at: string;
@@ -539,6 +564,14 @@ interface ApiCampaignContact {
   attempts: number;
   last_attempt_at: string | null;
   last_call_id: string | null;
+  last_outcome: string;
+  next_attempt_at: string | null;
+  consent_confirmed: boolean | null;
+  consent_source: string;
+  consent_confirmed_at: string | null;
+  consent_confirmed_by: string;
+  consent_note: string;
+  consent_withdrawn_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -551,13 +584,75 @@ interface ApiCampaignContactImportResult {
   total: number;
 }
 
-interface ApiCampaignRunResult {
-  campaign: ApiCampaign;
-  dialed: number;
+interface ApiCampaignDispatchAccepted {
+  run_id: string;
+  campaign_id: string;
+  action: string;
+  status: string;
+  enqueued: number;
   skipped: number;
-  failed: number;
-  errors: string[];
-  calls: ApiCampaignCall[];
+  job_ids: string[];
+  skip_reasons: Record<string, number>;
+  contact_id: number | null;
+  duplicate: boolean;
+  replayed: boolean;
+  campaign: ApiCampaign;
+}
+
+interface ApiCampaignDispatchProgress {
+  queued: number;
+  claimed: number;
+  dialing: number;
+  accepted: number;
+  ambiguous: number;
+  blocked: number;
+  terminal: number;
+  cancelled: number;
+  attempts: Record<string, number>;
+  next_eligible_at: string | null;
+  last_error: string;
+  pause_reason: string;
+}
+
+interface ApiCampaignDispatchJob {
+  id: string;
+  contact_id: number | null;
+  kind: string;
+  status: string;
+  attempt_count: number;
+  eligible_at: string;
+  dispatched_at: string | null;
+  pause_reason: string;
+  last_error: string;
+  updated_at: string;
+}
+
+interface ApiCampaignAttempt {
+  id: number;
+  campaign_id: string;
+  contact_id: number;
+  phone: string;
+  name: string;
+  attempt_number: number;
+  status: string;
+  outcome: string;
+  error: string;
+  provider_call_id: string;
+  call_id: string | null;
+  call_status: string | null;
+  carrier_request_state: string | null;
+  dialed_at: string | null;
+  accepted_at: string | null;
+  ended_at: string | null;
+  reconciled_at: string | null;
+  reconciled_by: string;
+}
+
+interface ApiCampaignDispatchStatus {
+  campaign_id: string;
+  progress: ApiCampaignDispatchProgress;
+  jobs: ApiCampaignDispatchJob[];
+  attempts: ApiCampaignAttempt[];
 }
 
 interface ApiDncEntry {
@@ -1200,6 +1295,16 @@ function mapCampaign(campaign: ApiCampaign): Campaign {
     maxAttempts: campaign.max_attempts,
     retryDelaysMinutes: campaign.retry_delays_minutes,
     consentConfirmed: campaign.consent_confirmed,
+    consentSource: campaign.consent_source ?? "",
+    consentConfirmedAt: campaign.consent_confirmed_at
+      ? ensureUtc(campaign.consent_confirmed_at)
+      : null,
+    consentConfirmedBy: campaign.consent_confirmed_by ?? "",
+    consentWithdrawnAt: campaign.consent_withdrawn_at
+      ? ensureUtc(campaign.consent_withdrawn_at)
+      : null,
+    pauseReason: campaign.pause_reason ?? "",
+    pausedAt: campaign.paused_at ? ensureUtc(campaign.paused_at) : null,
     dncSyncedAt: campaign.dnc_synced_at ? ensureUtc(campaign.dnc_synced_at) : null,
     createdAt: ensureUtc(campaign.created_at),
     updatedAt: ensureUtc(campaign.updated_at),
@@ -1229,6 +1334,9 @@ function mapCampaignCall(call: ApiCampaignCall): CampaignCall {
 const CAMPAIGN_CONTACT_STATUSES: CampaignContactStatus[] = [
   "pending",
   "dialed",
+  "in_progress",
+  "dialing",
+  "ambiguous",
   "completed",
   "dnc",
   "failed",
@@ -1244,8 +1352,106 @@ function mapCampaignContact(contact: ApiCampaignContact): CampaignContact {
     attempts: contact.attempts,
     lastAttemptAt: contact.last_attempt_at ? ensureUtc(contact.last_attempt_at) : null,
     lastCallId: contact.last_call_id,
+    lastOutcome: contact.last_outcome ?? "",
+    nextAttemptAt: contact.next_attempt_at ? ensureUtc(contact.next_attempt_at) : null,
+    consentConfirmed: contact.consent_confirmed ?? null,
+    consentSource: contact.consent_source ?? "",
+    consentConfirmedAt: contact.consent_confirmed_at
+      ? ensureUtc(contact.consent_confirmed_at)
+      : null,
+    consentConfirmedBy: contact.consent_confirmed_by ?? "",
+    consentNote: contact.consent_note ?? "",
+    consentWithdrawnAt: contact.consent_withdrawn_at
+      ? ensureUtc(contact.consent_withdrawn_at)
+      : null,
     createdAt: ensureUtc(contact.created_at),
     updatedAt: ensureUtc(contact.updated_at),
+  };
+}
+
+function mapDispatchAccepted(
+  result: ApiCampaignDispatchAccepted
+): CampaignDispatchAccepted {
+  return {
+    runId: result.run_id,
+    campaignId: result.campaign_id,
+    action: result.action,
+    status: result.status,
+    enqueued: result.enqueued,
+    skipped: result.skipped,
+    jobIds: result.job_ids,
+    skipReasons: result.skip_reasons ?? {},
+    contactId: result.contact_id,
+    duplicate: result.duplicate,
+    replayed: result.replayed,
+    campaign: mapCampaign(result.campaign),
+  };
+}
+
+function mapDispatchProgress(
+  progress: ApiCampaignDispatchProgress
+): CampaignDispatchProgress {
+  return {
+    queued: progress.queued,
+    claimed: progress.claimed,
+    dialing: progress.dialing,
+    accepted: progress.accepted,
+    ambiguous: progress.ambiguous,
+    blocked: progress.blocked,
+    terminal: progress.terminal,
+    cancelled: progress.cancelled,
+    attempts: progress.attempts ?? {},
+    nextEligibleAt: progress.next_eligible_at
+      ? ensureUtc(progress.next_eligible_at)
+      : null,
+    lastError: progress.last_error ?? "",
+    pauseReason: progress.pause_reason ?? "",
+  };
+}
+
+function mapDispatchJob(job: ApiCampaignDispatchJob): CampaignDispatchJob {
+  return {
+    id: job.id,
+    contactId: job.contact_id,
+    kind: job.kind,
+    status: oneOf(
+      ["queued", "claimed", "dialing", "accepted", "ambiguous", "blocked", "terminal", "cancelled"] as const,
+      job.status,
+      "queued"
+    ),
+    attemptCount: job.attempt_count,
+    eligibleAt: ensureUtc(job.eligible_at),
+    dispatchedAt: job.dispatched_at ? ensureUtc(job.dispatched_at) : null,
+    pauseReason: job.pause_reason ?? "",
+    lastError: job.last_error ?? "",
+    updatedAt: ensureUtc(job.updated_at),
+  };
+}
+
+function mapCampaignAttempt(attempt: ApiCampaignAttempt): CampaignAttempt {
+  return {
+    id: attempt.id,
+    campaignId: attempt.campaign_id,
+    contactId: attempt.contact_id,
+    phone: attempt.phone,
+    name: attempt.name,
+    attemptNumber: attempt.attempt_number,
+    status: oneOf(
+      ["claimed", "dialing", "accepted", "ambiguous", "terminal", "cancelled"] as const,
+      attempt.status,
+      "dialing"
+    ),
+    outcome: attempt.outcome,
+    error: attempt.error,
+    providerCallId: attempt.provider_call_id,
+    callId: attempt.call_id,
+    callStatus: attempt.call_status,
+    carrierRequestState: attempt.carrier_request_state,
+    dialedAt: attempt.dialed_at ? ensureUtc(attempt.dialed_at) : null,
+    acceptedAt: attempt.accepted_at ? ensureUtc(attempt.accepted_at) : null,
+    endedAt: attempt.ended_at ? ensureUtc(attempt.ended_at) : null,
+    reconciledAt: attempt.reconciled_at ? ensureUtc(attempt.reconciled_at) : null,
+    reconciledBy: attempt.reconciled_by,
   };
 }
 
@@ -2398,6 +2604,7 @@ export interface NewCampaign {
   maxAttempts?: number;
   retryDelaysMinutes?: number[];
   consentConfirmed?: boolean;
+  consentSource?: string;
 }
 
 export async function createCampaign(input: NewCampaign): Promise<Campaign> {
@@ -2415,6 +2622,7 @@ export async function createCampaign(input: NewCampaign): Promise<Campaign> {
       ? { retry_delays_minutes: input.retryDelaysMinutes }
       : {}),
     consent_confirmed: input.consentConfirmed ?? false,
+    ...(input.consentSource ? { consent_source: input.consentSource } : {}),
   });
   return mapCampaign(data);
 }
@@ -2430,6 +2638,7 @@ export interface CampaignPatch {
   maxAttempts?: number;
   retryDelaysMinutes?: number[];
   consentConfirmed?: boolean;
+  consentSource?: string;
 }
 
 export async function updateCampaign(
@@ -2451,6 +2660,7 @@ export async function updateCampaign(
     body.retry_delays_minutes = patch.retryDelaysMinutes;
   if (patch.consentConfirmed !== undefined)
     body.consent_confirmed = patch.consentConfirmed;
+  if (patch.consentSource !== undefined) body.consent_source = patch.consentSource;
   const data = await apiSend<ApiCampaign>(
     `/campaigns/${encodeURIComponent(campaignId)}`,
     "PATCH",
@@ -2493,28 +2703,63 @@ export async function duplicateCampaign(campaignId: string): Promise<Campaign> {
   return mapCampaign(data);
 }
 
-export interface CampaignDialResult {
-  campaign: Campaign;
-  call: CampaignCall;
-}
-
 export async function dialCampaign(
   campaignId: string,
-  toNumber: string
-): Promise<CampaignDialResult> {
-  const data = await apiSend<{
-    campaign: ApiCampaign;
-    call: ApiCampaignCall;
-  }>(
+  toNumber: string,
+  idempotencyKey?: string
+): Promise<CampaignDispatchAccepted> {
+  const data = await apiSend<ApiCampaignDispatchAccepted>(
     `/campaigns/${encodeURIComponent(campaignId)}/dial`,
     "POST",
     { to_number: toNumber },
-    30_000
+    REQUEST_TIMEOUT_MS,
+    idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined
+  );
+  return mapDispatchAccepted(data);
+}
+
+export async function getCampaignDispatch(
+  campaignId: string
+): Promise<CampaignDispatchStatus> {
+  const data = await apiGet<ApiCampaignDispatchStatus>(
+    `/campaigns/${encodeURIComponent(campaignId)}/dispatch`
   );
   return {
-    campaign: mapCampaign(data.campaign),
-    call: mapCampaignCall(data.call),
+    campaignId: data.campaign_id,
+    progress: mapDispatchProgress(data.progress),
+    jobs: data.jobs.map(mapDispatchJob),
+    attempts: data.attempts.map(mapCampaignAttempt),
   };
+}
+
+export async function reconcileCampaignAttempt(
+  campaignId: string,
+  attemptId: number,
+  resolution: CampaignAttemptResolution,
+  providerCallId = "",
+  note = ""
+): Promise<CampaignAttempt> {
+  const data = await apiSend<ApiCampaignAttempt>(
+    `/campaigns/${encodeURIComponent(campaignId)}/attempts/${attemptId}/reconcile`,
+    "POST",
+    { resolution, provider_call_id: providerCallId, note }
+  );
+  return mapCampaignAttempt(data);
+}
+
+export async function updateCampaignContactConsent(
+  campaignId: string,
+  contactId: number,
+  consentConfirmed: boolean,
+  consentSource = "",
+  note = ""
+): Promise<CampaignContact> {
+  const data = await apiSend<ApiCampaignContact>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts/${contactId}/consent`,
+    "POST",
+    { consent_confirmed: consentConfirmed, consent_source: consentSource, note }
+  );
+  return mapCampaignContact(data);
 }
 
 export async function listCampaignCalls(
@@ -2586,22 +2831,17 @@ export async function deleteCampaignContact(
 
 export async function runCampaign(
   campaignId: string,
-  limit = 5
-): Promise<CampaignRunResult> {
-  const data = await apiSend<ApiCampaignRunResult>(
+  limit = 5,
+  idempotencyKey?: string
+): Promise<CampaignDispatchAccepted> {
+  const data = await apiSend<ApiCampaignDispatchAccepted>(
     `/campaigns/${encodeURIComponent(campaignId)}/run`,
     "POST",
     { limit },
-    60_000
+    REQUEST_TIMEOUT_MS,
+    idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined
   );
-  return {
-    campaign: mapCampaign(data.campaign),
-    dialed: data.dialed,
-    skipped: data.skipped,
-    failed: data.failed,
-    errors: data.errors,
-    calls: data.calls.map(mapCampaignCall),
-  };
+  return mapDispatchAccepted(data);
 }
 
 export async function listDncEntries(): Promise<DncEntry[]> {

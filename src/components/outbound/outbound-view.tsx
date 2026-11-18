@@ -24,8 +24,10 @@ import { toast } from "sonner";
 import type {
   Agent,
   Campaign,
+  CampaignAttempt,
   CampaignCall,
   CampaignContact,
+  CampaignDispatchStatus,
   CampaignStats,
   DncEntry,
 } from "@/lib/types";
@@ -36,6 +38,7 @@ import {
   deleteDncEntry,
   dialCampaign,
   duplicateCampaign,
+  getCampaignDispatch,
   getCampaignStats,
   importCampaignContactsCsv,
   listCampaignCalls,
@@ -43,8 +46,10 @@ import {
   listCampaigns,
   listDncEntries,
   pauseCampaign,
+  reconcileCampaignAttempt,
   resumeCampaign,
   runCampaign,
+  updateCampaignContactConsent,
 } from "@/lib/oneone-api";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -94,6 +99,14 @@ const dateFormatter = new Intl.DateTimeFormat("en-US", {
   day: "numeric",
   timeZone: "UTC",
 });
+
+function requestKey(prefix: string): string {
+  const random =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${random}`;
+}
 
 function dateLabel(iso: string | null): string {
   if (!iso) return "Not scheduled";
@@ -181,26 +194,26 @@ export function OutboundView({
     if (busyId) return;
     setBusyId(campaign.id);
     try {
-      const result = await runCampaign(campaign.id, 5);
+      const result = await runCampaign(campaign.id, 5, requestKey("run"));
       replaceCampaign(result.campaign);
       await refreshStats();
       const detail = [
-        `${result.dialed} dialed`,
+        `${result.enqueued} queued`,
         result.skipped ? `${result.skipped} skipped` : null,
-        result.failed ? `${result.failed} failed` : null,
+        result.replayed ? "replayed request" : null,
       ]
         .filter(Boolean)
         .join(" · ");
-      if (result.failed) {
-        toast.error("Some calls could not be placed", {
-          description: result.errors[0] ?? detail,
-        });
-      } else {
-        toast.success(
-          result.dialed === 0 ? "No contacts are due right now" : "Batch dialed",
-          { description: detail || "All due contacts are already handled." }
-        );
-      }
+      const reasons = Object.entries(result.skipReasons)
+        .map(([reason, count]) => `${count} ${reason.replace(/_/g, " ")}`)
+        .join(", ");
+      toast.success(
+        result.enqueued === 0 ? "No contacts were queued" : "Campaign work queued",
+        {
+          description: [detail, reasons].filter(Boolean).join(" · ") ||
+            "Workers will dial eligible contacts and re-check every condition first.",
+        }
+      );
       if (contactsTarget?.id === campaign.id) {
         setContactsTarget(result.campaign);
       }
@@ -239,12 +252,18 @@ export function OutboundView({
     if (busyId) return;
     setBusyId(campaign.id);
     try {
-      const result = await dialCampaign(campaign.id, toNumber);
+      const result = await dialCampaign(
+        campaign.id,
+        toNumber,
+        requestKey("dial")
+      );
       replaceCampaign(result.campaign);
       await refreshStats();
       setDialTarget(null);
-      toast.success(`Dialed ${result.call.toNumber}`, {
-        description: `${result.call.outcome} · ${durationLabel(result.call.durationSec)} · attempt ${result.campaign.completed} of ${result.campaign.contacts}`,
+      toast.success(`Dial queued for ${toNumber}`, {
+        description: result.duplicate
+          ? "This number already has active dispatch work; no duplicate job was created."
+          : "The worker re-checks consent, DNC, window and capacity before dialing.",
       });
     } catch (cause) {
       toast.error("Could not place the call", {
@@ -456,6 +475,14 @@ export function OutboundView({
                       <div className="mt-0.5 text-[10px] text-muted-foreground">
                         {campaign.agentName ?? "Unassigned agent"} · {startLabel(campaign)}
                       </div>
+                      {campaign.pauseReason ? (
+                        <div className="mt-1 text-[10px] text-warning">
+                          Paused · {campaign.pauseReason.replace(/_/g, " ")}
+                          {campaign.pauseReason === "license"
+                            ? " — renew the license, then resume"
+                            : ""}
+                        </div>
+                      ) : null}
                     </div>
                     <div className="flex w-full flex-wrap items-center justify-end gap-1 sm:w-auto sm:justify-start">
                       {campaign.status === "running" || campaign.status === "paused" ? (
@@ -792,7 +819,7 @@ function DialDialog({
             onClick={() => void submit()}
           >
             {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
-            Place call
+            Queue dial
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -821,6 +848,8 @@ function NewCampaignDialog({
   const [schedule, setSchedule] = React.useState("now");
   const [windowStart, setWindowStart] = React.useState("9");
   const [windowEnd, setWindowEnd] = React.useState("17");
+  const [consent, setConsent] = React.useState(false);
+  const [consentSource, setConsentSource] = React.useState("Written opt-in");
   const [submitting, setSubmitting] = React.useState(false);
 
   React.useEffect(() => {
@@ -832,11 +861,17 @@ function NewCampaignDialog({
     setSchedule("now");
     setWindowStart("9");
     setWindowEnd("17");
+    setConsent(false);
+    setConsentSource("Written opt-in");
     setSubmitting(false);
   }, [open, agents]);
 
   async function submit() {
     if (submitting || !name.trim() || !agentId) return;
+    if (consent && !consentSource.trim()) {
+      toast.error("Consent source is required");
+      return;
+    }
     setSubmitting(true);
     const startDate =
       schedule === "tomorrow"
@@ -853,7 +888,8 @@ function NewCampaignDialog({
         callingWindowEnd: Number(windowEnd),
         maxAttempts: 3,
         retryDelaysMinutes: [240, 1440, 4320],
-        consentConfirmed: false,
+        consentConfirmed: consent,
+        consentSource: consent ? consentSource : undefined,
       },
       file
     );
@@ -999,6 +1035,30 @@ function NewCampaignDialog({
               }}
             />
           </label>
+          <label className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle p-3 text-[10px] leading-relaxed">
+            <input
+              type="checkbox"
+              className="mt-0.5 size-3.5 accent-foreground"
+              checked={consent}
+              onChange={(event) => setConsent(event.target.checked)}
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium">Calling consent is confirmed</span>
+              <span className="block text-muted-foreground">
+                Required before the worker can dial. Record where the consent came from.
+              </span>
+              {consent ? (
+                <span className="mt-2 block">
+                  <Input
+                    value={consentSource}
+                    onChange={(event) => setConsentSource(event.target.value)}
+                    placeholder="e.g. Web form opt-in"
+                    className="h-8"
+                  />
+                </span>
+              ) : null}
+            </span>
+          </label>
           <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-surface-subtle p-3 text-[10px]">
             <div className="flex items-center gap-1.5">
               <Users className="size-3 text-muted-foreground" />
@@ -1035,6 +1095,9 @@ const contactStatusMeta: Record<
 > = {
   pending: { label: "Pending", variant: "neutral" },
   dialed: { label: "Dialed", variant: "info" },
+  in_progress: { label: "In progress", variant: "info" },
+  dialing: { label: "Dialing", variant: "info" },
+  ambiguous: { label: "Uncertain", variant: "warning" },
   completed: { label: "Completed", variant: "success" },
   dnc: { label: "Do not call", variant: "warning" },
   failed: { label: "Failed", variant: "danger" },
@@ -1054,21 +1117,69 @@ function CampaignContactsDialog({
   onRun: (campaign: Campaign) => Promise<void>;
 }) {
   const [contacts, setContacts] = React.useState<CampaignContact[]>([]);
+  const [dispatch, setDispatch] = React.useState<CampaignDispatchStatus | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const [removingId, setRemovingId] = React.useState<number | null>(null);
+  const [reconcilingId, setReconcilingId] = React.useState<number | null>(null);
 
   async function load() {
     if (!campaign) return;
     setLoading(true);
     try {
-      setContacts(await listCampaignContacts(campaign.id, { limit: 200 }));
+      const [loadedContacts, loadedDispatch] = await Promise.all([
+        listCampaignContacts(campaign.id, { limit: 200 }),
+        getCampaignDispatch(campaign.id),
+      ]);
+      setContacts(loadedContacts);
+      setDispatch(loadedDispatch);
     } catch (cause) {
       toast.error("Could not load campaign contacts", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function resolveAttempt(
+    attempt: CampaignAttempt,
+    resolution: "no_call" | "call_placed" | "cancelled"
+  ) {
+    if (!campaign || reconcilingId !== null) return;
+    const providerCallId =
+      resolution === "call_placed"
+        ? (window.prompt(
+            "Carrier call SID for this attempt",
+            attempt.providerCallId
+          ) ?? "").trim()
+        : "";
+    if (resolution === "call_placed" && !providerCallId) return;
+    setReconcilingId(attempt.id);
+    try {
+      await reconcileCampaignAttempt(
+        campaign.id,
+        attempt.id,
+        resolution,
+        providerCallId,
+        `Operator reconciliation from the campaign console`
+      );
+      toast.success("Attempt reconciled", {
+        description:
+          resolution === "no_call"
+            ? "A safe retry is queued when the attempt limit allows it."
+            : resolution === "call_placed"
+              ? "The existing carrier call is attached; callbacks will finish the lifecycle."
+              : "The contact was closed without another dial.",
+      });
+      await onChanged();
+      await load();
+    } catch (cause) {
+      toast.error("Could not reconcile the attempt", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setReconcilingId(null);
     }
   }
 
@@ -1186,6 +1297,104 @@ function CampaignContactsDialog({
                 </span>
               </div>
 
+              {dispatch ? (
+                <div className="rounded-lg border border-border bg-surface-subtle p-3">
+                  <div className="flex items-center justify-between text-[10px] font-medium">
+                    <span>Dispatch queue</span>
+                    <span className="font-mono text-muted-foreground">
+                      {dispatch.progress.terminal} finished · {dispatch.progress.attempts.terminal ?? 0}{" "}
+                      attempts closed
+                    </span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-6">
+                    {[
+                      ["queued", dispatch.progress.queued],
+                      ["claimed", dispatch.progress.claimed],
+                      ["dialing", dispatch.progress.dialing],
+                      ["accepted", dispatch.progress.accepted],
+                      ["uncertain", dispatch.progress.ambiguous],
+                      ["blocked", dispatch.progress.blocked],
+                    ].map(([label, value]) => (
+                      <div
+                        key={String(label)}
+                        className="rounded-md border border-border bg-surface px-2 py-1.5 text-center"
+                      >
+                        <div className="font-mono text-xs font-medium">{value}</div>
+                        <div className="text-[9px] capitalize text-muted-foreground">{label}</div>
+                      </div>
+                    ))}
+                  </div>
+                  {dispatch.progress.pauseReason ? (
+                    <p className="mt-2 text-[10px] text-warning">
+                      Paused: {dispatch.progress.pauseReason.replace(/_/g, " ")}
+                    </p>
+                  ) : null}
+                  {dispatch.progress.lastError ? (
+                    <p className="mt-1 truncate text-[10px] text-muted-foreground">
+                      Last issue: {dispatch.progress.lastError}
+                    </p>
+                  ) : null}
+                  {dispatch.attempts.length > 0 ? (
+                    <div className="mt-3 space-y-1.5 border-t border-border pt-2">
+                      <div className="text-[10px] font-medium">Attempts</div>
+                      {dispatch.attempts.slice(0, 12).map((attempt) => (
+                        <div
+                          key={attempt.id}
+                          className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface px-2 py-1.5 text-[10px]"
+                        >
+                          <span className="font-mono">{attempt.phone}</span>
+                          <span className="text-muted-foreground">
+                            #{attempt.attemptNumber}
+                          </span>
+                          <Badge
+                            variant={
+                              attempt.status === "ambiguous" ? "warning" : "neutral"
+                            }
+                          >
+                            {attempt.status}
+                          </Badge>
+                          {attempt.outcome ? (
+                            <span className="truncate text-muted-foreground">
+                              {attempt.outcome}
+                            </span>
+                          ) : null}
+                          {attempt.status === "ambiguous" ||
+                          attempt.status === "dialing" ||
+                          attempt.status === "claimed" ? (
+                            <span className="ml-auto flex gap-1">
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={reconcilingId === attempt.id}
+                                onClick={() => void resolveAttempt(attempt, "no_call")}
+                              >
+                                No call · retry
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={reconcilingId === attempt.id}
+                                onClick={() => void resolveAttempt(attempt, "call_placed")}
+                              >
+                                Call placed
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={reconcilingId === attempt.id}
+                                onClick={() => void resolveAttempt(attempt, "cancelled")}
+                              >
+                                Close
+                              </Button>
+                            </span>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="max-h-80 overflow-y-auto rounded-lg border border-border">
                 {loading ? (
                   <div className="flex items-center gap-2 px-3 py-6 text-[11px] text-muted-foreground">
@@ -1209,6 +1418,36 @@ function CampaignContactsDialog({
                             {contact.name || "No name"} · {contact.attempts} attempt
                             {contact.attempts === 1 ? "" : "s"}
                           </div>
+                          {contact.lastOutcome ? (
+                            <div className="mt-0.5 truncate text-[9px] text-muted-foreground">
+                              Last: {contact.lastOutcome}
+                            </div>
+                          ) : null}
+                          {contact.consentConfirmed === true ? null : (
+                            <button
+                              type="button"
+                              className="mt-1 text-[9px] text-info underline"
+                              onClick={() => void (async () => {
+                                if (!campaign) return;
+                                try {
+                                  await updateCampaignContactConsent(
+                                    campaign.id,
+                                    contact.id,
+                                    true,
+                                    "Console confirmation"
+                                  );
+                                  toast.success("Consent recorded");
+                                  await load();
+                                } catch (cause) {
+                                  toast.error("Could not record consent", {
+                                    description: cause instanceof Error ? cause.message : "Check the API connection.",
+                                  });
+                                }
+                              })()}
+                            >
+                              Confirm consent
+                            </button>
+                          )}
                         </div>
                         <Badge variant={meta.variant} dot>
                           {meta.label}
@@ -1233,8 +1472,9 @@ function CampaignContactsDialog({
               </div>
 
               <p className="text-[10px] leading-relaxed text-muted-foreground">
-                The runner dials contacts that are pending, or dialed contacts whose retry delay
-                has elapsed and that still have attempts remaining.
+                Workers queue eligible contacts and re-check consent, DNC, calling window, attempt
+                limits and capacity immediately before every dial. Calls with an uncertain carrier
+                outcome stay unresolved until a callback or explicit reconciliation.
               </p>
             </DialogBody>
             <DialogFooter>

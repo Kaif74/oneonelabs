@@ -563,9 +563,10 @@ Campaigns:
   `PATCH` to `running`) is an explicit authorized action that requires admission,
   then clears the pause reason. Consent, DNC, destination, calling-window,
   capacity and license are rechecked again at dispatch.
-* Durable campaign workers/outbox are still a later milestone; the current
-  dispatch API is synchronous, so the pause is applied on the first blocked
-  dispatch attempt after expiry.
+* Durable campaign workers recheck admission immediately before every dial. The
+  first denial pauses the campaign with `pause_reason="license"` and blocks
+  pending jobs; ambiguous in-flight calls keep their admitted session for a
+  possible late media connection and are never redialed automatically.
 
 API error body:
 `{"detail": "...", "code": "license_expired", "reason": "expired", "retryable": true}`.
@@ -591,7 +592,7 @@ OneOne AI sessions and dials; it does not cancel or refund vendor charges.
 
 * Checkout, merchant integration, prices, receipts, subscriptions, and refunds.
 * Self-serve pass purchase or plan changes.
-* Durable campaign workers/outbox (the synchronous dispatch API is gated and
-  pauses), and cluster-wide license state.
+* Cluster-wide license state (durable campaign workers are implemented and gated
+  per dial).
 * Hardware binding or tamper-proof clock attestation.
 * Serving private keys or the admin API from the customer installation.

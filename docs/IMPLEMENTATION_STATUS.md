@@ -1,4 +1,4 @@
-# Implementation status and remaining plan — 2026-11-14
+# Implementation status and remaining plan — 2026-11-18
 
 This is the merged development baseline for the BYOK browser runtime, knowledge indexes,
 Twilio call control, licensing foundation, diagnostics and portable backup tooling.
@@ -12,7 +12,9 @@ calls. Those are targets until the corresponding acceptance exercises pass.
 GitHub `main` was checked at `e71aefb8a34537203d87c03f687d58185d196c2c` on
 2026-11-14. It includes merged PR #9 (integration hardening) and PR #10
 (license-admission enforcement). The `feature/twilio-voice-media` slice described
-below starts at exactly that commit.
+below starts at exactly that commit. PR #11 (production carrier media and call
+controls) merged afterwards; the `feature/durable-campaign-dispatch` slice starts at
+`13459f5316b21c04661d6970d43c1bef03bb80a1`.
 
 | Delivered slice | Merged work | Remaining qualification or integration |
 | --- | --- | --- |
@@ -52,6 +54,25 @@ binding before any provider execution, then bridges μ-law audio to
 `create_inbound_call`; individual outbound Twilio calls create theirs in `_dial`
 before the carrier request. The browser protocol is unchanged and the legacy
 `/twilio/media` bridge remains disabled by default.
+
+The `feature/durable-campaign-dispatch` slice (base: `13459f5`) makes campaign
+start/resume/dial durable. Customer migration `c9a7e3f1b2d4` adds
+`campaign_dispatch_runs`, `campaign_dispatch_jobs` and `campaign_attempts`, contact
+consent evidence and retry fields, and `calls.campaign_id`/`campaign_attempt_id`/
+`voice_reservation_id`. Partial unique indexes enforce one active job and one active
+attempt per contact. The API records the request and returns `202`; a Celery campaign
+worker rechecks campaign state, consent, DNC, destination, calling window, attempt
+limits, license and shared voice capacity immediately before every dial. The database
+is the source of truth and broker messages carry only the job and workspace ids.
+`app/outbound_calls.py` is the shared setup path for individual and campaign calls:
+runtime session, published-release pinning, admission evidence, capacity reservation,
+call row commit, then the carrier request. Twilio `POST /Calls` has no documented
+idempotency key, so a timeout or worker death after the call row commits is persisted
+as `ambiguous` and never redialed automatically; signed callbacks or explicit operator
+reconciliation resolve it. Pause, cancellation, consent withdrawal, DNC changes and
+license expiry cancel `queued`/`claimed` work, while `dialing` is the documented
+in-flight boundary. Restore quarantine blocks active jobs for explicit review, and
+retention/diagnostics/backup counts cover the new records.
 
 ## Milestone 0
 
@@ -233,7 +254,7 @@ not production sizing or latency guarantees.
 | Milestone | Required work still outstanding |
 | --- | --- |
 | 2 — Execution | Core execution, local CPU e5 and immutable knowledge-index references are implemented. Remaining work covers combined PostgreSQL/Redis/Linux verification, real browser voice, English/Hindi speech and provider-failure qualification, latency and the two-hour ten-call soak. Audio evaluations remain future work beyond the implemented scripted text evaluator. |
-| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); session-specific carrier-media authorization and carrier-audio qualification; DTMF/silence/transfer/failure cleanup; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; durable campaign jobs/outbox/attempts; consent evidence, DNC/destination/window checks; private recordings with consent, retention/deletion/export. |
+| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Durable campaign jobs/outbox/attempts, consent evidence and DNC/destination/window checks are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); carrier-audio qualification; DTMF/silence/transfer/failure cleanup under real carrier conditions; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; private recordings with consent, retention/deletion/export. |
 | 4 — Installation | Local diagnostics/support bundles, manual encrypted local backup/restore and voice-worker draining are implemented. Remaining work covers cross-feature restore correctness, automated off-host backups/retention, signed versioned images, an idempotent image-based installer, CloudFormation, protected single-use first-owner setup, the browser setup wizard, private S3/instance roles, schema-aware upgrades/recovery and independent customer installation/restore exercises. |
 | 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; runtime admission and expiry enforcement across preview/API/public/inbound/outbound paths with active-call continuity and campaign pause/resume; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment and receipts. |
 
@@ -286,8 +307,9 @@ all newly merged durable state.
   persistence and migration round trips.
 
 Gate is consistent expiry behavior across every admission path with active-call continuity.
-Durable campaign workers/outbox remain in sequence 4; the synchronous dispatch API pauses on
-the first blocked attempt after expiry.
+Durable campaign workers recheck license admission before each dial; the first denial pauses
+the campaign with `pause_reason="license"` and blocks pending work until an explicit
+authorized resume.
 
 ### 3. Production Twilio media and call controls — implemented, real-carrier qualification pending
 
@@ -341,22 +363,64 @@ the first blocked attempt after expiry.
 - [ ] Real Twilio qualification (inbound support and individual outbound audio,
   interruption, DTMF, silence, transfer, disconnect) requires a separately agreed
   capped budget and credentials; it has not been run.
-- [ ] Recording, durable campaign dispatch, Exotel and checkout remain in later
-  milestones.
+- [ ] Recording, Exotel and checkout remain in later milestones. Durable campaign
+  dispatch is implemented in sequence 4.
 
 Gate is repeatable real inbound/outbound calling with safe media authorization and cleanup.
 Deterministic transport tests pass; the real-carrier gate is outstanding.
 
 ### 4. Deliver durable campaigns and private recordings
 
-- Move dispatch to durable workers/outbox records with campaign/contact/call relationships,
-  attempt history, crash recovery and ambiguous carrier-result reconciliation.
-- Require explicit consent evidence. Recheck consent, DNC, destination permissions, calling
-  windows, capacity and license status immediately before each dial.
-- Implement disclosure/consent-gated capture, private playback, retention, deletion and export.
-  Extend backup/storage support to the resulting media.
+Durable dispatch is implemented; private recordings remain.
+
+- [x] Dispatch runs through durable request, job and attempt rows with explicit
+  campaign/contact/call relationships. `queued -> claimed -> dialing -> accepted ->
+  terminal`, plus `cancelled`, `blocked` and absorbing `ambiguous`, are documented in
+  `app/campaign_dispatch.py`. Partial unique indexes allow only one active job and one
+  active attempt per contact.
+- [x] Job creation and broker publication are separate: the transaction commits the
+  request and jobs, then a best-effort wake-up carries only job/workspace ids. Recovery
+  republishes queued work and reclaims expired claims.
+- [x] Start/run/dial/resume are idempotent by workspace + campaign + action +
+  `Idempotency-Key`; matching replays return the stored response, mismatched payloads
+  return `409`, and request rows have bounded retention. Duplicate broker delivery is a
+  no-op after the first claim.
+- [x] Consent evidence stores source, timestamp and actor; withdrawal blocks. Legacy
+  `consent_confirmed` rows are backfilled with an explicit legacy source and timestamp,
+  and contact-level evidence overrides the campaign fallback.
+- [x] Every dial rechecks campaign status, consent, withdrawal, DNC, destination
+  permissions, calling window/timezone, attempt limits, retry delay, license and shared
+  workspace/installation capacity.
+- [x] Capacity is reserved atomically before the call row and promoted into the admitted
+  runtime session without double counting. Pending/ringing calls count toward the same
+  browser/carrier limits; expiry, rejection, cancellation and callback races release or
+  extend the reservation explicitly.
+- [x] The shared `app/outbound_calls.py` path is used by individual and campaign dials:
+  pinned release, one runtime conversation, admission evidence, absolute deadline,
+  media authorization and cleanup are unchanged.
+- [x] Pause/cancellation cancels `queued`/`claimed` work and invalidates claims.
+  `dialing` is the documented in-flight boundary; a committed call row is never treated
+  as proof that the carrier request was sent.
+- [x] License expiry persists `pause_reason="license"` and blocks pending work. Renewal
+  requires an explicit authorized resume followed by fresh eligibility checks.
+- [x] Retries are scheduled from persisted outcomes and attempt history. Ambiguous
+  attempts are preserved and never retried automatically. Operator reconciliation
+  supports `no_call`, `call_placed` and `cancelled`.
+- [x] `campaign-worker` and `campaign-recovery` run in Compose with private management
+  access, graceful shutdown, health checks and bounded processing.
+- [x] Diagnostics `CAMPAIGN-001`, backup preflight/quarantine, retention and tenant
+  isolation cover the new records. Restored jobs require explicit review and resume.
+- [x] The campaign UI/client shows queued work, progress, pause reasons, attempts,
+  uncertainty and actionable failures, with a manager reconciliation action.
+- [ ] Implement disclosure/consent-gated capture, private playback, retention, deletion and
+  export. Extend backup/storage support to the resulting media.
+- [ ] Qualify campaign dispatch against a real Twilio account. Deterministic tests and a
+  Linux worker/recovery harness pass, but real carrier timing, billing and callback
+  ordering require the separately agreed capped budget and credentials.
 
 Gate is zero duplicate dispatch in failure tests and complete consent/recording lifecycle checks.
+The dispatch half is verified deterministically; the recording half and real-carrier
+qualification remain outstanding.
 
 ### 5. Package installation and operational recovery
 

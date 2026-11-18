@@ -1,4 +1,60 @@
-# Verification record — 2026-11-15
+# Verification record — 2026-11-18
+
+## Durable campaign dispatch — 2026-11-18
+
+Branch `feature/durable-campaign-dispatch`, created from the actual merged base
+`13459f5316b21c04661d6970d43c1bef03bb80a1` (carrier media, worker relay and call
+lifecycle from merged PR #11). New customer migration `c9a7e3f1b2d4` (previous head
+`f3c5d7e9a1b2`) adds dispatch runs/jobs/attempts, consent evidence, contact outcome
+scheduling and call relationships, plus legacy consent backfill and partial unique
+indexes for one active job/attempt per contact.
+
+| Check | Result |
+| --- | --- |
+| Focused dispatch service suite | 17 passed (`tests/test_campaign_dispatch.py`) |
+| Campaign API + worker-drain suite | 13 passed (`tests/test_campaigns.py`) |
+| Migration round trip (SQLite and PostgreSQL) | 2 passed (`tests/test_campaign_dispatch_migration.py`); upgrade→downgrade→upgrade through `c9a7e3f1b2d4` |
+| Diagnostics, retention and backup dispatch coverage | `test_diagnostics.py` 30 passed; `test_retention.py` 3 passed; `test_backup_database.py` 17 passed; `test_backup_format.py` + `test_backup_service.py` 46 passed, 2 skipped |
+| Shared outbound setup regressions | 41 passed (`test_carrier_media.py` + `test_telephony.py`) |
+| Full backend suite | 513 collected: 499 passed, 14 skipped, 0 failed (`pytest -q`; run in 8 min under concurrent frontend build) |
+| Licensing service suite | 70 passed, 3 skipped, 11.46 s |
+| Python lint and whitespace | PASS (`ruff check app tests ../scripts`; `git diff --check`) |
+| Frontend | `npm ci` previously locked; `npm run typecheck` PASS; `npm run build` PASS on retry (24/24 static pages) after the Next.js 16.4.3 security-advisory reminder stopped the first invocation |
+| Compose configuration | PASS for `docker-compose.yml` and `docker-compose.test.yml` with `.env.example` |
+| Backend image | `oneone-campaign-review:local` built and used by the Linux harness |
+| Linux campaign worker harness (Docker/WSL2) | PASS: four accepted jobs, duplicate broker delivery, pre-dial crash recovery, ambiguous hold + operator reconciliation, recovery heartbeat and graceful `SIGTERM` shutdown (all six report assertions true) |
+| Real Twilio campaign qualification | Not run; requires the separately agreed capped budget, credentials and a publicly reachable media URL |
+
+The focused service suite drives a pinned clock, a fake dialer and the local voice
+registry. It covers request idempotency replay/conflict, duplicate active dials,
+concurrent claims, duplicate broker delivery, consent evidence and withdrawal, DNC
+and destination rechecks, pause/cancellation boundaries, license expiry and explicit
+renewal resume, retry delay and attempt limits, ambiguous timeouts and operator
+reconciliation, callback-before-response and reordered callbacks, worker death
+before/during/after the carrier request, shared browser/carrier capacity and
+reservation transfer, pinned runtime/release per accepted call, cross-workspace and
+restricted-role PostgreSQL behavior, and legacy consent backfill.
+
+The Linux harness runs the real Celery `campaign` worker and recovery loop against
+disposable PostgreSQL/Redis, with only the carrier request replaced by
+`backend/tests/campaign_worker_fixture.py`. It seeds a synthetic verified workspace
+Twilio registration so credential resolution follows the production path, then
+proves one runtime conversation and pinned release per accepted call, retry-safe
+duplicate delivery, safe requeue when no call row exists, and conservative
+`ambiguous` handling once a call row is committed. A capacity reservation is held
+through the ambiguous window and released only after `no_call` operator
+reconciliation; the reconciled retry then dials. The harness cleans its containers,
+workspace rows and voice keys. It refuses any database other than `oneone_test` under
+`oneone_app` and uses only the local test Redis.
+
+Limitations: carrier behavior is deterministic, not real Twilio audio or billing.
+Twilio `POST /Calls` has no documented idempotency key, so an uncertain request is
+never retried automatically; the operator must reconcile against the Twilio Console
+or call list before the attempt is released. The harness grants a larger voice
+ceiling than production defaults because its scripted scenario keeps several calls
+open at once; the workspace/installation limits themselves are covered by the
+deterministic carrier-media suite. Real carrier qualification remains outstanding.
+No paid provider, carrier, cloud or infrastructure requests were made.
 
 ## Production Twilio carrier media and call controls — 2026-11-15
 
@@ -206,11 +262,12 @@ rejection, legacy derivation, new-session admission) and the legitimate expiry-c
 (continuation and reconnect within the deadline), plus admission-evidence persistence for
 campaign and inbound calls in both development and licensed modes.
 
-Limitations: campaign dispatch remains the synchronous API; durable workers/outbox,
-per-request idempotency for client retries after an ambiguous carrier result, and
-carrier-audio qualification remain later milestones. The admission check is local and
-read-only; entitlement activation/renewal still requires the licensing service. No paid
-provider, carrier, cloud or infrastructure requests were made.
+Limitations at the time of this slice: campaign dispatch was still the synchronous API.
+The later `feature/durable-campaign-dispatch` slice replaces it with durable workers,
+request idempotency and ambiguous-result reconciliation (recorded above). Carrier-audio
+qualification remains outstanding. The admission check is local and read-only;
+entitlement activation/renewal still requires the licensing service. No paid provider,
+carrier, cloud or infrastructure requests were made.
 
 ## Versioned knowledge indexes and local e5 embeddings - 2026-11-12
 
@@ -533,7 +590,7 @@ quality, latency, concurrency, calling, installation and licensing acceptance re
 as recorded in `IMPLEMENTATION_STATUS.md`.
 
 
-## Carrier media review fixes � 2026-11-15
+## Carrier media review fixes � 2026-11-15
 
 - Focused carrier-media, call-control and telephony suite passed **60 tests** in 77.28 s.
 - Added regressions for unsigned TwiML and WebSocket requests, signed TwiML issuance,

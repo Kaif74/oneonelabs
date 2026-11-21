@@ -685,3 +685,33 @@ def test_empty_redis_publish_is_best_effort(engine, monkeypatch) -> None:
     from app.webhook_queue import publish_job
 
     assert publish_job(result.job_ids[0], ACME_WORKSPACE_ID) is False
+
+
+def test_celery_task_is_registered_and_routed() -> None:
+    import app.webhook_tasks  # noqa: F401 - registers the task on import
+
+    from app.celery_app import celery_app
+
+    assert "oneone.webhook.process_delivery" in celery_app.tasks
+    assert celery_app.conf.task_routes["oneone.webhook.process_delivery"] == {
+        "queue": "webhooks"
+    }
+
+
+def test_publish_job_carries_only_ids(monkeypatch) -> None:
+    monkeypatch.setenv("ONEONE_REDIS_URL", "redis://broker.invalid:6379/0")
+    get_settings.cache_clear()
+    captured: dict[str, object] = {}
+
+    def fake_send_task(name, args=None, queue=None):
+        captured.update(name=name, args=args, queue=queue)
+
+    monkeypatch.setattr("app.celery_app.celery_app.send_task", fake_send_task)
+    from app.webhook_queue import publish_job
+
+    assert publish_job("whd_abc", "ws_xyz") is True
+    assert captured == {
+        "name": "oneone.webhook.process_delivery",
+        "args": ["whd_abc", "ws_xyz"],
+        "queue": "webhooks",
+    }

@@ -1,4 +1,4 @@
-# Implementation status and remaining plan — 2026-11-18
+# Implementation status and remaining plan — 2026-11-21
 
 This is the merged development baseline for the BYOK browser runtime, knowledge indexes,
 Twilio call control, licensing foundation, diagnostics and portable backup tooling.
@@ -9,28 +9,24 @@ calls. Those are targets until the corresponding acceptance exercises pass.
 
 ## Current merged baseline
 
-GitHub `main` was checked at `e71aefb8a34537203d87c03f687d58185d196c2c` on
-2026-11-14. It includes merged PR #9 (integration hardening) and PR #10
-(license-admission enforcement). The `feature/twilio-voice-media` slice described
-below starts at exactly that commit. PR #11 (production carrier media and call
-controls) merged afterwards; the `feature/durable-campaign-dispatch` slice starts at
-`13459f5316b21c04661d6970d43c1bef03bb80a1`.
+The merged baseline is `08d7ea0` (private call recordings). The customer database
+migration head is `d4a8c2e6f1b9` and follows the durable campaign migration
+`c9a7e3f1b2d4`.
 
-| Delivered slice | Merged work | Remaining qualification or integration |
+| Area | Merged implementation | Remaining work |
 | --- | --- | --- |
-| Shared runtime and voice workers | [PR #3](https://github.com/Kaif74/oneonelabs/pull/3), following the workflow and publication work | Real browser microphone journeys, English/Hindi speech, provider failures and measured concurrency |
-| Versioned knowledge and local CPU e5 | [PR #8](https://github.com/Kaif74/oneonelabs/pull/8) | Merged-schema PostgreSQL isolation/migrations, Linux worker execution and recovery across restore |
-| Twilio call control | [PR #4](https://github.com/Kaif74/oneonelabs/pull/4) | Authorized carrier media, shared voice-worker execution, real calls and remaining call controls |
-| Licensing foundation | [PR #6](https://github.com/Kaif74/oneonelabs/pull/6) | Campaign renewal behavior and purchase flow. The deployment-administrator boundary is implemented in the integration-hardening slice; runtime admission/expiry enforcement is implemented in the license-admission slice. |
-| Encrypted local backup/restore | [PR #5](https://github.com/Kaif74/oneonelabs/pull/5) | Off-host S3 delivery and merged-version recovery acceptance. Installation identity binding and index-build quarantine are implemented in the integration-hardening slice. |
-| Diagnostics and support bundles | [PR #7](https://github.com/Kaif74/oneonelabs/pull/7) | Extend health coverage as licensing, index jobs and production carrier media are integrated |
+| BYOK and agent execution | Encrypted workspace connections, immutable releases, workflow/tool execution, guardrails, shared browser/carrier workers and scripted text evaluations | Browser microphone coverage, provider qualification, audio evaluations and measured speech performance |
+| Knowledge | Durable ingestion, versioned indexes and CPU multilingual embeddings ([PR #8](https://github.com/Kaif74/oneonelabs/pull/8)) | Release-host sizing and final deployment acceptance |
+| Twilio calling | Signed inbound/status callbacks, verified number registration flow, shared Media Streams, interruption, DTMF, silence timeout and transfer ([PR #11](https://github.com/Kaif74/oneonelabs/pull/11)) | Live carrier qualification and the Exotel adapter for domestic India calling |
+| Campaigns and recordings | Durable dispatch and reconciliation ([PR #12](https://github.com/Kaif74/oneonelabs/pull/12)). Consent-gated private capture, playback, export and deletion ([PR #13](https://github.com/Kaif74/oneonelabs/pull/13)) | Live Twilio/S3 acceptance and the mixed-call soak |
+| Access passes | Administrative issuance, local signature verification, activation, renewal and expiry admission ([PR #10](https://github.com/Kaif74/oneonelabs/pull/10)) | Protected first-owner setup, checkout, verified payment events and receipts |
+| Deployment and operations | Source-based Compose, diagnostics, private storage, encrypted local archives and restore quarantine | Signed images, customer installer and wizard, CloudFormation, off-host backups and upgrade/restore acceptance |
 
-These merges establish implementation progress. Each checkpoint in
-[verification results](VERIFICATION_RESULTS.md) describes its tested revision and environment.
-The fresh merged-baseline audit passed 408 backend tests with 12 skips and 70 separate
-licensing-service tests with three skips. Frontend types and documented Python lint passed.
-PostgreSQL/Redis, optional audio, Windows-specific skips and release builds still require
-the integration checks below.
+The [recordings CI run](https://github.com/Kaif74/oneonelabs/actions/runs/44910619517)
+passed seven checks, including the backend suite, frontend build, PostgreSQL migration
+and restricted-role checks, real Redis/Celery worker tests and encrypted backup/restore.
+See [verification results](VERIFICATION_RESULTS.md) for the exact test revisions and
+environments.
 
 The `feature/integration-hardening` slice then added the deployment-administrator boundary,
 index-build backup consistency and installation-identity recovery, with focused regressions
@@ -227,10 +223,9 @@ release/session references.
 
 Remaining integration work includes off-host S3 delivery and cloud restore acceptance.
 Provider-side recording URLs remain backed up as database data. Captured recording
-media on the `feature/private-recordings` slice is private and, on the default
-filesystem backend, lives inside the knowledge storage tree so the archive already
-covers it. Automated off-host S3 delivery, scheduling and AWS restore acceptance
-remain open. See [backup and restoration](BACKUP_RESTORE.md).
+media on the default filesystem backend lives inside the private storage tree and
+is included in the encrypted archive. Automated off-host S3 delivery, scheduling
+and AWS restore acceptance remain open. See [backup and restoration](BACKUP_RESTORE.md).
 
 ## Versioned knowledge indexes and local embeddings
 
@@ -273,8 +268,8 @@ not production sizing or latency guarantees.
 
 | Milestone | Required work still outstanding |
 | --- | --- |
-| 2 — Execution | Core execution, local CPU e5 and immutable knowledge-index references are implemented. Remaining work covers combined PostgreSQL/Redis/Linux verification, real browser voice, English/Hindi speech and provider-failure qualification, latency and the two-hour ten-call soak. Audio evaluations remain future work beyond the implemented scripted text evaluator. |
-| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Durable campaign jobs/outbox/attempts, consent evidence and DNC/destination/window checks are implemented. Consent-gated private recordings with typed disclosure/consent evidence, durable start/retrieve/delete jobs, private filesystem/S3 storage, authenticated play/download/export and durable deletion/retention are implemented on the `feature/private-recordings` slice. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); carrier-audio qualification; DTMF/silence/transfer/failure cleanup under real carrier conditions; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; PostgreSQL/Compose and real-carrier qualification of recordings. |
+| 2 — Execution | Core execution, local CPU e5 and immutable knowledge-index references are implemented. Remaining work covers release-host verification, real browser voice, English/Hindi speech and provider-failure qualification, latency and the two-hour ten-call soak. Audio evaluations remain future work beyond the implemented scripted text evaluator. |
+| 3 — Calling | Twilio Media Streams, transfer, durable campaigns and consent-gated private recordings are merged. Tests cover the default 15-minute session deadline and shared capacity limits. Remaining: live carrier behavior and recording capture, S3 acceptance, end-to-end capacity measurement and the Exotel adapter for domestic India. |
 | 4 — Installation | Local diagnostics/support bundles, manual encrypted local backup/restore and voice-worker draining are implemented. Remaining work covers cross-feature restore correctness, automated off-host backups/retention, signed versioned images, an idempotent image-based installer, CloudFormation, protected single-use first-owner setup, the browser setup wizard, private S3/instance roles, schema-aware upgrades/recovery and independent customer installation/restore exercises. |
 | 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; runtime admission and expiry enforcement across preview/API/public/inbound/outbound paths with active-call continuity and campaign pause/resume; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment and receipts. |
 
@@ -288,10 +283,12 @@ is part of this first product.
 
 ### 1. Verify and integrate the combined baseline
 
-- Run the complete backend and licensing suites on the exact merged revision with their
-  required extras. Re-run frontend types/build, lint, image builds and Compose checks.
-- Verify the linear customer migration chain through `b6f3a9c1d4e7` on PostgreSQL and
-  SQLite, including restricted-role tests for the new knowledge, licensing and carrier data.
+- [x] Run backend and licensing suites, frontend type checking and the production build
+  for the recordings review checkpoint.
+- [x] Verify the customer migration chain through `d4a8c2e6f1b9`, including the
+  PostgreSQL runtime role and real Redis/Celery recording jobs. See the verification record
+  for the SQLite and PostgreSQL checks.
+- [ ] Repeat acceptance against the release images and deployment environment.
 - [x] Re-run the knowledge-worker, voice-worker, licensing and backup/restore process harnesses
   against this combined schema. On 2026-11-15 the disposable PostgreSQL/Redis services,
   restricted-role integration tests, the Linux knowledge-worker harness and the two-worker
@@ -383,15 +380,15 @@ authorized resume.
 - [ ] Real Twilio qualification (inbound support and individual outbound audio,
   interruption, DTMF, silence, transfer, disconnect) requires a separately agreed
   capped budget and credentials; it has not been run.
-- [ ] Recording, Exotel and checkout remain in later milestones. Durable campaign
-  dispatch is implemented in sequence 4.
+- [ ] Exotel and checkout remain in later milestones. Durable campaign dispatch and
+  private recordings are implemented in sequence 4.
 
 Gate is repeatable real inbound/outbound calling with safe media authorization and cleanup.
 Deterministic transport tests pass; the real-carrier gate is outstanding.
 
 ### 4. Deliver durable campaigns and private recordings
 
-Durable dispatch is implemented; private recordings remain.
+Durable dispatch and private recordings are merged.
 
 - [x] Dispatch runs through durable request, job and attempt rows with explicit
   campaign/contact/call relationships. `queued -> claimed -> dialing -> accepted ->
@@ -433,7 +430,7 @@ Durable dispatch is implemented; private recordings remain.
 - [x] The campaign UI/client shows queued work, progress, pause reasons, attempts,
   uncertainty and actionable failures, with a manager reconciliation action.
 - [x] Disclosure/consent-gated capture, private playback, download, export, durable
-  deletion and retention are implemented on the `feature/private-recordings` slice
+  deletion and retention are merged in PR #13
   (workspace policy snapshot, typed append-only consent evidence, durable
   start/retrieve/delete jobs, private filesystem/S3 storage, `RECORDING-001`
   diagnostic, and the call-recording UI). On the default filesystem backend the
@@ -442,20 +439,21 @@ Durable dispatch is implemented; private recordings remain.
 - [ ] Qualify campaign dispatch against a real Twilio account. Deterministic tests and a
   Linux worker/recovery harness pass, but real carrier timing, billing and callback
   ordering require the separately agreed capped budget and credentials.
-- [ ] Qualify recording capture against a real Twilio account and S3 (or LocalStack):
-  PostgreSQL/Compose migration round trips, restricted-role isolation and live-carrier
-  media retrieval require the separately agreed credentials, budget and environment.
+- [x] Verify recording workers with restricted-role PostgreSQL and Redis. Validate
+  Compose configuration, migration round trips and encrypted backup/restore in documented checks.
+- [ ] Exercise recording capture and media retrieval against real Twilio and private
+  S3 under the approved qualification budget. LocalStack can supplement AWS testing.
 
-Gate is zero duplicate dispatch in failure tests and complete consent/recording lifecycle checks.
-Dispatch and the recording lifecycle are verified deterministically; real-carrier and
-PostgreSQL/Compose qualification remain outstanding.
+The release gate requires zero duplicate dispatch in failure tests and successful
+live consent and recording lifecycle checks.
 
 ### 5. Package installation and operational recovery
 
+- Build protected, single-use first-owner setup. Guide the installation administrator
+  through HTTPS, activation, provider connections, number routing and a diagnostic call.
+  Retain public signup.
 - Deliver signed versioned Linux x86-64 images, an image-based Compose installer and AWS
   CloudFormation. Measure final CPU/RAM sizing on the proposed host.
-- Build protected first-owner setup and the domain/HTTPS, activation, providers, number
-  routing and diagnostic-call wizard while retaining public signup.
 - Complete private S3/instance-role access, encrypted off-host backup scheduling/retention,
   tested restore, pre-upgrade backups, draining, migrations and schema-aware recovery.
 - Exercise fresh installation, upgrade and restore with an independent technical user.

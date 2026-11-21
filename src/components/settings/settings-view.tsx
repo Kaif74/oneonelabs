@@ -480,6 +480,11 @@ function DataSettings() {
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const [recordingEnabled, setRecordingEnabled] = React.useState(true);
+  const [recordingMode, setRecordingMode] = React.useState("disclosure");
+  const [recordingRetentionDays, setRecordingRetentionDays] = React.useState("90");
+  const [recordingDisclosure, setRecordingDisclosure] = React.useState("");
+  const [savingRecording, setSavingRecording] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
   const [purgeOpen, setPurgeOpen] = React.useState(false);
   const [lastPurge, setLastPurge] = React.useState<DataPurgeResult | null>(null);
@@ -487,6 +492,10 @@ function DataSettings() {
   const apply = React.useCallback((next: DataRetention) => {
     setRetention(next);
     setRetentionDays(String(next.retentionDays));
+    setRecordingEnabled(next.recordingEnabled);
+    setRecordingMode(next.recordingConsentMode);
+    setRecordingRetentionDays(String(next.recordingRetentionDays));
+    setRecordingDisclosure(next.recordingDisclosureText);
   }, []);
 
   const load = React.useCallback(async () => {
@@ -543,6 +552,32 @@ function DataSettings() {
       });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveRecording() {
+    const parsed = Number(recordingRetentionDays);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
+      toast.error("Recording retention must be a whole number between 1 and 3650 days.");
+      return;
+    }
+    setSavingRecording(true);
+    try {
+      apply(
+        await updateDataRetention({
+          recordingEnabled,
+          recordingConsentMode: recordingMode,
+          recordingRetentionDays: parsed,
+          recordingDisclosureText: recordingDisclosure,
+        })
+      );
+      toast.success("Recording settings updated");
+    } catch (cause) {
+      toast.error("Could not update recording settings", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setSavingRecording(false);
     }
   }
 
@@ -667,6 +702,70 @@ function DataSettings() {
             conversations; use purge below to delete existing data now.
           </span>
         </div>
+      </Panel>
+
+      <Panel
+        title="Call recording"
+        description="Recording is configured on by default. Capture starts only after the per-call disclosure/consent requirements are satisfied."
+        footer={
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => void saveRecording()}
+            disabled={savingRecording}
+          >
+            {savingRecording ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Save recording settings
+          </Button>
+        }
+      >
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
+          <div>
+            <div className="text-[11px] font-medium">Enable call recording</div>
+            <div className="text-[10px] text-muted-foreground">
+              Applies to new calls. Existing per-call policies are unchanged.
+            </div>
+          </div>
+          <Switch checked={recordingEnabled} onCheckedChange={setRecordingEnabled} />
+        </div>
+        <Field
+          label="Consent mode"
+          description="none records without disclosure; disclosure announces before capture; explicit requires a disclosure and a consent decision; prior_consent requires verified campaign/contact consent."
+        >
+          <Select value={recordingMode} onValueChange={setRecordingMode}>
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="none">None</SelectItem>
+              <SelectItem value="disclosure">Disclosure</SelectItem>
+              <SelectItem value="explicit">Explicit consent</SelectItem>
+              <SelectItem value="prior_consent">Prior consent</SelectItem>
+            </SelectContent>
+          </Select>
+        </Field>
+        <Field
+          label="Recording retention (days)"
+          description="Whole number between 1 and 3650 days before media is deleted."
+        >
+          <Input
+            type="number"
+            min={1}
+            max={3650}
+            value={recordingRetentionDays}
+            onChange={(event) => setRecordingRetentionDays(event.target.value)}
+          />
+        </Field>
+        <Field
+          label="Disclosure text"
+          description="Spoken when disclosure is required. Per-number consent messages override this."
+        >
+          <Input
+            value={recordingDisclosure}
+            maxLength={2000}
+            onChange={(event) => setRecordingDisclosure(event.target.value)}
+          />
+        </Field>
       </Panel>
 
       <Panel

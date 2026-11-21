@@ -11,6 +11,10 @@ interface ApiRetention {
   workspace_id: string;
   workspace_name: string;
   retention_days: number;
+  recording_enabled: boolean;
+  recording_consent_mode: string;
+  recording_retention_days: number;
+  recording_disclosure_text: string;
   storage: string;
   updated_at: string;
 }
@@ -28,6 +32,10 @@ function mapRetention(retention: ApiRetention): DataRetention {
     workspaceId: retention.workspace_id,
     workspaceName: retention.workspace_name,
     retentionDays: retention.retention_days,
+    recordingEnabled: retention.recording_enabled,
+    recordingConsentMode: retention.recording_consent_mode,
+    recordingRetentionDays: retention.recording_retention_days,
+    recordingDisclosureText: retention.recording_disclosure_text,
     storage: retention.storage,
     updatedAt: retention.updated_at,
   };
@@ -80,11 +88,38 @@ export async function getDataRetention(): Promise<DataRetention> {
   return mapRetention(await dataRequest<ApiRetention>("/data/retention"));
 }
 
-export async function updateDataRetention(retentionDays: number): Promise<DataRetention> {
+export interface RetentionPatch {
+  retentionDays?: number;
+  recordingEnabled?: boolean;
+  recordingConsentMode?: string;
+  recordingRetentionDays?: number;
+  recordingDisclosureText?: string;
+}
+
+export async function updateDataRetention(
+  patch: RetentionPatch | number
+): Promise<DataRetention> {
+  const body: Record<string, unknown> = {};
+  const normalized = typeof patch === "number" ? { retentionDays: patch } : patch;
+  if (normalized.retentionDays !== undefined) {
+    body.retention_days = normalized.retentionDays;
+  }
+  if (normalized.recordingEnabled !== undefined) {
+    body.recording_enabled = normalized.recordingEnabled;
+  }
+  if (normalized.recordingConsentMode !== undefined) {
+    body.recording_consent_mode = normalized.recordingConsentMode;
+  }
+  if (normalized.recordingRetentionDays !== undefined) {
+    body.recording_retention_days = normalized.recordingRetentionDays;
+  }
+  if (normalized.recordingDisclosureText !== undefined) {
+    body.recording_disclosure_text = normalized.recordingDisclosureText;
+  }
   return mapRetention(
     await dataRequest<ApiRetention>("/data/retention", {
       method: "PATCH",
-      body: { retention_days: retentionDays },
+      body,
     })
   );
 }

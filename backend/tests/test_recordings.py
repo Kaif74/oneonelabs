@@ -991,6 +991,40 @@ def test_recording_status_callback_route_requires_known_account(
     assert response.status_code == 403
 
 
+def test_retention_api_exposes_and_updates_recording_config(client: TestClient) -> None:
+    current = client.get("/api/v1/data/retention")
+    assert current.status_code == 200, current.text
+    body = current.json()
+    assert body["recording_enabled"] is True
+    assert body["recording_consent_mode"] == "disclosure"
+    assert body["recording_retention_days"] == 90
+
+    updated = client.patch(
+        "/api/v1/data/retention",
+        json={
+            "recording_enabled": False,
+            "recording_consent_mode": "explicit",
+            "recording_retention_days": 30,
+            "recording_disclosure_text": "Recorded for quality.",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    updated_body = updated.json()
+    assert updated_body["recording_enabled"] is False
+    assert updated_body["recording_consent_mode"] == "explicit"
+    assert updated_body["recording_retention_days"] == 30
+    assert updated_body["recording_disclosure_text"] == "Recorded for quality."
+
+    invalid_mode = client.patch(
+        "/api/v1/data/retention", json={"recording_consent_mode": "bogus"}
+    )
+    assert invalid_mode.status_code == 422
+    invalid_days = client.patch(
+        "/api/v1/data/retention", json={"recording_retention_days": 0}
+    )
+    assert invalid_days.status_code == 422
+
+
 # ---------------------------------------------------------------------------
 # Durable capture start
 # ---------------------------------------------------------------------------

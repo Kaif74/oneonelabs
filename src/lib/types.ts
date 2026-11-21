@@ -964,6 +964,10 @@ export interface DataRetention {
   workspaceId: string;
   workspaceName: string;
   retentionDays: number;
+  recordingEnabled: boolean;
+  recordingConsentMode: string;
+  recordingRetentionDays: number;
+  recordingDisclosureText: string;
   storage: string;
   updatedAt: string;
 }

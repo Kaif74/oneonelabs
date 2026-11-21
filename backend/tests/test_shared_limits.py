@@ -116,3 +116,42 @@ def test_voice_admission_is_atomic_across_workers_and_preserves_new_generations(
             registry.release_voice_session(session_id, item.worker_id, item.generation)
         for worker in workers:
             registry.unregister_worker(worker)
+
+
+def test_redis_worker_pool_includes_ringing_reservations(monkeypatch):
+    import app.voice_registry as registry
+
+    url = os.getenv("ONEONE_TEST_REDIS_URL", "")
+    if not url:
+        pytest.skip("Set ONEONE_TEST_REDIS_URL to a disposable Redis")
+    settings = get_settings().model_copy(update={"redis_url": url, "voice_worker_enabled": True})
+    monkeypatch.setattr(registry, "get_settings", lambda: settings)
+    prefix = "reservation-test-" + uuid4().hex
+    registry.register_worker(prefix, "ws://worker/internal", 1)
+    admission = None
+    try:
+        registry.reserve_voice_capacity(
+            prefix, prefix, workspace_limit=2, installation_limit=10, lease_seconds=20
+        )
+        with pytest.raises(registry.VoiceAdmissionError) as error:
+            registry.reserve_voice_capacity(
+                prefix + "other", prefix, workspace_limit=2, installation_limit=10, lease_seconds=20
+            )
+        assert error.value.reason == "worker_capacity"
+        with pytest.raises(registry.VoiceAdmissionError):
+            registry.admit_voice_session(
+                prefix + "browser",
+                prefix,
+                workspace_limit=2,
+                installation_limit=10,
+                lease_seconds=20,
+            )
+        admission = registry.admit_voice_session(
+            prefix, prefix, workspace_limit=2, installation_limit=10, lease_seconds=20
+        )
+        assert registry.worker_active_count(prefix) == 1
+    finally:
+        if admission:
+            registry.release_voice_session(prefix, admission.worker_id, admission.generation)
+        registry.release_voice_reservation(prefix, prefix)
+        registry.unregister_worker(prefix)

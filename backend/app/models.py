@@ -809,6 +809,9 @@ class Call(SQLModel, table=True):
     provider_call_id: str = Field(default="", max_length=120, index=True)
     carrier_account_sid: str = Field(default="", max_length=64, index=True)
     carrier_request_state: str = Field(default="none", max_length=16, index=True)
+    campaign_id: str | None = Field(default=None, max_length=64, index=True)
+    campaign_attempt_id: int | None = Field(default=None, index=True)
+    voice_reservation_id: str | None = Field(default=None, max_length=64, index=True)
     carrier_requested_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
@@ -971,6 +974,14 @@ class OutboundCampaign(SQLModel, table=True):
         sa_column=Column(JSON, nullable=False),
     )
     consent_confirmed: bool = Field(default=False)
+    consent_source: str = Field(default="", max_length=80)
+    consent_confirmed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    consent_confirmed_by: str = Field(default="", max_length=64)
+    consent_withdrawn_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     pause_reason: str = Field(default="", max_length=40)
     paused_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
@@ -1002,6 +1013,163 @@ class CampaignContact(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
     last_call_id: str | None = Field(default=None, max_length=64)
+    last_outcome: str = Field(default="", max_length=80)
+    next_attempt_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
+    consent_confirmed: bool | None = Field(default=None)
+    consent_source: str = Field(default="", max_length=80)
+    consent_confirmed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    consent_confirmed_by: str = Field(default="", max_length=200)
+    consent_note: str = Field(default="", max_length=500)
+    consent_withdrawn_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class CampaignDispatchRun(SQLModel, table=True):
+    __tablename__ = "campaign_dispatch_runs"
+    __table_args__ = (
+        Index(
+            "uq_campaign_dispatch_runs_request",
+            "workspace_id",
+            "campaign_id",
+            "action",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key != ''"),
+            postgresql_where=text("idempotency_key != ''"),
+        ),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    campaign_id: str = Field(foreign_key="outbound_campaigns.id", max_length=64, index=True)
+    action: str = Field(max_length=16, index=True)
+    status: str = Field(default="queued", max_length=16, index=True)
+    idempotency_key: str = Field(default="", max_length=128)
+    request_hash: str = Field(default="", max_length=64)
+    requested_by: str = Field(default="", max_length=64)
+    response_status: int = Field(default=202)
+    response_body: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    requested_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class CampaignDispatchJob(SQLModel, table=True):
+    __tablename__ = "campaign_dispatch_jobs"
+    __table_args__ = (
+        Index(
+            "uq_campaign_dispatch_jobs_active_contact",
+            "contact_id",
+            unique=True,
+            sqlite_where=text(
+                "contact_id IS NOT NULL AND status IN "
+                "('queued','claimed','dialing','accepted','ambiguous')"
+            ),
+            postgresql_where=text(
+                "contact_id IS NOT NULL AND status IN "
+                "('queued','claimed','dialing','accepted','ambiguous')"
+            ),
+        ),
+        Index("ix_campaign_dispatch_jobs_status_eligible", "status", "eligible_at"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    campaign_id: str = Field(foreign_key="outbound_campaigns.id", max_length=64, index=True)
+    run_id: str | None = Field(
+        default=None, foreign_key="campaign_dispatch_runs.id", max_length=64, index=True
+    )
+    contact_id: int | None = Field(
+        default=None, foreign_key="campaign_contacts.id", max_length=64, index=True
+    )
+    kind: str = Field(default="run", max_length=16, index=True)
+    status: str = Field(default="queued", max_length=16, index=True)
+    attempt_id: int | None = Field(default=None, index=True)
+    attempt_count: int = Field(default=0, ge=0)
+    eligible_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    dispatched_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    claim_token: str | None = Field(default=None, max_length=64)
+    claimed_by: str | None = Field(default=None, max_length=120)
+    lease_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
+    pause_reason: str = Field(default="", max_length=40)
+    last_error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class CampaignAttempt(SQLModel, table=True):
+    __tablename__ = "campaign_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "contact_id", "attempt_number", name="uq_campaign_attempts_contact_number"
+        ),
+        Index(
+            "uq_campaign_attempts_active_contact",
+            "contact_id",
+            unique=True,
+            sqlite_where=text("status IN ('claimed','dialing','accepted','ambiguous')"),
+            postgresql_where=text("status IN ('claimed','dialing','accepted','ambiguous')"),
+        ),
+        Index("ix_campaign_attempts_campaign_status", "campaign_id", "status"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    campaign_id: str = Field(foreign_key="outbound_campaigns.id", max_length=64, index=True)
+    contact_id: int = Field(foreign_key="campaign_contacts.id", max_length=64, index=True)
+    job_id: str = Field(foreign_key="campaign_dispatch_jobs.id", max_length=64, index=True)
+    call_id: str | None = Field(default=None, foreign_key="calls.id", max_length=64, index=True)
+    attempt_number: int = Field(ge=1)
+    status: str = Field(default="claimed", max_length=16, index=True)
+    outcome: str = Field(default="", max_length=80)
+    error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    provider_call_id: str = Field(default="", max_length=120, index=True)
+    dialed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    accepted_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    ended_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    reconciled_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    reconciled_by: str = Field(default="", max_length=64)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
     )

@@ -91,6 +91,7 @@ Status meanings:
 | `LICENSE-001` | licensing | Local license admission state: status, reason, mode, release eligibility, installation match, clock anomaly, whether new sessions/dials are admitted, and entitlement expiry. Local evaluation only; never returns the signed entitlement, activation tokens, or keys. | `DB-001`, `SCHEMA-001` |
 | `VOICE-001` | voice | Registered worker count, capacity, active counts, draining state, and heartbeat freshness from the shared Redis registry. | `CONFIG-001`, `CONFIG-002`, `REDIS-001` |
 | `KNOWLEDGE-001` | knowledge | Bounded Celery liveness ping plus `knowledge` queue depth, durable job counts, oldest queued age, and expired leases. | `DB-001`, `SCHEMA-001`, `REDIS-001` |
+| `CAMPAIGN-001` | campaigns | Campaign dispatch table presence, job/attempt status counts, expired leases, stalled eligible queued jobs, ambiguous attempts, and blocked jobs. Read-only: it never claims, requeues or dials. | `DB-001`, `SCHEMA-001` |
 | `EXTERNAL-001` | external | Optional `--external` DNS + TCP 443 reachability of allowlisted provider hosts within a bounded budget. No HTTP request, credential, or billable call. | `CONFIG-001` |
 
 Voice readiness is read from the same Redis keys used by
@@ -118,6 +119,10 @@ queue/lease evidence.
 | `VOICE-001` failed "capacity exhausted" | All slots in use. | Wait for calls to finish or add capacity. |
 | `KNOWLEDGE-001` failed expired leases | Recovery loop is not reclaiming work. | Start `knowledge-recovery`; inspect `knowledge-worker` logs. |
 | `KNOWLEDGE-001` failed queued without dispatch | Worker/recovery stopped or broker unreachable. | Start `knowledge-worker` and `knowledge-recovery`. |
+| `CAMPAIGN-001` failed expired leases | Campaign recovery is not reclaiming abandoned claims. | Start `campaign-recovery`; then review ambiguous attempts before allowing another dial. |
+| `CAMPAIGN-001` unavailable stalled queued jobs | Campaign worker stopped, broker unreachable, or queue not consumed. | Start `campaign-worker`, confirm queue depth falls, check Redis connectivity and worker logs. |
+| `CAMPAIGN-001` unavailable ambiguous attempts | A carrier request timed out or a worker died after the call row was committed. | Compare To/From/StartTime in Twilio, then reconcile with `no_call`, `call_placed` or `cancelled`; never retry blindly. |
+| `CAMPAIGN-001` unavailable blocked jobs | Pending work is blocked by consent, license, capacity or restore review. | Read the campaign pause reason and job error, correct the condition, then explicitly resume. |
 | `CONFIG-002` failed | Lease/heartbeat/capacity relationship invalid; the API would not start. | Fix the env values in `.env`; see `operations.md` voice section. |
 
 ## Support bundle contents and allowlist
@@ -198,9 +203,9 @@ signing-secret presence) and fails when a media URL override is not `ws(s)`.
 
 ## Remaining integration work
 
-- Extending health coverage for live carrier media sessions and durable campaign
-  dispatch as those milestones land. Call-level media outcomes are recorded on the
-  call and logged under `oneone.carrier_media`.
+- Extending health coverage for live carrier media sessions. Durable campaign
+  dispatch is covered by `CAMPAIGN-001`; call-level media outcomes are recorded on
+  the call and logged under `oneone.carrier_media`.
 - Adding an optional download endpoint behind the existing deployment
   administrator boundary. This slice intentionally provides only a local
   operator CLI.

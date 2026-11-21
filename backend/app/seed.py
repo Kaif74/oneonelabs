@@ -1881,6 +1881,11 @@ def seed_campaigns_data(session: Session) -> None:
             updated_at=now - timedelta(days=2),
         ),
     ]
+    for campaign in campaigns:
+        if campaign.consent_confirmed:
+            campaign.consent_source = "seeded_opt_in"
+            campaign.consent_confirmed_at = campaign.created_at
+            campaign.consent_confirmed_by = "seed"
     session.add_all(campaigns)
 
     entries = [

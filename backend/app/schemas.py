@@ -989,6 +989,7 @@ class CampaignCreate(BaseModel):
         default_factory=lambda: list(DEFAULT_RETRY_DELAYS), max_length=6
     )
     consent_confirmed: bool = False
+    consent_source: str = Field(default="", max_length=80)
 
 
 class CampaignUpdate(BaseModel):
@@ -1002,6 +1003,7 @@ class CampaignUpdate(BaseModel):
     max_attempts: int | None = Field(default=None, ge=1, le=10)
     retry_delays_minutes: list[int] | None = Field(default=None, max_length=6)
     consent_confirmed: bool | None = None
+    consent_source: str | None = Field(default=None, max_length=80)
 
 
 class CampaignRead(BaseModel):
@@ -1021,6 +1023,10 @@ class CampaignRead(BaseModel):
     max_attempts: int
     retry_delays_minutes: list[int]
     consent_confirmed: bool
+    consent_source: str = ""
+    consent_confirmed_at: datetime | None = None
+    consent_confirmed_by: str = ""
+    consent_withdrawn_at: datetime | None = None
     pause_reason: str = ""
     paused_at: datetime | None = None
     dnc_synced_at: datetime | None
@@ -1092,6 +1098,14 @@ class CampaignContactRead(BaseModel):
     attempts: int
     last_attempt_at: datetime | None
     last_call_id: str | None
+    last_outcome: str = ""
+    next_attempt_at: datetime | None = None
+    consent_confirmed: bool | None = None
+    consent_source: str = ""
+    consent_confirmed_at: datetime | None = None
+    consent_confirmed_by: str = ""
+    consent_note: str = ""
+    consent_withdrawn_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -1122,6 +1136,91 @@ class CampaignRunResult(BaseModel):
     failed: int
     errors: list[str]
     calls: list[CampaignCallRead]
+
+
+class CampaignDispatchAccepted(BaseModel):
+    """202 response for a durably recorded campaign action."""
+
+    run_id: str
+    campaign_id: str
+    action: str
+    status: str
+    enqueued: int
+    skipped: int
+    job_ids: list[str]
+    skip_reasons: dict[str, int] = Field(default_factory=dict)
+    contact_id: int | None = None
+    duplicate: bool = False
+    replayed: bool = False
+    campaign: CampaignRead
+
+
+class CampaignDispatchProgress(BaseModel):
+    queued: int = 0
+    claimed: int = 0
+    dialing: int = 0
+    accepted: int = 0
+    ambiguous: int = 0
+    blocked: int = 0
+    terminal: int = 0
+    cancelled: int = 0
+    attempts: dict[str, int] = Field(default_factory=dict)
+    next_eligible_at: datetime | None = None
+    last_error: str = ""
+    pause_reason: str = ""
+
+
+class CampaignDispatchJobRead(BaseModel):
+    id: str
+    contact_id: int | None
+    kind: str
+    status: str
+    attempt_count: int
+    eligible_at: datetime
+    dispatched_at: datetime | None
+    pause_reason: str
+    last_error: str
+    updated_at: datetime
+
+
+class CampaignAttemptRead(BaseModel):
+    id: int
+    campaign_id: str
+    contact_id: int
+    phone: str
+    name: str
+    attempt_number: int
+    status: str
+    outcome: str
+    error: str
+    provider_call_id: str
+    call_id: str | None
+    call_status: str | None = None
+    carrier_request_state: str | None = None
+    dialed_at: datetime | None
+    accepted_at: datetime | None
+    ended_at: datetime | None
+    reconciled_at: datetime | None
+    reconciled_by: str
+
+
+class CampaignDispatchStatus(BaseModel):
+    campaign_id: str
+    progress: CampaignDispatchProgress
+    jobs: list[CampaignDispatchJobRead]
+    attempts: list[CampaignAttemptRead]
+
+
+class CampaignAttemptReconcile(BaseModel):
+    resolution: Literal["no_call", "call_placed", "cancelled"]
+    provider_call_id: str = Field(default="", max_length=120)
+    note: str = Field(default="", max_length=2000)
+
+
+class CampaignContactConsentUpdate(BaseModel):
+    consent_confirmed: bool
+    consent_source: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=500)
 
 
 class DncEntryCreate(BaseModel):

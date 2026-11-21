@@ -220,6 +220,67 @@ human and the spoken fallback; caller hangup finalizing the call and ending the 
 and a replayed or mismatched stream rejected before provider execution. These checks have
 not been run against the real carrier.
 
+## Durable campaign dispatch
+
+`tests/test_campaign_dispatch.py` drives the service layer with a pinned clock, a fake
+carrier and the local voice registry. It covers idempotency replay/conflict, duplicate
+active dials, concurrent claims, duplicate broker delivery, consent evidence and
+withdrawal, DNC rechecks, the pause boundary, license expiry/renewal, retry delay and
+attempt limits, ambiguous timeouts and operator reconciliation, callback-before-response
+and reordered callbacks, worker death before/during/after the carrier request, shared
+browser/carrier capacity and reservation transfer, pinned runtime/release, cross-workspace
+isolation and legacy consent/destination validation.
+
+`tests/test_campaigns.py` covers the async API contract and worker-drained dispatch;
+`tests/test_campaign_dispatch_migration.py` covers migration upgrade/downgrade/upgrade;
+`tests/test_diagnostics.py` covers `CAMPAIGN-001`; and `tests/test_backup_database.py`
+covers restore quarantine for jobs, attempts and contacts.
+
+```powershell
+cd backend
+uv run pytest tests/test_campaign_dispatch.py tests/test_campaigns.py `
+  tests/test_campaign_dispatch_migration.py tests/test_diagnostics.py `
+  tests/test_backup_database.py tests/test_retention.py -p no:cacheprovider
+uv run ruff check app tests ../scripts
+```
+
+Migration round trip on SQLite:
+
+```powershell
+cd backend
+$env:ONEONE_DATABASE_URL='sqlite:///./campaign-migration-verification.db'
+uv run alembic upgrade head
+uv run alembic downgrade f3c5d7e9a1b2
+uv run alembic upgrade head
+Remove-Item campaign-migration-verification.db
+```
+
+Set `ONEONE_TEST_POSTGRES_URL` to the disposable test database to run the PostgreSQL
+round trip in `test_campaign_dispatch_migration.py`; without it the case skips.
+
+The real-process Linux harness requires the disposable services, migrations and runtime
+role from the sections above, plus the review image:
+
+```powershell
+docker build --load -t oneone-campaign-review:local backend
+$env:ONEONE_DATABASE_URL='postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test'
+$env:ONEONE_REDIS_URL='redis://127.0.0.1:56379/0'
+backend/.venv/Scripts/python.exe scripts/smoke_campaign_worker.py
+```
+
+The harness starts a real Celery `campaign` worker and the recovery loop, and mounts
+`backend/tests/campaign_worker_fixture.py` as a deterministic carrier adapter. It
+exercises four accepted jobs with one runtime conversation and pinned release each,
+duplicate broker delivery, recovery of a claim that expired before the dialing boundary,
+an ambiguous attempt whose reservation is held until operator reconciliation, recovery
+heartbeat freshness and graceful `SIGTERM` shutdown. It refuses any database except
+`oneone_test` under `oneone_app`, uses only the local test Redis and cleans up its
+containers and workspace. No Twilio credentials or billable calls are used.
+
+Real Twilio campaign qualification remains separate: verify callback-before-response,
+duplicate/reordered callbacks, a deliberately ambiguous timeout followed by Twilio call
+list reconciliation, and billing/recording behavior with the capped budget and credentials.
+
 ## Encrypted backup and restoration
 
 `tests/test_backup_format.py` covers the versioned bundle/container round trip, wrong

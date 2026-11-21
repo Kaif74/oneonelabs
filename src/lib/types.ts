@@ -445,6 +445,12 @@ export interface Campaign {
   maxAttempts: number;
   retryDelaysMinutes: number[];
   consentConfirmed: boolean;
+  consentSource: string;
+  consentConfirmedAt: string | null;
+  consentConfirmedBy: string;
+  consentWithdrawnAt: string | null;
+  pauseReason: string;
+  pausedAt: string | null;
   dncSyncedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -481,6 +487,9 @@ export interface CampaignCall {
 export type CampaignContactStatus =
   | "pending"
   | "dialed"
+  | "in_progress"
+  | "dialing"
+  | "ambiguous"
   | "completed"
   | "dnc"
   | "failed";
@@ -494,6 +503,14 @@ export interface CampaignContact {
   attempts: number;
   lastAttemptAt: string | null;
   lastCallId: string | null;
+  lastOutcome: string;
+  nextAttemptAt: string | null;
+  consentConfirmed: boolean | null;
+  consentSource: string;
+  consentConfirmedAt: string | null;
+  consentConfirmedBy: string;
+  consentNote: string;
+  consentWithdrawnAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -506,14 +523,96 @@ export interface CampaignContactImportResult {
   total: number;
 }
 
-export interface CampaignRunResult {
-  campaign: Campaign;
-  dialed: number;
-  skipped: number;
-  failed: number;
-  errors: string[];
-  calls: CampaignCall[];
+export type CampaignJobStatus =
+  | "queued"
+  | "claimed"
+  | "dialing"
+  | "accepted"
+  | "ambiguous"
+  | "blocked"
+  | "terminal"
+  | "cancelled";
+
+export interface CampaignDispatchJob {
+  id: string;
+  contactId: number | null;
+  kind: string;
+  status: CampaignJobStatus;
+  attemptCount: number;
+  eligibleAt: string;
+  dispatchedAt: string | null;
+  pauseReason: string;
+  lastError: string;
+  updatedAt: string;
 }
+
+export interface CampaignDispatchProgress {
+  queued: number;
+  claimed: number;
+  dialing: number;
+  accepted: number;
+  ambiguous: number;
+  blocked: number;
+  terminal: number;
+  cancelled: number;
+  attempts: Record<string, number>;
+  nextEligibleAt: string | null;
+  lastError: string;
+  pauseReason: string;
+}
+
+export type CampaignAttemptStatus =
+  | "claimed"
+  | "dialing"
+  | "accepted"
+  | "ambiguous"
+  | "terminal"
+  | "cancelled";
+
+export interface CampaignAttempt {
+  id: number;
+  campaignId: string;
+  contactId: number;
+  phone: string;
+  name: string;
+  attemptNumber: number;
+  status: CampaignAttemptStatus;
+  outcome: string;
+  error: string;
+  providerCallId: string;
+  callId: string | null;
+  callStatus: string | null;
+  carrierRequestState: string | null;
+  dialedAt: string | null;
+  acceptedAt: string | null;
+  endedAt: string | null;
+  reconciledAt: string | null;
+  reconciledBy: string;
+}
+
+export interface CampaignDispatchStatus {
+  campaignId: string;
+  progress: CampaignDispatchProgress;
+  jobs: CampaignDispatchJob[];
+  attempts: CampaignAttempt[];
+}
+
+export interface CampaignDispatchAccepted {
+  runId: string;
+  campaignId: string;
+  action: string;
+  status: string;
+  enqueued: number;
+  skipped: number;
+  jobIds: string[];
+  skipReasons: Record<string, number>;
+  contactId: number | null;
+  duplicate: boolean;
+  replayed: boolean;
+  campaign: Campaign;
+}
+
+export type CampaignAttemptResolution = "no_call" | "call_placed" | "cancelled";
 
 export interface DncEntry {
   id: number;

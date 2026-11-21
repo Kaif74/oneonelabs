@@ -29,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.engine import Engine
@@ -224,10 +224,16 @@ def public_media_stream_url(settings: Settings) -> str:
     )
 
 
-def build_stream_twiml(settings: Settings, *, token: str, call_id: str) -> str:
+def build_stream_twiml(
+    settings: Settings, *, token: str, call_id: str, prefix: str = ""
+) -> str:
     url = public_media_stream_url(settings)
+    opening = "<Response>"
+    if prefix:
+        opening += f'<Say voice="alice">{escape(prefix)}</Say>'
     return (
-        "<Response><Connect><Stream url="
+        opening
+        + "<Connect><Stream url="
         + quoteattr(url)
         + ">"
         + f"<Parameter name={quoteattr('token')} value={quoteattr(token)}/>"
@@ -236,8 +242,15 @@ def build_stream_twiml(settings: Settings, *, token: str, call_id: str) -> str:
     )
 
 
-def media_twiml_for_session(settings: Settings, *, call: Call, runtime: RuntimeSession) -> str:
-    """Mint a short-lived media authorization and return the stream TwiML."""
+def media_twiml_for_session(
+    settings: Settings, *, call: Call, runtime: RuntimeSession, prefix: str = ""
+) -> str:
+    """Mint a short-lived media authorization and return the stream TwiML.
+
+    ``prefix`` optionally prepends a spoken disclosure. Twilio plays it fully
+    before connecting the stream, so disclosure-mode recording can start on the
+    same response that announces it.
+    """
 
     secret = media_secret(settings)
     token = mint_media_token(
@@ -252,7 +265,7 @@ def media_twiml_for_session(settings: Settings, *, call: Call, runtime: RuntimeS
         generation=runtime.voice_generation,
         ttl_seconds=settings.telephony_media_token_ttl_seconds,
     )
-    return build_stream_twiml(settings, token=token, call_id=call.id)
+    return build_stream_twiml(settings, token=token, call_id=call.id, prefix=prefix)
 
 
 # ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import * as React from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  AudioLines,
   Check,
   Copy,
   MoreHorizontal,
@@ -46,6 +47,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Field, Input } from "@/components/ui/input";
+import { CallRecordingPanel } from "@/components/telephony/call-recording-panel";
 import {
   Select,
   SelectContent,
@@ -178,6 +180,7 @@ export function PhoneNumbersView({
   const [buyOpen, setBuyOpen] = React.useState(false);
   const [buyProvider, setBuyProvider] = React.useState<PhoneNumber["provider"]>("Twilio");
   const [testNumber, setTestNumber] = React.useState<PhoneNumber | null>(null);
+  const [recordingCall, setRecordingCall] = React.useState<PhoneCall | null>(null);
   const [query, setQuery] = React.useState("");
   const [callFilter, setCallFilter] = React.useState<"all" | "inbound" | "outbound">(
     "all"
@@ -559,6 +562,7 @@ export function PhoneNumbersView({
                 <th className="px-3 py-2.5 font-medium">Duration</th>
                 <th className="px-3 py-2.5 font-medium">Cost</th>
                 <th className="px-3 py-2.5 font-medium">When</th>
+                <th className="px-3 py-2.5 font-medium">Recording</th>
               </tr>
             </thead>
             <tbody>
@@ -622,6 +626,15 @@ export function PhoneNumbersView({
                   <td className="px-3 py-3 text-[10px] text-subtle-foreground">
                     {relativeCallTime(call.startedAt)}
                   </td>
+                  <td className="px-3 py-3">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setRecordingCall(call)}
+                    >
+                      <AudioLines className="size-3.5" /> Manage
+                    </Button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -646,6 +659,14 @@ export function PhoneNumbersView({
         onOpenChange={(open) => !open && setTestNumber(null)}
         onCall={handleTestCall}
       />
+
+      {recordingCall ? (
+        <CallRecordingPanel
+          call={recordingCall}
+          open={recordingCall !== null}
+          onOpenChange={(open) => !open && setRecordingCall(null)}
+        />
+      ) : null}
     </PageShell>
   );
 }

@@ -133,6 +133,12 @@ def run_retention(
                 counts,
             )
         results[workspace_id] = counts
+    # Private recording retention is a separate, media-aware sweep. It queues
+    # idempotent deletion of expired media and purges old tombstones while
+    # retaining consent evidence.
+    from app.recordings import expire_recordings
+
+    results["_recordings"] = expire_recordings(active_engine, now=now)
     return results
 
 

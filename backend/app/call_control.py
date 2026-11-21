@@ -365,15 +365,38 @@ def _inbound_twiml(
     reason: str | None,
     call: Call | None = None,
     runtime: RuntimeSession | None = None,
+    policy=None,
 ) -> str:
     settings = get_settings()
     config = number.carrier_config if isinstance(number.carrier_config, dict) else {}
     if reason is None:
+        enabled = bool(getattr(policy, "enabled", False)) if policy is not None else False
+        mode = str(getattr(policy, "mode", "")) if policy is not None else ""
+        status = str(getattr(policy, "status", "")) if policy is not None else ""
+        if (
+            call is not None
+            and enabled
+            and mode == "explicit"
+            and status in {"awaiting_disclosure", "awaiting_consent"}
+        ):
+            # Explicit recording consent needs a DTMF gather before media. The
+            # built-in voice endpoint owns that gate and the redirect back.
+            query = urlencode({"call_id": call.id})
+            return (
+                "<Response><Redirect method=\"POST\">"
+                f"/api/v1/telephony/twilio/voice?{query}"
+                "</Redirect></Response>"
+            )
         if call is not None and runtime is not None and runtime.status == "active":
+            prefix = ""
+            if enabled and mode == "disclosure":
+                prefix = str(getattr(policy, "disclosure_text", "") or "").strip()[:2000]
             try:
                 from app.carrier_media import media_twiml_for_session
 
-                return media_twiml_for_session(settings, call=call, runtime=runtime)
+                return media_twiml_for_session(
+                    settings, call=call, runtime=runtime, prefix=prefix
+                )
             except Exception as exc:  # noqa: BLE001 - fall back to routing below
                 logger.info("Carrier media unavailable for inbound call: %s", type(exc).__name__)
         voice_url = settings.telephony_voice_url.strip()
@@ -501,14 +524,55 @@ def create_inbound_call(
             if call.runtime_session_id
             else None
         )
+        policy = None
+        start_refs: list[tuple[str, str]] = []
+        try:
+            from app.recordings import (
+                enqueue_capture_start,
+                get_or_create_policy,
+                record_disclosure_played,
+            )
+
+            policy = get_or_create_policy(session, call, number)
+            if policy is not None and policy.enabled:
+                if policy.mode == "disclosure" and policy.status == "awaiting_disclosure":
+                    record_disclosure_played(
+                        session,
+                        policy,
+                        method="twiml",
+                        actor_type="system",
+                        actor_id="twilio",
+                        event_key=f"disclosure:{call.id}:inbound",
+                    )
+                if policy.status == "ready":
+                    start_job = enqueue_capture_start(session, policy, call, now=received_at)
+                    if start_job is not None:
+                        start_refs.append((start_job.id, start_job.workspace_id))
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - recording never breaks routing
+            session.rollback()
+            logger.info(
+                "Inbound recording policy unavailable call=%s error=%s",
+                call.id,
+                type(exc).__name__,
+            )
+        session.refresh(call)
         reason = _routing_failure(session, number)
-        return InboundCallResult(
+        result = InboundCallResult(
             call=call,
             created=False,
-            twiml=_inbound_twiml(number, reason=reason, call=call, runtime=runtime),
+            twiml=_inbound_twiml(
+                number, reason=reason, call=call, runtime=runtime, policy=policy
+            ),
             routing_reason=reason or "Agent",
         )
+        if start_refs:
+            from app.recordings import publish_job_refs
 
+            publish_job_refs(start_refs)
+        return result
+
+    start_refs: list[tuple[str, str]] = []
     try:
         with TenantSession(engine, workspace_id=registration.workspace_id) as session:
             duplicate = existing(session)
@@ -591,10 +655,48 @@ def create_inbound_call(
             session.add(event)
             session.commit()
             session.refresh(call)
-            return InboundCallResult(
+            policy = None
+            start_refs: list[tuple[str, str]] = []
+            try:
+                from app.recordings import (
+                    enqueue_capture_start,
+                    get_or_create_policy,
+                    record_disclosure_played,
+                )
+
+                policy = get_or_create_policy(session, call, number)
+                if policy is not None and policy.enabled:
+                    if (
+                        policy.mode == "disclosure"
+                        and policy.status == "awaiting_disclosure"
+                    ):
+                        record_disclosure_played(
+                            session,
+                            policy,
+                            method="twiml",
+                            actor_type="system",
+                            actor_id="twilio",
+                            event_key=f"disclosure:{call.id}:inbound",
+                        )
+                    if policy.status == "ready":
+                        start_job = enqueue_capture_start(session, policy, call, now=received_at)
+                        if start_job is not None:
+                            start_refs.append((start_job.id, start_job.workspace_id))
+                session.commit()
+            except Exception as exc:  # noqa: BLE001 - recording never breaks routing
+                session.rollback()
+                logger.info(
+                    "Inbound recording policy unavailable call=%s error=%s",
+                    call.id,
+                    type(exc).__name__,
+                )
+            session.refresh(call)
+            result = InboundCallResult(
                 call=call,
                 created=True,
-                twiml=_inbound_twiml(number, reason=reason, call=call, runtime=runtime),
+                twiml=_inbound_twiml(
+                    number, reason=reason, call=call, runtime=runtime, policy=policy
+                ),
                 routing_reason=reason or "Agent",
             )
     except IntegrityError:
@@ -603,6 +705,11 @@ def create_inbound_call(
             if duplicate is not None:
                 return duplicate
         raise
+    if start_refs:
+        from app.recordings import publish_job_refs
+
+        publish_job_refs(start_refs)
+    return result
 
 
 def _active_outcome(call: Call, new_outcome: str) -> str:

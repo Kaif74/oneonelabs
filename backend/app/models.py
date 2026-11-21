@@ -86,6 +86,19 @@ class Workspace(SQLModel, table=True):
     region: str = Field(default="us-east", max_length=32)
     timezone: str = Field(default="UTC", max_length=64)
     retention_days: int = Field(default=90, ge=1, le=3650)
+    # Call recording is configured on by default. Capture still requires the
+    # effective per-call policy prerequisites (disclosure and/or consent) to be
+    # satisfied; see ``app.recordings``.
+    recording_enabled: bool = Field(default=True)
+    recording_consent_mode: str = Field(default="disclosure", max_length=16)
+    recording_retention_days: int = Field(default=90, ge=1, le=3650)
+    recording_disclosure_text: str = Field(
+        default=(
+            "This call may be recorded for quality and training purposes. "
+            "Press 1 to continue, or 2 to decline recording."
+        ),
+        sa_column=Column(Text, nullable=False),
+    )
     logo_url: str = Field(default="", sa_column=Column(Text, nullable=False))
     billing_email: str = Field(default="", max_length=200)
     created_at: datetime = Field(
@@ -833,6 +846,209 @@ class Call(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
     created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class CallRecordingPolicy(SQLModel, table=True):
+    """Immutable-per-call snapshot of the effective recording policy.
+
+    The policy is created when the call row is created, before any carrier
+    request. Later workspace or phone-number configuration changes therefore do
+    not retroactively change the consent contract for an in-flight call. Consent
+    state is advanced only by typed evidence rows in
+    :class:`RecordingConsentEvent`.
+    """
+
+    __tablename__ = "call_recording_policies"
+    __table_args__ = (
+        UniqueConstraint("call_id", name="uq_call_recording_policies_call"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    call_id: str = Field(max_length=64, index=True)
+    phone_number_id: str = Field(max_length=64, index=True)
+    conversation_id: str | None = Field(default=None, max_length=64, index=True)
+    runtime_session_id: str | None = Field(default=None, max_length=64, index=True)
+    campaign_id: str | None = Field(default=None, max_length=64, index=True)
+    enabled: bool = Field(default=True)
+    mode: str = Field(default="disclosure", max_length=16, index=True)
+    status: str = Field(default="pending", max_length=24, index=True)
+    blocked_reason: str = Field(default="", max_length=80)
+    disclosure_text: str = Field(default="", sa_column=Column(Text, nullable=False))
+    disclosure_required: bool = Field(default=True)
+    consent_required: bool = Field(default=True)
+    consent_methods: list[str] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    policy_snapshot: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    disclosure_played_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    consent_granted_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    consent_withdrawn_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    capture_started_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class RecordingConsentEvent(SQLModel, table=True):
+    """Typed disclosure/consent evidence for one call recording policy.
+
+    ``event_key`` is a deterministic deduplication identity supplied by the
+    producer. A caller pressing ``1`` twice, a retried workspace request, or a
+    repeated carrier callback cannot create a second piece of evidence.
+    """
+
+    __tablename__ = "recording_consent_events"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_recording_consent_events_key"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    policy_id: str = Field(max_length=64, index=True)
+    call_id: str = Field(max_length=64, index=True)
+    event_type: str = Field(max_length=24, index=True)
+    method: str = Field(max_length=24)
+    actor_type: str = Field(default="system", max_length=24)
+    actor_id: str = Field(default="", max_length=200)
+    event_key: str = Field(max_length=64)
+    evidence: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False)
+    )
+    occurred_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class CallRecording(SQLModel, table=True):
+    """One captured carrier recording and its private stored media.
+
+    A row is created when capture is requested, before the provider confirms it.
+    The provider recording SID is nullable until the start response or the first
+    status callback supplies it. A unique ``(account_sid, provider_recording_sid)``
+    constraint makes duplicate starts and duplicate callbacks idempotent.
+    """
+
+    __tablename__ = "call_recordings"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_sid",
+            "provider_recording_sid",
+            name="uq_call_recordings_account_recording",
+        ),
+        Index("ix_call_recordings_status_expires", "status", "expires_at"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    call_id: str = Field(max_length=64, index=True)
+    policy_id: str = Field(max_length=64, index=True)
+    carrier_connection_id: str | None = Field(default=None, max_length=64, index=True)
+    provider: str = Field(default="Twilio", max_length=16, index=True)
+    account_sid: str = Field(max_length=64, index=True)
+    provider_call_sid: str = Field(max_length=120, index=True)
+    provider_recording_sid: str | None = Field(default=None, max_length=64, index=True)
+    status: str = Field(default="requested", max_length=24, index=True)
+    channels: str = Field(default="dual", max_length=8)
+    track: str = Field(default="both", max_length=8)
+    media_format: str = Field(default="mp3", max_length=8)
+    duration_sec: int = Field(default=0, ge=0)
+    size_bytes: int = Field(default=0, ge=0)
+    storage_backend: str = Field(default="", max_length=16)
+    storage_key: str = Field(default="", sa_column=Column(Text, nullable=False))
+    checksum_sha256: str = Field(default="", max_length=64)
+    requested_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    available_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_callback_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    failure_reason: str = Field(default="", max_length=240)
+    deletion_requested_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    deleted_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    deletion_attempts: int = Field(default=0, ge=0)
+    deletion_error: str = Field(default="", max_length=240)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class RecordingJob(SQLModel, table=True):
+    """Durable retrieval or deletion work for captured media.
+
+    The job row is the source of truth. Celery messages only reference the job
+    and workspace; the worker claims with a conditional update and finalizes
+    under the claim token. A partial download never publishes a media row.
+    """
+
+    __tablename__ = "recording_jobs"
+    __table_args__ = (
+        Index(
+            "uq_recording_jobs_active_recording_kind",
+            "recording_id",
+            "kind",
+            unique=True,
+            sqlite_where=text("status IN ('queued','running')"),
+            postgresql_where=text("status IN ('queued','running')"),
+        ),
+        Index("ix_recording_jobs_status_available", "status", "available_at"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    recording_id: str = Field(max_length=64, index=True)
+    kind: str = Field(default="retrieve", max_length=16, index=True)
+    status: str = Field(default="queued", max_length=16, index=True)
+    attempts: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=5, ge=1, le=20)
+    available_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    claim_token: str | None = Field(default=None, max_length=64)
+    claimed_by: str | None = Field(default=None, max_length=120)
+    lease_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
+    last_error: str = Field(default="", max_length=240)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
     )

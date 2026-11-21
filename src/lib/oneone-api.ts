@@ -22,6 +22,10 @@ import type {
   CampaignDispatchStatus,
   CampaignStats,
   CampaignStatus,
+  CallRecordingState,
+  CallRecordingPolicyInfo,
+  CallRecordingConsentEvent,
+  CallRecordingInfo,
   Channel,
   ChannelDeployment,
   ChannelDeploymentKind,
@@ -388,6 +392,66 @@ interface ApiCall {
   recording_url: string;
   conversation_id: string | null;
   started_at: string;
+}
+
+interface ApiRecordingPolicy {
+  enabled: boolean;
+  mode: string;
+  status: string;
+  blocked_reason: string;
+  disclosure_text: string;
+  disclosure_required: boolean;
+  consent_required: boolean;
+  consent_methods: string[];
+  disclosure_played_at: string | null;
+  consent_granted_at: string | null;
+  consent_withdrawn_at: string | null;
+  capture_started_at: string | null;
+}
+
+interface ApiRecordingConsentEvent {
+  event_type: string;
+  method: string;
+  actor_type: string;
+  occurred_at: string;
+  note: string;
+}
+
+interface ApiCallRecording {
+  id: string;
+  status: string;
+  channels: string;
+  format: string;
+  duration_sec: number;
+  size_bytes: number;
+  requested_at: string;
+  available_at: string | null;
+  expires_at: string | null;
+  deleted_at: string | null;
+  failure_reason: string;
+  deletion_status: string;
+  can_play: boolean;
+  can_download: boolean;
+  can_export: boolean;
+  can_delete: boolean;
+}
+
+interface ApiCallRecordingState {
+  call_id: string;
+  policy: ApiRecordingPolicy;
+  recording: ApiCallRecording | null;
+  consent_events: ApiRecordingConsentEvent[];
+  legacy_recording_url: string;
+}
+
+interface ApiCallRecordingStart {
+  status: string;
+  recording: ApiCallRecording | null;
+}
+
+interface ApiCallRecordingDelete {
+  status: string;
+  recording_id: string;
 }
 
 interface ApiTelephonyStats {
@@ -1192,6 +1256,85 @@ function mapCall(call: ApiCall): PhoneCall {
     recordingUrl: call.recording_url,
     conversationId: call.conversation_id,
     startedAt: ensureUtc(call.started_at),
+  };
+}
+
+const RECORDING_POLICY_STATUSES = [
+  "disabled",
+  "blocked",
+  "awaiting_disclosure",
+  "awaiting_consent",
+  "ready",
+  "started",
+  "withdrawn",
+  "failed",
+] as const;
+
+function mapRecordingPolicy(policy: ApiRecordingPolicy): CallRecordingPolicyInfo {
+  return {
+    enabled: policy.enabled,
+    mode: policy.mode,
+    status: oneOf(RECORDING_POLICY_STATUSES, policy.status, "blocked"),
+    blockedReason: policy.blocked_reason,
+    disclosureText: policy.disclosure_text,
+    disclosureRequired: policy.disclosure_required,
+    consentRequired: policy.consent_required,
+    consentMethods: policy.consent_methods,
+    disclosurePlayedAt: policy.disclosure_played_at
+      ? ensureUtc(policy.disclosure_played_at)
+      : null,
+    consentGrantedAt: policy.consent_granted_at
+      ? ensureUtc(policy.consent_granted_at)
+      : null,
+    consentWithdrawnAt: policy.consent_withdrawn_at
+      ? ensureUtc(policy.consent_withdrawn_at)
+      : null,
+    captureStartedAt: policy.capture_started_at
+      ? ensureUtc(policy.capture_started_at)
+      : null,
+  };
+}
+
+function mapRecordingConsentEvent(
+  event: ApiRecordingConsentEvent
+): CallRecordingConsentEvent {
+  return {
+    eventType: event.event_type,
+    method: event.method,
+    actorType: event.actor_type,
+    occurredAt: ensureUtc(event.occurred_at),
+    note: event.note,
+  };
+}
+
+function mapCallRecording(recording: ApiCallRecording): CallRecordingInfo {
+  return {
+    id: recording.id,
+    status: recording.status,
+    channels: recording.channels,
+    format: recording.format,
+    durationSec: recording.duration_sec,
+    sizeBytes: recording.size_bytes,
+    requestedAt: ensureUtc(recording.requested_at),
+    availableAt: recording.available_at ? ensureUtc(recording.available_at) : null,
+    expiresAt: recording.expires_at ? ensureUtc(recording.expires_at) : null,
+    deletedAt: recording.deleted_at ? ensureUtc(recording.deleted_at) : null,
+    failureReason: recording.failure_reason,
+    deletionStatus: recording.deletion_status,
+    canPlay: recording.can_play,
+    canDownload: recording.can_download,
+    canExport: recording.can_export,
+    canDelete: recording.can_delete,
+  };
+}
+
+function mapCallRecordingState(state: ApiCallRecordingState): CallRecordingState {
+  return {
+    callId: state.call_id,
+    policy: mapRecordingPolicy(state.policy),
+    recording: state.recording ? mapCallRecording(state.recording) : null,
+    consentEvents: state.consent_events.map(mapRecordingConsentEvent),
+    legacyRecordingUrl: state.legacy_recording_url,
   };
 }
 
@@ -2389,6 +2532,84 @@ export async function listPhoneCalls(
   if (agentId) query.set("agent_id", agentId);
   const data = await apiGet<ApiList<ApiCall>>(`/telephony/calls?${query}`);
   return data.items.map(mapCall);
+}
+
+export type RecordingConsentAction =
+  | "disclosure_played"
+  | "grant"
+  | "deny"
+  | "withdraw"
+  | "prior_consent";
+
+export interface RecordingConsentInput {
+  action: RecordingConsentAction;
+  method?: "workspace_api" | "agent_attestation";
+  idempotencyKey?: string;
+  note?: string;
+  disclosureAttested?: boolean;
+}
+
+export async function getCallRecording(callId: string): Promise<CallRecordingState> {
+  const data = await apiGet<ApiCallRecordingState>(
+    `/calls/${encodeURIComponent(callId)}/recording`
+  );
+  return mapCallRecordingState(data);
+}
+
+export async function recordCallConsent(
+  callId: string,
+  input: RecordingConsentInput
+): Promise<CallRecordingState> {
+  const data = await apiSend<ApiCallRecordingState>(
+    `/calls/${encodeURIComponent(callId)}/recording/consent`,
+    "POST",
+    {
+      action: input.action,
+      method: input.method ?? "workspace_api",
+      idempotency_key: input.idempotencyKey ?? "",
+      note: input.note ?? "",
+      disclosure_attested: input.disclosureAttested ?? false,
+    }
+  );
+  return mapCallRecordingState(data);
+}
+
+export async function startCallRecording(callId: string): Promise<{
+  status: string;
+  recording: CallRecordingInfo | null;
+}> {
+  const data = await apiSend<ApiCallRecordingStart>(
+    `/calls/${encodeURIComponent(callId)}/recording/start`,
+    "POST"
+  );
+  return {
+    status: data.status,
+    recording: data.recording ? mapCallRecording(data.recording) : null,
+  };
+}
+
+export async function deleteCallRecording(
+  callId: string
+): Promise<{ status: string; recordingId: string }> {
+  const data = await apiSend<ApiCallRecordingDelete>(
+    `/calls/${encodeURIComponent(callId)}/recording`,
+    "DELETE"
+  );
+  return { status: data.status, recordingId: data.recording_id };
+}
+
+// Recording media is served behind the authenticated session, so the browser
+// fetches it with cookies. No storage key or carrier credential is exposed.
+export function callRecordingMediaUrl(callId: string): string {
+  return `${API_BASE}/calls/${encodeURIComponent(callId)}/recording/media`;
+}
+
+export function callRecordingDownloadUrl(callId: string): string {
+  return `${API_BASE}/calls/${encodeURIComponent(callId)}/recording/download`;
+}
+
+export function callRecordingExportUrl(callId: string): string {
+  return `${API_BASE}/calls/${encodeURIComponent(callId)}/recording/export`;
 }
 
 export async function getTelephonyStats(): Promise<TelephonyStats> {

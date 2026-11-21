@@ -28,7 +28,13 @@ from app.diagnostics.checks import (
 from app.diagnostics.models import CheckResult, DiagnosticReport
 from app.diagnostics.redaction import SecretRedactor
 from app.diagnostics.runner import run_diagnostics
-from app.models import CampaignAttempt, CampaignDispatchJob, KnowledgeJob
+from app.models import (
+    CallRecording,
+    CampaignAttempt,
+    CampaignDispatchJob,
+    KnowledgeJob,
+    RecordingJob,
+)
 from app.voice_registry import WORKERS_KEY
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
@@ -111,6 +117,8 @@ def migrated_engine(tmp_path: Path) -> Engine:
     KnowledgeJob.__table__.create(engine)
     CampaignDispatchJob.__table__.create(engine)
     CampaignAttempt.__table__.create(engine)
+    CallRecording.__table__.create(engine)
+    RecordingJob.__table__.create(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"
@@ -200,11 +208,11 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
     assert report.overall_status == "healthy"
     assert report.exit_code == 0
     assert report.summary == {
-        "healthy": 10,
+        "healthy": 11,
         "failed": 0,
         "unavailable": 0,
         "unconfigured": 2,
-        "total": 12,
+        "total": 13,
     }
     assert [check.id for check in report.checks] == [
         "APP-001",
@@ -219,6 +227,7 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
         "VOICE-001",
         "KNOWLEDGE-001",
         "CAMPAIGN-001",
+        "RECORDING-001",
     ]
     for check in report.checks:
         assert check.duration_ms >= 0

@@ -356,6 +356,23 @@ def _purge_conversations(
     deleted: dict[str, int] = {}
     unlinked: dict[str, int] = {}
 
+    if conversation_ids:
+        # Private recording media must not outlive the conversation it belongs
+        # to. Request deletion before the calls are unlinked.
+        try:
+            from app.recordings import request_recordings_for_calls
+
+            call_ids = list(
+                session.exec(
+                    select(Call.id).where(Call.conversation_id.in_(conversation_ids))
+                ).all()
+            )
+            request_recordings_for_calls(
+                session, call_ids, reason="conversation_purge"
+            )
+        except Exception:  # noqa: BLE001 - cleanup must not block the purge
+            session.rollback()
+
     # Runtime sessions point at conversations with a foreign key, so remove them first.
     deleted["runtime_sessions"] = _delete_rows(session, RuntimeSession)
 
@@ -451,6 +468,18 @@ def _purge_all(
 
     deleted: dict[str, int] = {}
     unlinked: dict[str, int] = {}
+
+    # Request private recording cleanup before call rows are removed. The
+    # recording rows keep their workspace and account identity, so deletion can
+    # finish asynchronously even after the calls are gone.
+    try:
+        from app.recordings import request_recordings_for_workspace
+
+        request_recordings_for_workspace(
+            session, session.workspace_id, reason="data_purge"
+        )
+    except Exception:  # noqa: BLE001 - cleanup must not block the purge
+        session.rollback()
 
     for purge in (
         _purge_conversations,

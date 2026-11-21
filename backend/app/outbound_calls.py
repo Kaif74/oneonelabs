@@ -198,6 +198,16 @@ def prepare_outbound_call(
         release_prepared_reservation_id(reservation_id, number.workspace_id)
         raise
 
+    # Recording policy is additive and best effort. A policy failure must never
+    # prevent an already-persisted outbound call from being dialed.
+    try:
+        from app.recordings import create_policy
+
+        create_policy(session, call, number)
+        session.commit()
+    except Exception:  # noqa: BLE001 - recording never blocks dialing
+        session.rollback()
+
     return PreparedOutboundCall(
         call=call,
         number=number,

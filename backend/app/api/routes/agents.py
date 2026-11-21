@@ -261,6 +261,14 @@ def update_agent(
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_agent(agent_id: str, session: WorkspaceSessionDep) -> Response:
     agent = get_agent_or_404(session, agent_id)
+    # Request private recording cleanup for every call this agent handled before
+    # the calls are unlinked or removed.
+    try:
+        from app.recordings import request_recordings_for_agent
+
+        request_recordings_for_agent(session, agent_id, reason="agent_deleted")
+    except Exception:  # noqa: BLE001 - cleanup must never block the delete
+        session.rollback()
     _delete_agent_dependencies(session, agent_id)
     session.delete(agent)
     session.commit()

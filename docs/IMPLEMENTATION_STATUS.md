@@ -74,6 +74,23 @@ license expiry cancel `queued`/`claimed` work, while `dialing` is the documented
 in-flight boundary. Restore quarantine blocks active jobs for explicit review, and
 retention/diagnostics/backup counts cover the new records.
 
+The `feature/private-recordings` slice (base: the `feature/durable-campaign-dispatch`
+head `aeb34e7`, because campaign recording must share the same call/recording
+boundary) adds consent-gated private call recordings. Customer migration
+`d4a8c2e6f1b9` (previous head `c9a7e3f1b2d4`) adds workspace recording
+configuration and `call_recording_policies`, `recording_consent_events`,
+`call_recordings` and `recording_jobs`. The per-call policy is an immutable
+snapshot created with the call row; disclosure and consent are separate typed,
+append-only, deduplicated evidence. A `ready` policy enqueues a durable **start**
+job (never a carrier call from a webhook); the start worker claims it, calls the
+Twilio Recordings API with a signed status callback, and durably enqueues
+retrieval. Retrieval downloads under byte/time bounds into private filesystem or
+private S3 storage and only then publishes `available`. Deletion and retention are
+durable jobs that remove local and carrier copies while preserving intent. Browser
+contracts expose only typed state and our authenticated media endpoints; no
+storage key, bucket, credential or provider URL reaches the browser. See
+[private call recordings](CALL_RECORDINGS.md).
+
 ## Milestone 0
 
 - [x] Commit the restored UI separately (`fc0f051`) and preserve public signup.

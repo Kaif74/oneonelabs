@@ -203,6 +203,66 @@ export interface PhoneCall {
   startedAt: string;
 }
 
+export type RecordingPolicyStatus =
+  | "disabled"
+  | "blocked"
+  | "awaiting_disclosure"
+  | "awaiting_consent"
+  | "ready"
+  | "started"
+  | "withdrawn"
+  | "failed";
+
+export interface CallRecordingPolicyInfo {
+  enabled: boolean;
+  mode: string;
+  status: RecordingPolicyStatus;
+  blockedReason: string;
+  disclosureText: string;
+  disclosureRequired: boolean;
+  consentRequired: boolean;
+  consentMethods: string[];
+  disclosurePlayedAt: string | null;
+  consentGrantedAt: string | null;
+  consentWithdrawnAt: string | null;
+  captureStartedAt: string | null;
+}
+
+export interface CallRecordingConsentEvent {
+  eventType: string;
+  method: string;
+  actorType: string;
+  occurredAt: string;
+  note: string;
+}
+
+export interface CallRecordingInfo {
+  id: string;
+  status: string;
+  channels: string;
+  format: string;
+  durationSec: number;
+  sizeBytes: number;
+  requestedAt: string;
+  availableAt: string | null;
+  expiresAt: string | null;
+  deletedAt: string | null;
+  failureReason: string;
+  deletionStatus: string;
+  canPlay: boolean;
+  canDownload: boolean;
+  canExport: boolean;
+  canDelete: boolean;
+}
+
+export interface CallRecordingState {
+  callId: string;
+  policy: CallRecordingPolicyInfo;
+  recording: CallRecordingInfo | null;
+  consentEvents: CallRecordingConsentEvent[];
+  legacyRecordingUrl: string;
+}
+
 export interface TelephonyStats {
   numbers: number;
   active: number;

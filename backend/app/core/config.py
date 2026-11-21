@@ -55,6 +55,33 @@ class Settings(BaseSettings):
     knowledge_dispatch_grace_seconds: int = 30
     knowledge_recovery_interval_seconds: int = 30
 
+    # Private call recording. Capture is configured on by default at the
+    # workspace level, but media is only requested after the per-call policy's
+    # disclosure/consent evidence is satisfied. Filesystem storage lives inside
+    # the knowledge storage tree by default so the existing backup archive
+    # covers captured media. The S3 backend is private-only and uses the
+    # instance/task role or the standard AWS credential chain; no bucket keys
+    # belong in browser contracts or logs.
+    recording_storage_backend: str = "filesystem"
+    recording_storage_dir: str = ""
+    recording_s3_bucket: str = ""
+    recording_s3_prefix: str = "oneone-recordings"
+    recording_s3_region: str = ""
+    recording_s3_endpoint_url: str = ""
+    recording_s3_force_path_style: bool = False
+    recording_max_bytes: int = Field(default=200_000_000, ge=1_000_000, le=2_000_000_000)
+    recording_download_timeout_seconds: float = Field(default=60, ge=5, le=300)
+    recording_download_redirects: int = Field(default=2, ge=0, le=5)
+    recording_job_max_attempts: int = Field(default=5, ge=1, le=20)
+    recording_job_lease_seconds: int = Field(default=300, ge=30, le=3600)
+    recording_job_retry_backoff_seconds: int = Field(default=30, ge=5, le=600)
+    recording_recovery_interval_seconds: int = Field(default=30, ge=5, le=300)
+    recording_retention_sweep_limit: int = Field(default=500, ge=1, le=5000)
+    recording_tombstone_retention_days: int = Field(default=30, ge=1, le=365)
+    recording_max_export_bytes: int = Field(
+        default=200_000_000, ge=1_000_000, le=2_000_000_000
+    )
+
     # Durable campaign dispatch. Jobs are database rows; Redis only carries the
     # job and workspace identifiers. A lease is short because the carrier call
     # itself is never retried automatically after an ambiguous response.
@@ -234,9 +261,38 @@ class Settings(BaseSettings):
     def _normalize_environment(cls, value: str) -> str:
         return value.strip().lower()
 
+    @field_validator("recording_storage_backend")
+    @classmethod
+    def _normalize_recording_backend(cls, value: str) -> str:
+        backend = (value or "filesystem").strip().lower()
+        if backend not in {"filesystem", "s3"}:
+            raise ValueError("ONEONE_RECORDING_STORAGE_BACKEND must be filesystem or s3")
+        return backend
+
+    @field_validator("recording_s3_prefix")
+    @classmethod
+    def _normalize_recording_prefix(cls, value: str) -> str:
+        return (value or "").strip().strip("/")
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def recording_storage_path(self):
+        from pathlib import Path
+
+        if self.recording_storage_dir.strip():
+            return Path(self.recording_storage_dir).expanduser()
+        # Keep the default inside the archived knowledge tree so a filesystem
+        # backup captures both source material and call media.
+        return Path(self.knowledge_storage_dir).expanduser() / "recordings"
+
+    @property
+    def recording_configured(self) -> bool:
+        if self.recording_storage_backend == "s3":
+            return bool(self.recording_s3_bucket.strip())
+        return True
 
     @property
     def cors_origin_list(self) -> list[str]:

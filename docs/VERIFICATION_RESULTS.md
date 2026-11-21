@@ -1,5 +1,34 @@
 # Verification record — 2026-11-18
 
+## Durable webhook delivery — 2026-11-22
+
+Branch `feature/durable-webhooks`, created from the actual `origin/main` head
+`08d7ea04fc9754405535602cba25fbc353420719`. New customer migration `f6c3a9d2e4b7`
+(previous head `d4a8c2e6f1b9`) adds `webhook_delivery_jobs` and
+`webhook_delivery_attempts`. Alembic reports a single head, `f6c3a9d2e4b7`. The
+existing inline emitter and its routes are unchanged; the enqueue function and
+the injectable delivery adapter are the integration boundary with the parallel
+`feature/developer-api` branch (see
+[docs/WEBHOOK_DELIVERY_INTEGRATION.md](WEBHOOK_DELIVERY_INTEGRATION.md)).
+
+| Check | Result |
+| --- | --- |
+| Durable delivery worker suite | `tests/test_webhook_delivery.py` PASS (20 tests): rollback creates no delivery; one delivery per workspace/event/endpoint with a duplicate-enqueue no-op; payload bound; duplicate broker delivery once; retry reuses the delivery id and body; terminal 4xx and exhausted attempts; lease recovery; blocked rows never republished; stale finalization discarded; paused and deleted endpoints; cross-workspace rejection; secret absent from the job; restore quarantine; backup preflight count; signed-header mapping verified against a local receiver; Celery task registration and id-only publish |
+| Migration round trip (SQLite) | PASS (`tests/test_webhook_migration.py`): upgrade → downgrade to `d4a8c2e6f1b9` → upgrade; `webhook_delivery_jobs`/`webhook_delivery_attempts` and their unique/composite indexes present |
+| Migration round trip (PostgreSQL) | Skipped: no disposable PostgreSQL available in this run |
+| Backup and diagnostics regressions | `test_backup_database.py`, `test_backup_service.py`, `test_webhooks.py`, `test_diagnostics.py` PASS; backup preflight counts queued/running deliveries, quarantine parks them for review, and the new read-only `WEBHOOK-001` probe reports leases, queue backlog and restored-review state |
+| Focused combined run | 96 passed, 3 skipped (236.19 s) |
+| Full backend suite | 583 passed, 21 skipped (1696.25 s; run under concurrent load from other worktrees) |
+| Python lint and whitespace | PASS (`ruff check app tests ../scripts`; `git diff --check`) |
+| Compose configuration | PASS (`docker compose --env-file .env.example -f docker-compose.yml config --quiet`); adds `webhook-worker` and `webhook-recovery` with a heartbeat healthcheck |
+| Real Linux Redis/Celery/PostgreSQL smoke | Not run: the Docker Linux engine is unavailable in this environment. `scripts/smoke_webhook_worker.py` and `backend/tests/webhook_worker_fixture.py` wire the real Celery `webhooks` worker, the real recovery loop and the real signed sender against a loopback receiver for the documented Linux verification host |
+
+Coverage notes: delivery is at-least-once, so the verification asserts the stable
+`X-OneOne-Delivery` id and the byte-identical body across a retry. The signing
+secret and the raw response body are asserted absent from the persisted job and
+attempt rows. No paid provider, carrier, cloud or infrastructure requests were
+made.
+
 ## PR #13 owner review - 2026-11-21
 
 - Reproduced five recording lifecycle bugs before fixes: late start responses

@@ -656,3 +656,33 @@ def test_campaign_dial_persists_licensing_admission_evidence(
         ).one()
     assert stored.admission_entitlement_id == "ent_campaign"
     assert stored.admission_checked_at is not None
+
+
+def test_delete_contact_cleans_up_dispatch_foreign_keys(client, engine, monkeypatch):
+    from sqlalchemy import text
+
+    from app.campaign_dispatch import enqueue_run
+    from app.core.db import TenantSession
+    from app.models import OutboundCampaign
+    from tests.test_campaign_dispatch import FIXED_NOW, _patch_clock, _seed_campaign
+
+    _patch_clock(monkeypatch)
+    (contact_id,) = _seed_campaign(engine)
+    with TenantSession(engine, workspace_id="ws_demo") as session:
+        enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    with engine.connect() as connection:
+        connection.execute(text("PRAGMA foreign_keys=ON"))
+        connection.commit()
+    try:
+        response = client.delete(f"/api/v1/campaigns/camp_dispatch/contacts/{contact_id}")
+        assert response.status_code == 204, response.text
+    finally:
+        with engine.connect() as connection:
+            connection.execute(text("PRAGMA foreign_keys=OFF"))
+            connection.commit()

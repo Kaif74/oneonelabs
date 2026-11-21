@@ -420,6 +420,18 @@ def delete_contact(
     contact = session.get(CampaignContact, contact_id)
     if contact is None or contact.campaign_id != campaign.id:
         raise HTTPException(status_code=404, detail="Contact not found")
+    # Remove dependents first, including queued claims. A stale worker must
+    # observe the missing job at its final request fence and abandon preparation.
+    for attempt in session.exec(
+        select(CampaignAttempt).where(CampaignAttempt.contact_id == contact.id)
+    ).all():
+        session.delete(attempt)
+    session.flush()
+    for job in session.exec(
+        select(CampaignDispatchJob).where(CampaignDispatchJob.contact_id == contact.id)
+    ).all():
+        session.delete(job)
+    session.flush()
     session.delete(contact)
     session.flush()
     _refresh_campaign_counts(session, campaign)

@@ -63,6 +63,22 @@ else
     return {0, 'installation_capacity', 0, ''}
   end
 end
+if reserved == 0 then
+  local pool_stale = stale
+  local pool_capacity = 0
+  for _, worker_id in ipairs(redis.call('SMEMBERS', 'oneone:voice:workers')) do
+    local worker = redis.call('HMGET', 'oneone:voice:worker:' .. worker_id,
+      'capacity', 'last_seen', 'draining')
+    if tonumber(worker[2] or '0') >= now - pool_stale and worker[3] ~= '1' then
+      pool_capacity = pool_capacity + tonumber(worker[1] or '0')
+    end
+  end
+  local allocated = redis.call('ZCARD', installation_key)
+    + redis.call('ZCARD', installation_reservations_key)
+  if allocated >= pool_capacity then
+    return {0, 'worker_capacity', 0, ''}
+  end
+end
 local best_id = ''
 local best_count = -1
 local best_url = ''
@@ -157,6 +173,22 @@ redis.call('ZREMRANGEBYSCORE', installation_reservations_key, '-inf', now)
 if redis.call('ZCARD', installation_key)
     + redis.call('ZCARD', installation_reservations_key) >= installation_limit then
   return {0, 'installation_capacity'}
+end
+if ARGV[7] == '1' then
+  local pool_stale = tonumber(ARGV[8])
+  local pool_capacity = 0
+  for _, worker_id in ipairs(redis.call('SMEMBERS', 'oneone:voice:workers')) do
+    local worker = redis.call('HMGET', 'oneone:voice:worker:' .. worker_id,
+      'capacity', 'last_seen', 'draining')
+    if tonumber(worker[2] or '0') >= now - pool_stale and worker[3] ~= '1' then
+      pool_capacity = pool_capacity + tonumber(worker[1] or '0')
+    end
+  end
+  local allocated = redis.call('ZCARD', installation_key)
+    + redis.call('ZCARD', installation_reservations_key)
+  if allocated >= pool_capacity then
+    return {0, 'worker_capacity'}
+  end
 end
 local expires_at = now + lease
 redis.call('ZADD', workspace_reservations_key, expires_at, reservation_id)
@@ -517,6 +549,8 @@ def reserve_voice_capacity(
                 installation_limit,
                 reservation_id,
                 workspace_id,
+                "1" if settings.voice_worker_enabled else "0",
+                max(5, settings.voice_worker_heartbeat_seconds * 3) * 1000,
             )
         except RedisError as exc:
             raise VoiceRegistryUnavailable("Voice capacity service is unavailable") from exc
@@ -543,6 +577,16 @@ def reserve_voice_capacity(
             raise VoiceAdmissionError("workspace_capacity")
         if len(_local_sessions) + len(_local_reservations) >= installation_limit:
             raise VoiceAdmissionError("installation_capacity")
+        if settings.voice_worker_enabled:
+            pool_capacity = sum(
+                worker.capacity
+                for worker in _local_workers.values()
+                if not worker.draining
+                and now / 1000 - worker.last_seen
+                <= max(5, settings.voice_worker_heartbeat_seconds * 3)
+            )
+            if len(_local_sessions) + len(_local_reservations) >= pool_capacity:
+                raise VoiceAdmissionError("worker_capacity")
         _local_reservations[reservation_id] = _LocalReservation(
             workspace_id=workspace_id,
             expires_at=now / 1000 + max(5, lease_seconds),
@@ -676,6 +720,14 @@ def admit_voice_session(
                 raise VoiceAdmissionError("workspace_capacity")
             if len(_local_sessions) + len(_local_reservations) >= installation_limit:
                 raise VoiceAdmissionError("installation_capacity")
+        if reservation is None:
+            pool_capacity = sum(
+                worker.capacity
+                for worker in _local_workers.values()
+                if not worker.draining and now / 1000 - worker.last_seen <= stale_after_seconds
+            )
+            if len(_local_sessions) + len(_local_reservations) >= pool_capacity:
+                raise VoiceAdmissionError("worker_capacity")
         best: tuple[int, str, _LocalWorker] | None = None
         for worker_id in candidates:
             worker = _local_workers.get(worker_id)

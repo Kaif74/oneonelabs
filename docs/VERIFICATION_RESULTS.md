@@ -1,5 +1,33 @@
 # Verification record — 2026-11-18
 
+## PR #12 review hardening - 2026-11-21
+
+- Added regression coverage for a recovered worker resuming preparation, a delayed
+  setup failure racing a replacement claim, contact deletion during preparation,
+  callbacks arriving before a timeout response or ambiguity marking, exhausted
+  worker-pool capacity, repeated capacity aborts, live-worker reconciliation, and
+  failed-dial/contact-deletion foreign-key constraints.
+- The final carrier request rechecks the dispatch claim and lease. Setup failures
+  cannot clear a newer claim. Recovery and reconciliation use callback-compatible
+  call locking before updating persisted attempt/job state.
+- Late HTTP responses preserve observed carrier results. Accepted and terminal
+  attempts cannot be reopened by stale ambiguity marking.
+- Ringing reservations count against healthy worker-pool capacity, and browser
+  admission cannot consume a reserved slot. Capacity aborts retain history without
+  consuming the customer's configured call-attempt limit.
+- Retain failed call rows referenced by attempts and delete contact dependents in
+  foreign-key order. Reconciliation rejects a live dialing lease and conflicting SID.
+- Local campaign/API/voice-worker/shared-limit run: **67 passed, 4 skipped** in
+  118.61 s. The skipped cases require disposable PostgreSQL/Redis services; new
+  restricted-role foreign-key and real-Redis pool checks are included in the CI gate.
+- Final service-only rerun after the callback locking changes: **27 passed** in
+  51.90 s, including both late active and terminal callback cases.
+- Python lint and whitespace checks passed. Full backend, frontend, migrations,
+  PostgreSQL/Redis and encrypted backup/restore checks run on the updated PR head.
+- No paid calls were made. Docker is unavailable in this review host, so the Linux
+  campaign harness was not rerun here. Its earlier author-run result below remains
+  separate from this review. Real carrier qualification remains outstanding.
+
 ## Durable campaign dispatch — 2026-11-18
 
 Branch `feature/durable-campaign-dispatch`, created from the actual merged base

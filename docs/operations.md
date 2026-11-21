@@ -688,6 +688,9 @@ POST /api/v1/campaigns/{campaign_id}/attempts/{attempt_id}/reconcile
 to the attempt limit. `call_placed` attaches the carrier SID and leaves the lifecycle
 to signed callbacks. `cancelled` stops the contact without another dial. Record the
 evidence in `note`; the endpoint requires a management role and is workspace-scoped.
+Reconciliation is refused while a dispatch worker holds a live dialing lease. Wait
+for recovery to mark the request uncertain, then verify its carrier outcome before
+releasing it. A `call_placed` resolution cannot replace a previously recorded SID.
 
 ### Idempotency and retention
 

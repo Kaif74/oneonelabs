@@ -98,6 +98,7 @@ def _seed_campaign(
             updated_at=FIXED_NOW,
         )
         session.add(campaign)
+        session.flush()
         contacts = []
         for index, phone in enumerate(phones):
             contact = CampaignContact(
@@ -1181,3 +1182,335 @@ def test_legacy_consent_and_destination_validation(engine, monkeypatch):
         )
         assert enqueued.enqueued == 1
         assert enqueued.skip_reasons == {"destination_invalid": 1}
+
+
+def test_recovered_preparation_cannot_issue_stale_dial(engine, monkeypatch):
+    import app.campaign_dispatch as dispatch
+
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    original = dispatch.prepare_outbound_call
+
+    def delayed_prepare(*args, **kwargs):
+        recover_jobs(engine, now=FIXED_NOW + timedelta(hours=1), publish=lambda *_: True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "prepare_outbound_call", delayed_prepare)
+    calls = []
+    process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=_fake_dialer(calls),
+        publish=lambda *_: True,
+    )
+    assert calls == []
+
+
+def test_worker_pool_bounds_ringing_reservations(monkeypatch):
+    monkeypatch.setenv("ONEONE_VOICE_WORKER_ENABLED", "true")
+    get_settings.cache_clear()
+    reset_local_voice_registry()
+    register_worker("only_worker", "ws://worker/internal", 1)
+    reserve_voice_capacity(
+        "one", DEMO_WORKSPACE_ID, workspace_limit=2, installation_limit=10, lease_seconds=60
+    )
+    with pytest.raises(VoiceAdmissionError) as error:
+        reserve_voice_capacity(
+            "two", DEMO_WORKSPACE_ID, workspace_limit=2, installation_limit=10, lease_seconds=60
+        )
+    assert error.value.reason == "worker_capacity"
+
+
+def test_terminal_callback_survives_ambiguous_dial_response(engine, monkeypatch):
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+
+    def callback_then_timeout(prepared):
+        # Access the call as the real dialer does before the network request.
+        call_id = prepared.call.id
+        _ = prepared.call.to_number
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            call = session.get(Call, call_id)
+            call.status = "completed"
+            call.outcome = "Completed"
+            call.provider_call_id = "CA_completed_first"
+            call.last_carrier_event_at = FIXED_NOW
+            session.add(call)
+            sync_attempt_for_call(session, call, received_at=FIXED_NOW)
+            session.commit()
+        raise CarrierAmbiguousError("response lost")
+
+    process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=callback_then_timeout,
+        publish=lambda *_: True,
+    )
+    with Session(engine) as session:
+        attempt = session.exec(select(CampaignAttempt)).one()
+        assert attempt.status == "terminal"
+        assert session.get(CampaignDispatchJob, run.job_ids[0]).status == "terminal"
+
+
+def test_capacity_aborts_do_not_exhaust_call_attempts(engine, monkeypatch):
+    import app.campaign_dispatch as dispatch
+    from app.outbound_calls import OutboundSetupError
+
+    _patch_clock(monkeypatch)
+    (contact_id,) = _seed_campaign(engine, max_attempts=3)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    original = dispatch.prepare_outbound_call
+
+    def unavailable(*args, **kwargs):
+        raise OutboundSetupError("busy", reason="workspace_capacity", retryable=True)
+
+    monkeypatch.setattr(dispatch, "prepare_outbound_call", unavailable)
+    for index in range(4):
+        result = process_job(
+            run.job_ids[0],
+            DEMO_WORKSPACE_ID,
+            engine=engine,
+            now=FIXED_NOW + timedelta(hours=index),
+            publish=lambda *_: True,
+        )
+        assert result["status"] == "queued"
+        with Session(engine) as session:
+            assert session.get(CampaignContact, contact_id).attempts == 0
+    monkeypatch.setattr(dispatch, "prepare_outbound_call", original)
+    calls = []
+    process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW + timedelta(hours=4),
+        dialer=_fake_dialer(calls),
+        publish=lambda *_: True,
+    )
+    assert len(calls) == 1
+    with Session(engine) as session:
+        assert session.get(CampaignContact, contact_id).attempts == 1
+
+
+def test_unsent_carrier_failure_preserves_attempt_call_link(engine, monkeypatch):
+    from app.carrier import CarrierUnavailableError
+
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+
+    def unavailable(prepared):
+        raise CarrierUnavailableError("Unavailable before send")
+
+    result = process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=unavailable,
+        publish=lambda *_: True,
+    )
+    assert result["status"] == "blocked"
+    with Session(engine) as session:
+        attempt = session.exec(select(CampaignAttempt)).one()
+        assert attempt.status == "cancelled"
+        assert session.get(Call, attempt.call_id).status == "failed"
+
+
+def test_live_worker_cannot_be_reconciled_into_another_dial(engine, monkeypatch):
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+
+    def pending(prepared):
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            attempt = session.get(CampaignAttempt, prepared.call.campaign_attempt_id)
+            with pytest.raises(CampaignDispatchError) as error:
+                reconcile_attempt(session, attempt, resolution="no_call", now=FIXED_NOW)
+            assert error.value.code == "dispatch_in_progress"
+        return _fake_dialer()(prepared)
+
+    result = process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=pending,
+        publish=lambda *_: True,
+    )
+    assert result["status"] == "accepted"
+
+
+def test_contact_deleted_during_preparation_cannot_dial(engine, monkeypatch):
+    import app.campaign_dispatch as dispatch
+
+    _patch_clock(monkeypatch)
+    (contact_id,) = _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    original = dispatch.prepare_outbound_call
+
+    def deleted_prepare(*args, **kwargs):
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            session.delete(session.exec(select(CampaignAttempt)).one())
+            session.flush()
+            session.delete(session.get(CampaignDispatchJob, run.job_ids[0]))
+            session.flush()
+            session.delete(session.get(CampaignContact, contact_id))
+            session.commit()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "prepare_outbound_call", deleted_prepare)
+    calls = []
+    result = process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=_fake_dialer(calls),
+        publish=lambda *_: True,
+    )
+    assert result == {"status": "cancelled", "reason": "claim_invalidated"}
+    assert calls == []
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.campaign_id == "camp_dispatch")).one()
+        assert call.status == "failed"
+        assert not release_voice_reservation(call.voice_reservation_id, call.workspace_id)
+
+
+def test_recovered_setup_error_cannot_invalidate_replacement_claim(engine, monkeypatch):
+    import app.campaign_dispatch as dispatch
+    from app.outbound_calls import OutboundSetupError
+
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    replacement_token = None
+
+    def delayed_failure(*args, **kwargs):
+        nonlocal replacement_token
+        later = FIXED_NOW + timedelta(hours=1)
+        recover_jobs(engine, now=later, publish=lambda *_: True)
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            replacement_token = claim_job(
+                session,
+                job_id=run.job_ids[0],
+                workspace_id=DEMO_WORKSPACE_ID,
+                worker_id="replacement",
+                now=later,
+            )
+            assert replacement_token
+        raise OutboundSetupError("Busy", reason="workspace_capacity", retryable=True)
+
+    monkeypatch.setattr(dispatch, "prepare_outbound_call", delayed_failure)
+    process_job(
+        run.job_ids[0], DEMO_WORKSPACE_ID, engine=engine, now=FIXED_NOW, publish=lambda *_: True
+    )
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(CampaignDispatchJob, run.job_ids[0])
+        assert job.status == "claimed"
+        assert job.claim_token == replacement_token
+        assert session.get(CampaignContact, job.contact_id).attempts == 0
+
+
+@pytest.mark.parametrize(
+    "callback_status,expected", [("completed", "terminal"), ("in_progress", "accepted")]
+)
+def test_callback_between_timeout_and_ambiguity_marking_wins(
+    engine, monkeypatch, callback_status, expected
+):
+    import app.campaign_dispatch as dispatch
+
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    original = dispatch._mark_ambiguous
+
+    def callback_first(session, **kwargs):
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as callback_session:
+            call = callback_session.get(Call, kwargs["call"].id)
+            call.status = callback_status
+            call.outcome = "Completed" if callback_status == "completed" else "Ringing"
+            call.provider_call_id = "CA_late_callback"
+            call.carrier_request_state = "accepted"
+            call.last_carrier_event_at = FIXED_NOW
+            callback_session.add(call)
+            sync_attempt_for_call(callback_session, call, received_at=FIXED_NOW)
+            callback_session.commit()
+        return original(session, **kwargs)
+
+    def timeout(prepared):
+        raise CarrierAmbiguousError("response lost")
+
+    monkeypatch.setattr(dispatch, "_mark_ambiguous", callback_first)
+    process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=timeout,
+        publish=lambda *_: True,
+    )
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.exec(select(CampaignAttempt)).one().status == expected
+        assert session.get(CampaignDispatchJob, run.job_ids[0]).status == expected

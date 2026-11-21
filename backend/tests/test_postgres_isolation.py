@@ -569,3 +569,90 @@ def test_postgres_runtime_role_persists_license_admission_fields(pg_engine):
             session.delete(session.get(Workspace, ws))
             session.delete(session.get(Workspace, other))
             session.commit()
+
+
+def test_postgres_campaign_unsent_failure_preserves_foreign_keys(pg_engine, monkeypatch):
+    from app.campaign_dispatch import enqueue_run, process_job
+    from app.carrier import CarrierUnavailableError
+    from app.models import (
+        Call,
+        CampaignAttempt,
+        CampaignContact,
+        CampaignDispatchJob,
+        CampaignDispatchRun,
+        OutboundCampaign,
+    )
+    from tests.test_campaign_dispatch import FIXED_NOW, _patch_clock, _seed_campaign
+
+    _patch_clock(monkeypatch)
+    suffix = uuid4().hex
+    workspace_id = "ws_dispatch_" + suffix
+    agent_id = "agent_dispatch_" + suffix
+    number_id = "pn_dispatch_" + suffix
+    campaign_id = "camp_dispatch_" + suffix
+    with Session(pg_engine) as session:
+        session.add(Workspace(id=workspace_id, name="Dispatch review", slug=workspace_id))
+        session.commit()
+        session.add(Agent(id=agent_id, workspace_id=workspace_id, name="Review agent"))
+        session.commit()
+        session.add(
+            PhoneNumber(
+                id=number_id,
+                workspace_id=workspace_id,
+                number="+14155550199",
+                provider="Telnyx",
+                status="active",
+                agent_id=agent_id,
+            )
+        )
+        session.commit()
+    try:
+        (contact_id,) = _seed_campaign(
+            pg_engine, workspace_id=workspace_id, campaign_id=campaign_id, agent_id=agent_id
+        )
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            run = enqueue_run(
+                session,
+                session.get(OutboundCampaign, campaign_id),
+                limit=1,
+                now=FIXED_NOW,
+                publish=lambda *_: True,
+            )
+
+        def unavailable(prepared):
+            raise CarrierUnavailableError("Unavailable before send")
+
+        result = process_job(
+            run.job_ids[0],
+            workspace_id,
+            engine=pg_engine,
+            now=FIXED_NOW,
+            dialer=unavailable,
+            publish=lambda *_: True,
+        )
+        assert result["status"] == "blocked"
+        with TenantSession(pg_engine, workspace_id=workspace_id) as session:
+            attempt = session.exec(select(CampaignAttempt)).one()
+            assert session.get(Call, attempt.call_id).status == "failed"
+            assert session.get(CampaignContact, contact_id).attempts == 0
+    finally:
+        with Session(pg_engine) as session:
+            for model in (
+                CampaignAttempt,
+                CampaignDispatchJob,
+                CampaignDispatchRun,
+                CampaignContact,
+                Call,
+                OutboundCampaign,
+                PhoneNumber,
+                Agent,
+                Workspace,
+            ):
+                session.execute(
+                    delete(model).where(
+                        model.id == workspace_id
+                        if model is Workspace
+                        else model.workspace_id == workspace_id
+                    )
+                )
+            session.commit()

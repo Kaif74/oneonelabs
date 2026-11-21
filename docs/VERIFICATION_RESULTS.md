@@ -47,7 +47,7 @@ share one recording contract. New customer migration `d4a8c2e6f1b9` (previous he
 
 | Check | Result |
 | --- | --- |
-| Focused recording suite | 35 passed (`tests/test_recordings.py` 30, `tests/test_recording_review.py` 5) |
+| Focused recording suite | 49 passed (`tests/test_recordings.py` + `tests/test_recording_review.py`) |
 | Recording migration round trip (SQLite) | 1 passed (`tests/test_recording_migration.py`); upgrade/downgrade/upgrade through `d4a8c2e6f1b9` |
 | Recording migration round trip (PostgreSQL) | Skipped: no disposable PostgreSQL available in this run |
 | Campaign + recording combined-schema regressions | `test_campaigns.py`, `test_campaign_dispatch.py`, `test_campaign_dispatch_migration.py`, `test_recordings.py`, `test_recording_migration.py` PASS after merging `main` |
@@ -56,10 +56,10 @@ share one recording contract. New customer migration `d4a8c2e6f1b9` (previous he
 | Deletion/retention/data regressions | `test_conversations.py`, `test_agents.py`, `test_data_lifecycle.py`, `test_retention.py` PASS |
 | Diagnostics regressions | `test_diagnostics.py` PASS; new `RECORDING-001` probe; summary now healthy 11 / unconfigured 2 / total 13 |
 | Python lint and whitespace | PASS (`ruff check app tests`; `git diff --check`) |
-| Frontend | `npm ci`; `npm run typecheck` PASS; `npm run build` PASS on retry after the Next.js 16.4.3 security-advisory reminder stopped the first invocation |
-| Full backend suite | 542 passed, 17 skipped, 0 failed (752.76 s) on the merged tree |
-| PostgreSQL restricted-role isolation | Not run: no disposable PostgreSQL/Docker in this environment |
-| Compose and image builds | Not run: Docker is unavailable in this environment |
+| Frontend | Next.js patched to 16.4.6 (`npm ci` reports 0 vulnerabilities); `npm run typecheck` PASS; `npm run build` PASS (24 pages, first attempt) |
+| Full backend suite | 561 passed, 20 skipped, 0 failed (726.39 s) on the final branch head. |
+| PostgreSQL restricted-role isolation and real worker harness | PASS in CI: 16 integration tests, including two real Celery/recovery recording lifecycles under the restricted role and real Redis (`tests/test_recording_integration.py`). |
+| Compose and image builds | Compose configuration PASS for `docker-compose.yml` and `docker-compose.test.yml` with `.env.example` (adds `recording-worker` and `recording-recovery`). Image builds run in the CI acceptance job. |
 | Real Twilio/AWS qualification | Not run; requires the separately agreed capped budget, credentials and a publicly reachable media URL or LocalStack |
 
 The focused suite covers: policy snapshot and disabled/`none`/`disclosure`/

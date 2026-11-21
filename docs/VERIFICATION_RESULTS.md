@@ -25,7 +25,7 @@ share one recording contract. New customer migration `d4a8c2e6f1b9` (previous he
 | Diagnostics regressions | `test_diagnostics.py` PASS; new `RECORDING-001` probe; summary now healthy 11 / unconfigured 2 / total 13 |
 | Python lint and whitespace | PASS (`ruff check app tests`; `git diff --check`) |
 | Frontend | `npm ci`; `npm run typecheck` PASS; `npm run build` PASS on retry after the Next.js 16.4.3 security-advisory reminder stopped the first invocation |
-| Full backend suite | See the final merged-tree run recorded below |
+| Full backend suite | 542 passed, 17 skipped, 0 failed (752.76 s) on the merged tree |
 | PostgreSQL restricted-role isolation | Not run: no disposable PostgreSQL/Docker in this environment |
 | Compose and image builds | Not run: Docker is unavailable in this environment |
 | Real Twilio/AWS qualification | Not run; requires the separately agreed capped budget, credentials and a publicly reachable media URL or LocalStack |

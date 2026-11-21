@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import select
 
@@ -72,6 +73,11 @@ TOKEN = "test-twilio-auth-token-0123456789"
 BASE_URL = "https://gateway.example.com"
 STATUS_URL = f"{BASE_URL}/api/v1/telephony/twilio/recording-status"
 GATE_URL = f"{BASE_URL}/api/v1/telephony/twilio/recording-gate"
+
+
+@pytest.fixture(autouse=True)
+def offline_recording_stop(monkeypatch):
+    monkeypatch.setattr("app.recording_jobs.stop_call_recording", lambda *_: True)
 
 
 def _credentials() -> TwilioCredentials:
@@ -238,10 +244,11 @@ def test_explicit_mode_requires_disclosure_and_consent(engine) -> None:
 
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         policy = get_policy(session, "call_rec_1")
-        record_consent(
+        grant_event, _ = record_consent(
             session, policy, granted=True, method="dtmf", event_key="c2", evidence={}
         )
         session.commit()
+        grant_key = grant_event.event_key
     assert _policy_status(engine, "call_rec_1") == "ready"
 
     # A repeated grant (same deterministic evidence key) does not add a row.
@@ -256,7 +263,11 @@ def test_explicit_mode_requires_disclosure_and_consent(engine) -> None:
                 RecordingConsentEvent.policy_id == policy.id
             )
         ).all()
-    assert len([event for event in events if event.event_key == "c2"]) == 1
+        repeated = [event for event in events if event.event_key == grant_key]
+        # Consent keys are bounded digests scoped to the policy.
+        assert len(grant_key) == 64
+        assert all(len(event.event_key) == 64 for event in events)
+    assert len(repeated) == 1
 
 
 def test_deny_and_withdraw_stop_capture_and_request_deletion(engine, tmp_path) -> None:
@@ -833,11 +844,13 @@ def test_delete_job_removes_local_and_provider_copies(engine, tmp_path, monkeypa
         delete_job_id = job.id
 
     provider_deletions: list[str] = []
+    stopped: list[str] = []
     result = process_delete_job(
         delete_job_id,
         DEMO_WORKSPACE_ID,
         engine=engine,
         storage=storage,
+        stopper=lambda credentials, call_sid, sid: stopped.append(call_sid) or True,
         deleter=lambda credentials, sid: provider_deletions.append(sid) or True,
     )
     assert result["status"] == "succeeded"
@@ -880,7 +893,7 @@ def test_deletion_during_ingestion_discards_in_flight_media(
     )
     assert result["status"] == "succeeded"
     recording = _latest_recording(engine, "call_rec_1")
-    assert recording.status == "deleted"
+    assert recording.status == "deletion_pending"
     assert not any(storage.root.rglob("*.mp3"))
 
 

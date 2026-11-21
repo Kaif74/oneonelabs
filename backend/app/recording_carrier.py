@@ -10,6 +10,7 @@ fails.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import monotonic
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -190,19 +191,17 @@ def download_recording(
     limit = max_bytes or settings.recording_max_bytes
     timeout = timeout_seconds or settings.recording_download_timeout_seconds
     redirects_left = (
-        settings.recording_download_redirects
-        if max_redirects is None
-        else max_redirects
+        settings.recording_download_redirects if max_redirects is None else max_redirects
     )
-    url = recording_media_url(
-        credentials.account_sid, recording_sid, media_format=media_format
-    )
+    url = recording_media_url(credentials.account_sid, recording_sid, media_format=media_format)
     owns_client = client is None
-    active = client or httpx.Client(
-        timeout=timeout, follow_redirects=False, trust_env=False
-    )
+    active = client or httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False)
+    deadline = monotonic() + timeout
     try:
         while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise CarrierRequestError("Recording download exceeded its time budget")
             host = (urlparse(url).hostname or "").lower()
             use_auth = host == "api.twilio.com"
             try:
@@ -210,6 +209,7 @@ def download_recording(
                     "GET",
                     url,
                     auth=(credentials.account_sid, credentials.auth_token) if use_auth else None,
+                    timeout=remaining,
                 ) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location", "")
@@ -243,20 +243,63 @@ def download_recording(
                         raise CarrierRequestError("Recording exceeds the configured size limit")
                     chunks: list[bytes] = []
                     total = 0
-                    for chunk in response.iter_bytes(64 * 1024):
+                    for chunk in response.iter_bytes():
+                        if monotonic() >= deadline:
+                            raise CarrierRequestError("Recording download exceeded its time budget")
                         total += len(chunk)
                         if total > limit:
-                            raise CarrierRequestError(
-                                "Recording exceeds the configured size limit"
-                            )
+                            raise CarrierRequestError("Recording exceeds the configured size limit")
                         chunks.append(chunk)
                     if total == 0:
                         raise CarrierRequestError("Twilio returned an empty recording")
                     return b"".join(chunks)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
-                raise CarrierRequestError(
-                    "Twilio recording download did not complete"
-                ) from exc
+                raise CarrierRequestError("Twilio recording download did not complete") from exc
+    finally:
+        if owns_client:
+            active.close()
+
+
+def stop_call_recording(
+    credentials: TwilioCredentials,
+    call_sid: str,
+    recording_sid: str = "Twilio.CURRENT",
+    *,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Stop active capture before deleting media. Completed/missing is safe."""
+    call = _safe_call_sid(call_sid)
+    recording = _safe_recording_sid(recording_sid)
+    owns_client = client is None
+    active = client or _twilio_client(get_settings().recording_download_timeout_seconds)
+    resource = f"{_TWILIO_API}/Accounts/{quote(credentials.account_sid, safe='')}"
+    auth = (credentials.account_sid, credentials.auth_token)
+    try:
+        response = active.post(
+            f"{resource}/Calls/{quote(call, safe='')}/Recordings/{quote(recording, safe='')}.json",
+            data={"Status": "stopped"},
+            auth=auth,
+        )
+        if response.status_code == 404:
+            return False
+        if response.status_code in {401, 403}:
+            raise CarrierAuthenticationError("Twilio rejected recording stop credentials")
+        if response.status_code == 400 and recording != "Twilio.CURRENT":
+            state = active.get(f"{resource}/Recordings/{quote(recording, safe='')}.json", auth=auth)
+            if state.status_code == 404:
+                return False
+            if state.status_code == 200 and state.json().get("status") in {
+                "completed",
+                "processing",
+                "absent",
+                "stopped",
+            }:
+                return False
+        if response.status_code >= 300:
+            raise CarrierRequestError("Twilio did not confirm recording stop")
+        return True
+    except (httpx.TimeoutException, httpx.TransportError, ValueError) as exc:
+        raise CarrierRequestError("Twilio recording stop did not complete") from exc
     finally:
         if owns_client:
             active.close()

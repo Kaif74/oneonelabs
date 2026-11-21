@@ -45,6 +45,7 @@ from app.recording_carrier import (
     delete_call_recording,
     download_recording,
     start_call_recording,
+    stop_call_recording,
 )
 from app.recording_storage import (
     RecordingMissingError,
@@ -204,15 +205,23 @@ def _finalize(
     final_status: str | None = None,
 ) -> dict[str, Any]:
     with TenantSession(engine, workspace_id=workspace_id) as session:
-        job = session.get(RecordingJob, job_id, with_for_update=True)
-        if job is None or job.status != JOB_RUNNING or job.claim_token != token:
-            return {"status": "stale"}
-        recording = session.get(CallRecording, job.recording_id)
+        snapshot = session.get(RecordingJob, job_id)
+        rec_snapshot = session.get(CallRecording, snapshot.recording_id) if snapshot else None
         policy = (
-            session.get(CallRecordingPolicy, recording.policy_id)
-            if recording is not None
+            session.get(CallRecordingPolicy, rec_snapshot.policy_id, with_for_update=True)
+            if rec_snapshot
             else None
         )
+        recording = (
+            session.get(
+                CallRecording, snapshot.recording_id, with_for_update=True, populate_existing=True
+            )
+            if snapshot
+            else None
+        )
+        job = session.get(RecordingJob, job_id, with_for_update=True, populate_existing=True)
+        if job is None or job.status != JOB_RUNNING or job.claim_token != token:
+            return {"status": "stale"}
         if recording is not None and recording_update is not None:
             recording_update(recording, policy)
             recording.updated_at = now
@@ -342,9 +351,7 @@ def process_job(
         kind = job.kind
         recording = session.get(CallRecording, job.recording_id)
         policy = (
-            session.get(CallRecordingPolicy, recording.policy_id)
-            if recording is not None
-            else None
+            session.get(CallRecordingPolicy, recording.policy_id) if recording is not None else None
         )
         if recording is None:
             return _mark_job_succeeded(
@@ -471,37 +478,16 @@ def process_job(
             final_status="failed",
         )
 
-    try:
-        stored = active_storage.save(
-            workspace_id, recording.id, media, suffix=f".{recording.media_format}"
-        )
-    except RecordingStorageError as exc:
-        return _retry_or_fail(
-            active_engine,
-            job_id=job_id,
-            workspace_id=workspace_id,
-            token=token,
-            now=current,
-            error=f"storage_failed: {type(exc).__name__}",
-            recording_update=lambda rec, _policy: setattr(rec, "failure_reason", "storage_failed"),
-            final_status="failed",
-        )
-
     def finalize_available(rec: CallRecording, policy_row: CallRecordingPolicy | None) -> None:
-        if rec.status in {"deletion_pending", "deleted", "expired"} or (
-            policy_row is not None and policy_row.status == "withdrawn"
+        if (
+            rec.deletion_requested_at is not None
+            or rec.status in {"deletion_pending", "deleted", "expired"}
+            or (policy_row is not None and policy_row.status in {"withdrawn", "disabled"})
         ):
-            # Deletion won the race while media was in flight. Remove the object
-            # that was just written and never expose it.
-            try:
-                active_storage.delete(workspace_id, stored.key)
-            except RecordingStorageError:
-                logger.info("Recording cleanup after concurrent delete failed id=%s", rec.id)
-            rec.status = "deleted"
-            rec.deleted_at = current
-            rec.storage_key = ""
-            rec.deletion_error = ""
+            # The delete worker owns deletion of both copies. Never declare it
+            # complete or write bytes after its durable intent has won.
             return
+        stored = active_storage.save(workspace_id, rec.id, media, suffix=f".{rec.media_format}")
         rec.status = "available"
         rec.size_bytes = stored.size
         rec.checksum_sha256 = stored.sha256
@@ -512,14 +498,25 @@ def process_job(
         rec.failure_reason = ""
         rec.deletion_error = ""
 
-    return _mark_job_succeeded(
-        active_engine,
-        job_id=job_id,
-        workspace_id=workspace_id,
-        token=token,
-        now=current,
-        recording_update=finalize_available,
-    )
+    try:
+        return _mark_job_succeeded(
+            active_engine,
+            job_id=job_id,
+            workspace_id=workspace_id,
+            token=token,
+            now=current,
+            recording_update=finalize_available,
+        )
+    except RecordingStorageError as exc:
+        return _retry_or_fail(
+            active_engine,
+            job_id=job_id,
+            workspace_id=workspace_id,
+            token=token,
+            now=current,
+            error=f"storage_failed: {type(exc).__name__}",
+            final_status="failed",
+        )
 
 
 def process_delete_job(
@@ -529,6 +526,7 @@ def process_delete_job(
     engine=None,
     storage=None,
     deleter: Callable[..., bool] | None = None,
+    stopper: Callable[..., bool] | None = None,
     worker_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -568,14 +566,53 @@ def process_delete_job(
                 token=token,
                 now=current,
             )
-        storage_key = recording.storage_key
+        if recording.storage_backend and recording.storage_backend != active_storage.backend:
+            return _retry_or_fail(
+                active_engine,
+                job_id=job_id,
+                workspace_id=workspace_id,
+                token=token,
+                now=current,
+                error="storage_backend_changed",
+            )
+        storage_key = recording.storage_key or active_storage.key_for(
+            workspace_id, recording.id, suffix=f".{recording.media_format}"
+        )
+        policy = session.get(CallRecordingPolicy, recording.policy_id)
+        call = session.get(Call, recording.call_id)
+        may_be_active = call is None or call.status == "in_progress"
+        start_attempted = policy is not None and policy.capture_started_at is not None
         provider_sid = recording.provider_recording_sid
+        provider_call_sid = recording.provider_call_sid
         credentials = _resolve_credentials(session, recording)
         attempts = recording.deletion_attempts + 1
         recording.deletion_attempts = attempts
         session.add(recording)
         session.commit()
 
+    if credentials is not None and may_be_active and (provider_sid or start_attempted):
+        try:
+            (stopper or stop_call_recording)(
+                credentials, provider_call_sid, provider_sid or "Twilio.CURRENT"
+            )
+        except (CarrierRequestError, CarrierUnavailableError) as exc:
+            return _retry_or_fail(
+                active_engine,
+                job_id=job_id,
+                workspace_id=workspace_id,
+                token=token,
+                now=current,
+                error=f"recording_stop_failed: {type(exc).__name__}",
+            )
+    if not provider_sid and start_attempted:
+        return _retry_or_fail(
+            active_engine,
+            job_id=job_id,
+            workspace_id=workspace_id,
+            token=token,
+            now=current,
+            error="recording_identity_pending",
+        )
     if storage_key:
         try:
             active_storage.delete(workspace_id, storage_key)
@@ -617,9 +654,7 @@ def process_delete_job(
             token=token,
             now=current,
             error=error,
-            recording_update=lambda rec, _policy: setattr(
-                rec, "deletion_error", error[:240]
-            ),
+            recording_update=lambda rec, _policy: setattr(rec, "deletion_error", error[:240]),
         )
 
     def finalize_deleted(rec: CallRecording, _policy: CallRecordingPolicy | None) -> None:
@@ -669,16 +704,32 @@ def recover_jobs(
             .limit(limit)
         ).all()
         for job in expired:
-            job.status = JOB_QUEUED
-            job.claim_token = None
-            job.claimed_by = None
-            job.lease_expires_at = None
-            job.available_at = current
-            job.last_error = "lease_expired"
-            job.updated_at = current
-            session.add(job)
-            abandoned_ids.append(job.id)
-            counts["abandoned"] += 1
+            observed_token = job.claim_token
+            expired_state = (
+                update(RecordingJob)
+                .where(
+                    RecordingJob.id == job.id,
+                    RecordingJob.status == JOB_RUNNING,
+                    RecordingJob.claim_token == observed_token,
+                    or_(
+                        RecordingJob.lease_expires_at.is_(None),
+                        RecordingJob.lease_expires_at < current,
+                    ),
+                )
+                .values(
+                    status=JOB_FAILED if job.attempts >= job.max_attempts else JOB_QUEUED,
+                    claim_token=None,
+                    claimed_by=None,
+                    lease_expires_at=None,
+                    available_at=current,
+                    last_error="lease_expired",
+                    updated_at=current,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if session.execute(expired_state).rowcount:
+                abandoned_ids.append(job.id)
+                counts["abandoned"] += 1
         session.commit()
         grace = timedelta(seconds=max(5, settings.recording_recovery_interval_seconds))
         queued = session.exec(
@@ -726,6 +777,15 @@ def process_start_job(
     current = now or utcnow()
     worker = worker_id or f"{os.getpid()}-{uuid4().hex[:8]}"
     with TenantSession(active_engine, workspace_id=workspace_id) as session:
+
+        def finish_succeeded(*args, **kwargs):
+            session.commit()
+            return _mark_job_succeeded(*args, **kwargs)
+
+        def finish_failed(*args, **kwargs):
+            session.commit()
+            return _retry_or_fail(*args, **kwargs)
+
         token = claim_job(
             session,
             job_id=job_id,
@@ -738,9 +798,17 @@ def process_start_job(
         job = session.get(RecordingJob, job_id)
         if job is None:
             return {"status": "rejected", "job_id": job_id}
-        recording = session.get(CallRecording, job.recording_id)
+        rec_snapshot = session.get(CallRecording, job.recording_id)
+        if rec_snapshot:
+            session.get(CallRecordingPolicy, rec_snapshot.policy_id, with_for_update=True)
+        recording = session.get(
+            CallRecording, job.recording_id, with_for_update=True, populate_existing=True
+        )
+        job = session.get(RecordingJob, job_id, with_for_update=True, populate_existing=True)
+        if job is None or job.status != JOB_RUNNING or job.claim_token != token:
+            return {"status": "stale", "job_id": job_id}
         if recording is None:
-            return _mark_job_succeeded(
+            return finish_succeeded(
                 active_engine,
                 job_id=job_id,
                 workspace_id=workspace_id,
@@ -750,7 +818,7 @@ def process_start_job(
         if recording.status in {"available", "deleted", "deletion_pending", "expired"} or (
             recording.provider_recording_sid
         ):
-            return _mark_job_succeeded(
+            return finish_succeeded(
                 active_engine,
                 job_id=job_id,
                 workspace_id=workspace_id,
@@ -758,16 +826,13 @@ def process_start_job(
                 now=current,
             )
         policy = session.get(CallRecordingPolicy, recording.policy_id)
-        if (
-            policy is None
-            or not policy.enabled
-            or policy.status in {"disabled", "blocked", "withdrawn", "failed"}
-        ):
+        if policy is None or not policy.enabled or policy.status not in {"ready", "started"}:
+
             def stop(rec: CallRecording, _policy: CallRecordingPolicy | None) -> None:
                 rec.status = "failed"
                 rec.failure_reason = "policy_not_ready"
 
-            return _mark_job_succeeded(
+            return finish_succeeded(
                 active_engine,
                 job_id=job_id,
                 workspace_id=workspace_id,
@@ -777,6 +842,17 @@ def process_start_job(
             )
         call = session.get(Call, recording.call_id)
         number = session.get(PhoneNumber, call.phone_number_id) if call is not None else None
+        if call is None or call.status != "in_progress":
+            return finish_failed(
+                active_engine,
+                job_id=job_id,
+                workspace_id=workspace_id,
+                token=token,
+                now=current,
+                error="call_not_active",
+                retryable=False,
+                final_status="failed",
+            )
         # ``capture_started_at`` is set before the carrier request, so a re-claim
         # after a crash means a start may already have reached the carrier. Never
         # issue a second start; reconcile from the status callbacks instead.
@@ -787,7 +863,7 @@ def process_start_job(
 
             credentials = _recording_credentials(session, call, number)
         if credentials is None:
-            return _retry_or_fail(
+            return finish_failed(
                 active_engine,
                 job_id=job_id,
                 workspace_id=workspace_id,
@@ -801,7 +877,7 @@ def process_start_job(
                 (call.provider_call_id if call is not None else "") or ""
             ).strip()
             if not recording.provider_call_sid:
-                return _retry_or_fail(
+                return finish_failed(
                     active_engine,
                     job_id=job_id,
                     workspace_id=workspace_id,
@@ -819,7 +895,7 @@ def process_start_job(
         try:
             callback_url = _status_callback_url(call)
         except CarrierUnavailableError:
-            return _retry_or_fail(
+            return finish_failed(
                 active_engine,
                 job_id=job_id,
                 workspace_id=workspace_id,
@@ -849,9 +925,7 @@ def process_start_job(
     else:
         runner = starter or start_call_recording
         try:
-            result = runner(
-                credentials, sid_for_network, status_callback_url=callback_url
-            )
+            result = runner(credentials, sid_for_network, status_callback_url=callback_url)
         except CarrierAmbiguousError as exc:
             outcome = {
                 "kind": "ambiguous",
@@ -864,76 +938,87 @@ def process_start_job(
         else:
             outcome = {"kind": "started", "result": result}
 
-    retrieve_ref: tuple[str, str] | None = None
+    refs = []
     with TenantSession(active_engine, workspace_id=workspace_id) as session:
+        rec_snapshot = session.get(CallRecording, recording_id)
+        pol = (
+            session.get(CallRecordingPolicy, rec_snapshot.policy_id, with_for_update=True)
+            if rec_snapshot
+            else None
+        )
+        rec = session.get(CallRecording, recording_id, with_for_update=True, populate_existing=True)
         job = session.get(RecordingJob, job_id, with_for_update=True)
-        if job is None or job.status != JOB_RUNNING or job.claim_token != token:
+        owned = job is not None and job.status == JOB_RUNNING and job.claim_token == token
+        if rec is None:
             return {"status": "stale", "job_id": job_id}
-        rec = session.get(CallRecording, recording_id)
-        pol = session.get(CallRecordingPolicy, rec.policy_id) if rec is not None else None
-        retrieve_job = None
-        if rec is not None:
-            if outcome["kind"] == "started":
-                result = outcome["result"]
+        stopped = (
+            rec.deletion_requested_at is not None
+            or rec.status in {"deleted", "deletion_pending", "expired"}
+            or (pol is not None and pol.status in {"withdrawn", "disabled"})
+        )
+        if outcome["kind"] == "started":
+            result = outcome["result"]
+            if rec.provider_recording_sid not in {None, result.recording_sid}:
+                outcome = {"kind": "failed", "error": "recording_identity_conflict"}
+            else:
                 rec.provider_recording_sid = result.recording_sid
-                rec.status = "requested"
                 rec.channels = result.channels[:8] or "dual"
                 rec.track = result.track[:8] or "both"
-                rec.duration_sec = result.duration_sec
-                rec.failure_reason = ""
-            elif outcome["kind"] == "ambiguous":
-                rec.status = "requested"
-                rec.failure_reason = "start_ambiguous"
-            else:
+                rec.duration_sec = max(rec.duration_sec, result.duration_sec)
+        if stopped:
+            from app.recordings import request_recording_deletion
+
+            # A delete may have completed before the late response supplied its
+            # SID. Reopen cleanup intent, never capture or retrieval.
+            if rec.status == "deleted" and outcome["kind"] == "started":
+                rec.status = "deletion_pending"
+            delete_job = request_recording_deletion(
+                session, rec, reason="policy_stopped", now=current
+            )
+            if delete_job:
+                refs.append((delete_job.id, delete_job.workspace_id))
+        elif owned:
+            if outcome["kind"] == "failed":
                 rec.status = "failed"
                 rec.failure_reason = "recording_start_failed"
-            rec.updated_at = current
-            session.add(rec)
-        if pol is not None:
-            pol.capture_started_at = pol.capture_started_at or current
-            if outcome["kind"] in {"started", "ambiguous"}:
-                pol.status = "started"
-            elif outcome["kind"] == "failed":
-                pol.status = "failed"
-                pol.blocked_reason = "recording_start_failed"
-            pol.updated_at = current
-            session.add(pol)
-        if rec is not None:
-            if outcome["kind"] in {"started", "ambiguous"} and rec.status != "deleted":
+                if pol:
+                    pol.status = "failed"
+                    pol.blocked_reason = rec.failure_reason
+            else:
+                # A completed callback may already have advanced retrieval.
+                rec.failure_reason = "start_ambiguous" if outcome["kind"] == "ambiguous" else ""
+                if pol:
+                    pol.status = "started"
                 from app.recordings import _enqueue_retrieve
 
-                retrieve_job = _enqueue_retrieve(session, rec, now=current)
-            elif outcome["kind"] == "failed":
-                rec.status = "failed"
-                rec.failure_reason = "recording_start_failed"
-                session.add(rec)
-        job.claim_token = None
-        job.claimed_by = None
-        job.lease_expires_at = None
-        job.updated_at = current
-        job.status = JOB_SUCCEEDED if outcome["kind"] in {"started", "ambiguous"} else JOB_FAILED
-        job.last_error = (
-            "" if outcome["kind"] == "started" else str(outcome.get("error", ""))[:240]
-        )
-        job.available_at = current
-        session.add(job)
+                retrieve = _enqueue_retrieve(session, rec, now=current)
+                refs.append((retrieve.id, retrieve.workspace_id))
+        session.add(rec)
+        if pol:
+            session.add(pol)
+        if owned:
+            job.status = JOB_FAILED if outcome["kind"] == "failed" else JOB_SUCCEEDED
+            job.claim_token = job.claimed_by = job.lease_expires_at = None
+            job.last_error = str(outcome.get("error", ""))[:240]
+            job.updated_at = current
+            session.add(job)
         session.commit()
-        result_payload: dict[str, Any] = {
-            "status": "started" if outcome["kind"] == "started" else outcome["kind"],
-            "job_id": job.id,
-            "recording_id": job.recording_id,
-            "error": job.last_error,
-        }
-        if retrieve_job is not None:
-            result_payload["retrieve_job_id"] = retrieve_job.id
-            retrieve_ref = (retrieve_job.id, retrieve_job.workspace_id)
-        else:
-            retrieve_ref = None
-    if retrieve_ref is not None:
-        from app.recording_queue import publish_job
+    from app.recordings import publish_job_refs
 
-        publish_job(*retrieve_ref)
-    return result_payload
+    publish_job_refs(refs)
+    payload = {
+        "status": "stale"
+        if not owned
+        else "started"
+        if outcome["kind"] == "started"
+        else outcome["kind"],
+        "job_id": job_id,
+        "recording_id": recording_id,
+        "error": str(outcome.get("error", ""))[:240],
+    }
+    if refs and not stopped:
+        payload["retrieve_job_id"] = refs[0][0]
+    return payload
 
 
 def process_recording_job(

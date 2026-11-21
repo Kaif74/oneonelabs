@@ -56,11 +56,11 @@ class RecordingStorage(Protocol):
         self, workspace_id: str, recording_id: str, data: bytes, *, suffix: str = ".mp3"
     ) -> StoredRecording: ...
 
+    def key_for(self, workspace_id: str, recording_id: str, *, suffix: str = ".mp3") -> str: ...
+
     def read(self, workspace_id: str, key: str) -> bytes: ...
 
-    def iter_range(
-        self, workspace_id: str, key: str, start: int, end: int
-    ) -> Iterator[bytes]: ...
+    def iter_range(self, workspace_id: str, key: str, start: int, end: int) -> Iterator[bytes]: ...
 
     def size(self, workspace_id: str, key: str) -> int: ...
 
@@ -114,6 +114,9 @@ class FilesystemRecordingStorage:
             raise RecordingStorageError("Storage key escapes the private root")
         return path
 
+    def key_for(self, workspace_id: str, recording_id: str, *, suffix: str = ".mp3") -> str:
+        return recording_key(workspace_id, recording_id, suffix=suffix)
+
     def save(
         self, workspace_id: str, recording_id: str, data: bytes, *, suffix: str = ".mp3"
     ) -> StoredRecording:
@@ -137,9 +140,7 @@ class FilesystemRecordingStorage:
         except OSError as exc:
             temporary.unlink(missing_ok=True)
             raise RecordingStorageError("Recording media could not be written") from exc
-        return StoredRecording(
-            key=key, size=len(data), sha256=_sha256(data), backend=self.backend
-        )
+        return StoredRecording(key=key, size=len(data), sha256=_sha256(data), backend=self.backend)
 
     def read(self, workspace_id: str, key: str) -> bytes:
         path = self._path(workspace_id, key)
@@ -150,9 +151,7 @@ class FilesystemRecordingStorage:
         except OSError as exc:
             raise RecordingStorageError("Recording media could not be read") from exc
 
-    def iter_range(
-        self, workspace_id: str, key: str, start: int, end: int
-    ) -> Iterator[bytes]:
+    def iter_range(self, workspace_id: str, key: str, start: int, end: int) -> Iterator[bytes]:
         path = self._path(workspace_id, key)
         if start < 0 or end < start:
             raise RecordingStorageError("Invalid byte range")
@@ -258,7 +257,7 @@ class S3RecordingStorage:
             )
         return self._client
 
-    def _object_key(self, workspace_id: str, recording_id: str, suffix: str) -> str:
+    def key_for(self, workspace_id: str, recording_id: str, *, suffix: str = ".mp3") -> str:
         key = recording_key(workspace_id, recording_id, suffix=suffix)
         return f"{self.prefix}/{key}" if self.prefix else key
 
@@ -278,7 +277,9 @@ class S3RecordingStorage:
     ) -> StoredRecording:
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise RecordingStorageError("Recording media is empty")
-        key = self._object_key(workspace_id, recording_id, suffix)
+        if not self.health().get("ok"):
+            raise RecordingStorageError("Private bucket access could not be verified")
+        key = self.key_for(workspace_id, recording_id, suffix=suffix)
         try:
             self.client.put_object(
                 Bucket=self.bucket,
@@ -289,9 +290,7 @@ class S3RecordingStorage:
             )
         except Exception as exc:  # noqa: BLE001 - normalize provider errors
             raise RecordingStorageError("Recording media could not be written") from exc
-        return StoredRecording(
-            key=key, size=len(data), sha256=_sha256(data), backend=self.backend
-        )
+        return StoredRecording(key=key, size=len(data), sha256=_sha256(data), backend=self.backend)
 
     def read(self, workspace_id: str, key: str) -> bytes:
         key = self._validate_key(workspace_id, key)
@@ -304,9 +303,7 @@ class S3RecordingStorage:
                 raise RecordingMissingError("Recording media is missing") from exc
             raise RecordingStorageError("Recording media could not be read") from exc
 
-    def iter_range(
-        self, workspace_id: str, key: str, start: int, end: int
-    ) -> Iterator[bytes]:
+    def iter_range(self, workspace_id: str, key: str, start: int, end: int) -> Iterator[bytes]:
         key = self._validate_key(workspace_id, key)
         if start < 0 or end < start:
             raise RecordingStorageError("Invalid byte range")

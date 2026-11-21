@@ -108,9 +108,7 @@ def _touch(policy: CallRecordingPolicy, now: datetime) -> None:
     policy.updated_at = now
 
 
-def effective_policy_snapshot(
-    session: Session, call: Call, number: PhoneNumber
-) -> dict[str, Any]:
+def effective_policy_snapshot(session: Session, call: Call, number: PhoneNumber) -> dict[str, Any]:
     workspace = session.get(Workspace, call.workspace_id)
     if workspace is None:
         raise RecordingPolicyError("Call workspace is unavailable")
@@ -118,10 +116,9 @@ def effective_policy_snapshot(
     if mode not in POLICY_MODES:
         mode = "disclosure"
     enabled = bool(workspace.recording_enabled and number.recording_enabled)
-    disclosure_text = (
-        (number.consent_message or "").strip()
-        or (workspace.recording_disclosure_text or "").strip()
-    )
+    disclosure_text = (number.consent_message or "").strip() or (
+        workspace.recording_disclosure_text or ""
+    ).strip()
     if mode == "explicit":
         consent_methods = ["dtmf", "workspace_api"]
     elif mode == "prior_consent":
@@ -138,17 +135,13 @@ def effective_policy_snapshot(
         "disclosure_required": enabled and mode in {"disclosure", "explicit"},
         "consent_required": enabled and mode == "explicit",
         "consent_methods": consent_methods,
-        "retention_days": int(
-            workspace.recording_retention_days or workspace.retention_days or 90
-        ),
+        "retention_days": int(workspace.recording_retention_days or workspace.retention_days or 90),
         "campaign_id": call.campaign_id,
         "captured_at": utcnow().isoformat(),
     }
 
 
-def _campaign_prior_consent(
-    session: Session, call: Call
-) -> dict[str, Any] | None:
+def _campaign_prior_consent(session: Session, call: Call) -> dict[str, Any] | None:
     """Return verified campaign contact consent, or ``None``.
 
     Campaign consent is separate from recording consent. It satisfies the
@@ -310,14 +303,18 @@ def _add_consent_event(
     evidence: dict[str, Any] | None,
     occurred_at: datetime,
 ) -> RecordingConsentEvent:
-    key = event_key or _digest(
-        {
-            "policy": policy.id,
-            "type": event_type,
-            "method": method,
-            "actor": actor_id,
-            "evidence": evidence or {},
-        }
+    key = (
+        _digest({"policy": policy.id, "type": event_type, "key": event_key})
+        if event_key
+        else _digest(
+            {
+                "policy": policy.id,
+                "type": event_type,
+                "method": method,
+                "actor": actor_id,
+                "evidence": evidence or {},
+            }
+        )
     )
     existing = session.exec(
         select(RecordingConsentEvent).where(RecordingConsentEvent.event_key == key)
@@ -352,6 +349,8 @@ def record_disclosure_played(
     evidence: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> RecordingConsentEvent:
+    session.flush()
+    session.refresh(policy, with_for_update=True)
     current = now or utcnow()
     event = _add_consent_event(
         session,
@@ -399,6 +398,8 @@ def record_consent(
     A denial or withdrawal stops capture and requests deletion of any media.
     """
 
+    session.flush()
+    session.refresh(policy, with_for_update=True)
     current = now or utcnow()
     if policy.status == POLICY_WITHDRAWN:
         raise ConsentWithdrawnError("Recording consent was withdrawn for this call")
@@ -463,6 +464,8 @@ def withdraw_consent(
     evidence: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> tuple[RecordingConsentEvent, list[RecordingJob]]:
+    session.flush()
+    session.refresh(policy, with_for_update=True)
     current = now or utcnow()
     event = _add_consent_event(
         session,
@@ -480,9 +483,7 @@ def withdraw_consent(
     policy.blocked_reason = "consent_withdrawn"
     _touch(policy, current)
     session.add(policy)
-    jobs = _queue_policy_deletion(
-        session, policy, reason="consent_withdrawn", now=current
-    )
+    jobs = _queue_policy_deletion(session, policy, reason="consent_withdrawn", now=current)
     return event, jobs
 
 
@@ -497,9 +498,7 @@ def _queue_policy_deletion(
         )
     ).all()
     for recording in recordings:
-        job = request_recording_deletion(
-            session, recording, reason=reason, now=now
-        )
+        job = request_recording_deletion(session, recording, reason=reason, now=now)
         if job is not None:
             jobs.append(job)
     return jobs
@@ -540,38 +539,27 @@ def consent_gate_twiml(
     *,
     action_path: str = "/api/v1/telephony/twilio/recording-gate",
 ) -> str:
-    """Return TwiML that plays disclosure and/or gathers explicit consent."""
-
+    """Acknowledge disclosure only after Twilio executes Say and Redirect."""
     from xml.sax.saxutils import escape, quoteattr
 
     query = urlencode({"call_id": call.id})
-    action = quoteattr(f"{action_path}?{query}&stage=consent")
-    disclosure = escape((policy.disclosure_text or "").strip()[:2000])
     if policy.status == POLICY_AWAITING_CONSENT:
-        prompt = (
-            "To continue with recording, press 1. "
-            "To decline recording, press 2."
-        )
+        action = quoteattr(f"{action_path}?{query}&stage=consent")
         return (
-            "<Response><Gather input=\"dtmf\" numDigits=\"1\" timeout=\"8\" "
-            f"action={action}><Say voice=\"alice\">{escape(prompt)}</Say></Gather></Response>"
+            '<Response><Gather input="dtmf" numDigits="1" timeout="8" '
+            f'actionOnEmptyResult="true" action={action}>'
+            '<Say voice="alice">To continue with recording, press 1. '
+            "To decline recording, press 2.</Say></Gather></Response>"
         )
-    if policy.mode == "explicit":
-        return (
-            "<Response><Gather input=\"dtmf\" numDigits=\"1\" timeout=\"8\" "
-            f"action={action}><Say voice=\"alice\">{disclosure}</Say></Gather></Response>"
-        )
-    done = quoteattr(f"{action_path}?{query}&stage=disclosure")
+    disclosure = escape((policy.disclosure_text or "").strip()[:2000])
+    done = escape(f"{action_path}?{query}&stage=disclosure")
     return (
-        f"<Response><Say voice=\"alice\">{disclosure}</Say>"
-        f"<Redirect method=\"POST\">{done}</Redirect></Response>"
+        f'<Response><Say voice="alice">{disclosure}</Say>'
+        f'<Redirect method="POST">{done}</Redirect></Response>'
     )
 
 
-
-def _claim_capture(
-    session: Session, policy: CallRecordingPolicy, *, now: datetime
-) -> bool:
+def _claim_capture(session: Session, policy: CallRecordingPolicy, *, now: datetime) -> bool:
     result = session.exec(
         update(CallRecordingPolicy)
         .where(
@@ -603,9 +591,7 @@ def _existing_recording(session: Session, policy: CallRecordingPolicy) -> CallRe
     ).first()
 
 
-def _enqueue_retrieve(
-    session: Session, recording: CallRecording, *, now: datetime
-) -> RecordingJob:
+def _enqueue_retrieve(session: Session, recording: CallRecording, *, now: datetime) -> RecordingJob:
     from app.recording_jobs import enqueue_job
 
     settings = get_settings()
@@ -842,6 +828,13 @@ def request_recording_deletion(
     """Preserve deletion intent and enqueue idempotent local/provider deletion."""
 
     current = now or utcnow()
+    policy = session.get(CallRecordingPolicy, recording.policy_id, with_for_update=True)
+    if policy is not None:
+        policy.status = POLICY_WITHDRAWN
+        policy.blocked_reason = reason[:80]
+        policy.updated_at = current
+        session.add(policy)
+    session.refresh(recording, with_for_update=True)
     if recording.status == RECORDING_DELETED:
         return None
     recording.status = RECORDING_DELETION_PENDING
@@ -911,21 +904,15 @@ def request_recordings_for_conversation(
     reason: str = "conversation_deleted",
     now: datetime | None = None,
 ) -> list[RecordingJob]:
-    call_ids = session.exec(
-        select(Call.id).where(Call.conversation_id == conversation_id)
-    ).all()
-    return request_recordings_for_calls(
-        session, list(call_ids), reason=reason, now=now
-    )
+    call_ids = session.exec(select(Call.id).where(Call.conversation_id == conversation_id)).all()
+    return request_recordings_for_calls(session, list(call_ids), reason=reason, now=now)
 
 
 def request_recordings_for_agent(
     session: Session, agent_id: str, *, reason: str = "agent_deleted", now: datetime | None = None
 ) -> list[RecordingJob]:
     call_ids = session.exec(select(Call.id).where(Call.agent_id == agent_id)).all()
-    return request_recordings_for_calls(
-        session, list(call_ids), reason=reason, now=now
-    )
+    return request_recordings_for_calls(session, list(call_ids), reason=reason, now=now)
 
 
 def request_recordings_for_workspace(
@@ -944,9 +931,7 @@ def request_recordings_for_workspace(
     current = now or utcnow()
     jobs: list[RecordingJob] = []
     for recording in recordings:
-        job = request_recording_deletion(
-            session, recording, reason=reason, now=current
-        )
+        job = request_recording_deletion(session, recording, reason=reason, now=current)
         if job is not None:
             jobs.append(job)
     session.commit()
@@ -1017,23 +1002,43 @@ def handle_recording_callback(
         if call_id_hint:
             call = session.get(Call, call_id_hint)
         if call is None:
-            call = session.exec(
-                select(Call).where(Call.provider_call_id == call_sid)
-            ).first()
+            call = session.exec(select(Call).where(Call.provider_call_id == call_sid)).first()
         if call is None:
-            return {"status": "ignored", "reason": "call_not_found"}
+            orphan = session.exec(
+                select(CallRecording).where(
+                    func.lower(CallRecording.account_sid) == account_sid.lower(),
+                    CallRecording.provider_call_sid == call_sid,
+                )
+            ).first()
+            if orphan is None:
+                return {"status": "ignored", "reason": "call_not_found"}
+            if (
+                account.credentials.workspace_id
+                and account.credentials.workspace_id != orphan.workspace_id
+            ):
+                raise CarrierAuthenticationError("Recording callback belongs to another workspace")
+            if (
+                account.connection is not None
+                and account.connection.workspace_id != orphan.workspace_id
+            ):
+                raise CarrierAuthenticationError("Recording callback belongs to another workspace")
+            if orphan.provider_recording_sid not in {None, recording_sid}:
+                return {"status": "ignored", "reason": "recording_identity_conflict"}
+            orphan.provider_recording_sid = recording_sid
+            session.add(orphan)
+            session.flush()
+            job = request_recording_deletion(session, orphan, reason="call_deleted", now=current)
+            session.commit()
+            if job:
+                publish_jobs([job])
+            return {"status": "ignored", "reason": "call_deleted"}
         if call.provider_call_id and call.provider_call_id != call_sid:
             raise CarrierAuthenticationError("Recording callback call SID does not match")
         if not call.provider_call_id:
             call.provider_call_id = call_sid
             session.add(call)
-        if (
-            call.carrier_account_sid
-            and call.carrier_account_sid.lower() != account_sid.lower()
-        ):
-            raise CarrierAuthenticationError(
-                "Recording callback account does not match the call"
-            )
+        if call.carrier_account_sid and call.carrier_account_sid.lower() != account_sid.lower():
+            raise CarrierAuthenticationError("Recording callback account does not match the call")
         if account.connection is not None and account.connection.workspace_id != call.workspace_id:
             raise CarrierAuthenticationError(
                 "Recording callback account belongs to another workspace"
@@ -1059,7 +1064,8 @@ def handle_recording_callback(
                 return {"status": "ignored", "reason": "policy_unavailable"}
         if policy is None:
             return {"status": "ignored", "reason": "policy_unavailable"}
-        if policy.status in {POLICY_DISABLED, POLICY_BLOCKED, POLICY_WITHDRAWN}:
+        session.refresh(policy, with_for_update=True)
+        if policy.status in {POLICY_DISABLED, POLICY_BLOCKED}:
             return {"status": "ignored", "reason": f"policy_{policy.status}"}
         if policy.capture_started_at is None:
             return {"status": "ignored", "reason": "capture_not_requested"}
@@ -1077,20 +1083,25 @@ def handle_recording_callback(
                     CallRecording.call_id == call.id,
                     CallRecording.provider_recording_sid.is_(None),
                     CallRecording.status.in_(
-                        [RECORDING_REQUESTED, RECORDING_PROCESSING, RECORDING_FAILED]
+                        [
+                            RECORDING_REQUESTED,
+                            RECORDING_PROCESSING,
+                            RECORDING_FAILED,
+                            RECORDING_DELETION_PENDING,
+                        ]
                     ),
                 )
                 .order_by(CallRecording.created_at.desc())
             ).first()
+        if existing is None and policy.status == POLICY_WITHDRAWN:
+            return {"status": "ignored", "reason": "policy_withdrawn"}
         if existing is None:
             existing = CallRecording(
                 id=f"rec_{uuid4().hex}",
                 workspace_id=call.workspace_id,
                 call_id=call.id,
                 policy_id=policy.id,
-                carrier_connection_id=(
-                    account.credentials.connection_id or None
-                ),
+                carrier_connection_id=(account.credentials.connection_id or None),
                 provider="Twilio",
                 account_sid=account_sid,
                 provider_call_sid=call_sid,
@@ -1103,8 +1114,20 @@ def handle_recording_callback(
             )
             session.add(existing)
         else:
+            if existing.workspace_id != call.workspace_id or existing.call_id != call.id:
+                raise CarrierAuthenticationError("Recording belongs to a different call")
             if existing.provider_recording_sid is None:
                 existing.provider_recording_sid = recording_sid
+            if policy.status == POLICY_WITHDRAWN or existing.deletion_requested_at is not None:
+                session.add(existing)
+                session.flush()
+                job = request_recording_deletion(
+                    session, existing, reason="policy_stopped", now=current
+                )
+                session.commit()
+                if job:
+                    publish_jobs([job])
+                return {"status": "ignored", "reason": "policy_withdrawn"}
             if existing.status in _TERMINAL_RECORDING_STATUSES:
                 existing.last_callback_at = current
                 existing.updated_at = current
@@ -1117,9 +1140,7 @@ def handle_recording_callback(
         existing.channels = (
             normalized.get("RecordingChannels", existing.channels)[:8] or existing.channels
         )
-        existing.track = (
-            normalized.get("RecordingTrack", existing.track)[:8] or existing.track
-        )
+        existing.track = normalized.get("RecordingTrack", existing.track)[:8] or existing.track
         duration = normalized.get("RecordingDuration", "")
         if duration.isdigit() and 0 <= int(duration) <= 86400:
             existing.duration_sec = int(duration)
@@ -1139,11 +1160,14 @@ def handle_recording_callback(
         session.add(existing)
 
         event_key = _recording_event_key(account_sid, call_sid, recording_sid, status)
-        if session.exec(
-            select(CarrierEvent).where(
-                CarrierEvent.provider == "Twilio", CarrierEvent.event_key == event_key
-            )
-        ).first() is None:
+        if (
+            session.exec(
+                select(CarrierEvent).where(
+                    CarrierEvent.provider == "Twilio", CarrierEvent.event_key == event_key
+                )
+            ).first()
+            is None
+        ):
             session.add(
                 CarrierEvent(
                     id=f"ce_{uuid4().hex}",
@@ -1236,9 +1260,7 @@ def expire_recordings(
                 if job is not None:
                     jobs.append(job)
                     counts["queued"] += 1
-        tombstone_cutoff = current - timedelta(
-            days=settings.recording_tombstone_retention_days
-        )
+        tombstone_cutoff = current - timedelta(days=settings.recording_tombstone_retention_days)
         tombstones = session.exec(
             select(CallRecording).where(
                 CallRecording.status == RECORDING_DELETED,

@@ -40,10 +40,23 @@ class Principal:
     role: str
     session_id: str | None = None
     api_key_id: str | None = None
+    key_type: str = "session"
+    scopes: frozenset[str] = frozenset()
 
     @property
     def is_admin(self) -> bool:
         return ROLE_RANK.get(self.role, 0) >= ROLE_RANK["admin"]
+
+    @property
+    def is_api_key(self) -> bool:
+        return self.api_key_id is not None
+
+    @property
+    def is_scoped_key(self) -> bool:
+        return self.key_type == "scoped"
+
+    def has_scope(self, scope: str) -> bool:
+        return scope in self.scopes
 
 
 def hash_password(password: str) -> str:
@@ -189,9 +202,15 @@ def _resolve_api_key(session: Session, token: str) -> Principal | None:
     ).first()
     if key is None:
         return None
+    if key.expires_at is not None and as_utc(key.expires_at) <= utcnow():
+        return None
     workspace = session.get(Workspace, key.workspace_id)
     if workspace is None:
         return None
+    key_type = key.key_type or "role"
+    # A scoped key carries its own authority (``scopes``) and workspace. A
+    # stand-in member is still resolved so audit fields have a stable owner,
+    # but its role never grants the scoped key any authority.
     owner = session.exec(
         select(WorkspaceMember)
         .where(
@@ -217,8 +236,10 @@ def _resolve_api_key(session: Session, token: str) -> Principal | None:
     return Principal(
         user=user,
         workspace=workspace,
-        role=key.role,
+        role="scoped" if key_type == "scoped" else key.role,
         api_key_id=key.id,
+        key_type=key_type,
+        scopes=frozenset(key.scopes or []),
     )
 
 
@@ -410,10 +431,26 @@ def change_password(session: Session, user: User, current: str, new: str) -> Non
 
 
 def create_api_key(
-    session: Session, workspace_id: str, name: str, role: str = "admin"
+    session: Session,
+    workspace_id: str,
+    name: str,
+    role: str = "admin",
+    *,
+    scopes: list[str] | None = None,
+    ttl_days: int | None = None,
 ) -> tuple[str, ApiKey]:
-    if role not in ROLES:
+    """Create a developer API key.
+
+    ``scopes=None`` creates a legacy role-based key. Passing a scope list (even
+    an empty one) creates a scoped key whose authority comes from the scopes and
+    whose workspace is this key's own.
+    """
+    key_type = "role" if scopes is None else "scoped"
+    if key_type == "role" and role not in ROLES:
         raise ValueError("Unknown role")
+    scope_list = [scope for scope in (scopes or [])]
+    if key_type == "scoped" and not scope_list:
+        raise ValueError("A scoped key needs at least one scope")
     secret = f"{API_KEY_PREFIX}{secrets.token_urlsafe(24)}"
     record = ApiKey(
         id=f"key_{uuid4().hex}",
@@ -421,7 +458,14 @@ def create_api_key(
         name=name.strip()[:120] or "API key",
         prefix=secret[:16],
         key_hash=token_hash(secret),
-        role=role,
+        role="scoped" if key_type == "scoped" else role,
+        key_type=key_type,
+        scopes=scope_list,
+        expires_at=(
+            utcnow() + timedelta(days=ttl_days)
+            if key_type == "scoped" and ttl_days is not None
+            else None
+        ),
     )
     session.add(record)
     session.commit()

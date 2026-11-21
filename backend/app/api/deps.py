@@ -1,4 +1,5 @@
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Query, Request, status
 from sqlmodel import Session
@@ -9,8 +10,69 @@ from app.auth import (
     resolve_token,
 )
 from app.core.db import TenantSession, get_session
+from app.models import AutomationEvent
+from app.scopes import ANY_KEY, INTERACTIVE_ONLY, classify
 
 SessionDep = Annotated[Session, Depends(get_session)]
+
+_INTERACTIVE_DETAIL = (
+    "This operation requires an interactive session. API keys, scoped or legacy, "
+    "are not permitted here."
+)
+
+
+def _record_automation(
+    session: Session, principal: Principal, method: str, path: str, scope: str
+) -> None:
+    """Attribute a state-changing developer-key call to the key that made it."""
+    if method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        return
+    session.add(
+        AutomationEvent(
+            id=f"aue_{uuid4().hex}",
+            workspace_id=principal.workspace.id,
+            api_key_id=principal.api_key_id or "",
+            action=scope,
+            target=f"{method.upper()} {path}",
+            detail={},
+        )
+    )
+    session.commit()
+
+
+def _authorize_api_key(request: Request, session: Session, principal: Principal) -> None:
+    """Enforce interactive-only and scope rules for API-key principals.
+
+    Legacy (role) keys are only subject to the interactive-only guard, which
+    preserves their existing workspace-resource behaviour. Scoped keys are
+    additionally default-denied: an operation must be classified and the key
+    must hold that scope.
+    """
+    route = request.scope.get("route")
+    path = getattr(route, "path", None)
+    if not isinstance(path, str) or not path:
+        return
+    classification = classify(request.method, path)
+    if classification == INTERACTIVE_ONLY:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_INTERACTIVE_DETAIL)
+    if not principal.is_scoped_key:
+        return
+    if classification == ANY_KEY:
+        return
+    if classification is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"API key is not permitted to call {request.method.upper()} {path}. "
+                "This operation is not part of the scoped Developer API."
+            ),
+        )
+    if classification not in principal.scopes:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Missing required scope: {classification}",
+        )
+    _record_automation(session, principal, request.method, path, classification)
 
 
 def get_principal(request: Request, session: SessionDep) -> Principal:
@@ -35,6 +97,8 @@ def get_principal(request: Request, session: SessionDep) -> Principal:
             detail="Invalid or expired session",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if principal.is_api_key:
+        _authorize_api_key(request, session, principal)
     return principal
 
 
@@ -65,6 +129,11 @@ def require_role(minimum: str):
     from app.auth import ROLE_RANK
 
     def dependency(principal: PrincipalDep) -> Principal:
+        if principal.is_scoped_key:
+            # A scoped key's authority comes from its scopes, which the route
+            # classifier already enforced. Its role stand-in must neither grant
+            # nor deny.
+            return principal
         if ROLE_RANK.get(principal.role, 0) < ROLE_RANK[minimum]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

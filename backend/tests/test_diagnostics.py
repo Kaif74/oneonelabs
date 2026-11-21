@@ -34,6 +34,8 @@ from app.models import (
     CampaignDispatchJob,
     KnowledgeJob,
     RecordingJob,
+    WebhookDeliveryAttempt,
+    WebhookDeliveryJob,
 )
 from app.voice_registry import WORKERS_KEY
 
@@ -119,6 +121,8 @@ def migrated_engine(tmp_path: Path) -> Engine:
     CampaignAttempt.__table__.create(engine)
     CallRecording.__table__.create(engine)
     RecordingJob.__table__.create(engine)
+    WebhookDeliveryJob.__table__.create(engine)
+    WebhookDeliveryAttempt.__table__.create(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"
@@ -208,11 +212,11 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
     assert report.overall_status == "healthy"
     assert report.exit_code == 0
     assert report.summary == {
-        "healthy": 11,
+        "healthy": 12,
         "failed": 0,
         "unavailable": 0,
         "unconfigured": 2,
-        "total": 13,
+        "total": 14,
     }
     assert [check.id for check in report.checks] == [
         "APP-001",
@@ -228,6 +232,7 @@ def test_healthy_local_report_has_stable_contract(migrated_engine, tmp_path):
         "KNOWLEDGE-001",
         "CAMPAIGN-001",
         "RECORDING-001",
+        "WEBHOOK-001",
     ]
     for check in report.checks:
         assert check.duration_ms >= 0
@@ -594,6 +599,79 @@ def test_campaign_dispatch_reports_leases_queue_and_reconciliation(
     campaign = _check(report, "CAMPAIGN-001")
     assert campaign.status == "healthy"
     assert campaign.details["ambiguous_attempts"] == 0
+
+
+def test_webhook_delivery_reports_leases_queue_and_review(migrated_engine, tmp_path):
+    now = FIXED_NOW
+    with Session(migrated_engine) as session:
+        session.add(
+            WebhookDeliveryJob(
+                id="whd_diag",
+                workspace_id="ws_diag",
+                endpoint_id="wh_diag",
+                event_id="evt_diag",
+                event="conversation.ended",
+                status="running",
+                attempts=1,
+                max_attempts=3,
+                available_at=now - timedelta(minutes=2),
+                lease_expires_at=now - timedelta(seconds=30),
+                payload={},
+                body_created_at=now - timedelta(minutes=2),
+                created_at=now - timedelta(minutes=2),
+                updated_at=now - timedelta(minutes=1),
+            )
+        )
+        session.commit()
+    settings = _settings(tmp_path)
+    report = _run(settings, migrated_engine, FakeRedis())
+    webhook = _check(report, "WEBHOOK-001")
+    assert webhook.status == "failed"
+    assert webhook.details["expired_leases"] == 1
+    assert "expired" in webhook.summary
+
+    with Session(migrated_engine) as session:
+        job = session.get(WebhookDeliveryJob, "whd_diag")
+        assert job is not None
+        job.status = "queued"
+        job.lease_expires_at = None
+        job.claim_token = None
+        job.claimed_by = None
+        job.updated_at = now - timedelta(minutes=5)
+        session.add(job)
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    webhook = _check(report, "WEBHOOK-001")
+    assert webhook.status == "unavailable"
+    assert webhook.details["stalled_queued"] == 1
+    assert "worker may be stopped" in webhook.summary
+
+    with Session(migrated_engine) as session:
+        job = session.get(WebhookDeliveryJob, "whd_diag")
+        assert job is not None
+        job.status = "blocked"
+        job.pause_reason = "restore_review"
+        job.updated_at = now
+        session.add(job)
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    webhook = _check(report, "WEBHOOK-001")
+    assert webhook.status == "unavailable"
+    assert webhook.details["blocked_for_review"] == 1
+    assert "operator review" in webhook.summary
+
+    with Session(migrated_engine) as session:
+        job = session.get(WebhookDeliveryJob, "whd_diag")
+        assert job is not None
+        job.status = "succeeded"
+        job.pause_reason = ""
+        job.updated_at = now
+        session.add(job)
+        session.commit()
+    report = _run(settings, migrated_engine, FakeRedis())
+    webhook = _check(report, "WEBHOOK-001")
+    assert webhook.status == "healthy"
+    assert webhook.details["expired_leases"] == 0
 
 
 def test_optional_integration_partial_configuration_fails(migrated_engine, tmp_path):

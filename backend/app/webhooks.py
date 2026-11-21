@@ -140,6 +140,16 @@ def _signature(secret: str, timestamp: int, body: str) -> str:
     return f"t={timestamp},v1={digest}"
 
 
+def sign_payload(secret: str, timestamp: int, body: str) -> str:
+    """Return the signed ``t=...,v1=...`` value for a webhook body.
+
+    Public wrapper used by the durable delivery worker so both the inline emitter
+    and the persisted queue share one signing implementation.
+    """
+
+    return _signature(secret, timestamp, body)
+
+
 def _record(
     session: Session,
     endpoint: WebhookEndpoint,

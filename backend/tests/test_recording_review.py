@@ -442,3 +442,17 @@ def test_stop_auth_failure_keeps_deletion_pending(engine, monkeypatch, tmp_path)
             session.get(RecordingJob, job_id).last_error
             == "recording_stop_failed: CarrierAuthenticationError"
         )
+
+
+def test_delete_removes_partial_atomic_files_for_only_its_recording(tmp_path):
+    storage = FilesystemRecordingStorage(tmp_path / "private")
+    key = storage.key_for(DEMO_WORKSPACE_ID, "rec_partial")
+    target = storage.root / key
+    target.parent.mkdir(parents=True)
+    partial = target.with_name("." + target.name + "." + "a" * 32 + ".tmp")
+    other = target.with_name(".rec_other.mp3." + "b" * 32 + ".tmp")
+    partial.write_bytes(b"private partial media")
+    other.write_bytes(b"another recording")
+    assert storage.delete(DEMO_WORKSPACE_ID, key)
+    assert not partial.exists()
+    assert other.exists()

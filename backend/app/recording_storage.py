@@ -135,7 +135,10 @@ class FilesystemRecordingStorage:
             os.chmod(temporary, 0o600)
             os.replace(temporary, target)
         except OSError as exc:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass  # Durable deletion also removes this recording's partial files.
             raise RecordingStorageError("Recording media could not be written") from exc
         return StoredRecording(key=key, size=len(data), sha256=_sha256(data), backend=self.backend)
 
@@ -178,11 +181,25 @@ class FilesystemRecordingStorage:
 
     def delete(self, workspace_id: str, key: str) -> bool:
         path = self._path(workspace_id, key)
+        removed = False
         try:
-            path.unlink()
-            return True
-        except FileNotFoundError:
-            return False
+            try:
+                path.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
+            # A crash before os.replace leaves no final object or DB key. Its
+            # partial file still belongs to this deterministic recording target.
+            partial_name = re.compile(r"\." + re.escape(path.name) + r"\.[a-f0-9]{32}\.tmp")
+            try:
+                candidates = list(path.parent.iterdir())
+            except FileNotFoundError:
+                return removed
+            for candidate in candidates:
+                if partial_name.fullmatch(candidate.name):
+                    candidate.unlink(missing_ok=True)
+                    removed = True
+            return removed
         except OSError as exc:
             raise RecordingStorageError("Recording media could not be deleted") from exc
 

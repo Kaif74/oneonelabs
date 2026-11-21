@@ -25,6 +25,10 @@
 - First real-worker CI attempt exposed that the harness omitted recovery for
   deferred retrieval. The acceptance harness now starts both real processes,
   matching the Compose deployment, and includes persisted job state on timeout.
+- Real PostgreSQL/Redis acceptance passed **16 tests**, including the two real
+  Celery/recovery recording lifecycles. A final storage audit also reproduced and
+  fixed cleanup of partial atomic-write files after worker crashes. The complete
+  recording suite then passed **49 tests** in 45.93 s.
 - No paid provider, carrier, cloud, or object-storage requests were made. Live
   Twilio/S3 qualification and the certified concurrency soak remain outstanding.
 

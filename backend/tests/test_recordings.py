@@ -1097,6 +1097,33 @@ def test_process_start_job_does_not_replay_after_crash(engine, monkeypatch) -> N
     assert recording.failure_reason == "start_ambiguous"
 
 
+def test_recording_job_dispatcher_routes_by_kind(engine, tmp_path, monkeypatch) -> None:
+    from app.celery_app import celery_app
+    from app.recording_jobs import process_recording_job
+
+    _configure_base(monkeypatch)
+    _seed_connection(engine)
+    _make_call(engine)
+    _create_policy(engine, "call_rec_1", mode="disclosure")
+    job_id = _seed_recording_job(engine)
+    storage = FilesystemRecordingStorage(tmp_path / "recordings")
+    result = process_recording_job(
+        job_id,
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        storage=storage,
+        downloader=lambda *a, **k: b"dispatched-media",
+    )
+    assert result["status"] == "succeeded"
+    recording = _latest_recording(engine, "call_rec_1")
+    assert recording.status == "available"
+    # The worker is routed to the dedicated recording queue.
+    assert (
+        celery_app.conf.task_routes["oneone.recordings.process_job"]["queue"]
+        == "recordings"
+    )
+
+
 def test_inbound_enqueues_capture_without_carrier_network(engine, monkeypatch) -> None:
     _configure_base(monkeypatch)
     _seed_connection(engine)

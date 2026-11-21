@@ -131,6 +131,8 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         "queued_knowledge_index_jobs",
         "running_knowledge_index_jobs",
         "active_campaign_jobs",
+        "active_recording_jobs",
+        "active_webhook_deliveries",
     ):
         if consistency.get(key) is not None:
             _non_negative_int(consistency.get(key), f"consistency.{key}")

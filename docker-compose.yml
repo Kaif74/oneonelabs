@@ -544,6 +544,95 @@ services:
       start_period: 30s
       retries: 5
 
+  webhook-worker:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    stop_grace_period: 60s
+    entrypoint: []
+    command:
+      [
+        "celery",
+        "-A",
+        "app.celery_app:celery_app",
+        "worker",
+        "--loglevel=INFO",
+        "--queues=webhooks",
+        "--concurrency=2",
+        "--prefetch-multiplier=1",
+        "--max-tasks-per-child=100",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: &webhook-environment
+      ONEONE_ENVIRONMENT: production
+      ONEONE_DATABASE_URL: postgresql+psycopg://oneone_app:${ONEONE_APP_DB_PASSWORD:?Set ONEONE_APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-oneone}
+      ONEONE_RUN_MIGRATIONS: "false"
+      ONEONE_AUTO_CREATE_TABLES: "false"
+      ONEONE_SECRET_KEY: ${ONEONE_SECRET_KEY:?Set ONEONE_SECRET_KEY in .env}
+      ONEONE_REDIS_URL: redis://redis:6379/0
+      ONEONE_LOG_LEVEL: ${ONEONE_LOG_LEVEL:-INFO}
+      ONEONE_ALLOW_PRIVATE_WEBHOOKS: ${ONEONE_ALLOW_PRIVATE_WEBHOOKS:-false}
+      ONEONE_WEBHOOK_DELIVERY_MAX_ATTEMPTS: ${ONEONE_WEBHOOK_DELIVERY_MAX_ATTEMPTS:-5}
+      ONEONE_WEBHOOK_DELIVERY_LEASE_SECONDS: ${ONEONE_WEBHOOK_DELIVERY_LEASE_SECONDS:-120}
+      ONEONE_WEBHOOK_DELIVERY_RETRY_BACKOFF_SECONDS: ${ONEONE_WEBHOOK_DELIVERY_RETRY_BACKOFF_SECONDS:-30}
+      ONEONE_WEBHOOK_DELIVERY_RECOVERY_INTERVAL_SECONDS: ${ONEONE_WEBHOOK_DELIVERY_RECOVERY_INTERVAL_SECONDS:-30}
+      ONEONE_WEBHOOK_DELIVERY_GRACE_SECONDS: ${ONEONE_WEBHOOK_DELIVERY_GRACE_SECONDS:-30}
+      ONEONE_WEBHOOK_DELIVERY_TIMEOUT_SECONDS: ${ONEONE_WEBHOOK_DELIVERY_TIMEOUT_SECONDS:-5}
+      ONEONE_WEBHOOK_DELIVERY_MAX_PAYLOAD_BYTES: ${ONEONE_WEBHOOK_DELIVERY_MAX_PAYLOAD_BYTES:-64000}
+      ONEONE_WEBHOOK_DELIVERY_RETENTION_DAYS: ${ONEONE_WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A app.celery_app:celery_app inspect ping -d celery@$$HOSTNAME --timeout 5 | grep -q pong",
+        ]
+      interval: 30s
+      timeout: 15s
+      start_period: 40s
+      retries: 5
+
+  webhook-recovery:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    stop_grace_period: 30s
+    entrypoint: []
+    command:
+      [
+        "python",
+        "-m",
+        "app.webhook_recovery",
+        "--loop",
+        "--heartbeat-file",
+        "/tmp/oneone-webhook-recovery-heartbeat",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: *webhook-environment
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys,time; p='/tmp/oneone-webhook-recovery-heartbeat'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 180 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
   voice-worker-a: &voice-worker
     build:
       context: ./backend

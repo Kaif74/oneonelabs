@@ -20,7 +20,12 @@ settings = get_settings()
 celery_app = Celery(
     "oneone",
     broker=settings.redis_url or "memory://",
-    include=["app.knowledge_tasks", "app.campaign_tasks", "app.recording_tasks"],
+    include=[
+        "app.knowledge_tasks",
+        "app.campaign_tasks",
+        "app.recording_tasks",
+        "app.webhook_tasks",
+    ],
 )
 
 celery_app.conf.update(
@@ -45,6 +50,7 @@ celery_app.conf.update(
         "oneone.knowledge.process_index_job": {"queue": "knowledge"},
         "oneone.campaign.process_job": {"queue": "campaign"},
         "oneone.recordings.process_job": {"queue": "recordings"},
+        "oneone.webhook.process_delivery": {"queue": "webhooks"},
     },
     task_default_queue="knowledge",
 )

@@ -502,6 +502,8 @@ def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
         "campaign_contacts": 0,
         "outbound_campaigns": 0,
         "conversations": 0,
+        "webhook_delivery_jobs": 0,
+        "webhook_delivery_attempts": 0,
     }
 
 

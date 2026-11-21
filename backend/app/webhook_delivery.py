@@ -480,11 +480,11 @@ def _finalize(
         else:
             job.status = JOB_FAILED
             job.available_at = now
-            job.last_error = (
-                category if category == CATEGORY_MAX_ATTEMPTS else (category or "failed")
-            )[:240]
-            if retryable and job.attempts >= job.max_attempts:
+            if retryable:
+                # Retryable but the attempt budget is exhausted.
                 job.last_error = CATEGORY_MAX_ATTEMPTS
+            else:
+                job.last_error = (category or "failed")[:240]
         if attempt is not None:
             if success:
                 attempt.status = ATTEMPT_SUCCEEDED

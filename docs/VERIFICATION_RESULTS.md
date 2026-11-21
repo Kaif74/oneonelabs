@@ -28,6 +28,9 @@
   release reserved capacity even when contact/attempt history has been deleted.
 - The first CI integration run caught a missing required phone label in the new
   PostgreSQL fixture; the fixture now supplies it. All existing Redis checks passed.
+- Full backend CI found an existing webhook inventory expectation dependent on
+  the UTC hour: relative seed timestamps were compared with a calendar-day window.
+  Webhook tests now pin the seed and API clocks together; production is unchanged.
 - No paid calls were made. Docker is unavailable in this review host, so the Linux
   campaign harness was not rerun here. Its earlier author-run result below remains
   separate from this review. Real carrier qualification remains outstanding.

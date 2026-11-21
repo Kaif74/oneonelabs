@@ -214,6 +214,19 @@ class Settings(BaseSettings):
     vad_min_speech_ms: int = 250
     vad_max_utterance_ms: int = 20000
 
+    # Local Silero VAD accelerates end-of-speech detection for the Deepgram
+    # preview/voice path. When active, Deepgram's own endpointing is kept as a
+    # slower fallback; without the model the fallback values are used directly.
+    silero_vad_enabled: bool = True
+    silero_vad_model_path: str = ""
+    silero_vad_threshold: float = Field(default=0.5, ge=0.1, le=0.9)
+    silero_vad_min_speech_ms: int = Field(default=200, ge=50, le=1000)
+    silero_vad_min_silence_ms: int = Field(default=350, ge=100, le=1500)
+    deepgram_endpointing_ms: int = Field(default=1000, ge=100, le=5000)
+    deepgram_utterance_end_ms: int = Field(default=1500, ge=200, le=5000)
+    deepgram_fallback_endpointing_ms: int = Field(default=300, ge=100, le=5000)
+    deepgram_fallback_utterance_end_ms: int = Field(default=1000, ge=200, le=5000)
+
     # Dedicated voice workers. The worker boundary is disabled by default so
     # existing single-process preview and local-audio development keep working.
     voice_worker_enabled: bool = False

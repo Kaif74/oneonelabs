@@ -28,6 +28,7 @@ from app.provider_network import public_address
 from app.runtime import end_session, resolve_agent, resolve_runtime, session_payload
 from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
+from app.silero_vad import build_silero_gate
 
 logger = logging.getLogger("oneone.deepgram")
 _SENTENCE = re.compile(r"[.!?](?:\s|$)")
@@ -149,10 +150,18 @@ async def stream_deepgram(
     terminal_reply = asyncio.Event()
     audio_drained = asyncio.Event()
     run_events = turn_runner or turn_events
+    settings = get_settings()
+    gate = await asyncio.to_thread(build_silero_gate)
+    if gate is not None:
+        endpointing_ms = settings.deepgram_endpointing_ms
+        utterance_end_ms = settings.deepgram_utterance_end_ms
+    else:
+        endpointing_ms = settings.deepgram_fallback_endpointing_ms
+        utterance_end_ms = settings.deepgram_fallback_utterance_end_ms
     receive_timeout = (
         idle_timeout_seconds
         if idle_timeout_seconds is not None
-        else get_settings().voice_worker_idle_timeout_seconds
+        else settings.voice_worker_idle_timeout_seconds
     )
 
     def check_guard():
@@ -178,9 +187,9 @@ async def stream_deepgram(
             "sample_rate": 16000,
             "channels": 1,
             "interim_results": "true",
-            "endpointing": 300,
+            "endpointing": endpointing_ms,
             "vad_events": "true",
-            "utterance_end_ms": 1000,
+            "utterance_end_ms": utterance_end_ms,
         }
     )
     # Prefer the agent's selected Deepgram voice; fall back to the speech
@@ -274,6 +283,13 @@ async def stream_deepgram(
                             raise ValueError("Audio frames exceed real-time input rate")
                         await asyncio.to_thread(check_guard)
                         await stt.send(audio)
+                        if gate is not None:
+                            transition = await asyncio.to_thread(gate.push, audio)
+                            if transition == "end":
+                                # Local Silero end-of-speech: force the final
+                                # transcript now instead of waiting for
+                                # Deepgram's slower fallback endpointing.
+                                await stt.send(json.dumps({"type": "Finalize"}))
                         continue
                     raw = message.get("text") or ""
                     if len(raw) > 16_000:

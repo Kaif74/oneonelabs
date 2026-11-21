@@ -53,24 +53,28 @@ def isolated_settings(monkeypatch, tmp_path):
     get_settings.cache_clear()
     from app.embeddings import clear_embedding_cache
     from app.recording_storage import clear_recording_storage_cache
+    from app.runtime import clear_llm_clients
     from app.storage import clear_storage_cache
     from app.voice_registry import reset_local_voice_registry
 
     clear_embedding_cache()
     clear_storage_cache()
     clear_recording_storage_cache()
+    clear_llm_clients()
     reset_local_voice_registry()
     from app.security import login_limiter
     login_limiter.clear()
     yield
     from app.embeddings import clear_embedding_cache
     from app.recording_storage import clear_recording_storage_cache
+    from app.runtime import clear_llm_clients
     from app.storage import clear_storage_cache
     from app.voice_registry import reset_local_voice_registry
 
     clear_embedding_cache()
     clear_storage_cache()
     clear_recording_storage_cache()
+    clear_llm_clients()
     reset_local_voice_registry()
     get_settings.cache_clear()
 

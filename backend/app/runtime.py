@@ -1,5 +1,8 @@
+import atexit
 import json
+import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -50,6 +53,43 @@ from app.workflow_engine import (
 
 _WHITESPACE = re.compile(r"\s+")
 _MAX_TOOL_ROUNDS = 4
+
+logger = logging.getLogger("oneone.runtime")
+_llm_clients: dict[bool, httpx.Client] = {}
+_llm_clients_lock = threading.Lock()
+
+
+def _llm_client(settings) -> httpx.Client:  # noqa: ANN001 - Settings without import cycle
+    """Reuse HTTP connections across turns to avoid a TLS handshake per reply."""
+
+    key = bool(settings.allow_installation_llm)
+    with _llm_clients_lock:
+        client = _llm_clients.get(key)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                follow_redirects=False,
+                trust_env=False,
+                transport=None
+                if settings.allow_installation_llm
+                else PublicProviderTransport(),
+            )
+            _llm_clients[key] = client
+        return client
+
+
+@atexit.register
+def _close_llm_clients() -> None:
+    for client in list(_llm_clients.values()):
+        client.close()
+
+
+def clear_llm_clients() -> None:
+    """Close and drop cached clients (tests and configuration changes)."""
+
+    with _llm_clients_lock:
+        for client in list(_llm_clients.values()):
+            client.close()
+        _llm_clients.clear()
 
 
 class RuntimeSessionError(ValueError):
@@ -474,18 +514,14 @@ def _post_completion(
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+    timeout = settings.llm_timeout_seconds
     try:
-        with httpx.Client(
-            timeout=settings.llm_timeout_seconds,
-            follow_redirects=False,
-            trust_env=False,
-            transport=PublicProviderTransport() if not settings.allow_installation_llm else None,
-        ) as client:
-            if on_delta is not None:
-                return _stream_completion(client, url, headers, payload, on_delta)
-            response = client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
-            data = response.json()
+        client = _llm_client(settings)
+        if on_delta is not None:
+            return _stream_completion(client, url, headers, payload, on_delta, timeout)
+        response = client.post(url, headers=headers, json=payload, timeout=timeout)
+        response.raise_for_status()
+        data = response.json()
         return data["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise RuntimeProviderError(
@@ -493,11 +529,13 @@ def _post_completion(
         ) from exc
 
 
-def _stream_completion(client, url, headers, payload, on_delta) -> dict[str, Any]:
+def _stream_completion(client, url, headers, payload, on_delta, timeout=None) -> dict[str, Any]:
     content = ""
     calls: dict[int, dict] = {}
     finished = False
-    with client.stream("POST", url, headers=headers, json={**payload, "stream": True}) as response:
+    with client.stream(
+        "POST", url, headers=headers, json={**payload, "stream": True}, timeout=timeout
+    ) as response:
         response.raise_for_status()
         for line in response.iter_lines():
             if len(line) > 100_000:
@@ -768,9 +806,15 @@ def _process_message(
             if prompt:
                 instructions.append(prompt)
 
+        retrieval_started = time.perf_counter()
         citations = search_knowledge(
             session, input_outcome.text, agent_id=agent.id, top_k=3
         ).results
+        logger.info(
+            "turn retrieval ms=%.0f session=%s",
+            (time.perf_counter() - retrieval_started) * 1000,
+            runtime.id,
+        )
         closing_guidance = None
         if turn is not None and turn.resolve_closing_after_tools:
 
@@ -778,6 +822,12 @@ def _process_message(
                 return workflow_closing_guidance(workflow, turn.state, input_outcome.text, events)
 
             live_delta = None
+        logger.info(
+            "turn pre-llm ms=%.0f session=%s",
+            (time.perf_counter() - started) * 1000,
+            runtime.id,
+        )
+        generate_started = time.perf_counter()
         reply_text, tool_events, tool_items = generate_reply(
             session,
             agent,
@@ -789,6 +839,11 @@ def _process_message(
             live_delta,
             check_cancelled,
             closing_guidance,
+        )
+        logger.info(
+            "turn generate ms=%.0f session=%s",
+            (time.perf_counter() - generate_started) * 1000,
+            runtime.id,
         )
 
         transcript.extend(tool_items)

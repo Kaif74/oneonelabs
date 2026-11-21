@@ -916,3 +916,14 @@ Silence timing uses PCM energy with an RMS threshold of 250 on signed 16-bit sam
 Silent media packets keep transport reception active without resetting speech silence.
 Playback completion resets the response window. This detector requires real noise and
 voice qualification, and audible silence prompts remain a later enhancement.
+
+The Deepgram preview/voice path uses a bundled **Silero VAD** (`onnxruntime`, ONNX
+model under `backend/app/assets/silero_vad.onnx`) to detect end-of-speech and send
+Deepgram a `Finalize` message, so the final transcript arrives without waiting for
+Deepgram's endpointing. Deepgram endpointing (default `ONEONE_DEEPGRAM_ENDPOINTING_MS=1000`)
+and `utterance_end` (`1500`) remain as fallbacks; without the model the app falls back
+to the faster `300`/`1000` values. Tune `ONEONE_SILERO_VAD_MIN_SILENCE_MS` (default
+350) for responsiveness versus cutting callers off, and disable local VAD with
+`ONEONE_SILERO_VAD_ENABLED=false` if needed. The turn logs report
+`turn retrieval`, `turn pre-llm`, `voice turn first delta`, and `voice tts first audio`
+so operators can see where latency is spent.

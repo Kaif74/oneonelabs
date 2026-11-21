@@ -382,8 +382,11 @@ def test_campaign_prior_consent_association_and_withdrawal(engine) -> None:
 
     # Withdrawal invalidates the evidence for a later call.
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        first_attempt = session.get(CampaignAttempt, 1)
+        first_attempt.status = "completed"
         contact = session.get(CampaignContact, 1)
         contact.consent_withdrawn_at = utcnow()
+        session.add(first_attempt)
         session.add(contact)
         session.commit()
     _make_call(
@@ -392,8 +395,21 @@ def test_campaign_prior_consent_association_and_withdrawal(engine) -> None:
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         call = session.get(Call, "call_camp_rec2")
         call.campaign_id = "camp_rec"
-        call.campaign_attempt_id = 1
+        call.campaign_attempt_id = 2
         session.add(call)
+        session.add(
+            CampaignAttempt(
+                id=2,
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id="camp_rec",
+                contact_id=1,
+                job_id="cdj_rec",
+                call_id="call_camp_rec2",
+                attempt_number=2,
+                status="accepted",
+                accepted_at=utcnow(),
+            )
+        )
         session.commit()
     _, status = _create_policy(engine, "call_camp_rec2", mode="prior_consent")
     assert status == "blocked"

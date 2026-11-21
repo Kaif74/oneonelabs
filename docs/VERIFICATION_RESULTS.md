@@ -41,7 +41,42 @@ workspace key scoping; retention expiry and tombstone purge; the typed API
 Test doubles stand in for the carrier and the object store; no real Twilio, AWS or
 network recording request is made.
 
-## Durable campaign dispatch - 2026-11-18
+## PR #12 review hardening - 2026-11-21
+
+- Added regression coverage for a recovered worker resuming preparation, a delayed
+  setup failure racing a replacement claim, contact deletion during preparation,
+  callbacks arriving before a timeout response or ambiguity marking, exhausted
+  worker-pool capacity, repeated capacity aborts, live-worker reconciliation, and
+  failed-dial/contact-deletion foreign-key constraints.
+- The final carrier request rechecks the dispatch claim and lease. Setup failures
+  cannot clear a newer claim. Recovery and reconciliation use callback-compatible
+  call locking before updating persisted attempt/job state.
+- Late HTTP responses preserve observed carrier results. Accepted and terminal
+  attempts cannot be reopened by stale ambiguity marking.
+- Ringing reservations count against healthy worker-pool capacity, and browser
+  admission cannot consume a reserved slot. Capacity aborts retain history without
+  consuming the customer's configured call-attempt limit.
+- Retain failed call rows referenced by attempts and delete contact dependents in
+  foreign-key order. Reconciliation rejects a live dialing lease and conflicting SID.
+- Local campaign/API/voice-worker/shared-limit run: **67 passed, 4 skipped** in
+  118.61 s. The skipped cases require disposable PostgreSQL/Redis services; new
+  restricted-role foreign-key and real-Redis pool checks are included in the CI gate.
+- Final service-only rerun after the callback locking changes: **27 passed** in
+  51.90 s, including both late active and terminal callback cases.
+- Python lint and whitespace checks passed. Full backend, frontend, migrations,
+  PostgreSQL/Redis and encrypted backup/restore checks run on the updated PR head.
+- Follow-up terminal-callback cleanup regression: **1 passed** (2.26 s). Calls
+  release reserved capacity even when contact/attempt history has been deleted.
+- The first CI integration run caught a missing required phone label in the new
+  PostgreSQL fixture; the fixture now supplies it. All existing Redis checks passed.
+- Full backend CI found an existing webhook inventory expectation dependent on
+  the UTC hour: relative seed timestamps were compared with a calendar-day window.
+  Webhook tests now pin the seed and API clocks together; production is unchanged.
+- No paid calls were made. Docker is unavailable in this review host, so the Linux
+  campaign harness was not rerun here. Its earlier author-run result below remains
+  separate from this review. Real carrier qualification remains outstanding.
+
+## Durable campaign dispatch — 2026-11-18
 
 Branch `feature/durable-campaign-dispatch`, created from the actual merged base
 `13459f5316b21c04661d6970d43c1bef03bb80a1` (carrier media, worker relay and call

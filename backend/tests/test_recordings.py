@@ -290,6 +290,115 @@ def test_deny_and_withdraw_stop_capture_and_request_deletion(engine, tmp_path) -
     assert recording.status == "deletion_pending"
 
 
+def test_campaign_prior_consent_association_and_withdrawal(engine) -> None:
+    from app.models import (
+        CampaignAttempt,
+        CampaignContact,
+        CampaignDispatchJob,
+        OutboundCampaign,
+    )
+
+    now = utcnow()
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        campaign = OutboundCampaign(
+            id="camp_rec",
+            workspace_id=DEMO_WORKSPACE_ID,
+            name="Recording campaign",
+            agent_id="agent_rec",
+            status="running",
+            consent_confirmed=True,
+            consent_source="web_form",
+            consent_confirmed_at=now,
+            consent_confirmed_by="usr_owner",
+            start_date=now,
+        )
+        contact = CampaignContact(
+            id=1,
+            workspace_id=DEMO_WORKSPACE_ID,
+            campaign_id=campaign.id,
+            phone="+14155550100",
+            name="Recorded contact",
+            consent_confirmed=True,
+            consent_source="web_form",
+            consent_confirmed_at=now,
+            consent_confirmed_by="usr_owner",
+        )
+        session.add(campaign)
+        session.commit()
+        session.add(contact)
+        session.commit()
+        job = CampaignDispatchJob(
+            id="cdj_rec",
+            workspace_id=DEMO_WORKSPACE_ID,
+            campaign_id=campaign.id,
+            contact_id=contact.id,
+            status="dialing",
+        )
+        session.add(job)
+        session.commit()
+        session.add(
+            Call(
+                id="call_camp_rec",
+                phone_number_id="pn_01",
+                agent_id="agent_rec",
+                direction="outbound",
+                from_number="+14155550138",
+                to_number="+14155550100",
+                status="in_progress",
+                summary="",
+                provider_call_id="CA_camp_rec",
+                carrier_account_sid=ACCOUNT_SID,
+                campaign_id=campaign.id,
+                campaign_attempt_id=1,
+                started_at=now,
+            )
+        )
+        session.commit()
+        session.add(
+            CampaignAttempt(
+                id=1,
+                workspace_id=DEMO_WORKSPACE_ID,
+                campaign_id=campaign.id,
+                contact_id=contact.id,
+                job_id=job.id,
+                call_id="call_camp_rec",
+                attempt_number=1,
+                status="accepted",
+                accepted_at=now,
+            )
+        )
+        session.commit()
+
+    _, status = _create_policy(engine, "call_camp_rec", mode="prior_consent")
+    assert status == "ready"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        policy = get_policy(session, "call_camp_rec")
+        events = session.exec(
+            select(RecordingConsentEvent).where(
+                RecordingConsentEvent.policy_id == policy.id
+            )
+        ).all()
+    assert [event.event_type for event in events] == ["prior_consent"]
+
+    # Withdrawal invalidates the evidence for a later call.
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        contact = session.get(CampaignContact, 1)
+        contact.consent_withdrawn_at = utcnow()
+        session.add(contact)
+        session.commit()
+    _make_call(
+        engine, call_id="call_camp_rec2", provider_call_id="CA_camp_rec2"
+    )
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        call = session.get(Call, "call_camp_rec2")
+        call.campaign_id = "camp_rec"
+        call.campaign_attempt_id = 1
+        session.add(call)
+        session.commit()
+    _, status = _create_policy(engine, "call_camp_rec2", mode="prior_consent")
+    assert status == "blocked"
+
+
 def test_prior_consent_requires_campaign_evidence(engine) -> None:
     _make_call(engine)
     _, status = _create_policy(engine, "call_rec_1", mode="prior_consent")

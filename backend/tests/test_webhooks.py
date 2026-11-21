@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import threading
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -10,6 +11,15 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 
 CAPTURED: list[dict] = []
+
+
+@pytest.fixture(autouse=True)
+def stable_webhook_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Seed deliveries are relative to now, while the API window begins at UTC
+    # midnight six days ago. Pin both clocks so counts do not depend on CI's hour.
+    fixed = datetime(2026, 11, 21, 12, tzinfo=UTC)
+    monkeypatch.setattr("app.seed.utcnow", lambda: fixed)
+    monkeypatch.setattr("app.api.routes.webhooks.utcnow", lambda: fixed)
 
 
 @pytest.fixture(autouse=True)

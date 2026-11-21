@@ -594,9 +594,7 @@ def enqueue_run(
                 eligible_at = decision.retry_at
             else:
                 skipped += 1
-                skip_reasons[decision.reason] = (
-                    skip_reasons.get(decision.reason, 0) + 1
-                )
+                skip_reasons[decision.reason] = skip_reasons.get(decision.reason, 0) + 1
                 if decision.reason == "dnc" and contact.status != "dnc":
                     contact.status = "dnc"
                     contact.last_outcome = "dnc"
@@ -955,8 +953,22 @@ def _abort_attempt(
 ) -> str:
     """Undo an attempt that provably never reached the carrier request."""
 
-    job = session.get(CampaignDispatchJob, job_id)
-    attempt = session.get(CampaignAttempt, attempt_id)
+    job = _locked_dispatch_job(session, job_id)
+    attempt = session.exec(
+        select(CampaignAttempt)
+        .where(CampaignAttempt.id == attempt_id)
+        .execution_options(populate_existing=True)
+    ).first()
+    if (
+        job is None
+        or attempt is None
+        or job.status != "dialing"
+        or job.attempt_id != attempt_id
+        or attempt.status in TERMINAL_ATTEMPT_STATUSES
+    ):
+        # Recovery may already have cancelled this attempt and reassigned its job.
+        session.rollback()
+        return "cancelled"
     contact = session.get(CampaignContact, contact_id)
     campaign = session.get(OutboundCampaign, campaign_id)
     if attempt is not None and attempt.status not in TERMINAL_ATTEMPT_STATUSES:
@@ -1019,6 +1031,11 @@ def _mark_ambiguous(
     error: str,
     now: datetime,
 ) -> None:
+    session.refresh(attempt, with_for_update=True)
+    if attempt.status in TERMINAL_ATTEMPT_STATUSES or (
+        attempt.status == "accepted" and (call is None or call.carrier_request_state != "conflict")
+    ):
+        return
     attempt.status = "ambiguous"
     attempt.outcome = "Dial outcome unknown"[:80]
     attempt.error = error[:2000]
@@ -1142,8 +1159,17 @@ def sync_attempt_for_call(
 
     if not call.campaign_attempt_id:
         return "none"
-    attempt = session.get(CampaignAttempt, call.campaign_attempt_id)
+    attempt = session.exec(
+        select(CampaignAttempt)
+        .where(CampaignAttempt.id == call.campaign_attempt_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
     if attempt is None:
+        # Contact deletion/retention may remove bookkeeping before a delayed
+        # terminal callback. The surviving call must still release its capacity.
+        if is_terminal(call.status):
+            _release_call_reservation(call)
         return "missing"
     if attempt.workspace_id != call.workspace_id:
         return "mismatch"
@@ -1279,6 +1305,27 @@ def _finalize_definitive_failure(
     )
     _maybe_complete_campaign(session, campaign, now=now)
     return next_job_id
+
+
+def _locked_dispatch_job(session: Session, job_id: str) -> CampaignDispatchJob | None:
+    return session.exec(
+        select(CampaignDispatchJob)
+        .where(CampaignDispatchJob.id == job_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+
+
+def _observed_carrier_result(session: Session, call: Call, now: datetime) -> dict | None:
+    # HTTP results can arrive after callbacks committed in another process.
+    session.expire_all()
+    session.refresh(call, with_for_update=True)
+    if is_terminal(call.status) or call.provider_call_id or call.last_carrier_event_at:
+        outcome = sync_attempt_for_call(session, call, received_at=now)
+        status = "terminal" if is_terminal(call.status) else "accepted"
+        session.commit()
+        return {"status": status, "reason": outcome}
+    return None
 
 
 def process_job(
@@ -1532,7 +1579,7 @@ def process_job(
             session.rollback()
             return {"status": "cancelled", "reason": "claim_invalidated"}
 
-        contact.attempts = attempt_number
+        contact.attempts += 1
         contact.last_attempt_at = current
         contact.last_outcome = "dialing"
         contact.status = "dialing"
@@ -1557,7 +1604,7 @@ def process_job(
                 summary=(
                     f"Outbound campaign [{campaign.id}] {campaign.name}. "
                     f"Contact {contact.name or contact.phone}. "
-                    f"Attempt {attempt_number} of {campaign.max_attempts}."
+                    f"Attempt {contact.attempts} of {campaign.max_attempts}."
                 ),
                 campaign_id=campaign.id,
                 campaign_attempt_id=attempt_id,
@@ -1590,6 +1637,26 @@ def process_job(
             )
             return {"status": status, "reason": reason, "error": exc.detail}
 
+        # Preparation commits separately. Recovery may have invalidated this
+        # worker while it was preparing the call, so fence the actual request.
+        checked_at = now or utcnow()
+        owned = _locked_dispatch_job(session, job_id)
+        if (
+            owned is None
+            or owned.status != "dialing"
+            or owned.claim_token != token
+            or owned.attempt_id != attempt_id
+            or owned.lease_expires_at is None
+            or _as_utc(owned.lease_expires_at) <= _as_utc(checked_at)
+        ):
+            mark_call_failed(session, prepared.call, "Dispatch ownership lost before dial")
+            discard_prepared_call(session, prepared, outcome="Dispatch ownership lost")
+            session.commit()
+            return {"status": "cancelled", "reason": "claim_invalidated"}
+        owned.lease_expires_at = checked_at + timedelta(
+            seconds=_settings().campaign_job_lease_seconds
+        )
+        session.add(owned)
         # The call row is now committed with the attempt id. From this point a
         # crash is ambiguous, never an automatic retry.
         attempt = session.get(CampaignAttempt, attempt_id)
@@ -1604,13 +1671,14 @@ def process_job(
             contact.updated_at = current
             session.add(contact)
         session.commit()
-        attempt = session.get(CampaignAttempt, attempt_id)
-        contact = session.get(CampaignContact, contact.id)
 
         active_dialer = dialer or dial_prepared_call
         try:
             result = active_dialer(prepared)
         except CarrierAmbiguousError as exc:
+            observed = _observed_carrier_result(session, prepared.call, now or utcnow())
+            if observed is not None:
+                return observed
             mark_call_ambiguous(session, prepared.call)
             session.commit()
             _mark_ambiguous(
@@ -1625,9 +1693,11 @@ def process_job(
             session.commit()
             return {"status": "ambiguous", "reason": "carrier_ambiguous"}
         except CarrierUnavailableError as exc:
-            discard_prepared_call(
-                session, prepared, outcome="Carrier unavailable", delete_call=True
-            )
+            observed = _observed_carrier_result(session, prepared.call, now or utcnow())
+            if observed is not None:
+                return observed
+            mark_call_failed(session, prepared.call, "Carrier unavailable")
+            discard_prepared_call(session, prepared, outcome="Carrier unavailable")
             session.commit()
             status = _abort_attempt(
                 session,
@@ -1642,9 +1712,10 @@ def process_job(
             )
             return {"status": status, "reason": "carrier_unavailable"}
         except CarrierRequestError as exc:
-            discard_prepared_call(
-                session, prepared, outcome="Carrier rejected call"
-            )
+            observed = _observed_carrier_result(session, prepared.call, now or utcnow())
+            if observed is not None:
+                return observed
+            discard_prepared_call(session, prepared, outcome="Carrier rejected call")
             mark_call_failed(session, prepared.call, "Carrier rejected call")
             session.commit()
             next_job_id = _finalize_definitive_failure(
@@ -1663,6 +1734,9 @@ def process_job(
                 publisher(next_job_id, campaign.workspace_id)
             return {"status": "terminal", "reason": "carrier_rejected"}
         except Exception as exc:  # noqa: BLE001 - outcome is genuinely unknown
+            observed = _observed_carrier_result(session, prepared.call, now or utcnow())
+            if observed is not None:
+                return observed
             mark_call_ambiguous(session, prepared.call)
             session.commit()
             _mark_ambiguous(
@@ -1677,6 +1751,8 @@ def process_job(
             session.commit()
             return {"status": "ambiguous", "reason": "dial_exception"}
 
+        session.expire_all()
+        session.refresh(prepared.call, with_for_update=True)
         if not apply_dial_accepted(session, prepared.call, result):
             session.commit()
             _mark_ambiguous(
@@ -1899,10 +1975,33 @@ def reconcile_attempt(
             "Only ambiguous or uncertain attempts can be reconciled",
             code="attempt_not_reconcilable",
         )
-    job = session.get(CampaignDispatchJob, attempt.job_id)
+    # Carrier callbacks lock the call before updating the attempt/job. Use the
+    # same order so reconciliation cannot deadlock against an arriving callback.
+    call = session.exec(
+        select(Call)
+        .where(Call.campaign_attempt_id == attempt.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+    job = _locked_dispatch_job(session, attempt.job_id)
+    session.refresh(attempt)
+    if attempt.status not in {"ambiguous", "dialing"}:
+        raise CampaignDispatchError(
+            "Attempt was already reconciled", code="attempt_not_reconcilable"
+        )
+    if (
+        job is not None
+        and job.status == "dialing"
+        and job.claim_token
+        and job.lease_expires_at is not None
+        and _as_utc(job.lease_expires_at) > _as_utc(current)
+    ):
+        raise CampaignDispatchError(
+            "The dispatch worker still owns this request; wait for recovery before reconciliation",
+            code="dispatch_in_progress",
+        )
     contact = session.get(CampaignContact, attempt.contact_id)
     campaign = session.get(OutboundCampaign, attempt.campaign_id)
-    call = session.get(Call, attempt.call_id) if attempt.call_id else None
     if job is None or contact is None or campaign is None:
         raise CampaignDispatchError("Attempt relationships are missing", code="attempt_missing")
 
@@ -1944,6 +2043,11 @@ def reconcile_attempt(
                 "A provider call id is required to attach the existing carrier call",
                 code="provider_call_id_required",
                 status_code=422,
+            )
+        if call is not None and call.provider_call_id and call.provider_call_id != sid:
+            raise CampaignDispatchError(
+                "The provider call id conflicts with the recorded call",
+                code="provider_identity_conflict",
             )
         attempt.status = "accepted"
         attempt.provider_call_id = sid[:120]
@@ -2065,7 +2169,7 @@ def recover_jobs(
 
     for job_id, workspace_id in [(job.id, job.workspace_id) for job in expired]:
         with TenantSession(active_engine, workspace_id=workspace_id) as session:
-            job = session.get(CampaignDispatchJob, job_id)
+            job = _locked_dispatch_job(session, job_id)
             if job is None or job.status not in {"claimed", "dialing"}:
                 continue
             if job.lease_expires_at is not None and _as_utc(
@@ -2148,6 +2252,22 @@ def recover_jobs(
                 counts["requeued"] += 1
                 publisher(job.id, workspace_id)
                 continue
+            # Release the pre-call classification lock, then follow callback
+            # ordering (call before job/attempt). Recheck the lease after waiting.
+            session.commit()
+            session.refresh(call, with_for_update=True)
+            job = _locked_dispatch_job(session, job_id)
+            if (
+                job is None
+                or job.status != "dialing"
+                or (
+                    job.lease_expires_at is not None
+                    and _as_utc(job.lease_expires_at) >= _as_utc(current)
+                )
+            ):
+                continue
+            session.refresh(attempt)
+            session.refresh(contact)
             outcome = sync_attempt_for_call(session, call, received_at=current)
             session.commit()
             if outcome.startswith("terminal") or outcome == "accepted":
@@ -2180,6 +2300,7 @@ def recover_jobs(
             ).first()
             if call is None:
                 continue
+            session.refresh(call, with_for_update=True)
             outcome = sync_attempt_for_call(session, call, received_at=current)
             session.commit()
             if outcome.startswith("terminal") or outcome == "accepted":

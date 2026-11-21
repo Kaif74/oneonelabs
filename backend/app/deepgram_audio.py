@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ from app.provider_network import public_address
 from app.runtime import end_session, resolve_agent, resolve_runtime, session_payload
 from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
+
+logger = logging.getLogger("oneone.deepgram")
 
 
 class VoiceIO(Protocol):
@@ -444,6 +447,12 @@ async def stream_deepgram(
         raise
     except Exception:
         close_reason = "error"
+        logger.exception(
+            "Deepgram speech connection failed session=%s workspace=%s voice=%s",
+            session_id,
+            workspace_id,
+            locals().get("voice", ""),
+        )
         try:
             await emit(
                 {"type": "error", "detail": "Voice connection failed; check the assigned providers"}

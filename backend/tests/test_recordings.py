@@ -1349,5 +1349,5 @@ def test_inbound_enqueues_capture_without_carrier_network(engine, monkeypatch) -
         job = session.exec(
             select(RecordingJob).where(RecordingJob.kind == "start")
         ).first()
-    assert policy is not None and policy.status in {"ready", "started"}
-    assert job is not None
+    assert policy is not None and policy.status == "awaiting_disclosure"
+    assert job is None

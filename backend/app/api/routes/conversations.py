@@ -143,14 +143,11 @@ def delete_conversation(conversation_id: str, session: WorkspaceSessionDep) -> R
     # Recording media is private, so deleting a conversation must also request
     # deletion of local and carrier copies. Deletion intent is durable and the
     # conversation delete proceeds even when the async cleanup is still pending.
-    try:
-        from app.recordings import request_recordings_for_conversation
+    from app.recordings import request_recordings_for_conversation
 
-        request_recordings_for_conversation(
-            session, conversation_id, reason="conversation_deleted"
-        )
-    except Exception:  # noqa: BLE001 - cleanup must never block the delete
-        session.rollback()
+    request_recordings_for_conversation(
+        session, conversation_id, reason="conversation_deleted"
+    )
     session.delete(conversation)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

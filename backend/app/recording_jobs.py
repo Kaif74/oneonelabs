@@ -222,7 +222,16 @@ def _finalize(
         job = session.get(RecordingJob, job_id, with_for_update=True, populate_existing=True)
         if job is None or job.status != JOB_RUNNING or job.claim_token != token:
             return {"status": "stale"}
-        if recording is not None and recording_update is not None:
+        stopped = (
+            recording is not None
+            and job.kind != "delete"
+            and (
+                recording.deletion_requested_at is not None
+                or recording.status in {"deletion_pending", "deleted", "expired"}
+                or (policy is not None and policy.status in {"withdrawn", "disabled"})
+            )
+        )
+        if recording is not None and recording_update is not None and not stopped:
             recording_update(recording, policy)
             recording.updated_at = now
             session.add(recording)
@@ -238,7 +247,7 @@ def _finalize(
             job.status = job_status
             job.last_error = error[:240]
             job.available_at = now
-            if final_status and recording is not None:
+            if final_status and recording is not None and not stopped:
                 recording.status = final_status
                 recording.updated_at = now
                 session.add(recording)
@@ -315,7 +324,7 @@ def _expiry(recording: CallRecording, policy: CallRecordingPolicy | None) -> dat
             days = int(policy.policy_snapshot.get("retention_days", 90))
         except (TypeError, ValueError):
             days = 90
-    return utcnow() + timedelta(days=max(1, min(days, 3650)))
+    return recording.requested_at + timedelta(days=max(1, min(days, 3650)))
 
 
 def process_job(
@@ -370,7 +379,7 @@ def process_job(
                     token=token,
                     now=current,
                 )
-            if policy is not None and policy.status in {"withdrawn", "disabled"}:
+            if policy is None or policy.status in {"withdrawn", "disabled"}:
                 from app.recordings import request_recording_deletion
 
                 job_delete = request_recording_deletion(
@@ -818,6 +827,10 @@ def process_start_job(
         if recording.status in {"available", "deleted", "deletion_pending", "expired"} or (
             recording.provider_recording_sid
         ):
+            if recording.provider_recording_sid and recording.status in {"requested", "processing"}:
+                from app.recordings import _enqueue_retrieve
+
+                _enqueue_retrieve(session, recording, now=current)
             return finish_succeeded(
                 active_engine,
                 job_id=job_id,
@@ -853,6 +866,22 @@ def process_start_job(
                 retryable=False,
                 final_status="failed",
             )
+        if call.runtime_session_id:
+            from app.models import RuntimeSession
+            from app.session_lifecycle import session_deadline_expired
+
+            runtime = session.get(RuntimeSession, call.runtime_session_id)
+            if runtime is None or runtime.status != "active" or session_deadline_expired(runtime):
+                return finish_failed(
+                    active_engine,
+                    job_id=job_id,
+                    workspace_id=workspace_id,
+                    token=token,
+                    now=current,
+                    error="call_session_ended",
+                    retryable=False,
+                    final_status="failed",
+                )
         # ``capture_started_at`` is set before the carrier request, so a re-claim
         # after a crash means a start may already have reached the carrier. Never
         # issue a second start; reconcile from the status callbacks instead.
@@ -934,7 +963,7 @@ def process_start_job(
         except (CarrierAuthenticationError, CarrierRequestError) as exc:
             outcome = {"kind": "failed", "error": f"start_failed: {type(exc).__name__}"}
         except Exception as exc:  # noqa: BLE001 - never crash the worker
-            outcome = {"kind": "failed", "error": f"start_error: {type(exc).__name__}"}
+            outcome = {"kind": "ambiguous", "error": f"start_error: {type(exc).__name__}"}
         else:
             outcome = {"kind": "started", "result": result}
 

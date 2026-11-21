@@ -45,6 +45,7 @@ def quarantine_restored_database(
         "knowledge_indexes": 0,
         "calls": 0,
         "campaign_dispatch_jobs": 0,
+        "recording_jobs": 0,
         "campaign_attempts": 0,
         "campaign_contacts": 0,
         "outbound_campaigns": 0,
@@ -357,6 +358,33 @@ def quarantine_restored_database(
                     {"now": timestamp},
                 )
                 counts["outbound_campaigns"] = int(result.rowcount or 0)
+
+            if "recording_jobs" in tables and {"status", "kind"} <= columns["recording_jobs"]:
+                # Starting capture is not replayable. Retrieval and deletion are
+                # idempotent and may resume; a restored deletion must not be lost.
+                assignments = ["status = CASE WHEN kind = 'start' THEN 'failed' ELSE 'queued' END"]
+                for clear in ("claim_token", "claimed_by", "lease_expires_at"):
+                    if clear in columns["recording_jobs"]:
+                        assignments.append(f"{clear} = NULL")
+                if "attempts" in columns["recording_jobs"]:
+                    assignments.append(
+                        "attempts = CASE WHEN kind = 'start' THEN attempts ELSE 0 END"
+                    )
+                if "last_error" in columns["recording_jobs"]:
+                    assignments.append("last_error = :error")
+                if "available_at" in columns["recording_jobs"]:
+                    assignments.append("available_at = :now")
+                if "updated_at" in columns["recording_jobs"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE recording_jobs SET "
+                        + ", ".join(assignments)
+                        + " WHERE status IN ('queued','running')"
+                    ),
+                    {"now": timestamp, "error": _RESTORE_ERROR},
+                )
+                counts["recording_jobs"] = int(result.rowcount or 0)
 
             if conversation_ids and "conversations" in tables and {
                 "outcome",

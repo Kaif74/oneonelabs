@@ -225,3 +225,37 @@ provider-side durability.
 | Interrupted disclosure | If the call ends before readiness, the policy never reaches `ready`; nothing is captured (or, for disclosure mode, capture starts only once the disclosure is served). |
 | Transfer | The recording continues on the same call; no separate policy is created for the transfer leg. |
 | Provider failure | Persisted as a failed policy/media state; the call continues and the failure is diagnosable and retryable via the API. |
+
+## Review hardening contract (2026-11-21)
+
+Disclosure-mode and explicit-mode calls first receive a `Say` followed by a signed
+recording-gate redirect. Returning that TwiML is not disclosure evidence. The
+acknowledgement after `Say` records the evidence. Explicit mode then gathers 1/2
+with `actionOnEmptyResult=true`; an empty result continues without recording.
+
+Withdrawal immediately revokes private playback and queues durable carrier stop
+and deletion. The worker uses Twilio's [recording stop API](https://www.twilio.com/docs/voice/api/recording)
+before removing the provider copy. Network failures keep deletion pending. If a
+start response or callback supplies a SID after withdrawal or call deletion, it
+is attached only to finish cleanup. Deleting media closes that call's capture
+policy even after its media tombstone is purged.
+
+Media publication checks worker ownership and policy under database locks before
+writing bytes. Deletion derives the deterministic object key if a worker crashed
+after writing but before committing metadata. Changing storage backends requires
+migrating old objects or restoring their configuration; deletion fails closed on
+a backend mismatch. S3 writes verify all four public-access-block settings and
+require `s3:GetBucketPublicAccessBlock` as well as object access permissions.
+
+Standard Compose includes `recording-worker` and `recording-recovery` with the
+shared private volume and matching S3 configuration:
+
+```bash
+docker compose up -d --build backend recording-worker recording-recovery
+python -m app.recording_recovery --loop
+```
+
+The recovery loop also schedules retention. Backup capture counts recording jobs
+as writers. Restore fails captured start jobs, clears leases, and requeues safe
+retrieval/deletion work with a fresh bounded retry budget. Runtime admission and
+session deadlines still apply; an ended call cannot start capture.

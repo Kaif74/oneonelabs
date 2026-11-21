@@ -70,7 +70,13 @@ def _latest_recording(session, policy: CallRecordingPolicy) -> CallRecording | N
 def _recording_read(recording: CallRecording | None) -> CallRecordingRead | None:
     if recording is None:
         return None
-    playable = recording.status == "available" and bool(recording.storage_key)
+    from app.session_lifecycle import as_utc
+
+    playable = (
+        recording.status == "available"
+        and bool(recording.storage_key)
+        and (recording.expires_at is None or as_utc(recording.expires_at) > as_utc(utcnow()))
+    )
     return CallRecordingRead(
         id=recording.id,
         status=recording.status,
@@ -146,15 +152,42 @@ def _get_playable(session, call_id: str) -> tuple[Call, CallRecording]:
     recording = _latest_recording(session, policy)
     if recording is None or recording.status != "available" or not recording.storage_key:
         raise HTTPException(status_code=404, detail="Recording media is not available")
+    from app.session_lifecycle import as_utc
+
+    if recording.expires_at is not None and as_utc(recording.expires_at) <= as_utc(utcnow()):
+        raise HTTPException(status_code=410, detail="Recording media has expired")
+    if policy.status in {"withdrawn", "disabled"}:
+        raise HTTPException(status_code=410, detail="Recording access was withdrawn")
     return call, recording
 
 
 @router.get("/{call_id}/recording", response_model=CallRecordingState)
-def get_call_recording(
-    call_id: str, session: WorkspaceSessionDep
-) -> CallRecordingState:
+def get_call_recording(call_id: str, session: WorkspaceSessionDep) -> CallRecordingState:
     call = _get_call(session, call_id)
-    policy = _get_policy(session, call_id)
+    policy = session.exec(
+        select(CallRecordingPolicy).where(CallRecordingPolicy.call_id == call_id)
+    ).first()
+    if policy is None:
+        # Viewing a legacy call must not create a new capture entitlement.
+        return CallRecordingState(
+            call_id=call.id,
+            policy=RecordingPolicyRead(
+                enabled=False,
+                mode="none",
+                status="disabled",
+                blocked_reason="legacy_no_policy",
+                disclosure_text="",
+                disclosure_required=False,
+                consent_required=False,
+                consent_methods=[],
+                disclosure_played_at=None,
+                consent_granted_at=None,
+                consent_withdrawn_at=None,
+                capture_started_at=None,
+            ),
+            recording=None,
+            legacy_recording_url=call.recording_url or "",
+        )
     return _state(session, call, policy)
 
 
@@ -338,9 +371,7 @@ def _media_headers(
 
 
 @router.get("/{call_id}/recording/media")
-def stream_call_recording(
-    call_id: str, request: Request, session: WorkspaceSessionDep
-) -> Response:
+def stream_call_recording(call_id: str, request: Request, session: WorkspaceSessionDep) -> Response:
     _, recording = _get_playable(session, call_id)
     storage = get_recording_storage()
     try:
@@ -354,6 +385,8 @@ def stream_call_recording(
     headers = _media_headers(
         call_id, attachment=False, length=end - start + 1, start=start, end=end, size=size
     )
+    if requested is not None:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     return StreamingResponse(
         storage.iter_range(recording.workspace_id, recording.storage_key, start, end),
         status_code=206 if requested is not None else 200,
@@ -385,9 +418,7 @@ def download_call_recording(
 
 
 @router.get("/{call_id}/recording/export")
-def export_call_recording(
-    call_id: str, session: WorkspaceSessionDep
-) -> Response:
+def export_call_recording(call_id: str, session: WorkspaceSessionDep) -> Response:
     """Export metadata and, when available, media as a bounded ZIP."""
 
     from app.core.config import get_settings
@@ -416,6 +447,7 @@ def export_call_recording(
     settings = get_settings()
     media = b""
     if recording is not None and recording.status == "available" and recording.storage_key:
+        _get_playable(session, call_id)
         storage = get_recording_storage()
         try:
             size = storage.size(recording.workspace_id, recording.storage_key)

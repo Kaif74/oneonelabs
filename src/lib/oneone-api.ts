@@ -2566,7 +2566,7 @@ export async function recordCallConsent(
     {
       action: input.action,
       method: input.method ?? "workspace_api",
-      idempotency_key: input.idempotencyKey ?? "",
+      idempotency_key: input.idempotencyKey ?? crypto.randomUUID(),
       note: input.note ?? "",
       disclosure_attested: input.disclosureAttested ?? false,
     }

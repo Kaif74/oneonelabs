@@ -376,7 +376,7 @@ def _inbound_twiml(
         if (
             call is not None
             and enabled
-            and mode == "explicit"
+            and mode in {"disclosure", "explicit"}
             and status in {"awaiting_disclosure", "awaiting_consent"}
         ):
             # Explicit recording consent needs a DTMF gather before media. The
@@ -389,8 +389,6 @@ def _inbound_twiml(
             )
         if call is not None and runtime is not None and runtime.status == "active":
             prefix = ""
-            if enabled and mode == "disclosure":
-                prefix = str(getattr(policy, "disclosure_text", "") or "").strip()[:2000]
             try:
                 from app.carrier_media import media_twiml_for_session
 
@@ -530,20 +528,10 @@ def create_inbound_call(
             from app.recordings import (
                 enqueue_capture_start,
                 get_or_create_policy,
-                record_disclosure_played,
             )
 
             policy = get_or_create_policy(session, call, number)
             if policy is not None and policy.enabled:
-                if policy.mode == "disclosure" and policy.status == "awaiting_disclosure":
-                    record_disclosure_played(
-                        session,
-                        policy,
-                        method="twiml",
-                        actor_type="system",
-                        actor_id="twilio",
-                        event_key=f"disclosure:{call.id}:inbound",
-                    )
                 if policy.status == "ready":
                     start_job = enqueue_capture_start(session, policy, call, now=received_at)
                     if start_job is not None:
@@ -661,23 +649,10 @@ def create_inbound_call(
                 from app.recordings import (
                     enqueue_capture_start,
                     get_or_create_policy,
-                    record_disclosure_played,
-                )
+                    )
 
                 policy = get_or_create_policy(session, call, number)
                 if policy is not None and policy.enabled:
-                    if (
-                        policy.mode == "disclosure"
-                        and policy.status == "awaiting_disclosure"
-                    ):
-                        record_disclosure_played(
-                            session,
-                            policy,
-                            method="twiml",
-                            actor_type="system",
-                            actor_id="twilio",
-                            event_key=f"disclosure:{call.id}:inbound",
-                        )
                     if policy.status == "ready":
                         start_job = enqueue_capture_start(session, policy, call, now=received_at)
                         if start_job is not None:

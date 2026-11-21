@@ -1,5 +1,28 @@
 # Verification record — 2026-11-18
 
+## PR #13 owner review - 2026-11-21
+
+- Reproduced five recording lifecycle bugs before fixes: late start responses
+  reversing withdrawal, stale retrieval leaving untracked media, failed cleanup
+  declaring deletion complete, unknown recording SIDs lost after withdrawal, and
+  consent evidence keys exceeding PostgreSQL's limit.
+- Added signed disclosure/DTMF journeys, playback/export expiry and full-range
+  HTTP checks, private-S3 refusal, conversation-retention cleanup, and recording
+  backup/restore quarantine coverage. The recording/carrier focused run passed
+  **88 tests** before the additional restore/expiry cases were added.
+- Added opt-in real Celery subprocess acceptance under the restricted PostgreSQL
+  role and real Redis, covering duplicate starts, retrieval, stop/delete and
+  withdrawal during a pending start. These run in the PR integration gate.
+- Added Compose recording worker/recovery services and shared storage settings;
+  both Compose configurations validate with `.env.example`.
+- Isolated recording/retention/backup suite: **67 passed** in 60.07 s. Additional
+  consent replay regressions passed. Python lint and whitespace checks pass.
+- Updated Next.js from 16.4.3 to the assessed safe patch 16.4.6. `npm ci` reports
+  zero vulnerabilities; type checking and the production build pass (24 pages).
+  Complete regression checks run again on the final PR head.
+- No paid provider, carrier, cloud, or object-storage requests were made. Live
+  Twilio/S3 qualification and the certified concurrency soak remain outstanding.
+
 ## Private call recordings - 2026-11-21
 
 Branch `feature/private-recordings`, originally stacked on the actual campaign head
@@ -15,7 +38,7 @@ share one recording contract. New customer migration `d4a8c2e6f1b9` (previous he
 
 | Check | Result |
 | --- | --- |
-| Focused recording suite | 30 passed (`tests/test_recordings.py`) |
+| Focused recording suite | 35 passed (`tests/test_recordings.py` 30, `tests/test_recording_review.py` 5) |
 | Recording migration round trip (SQLite) | 1 passed (`tests/test_recording_migration.py`); upgrade/downgrade/upgrade through `d4a8c2e6f1b9` |
 | Recording migration round trip (PostgreSQL) | Skipped: no disposable PostgreSQL available in this run |
 | Campaign + recording combined-schema regressions | `test_campaigns.py`, `test_campaign_dispatch.py`, `test_campaign_dispatch_migration.py`, `test_recordings.py`, `test_recording_migration.py` PASS after merging `main` |
@@ -45,7 +68,11 @@ recording configuration; campaign prior-consent association; and workspace
 isolation.
 
 Test doubles stand in for the carrier and the object store; no real Twilio, AWS or
-network recording request is made.
+network recording request is made. The `test_recording_review.py` regressions cover
+consent keys being bounded/scoped, a start response that cannot reverse a
+withdrawal, an expired retrieval claim that cannot leave untracked media, cleanup
+failure preserving deletion intent, and an unknown-SID callback being bound for
+deletion after withdrawal.
 
 ## PR #12 review hardening - 2026-11-21
 

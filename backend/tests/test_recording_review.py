@@ -152,3 +152,261 @@ def test_consent_keys_are_bounded_and_scoped_to_policy(engine):
             )
             session.commit()
             assert len(event.event_key) == 64
+
+
+@pytest.mark.parametrize("mode,digits", [("disclosure", None), ("explicit", "1"), ("explicit", "")])
+def test_signed_disclosure_finishes_before_capture_admission(
+    client, engine, monkeypatch, mode, digits
+):
+    from xml.etree import ElementTree as ET
+
+    from app.carrier import twilio_signature
+    from app.models import Conversation, RuntimeSession
+    from tests.test_recordings import BASE_URL, TOKEN
+
+    _configure_base(monkeypatch)
+    _seed_connection(engine)
+    _make_call(engine)
+    _create_policy(engine, "call_rec_1", mode=mode)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        conversation = Conversation(
+            id="conv_gate", agent_id="hotel-reservation-agent", agent_name="Gate"
+        )
+        session.add(conversation)
+        session.flush()
+        session.add(
+            RuntimeSession(
+                id="rt_gate",
+                agent_id="hotel-reservation-agent",
+                conversation_id=conversation.id,
+                release_id="rel_gate",
+            )
+        )
+        call = session.get(Call, "call_rec_1")
+        call.runtime_session_id = "rt_gate"
+        session.add(call)
+        session.commit()
+    params = {"AccountSid": _credentials().account_sid, "CallSid": "CA_rec_1"}
+
+    def post(path, extra=None):
+        form = {**params, **(extra or {})}
+        return client.post(
+            path,
+            data=form,
+            headers={"X-Twilio-Signature": twilio_signature(TOKEN, BASE_URL + path, form)},
+        )
+
+    voice = "/api/v1/telephony/twilio/voice?call_id=call_rec_1"
+    response = post(voice)
+    assert response.status_code == 200
+    initial = ET.fromstring(response.text)
+    assert initial.find("Say") is not None
+    assert initial.find("Connect") is None
+    disclosure = initial.find("Redirect").text
+    assert not disclosure.startswith('"')
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert get_policy(session, "call_rec_1").disclosure_played_at is None
+        assert not session.exec(select(RecordingJob)).all()
+    assert post(disclosure).status_code == 200
+    response = post(voice)
+    if mode == "explicit":
+        gather = ET.fromstring(response.text).find("Gather")
+        assert gather.attrib["actionOnEmptyResult"] == "true"
+        assert "press 1" in gather.find("Say").text
+        assert post(gather.attrib["action"], {"Digits": digits}).status_code == 200
+        response = post(voice)
+    assert "<Stream" in response.text
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        jobs = session.exec(select(RecordingJob).where(RecordingJob.kind == "start")).all()
+        assert len(jobs) == (0 if mode == "explicit" and not digits else 1)
+
+
+def test_full_range_playback_and_expired_access(client, engine, tmp_path):
+    from tests.test_recordings import _available_recording
+
+    _make_call(engine)
+    _create_policy(engine, "call_rec_1")
+    _available_recording(engine, tmp_path)
+    prefix = "/api/v1/calls/call_rec_1/recording"
+    response = client.get(prefix + "/media", headers={"Range": "bytes=0-"})
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 0-9/10"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        rec = session.get(CallRecording, "rec_api")
+        rec.expires_at = utcnow() - timedelta(seconds=1)
+        session.add(rec)
+        session.commit()
+    for suffix in ("/media", "/download", "/export"):
+        assert client.get(prefix + suffix).status_code == 410
+    assert client.get(prefix).json()["recording"]["can_play"] is False
+
+
+def test_stop_adapter_stops_capture_before_delete():
+    import httpx
+
+    from app.recording_carrier import stop_call_recording
+
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        return httpx.Response(200, json={"status": "stopped"})
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        assert stop_call_recording(_credentials(), "CA_review", "RE_review", client=client)
+    assert calls[0].method == "POST"
+    assert str(calls[0].url).endswith("/Calls/CA_review/Recordings/RE_review.json")
+    assert calls[0].content == b"Status=stopped"
+
+
+def test_s3_refuses_media_write_when_bucket_privacy_unverified():
+    from app.recording_storage import S3RecordingStorage
+
+    class PublicBucket:
+        def head_bucket(self, **kwargs):
+            return {}
+
+        def get_public_access_block(self, **kwargs):
+            return {"PublicAccessBlockConfiguration": {}}
+
+        def put_object(self, **kwargs):
+            pytest.fail("media must not reach a public bucket")
+
+    storage = S3RecordingStorage("unsafe", client=PublicBucket())
+    with pytest.raises(RecordingStorageError):
+        storage.save(DEMO_WORKSPACE_ID, "rec_review", b"private")
+
+
+def test_exhausted_abandoned_recording_claim_does_not_remain_queued(engine, monkeypatch):
+    from app.recording_jobs import claim_job
+
+    job_id = _start_job(engine, monkeypatch)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(RecordingJob, job_id)
+        job.max_attempts = 1
+        session.add(job)
+        session.commit()
+        assert claim_job(
+            session, job_id=job_id, workspace_id=DEMO_WORKSPACE_ID, worker_id="dead", now=utcnow()
+        )
+    recover_jobs(engine, now=utcnow() + timedelta(hours=1), publish=lambda *_: True)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(RecordingJob, job_id).status == "failed"
+
+
+def test_recording_backup_activity_and_restore_quarantine(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.backup import database
+    from app.backup.database import activity_snapshot
+
+    # The capture adapter targets PostgreSQL; exercise its aggregate query
+    # against SQLite with dialect-specific catalog inspection replaced.
+    monkeypatch.setattr(
+        database, "_table_exists", lambda connection, table: inspect(connection).has_table(table)
+    )
+    monkeypatch.setattr(
+        database,
+        "_column_exists",
+        lambda connection, table, column: (
+            column in {c["name"] for c in inspect(connection).get_columns(table)}
+        ),
+    )
+    from app.backup.quarantine import quarantine_restored_database
+
+    url = "sqlite:///" + str(tmp_path / "recording-restore.db")
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE recording_jobs (id TEXT PRIMARY KEY, kind TEXT, status TEXT, "
+                "claim_token TEXT, claimed_by TEXT, lease_expires_at TIMESTAMP, "
+                "available_at TIMESTAMP, updated_at TIMESTAMP, last_error TEXT)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO recording_jobs VALUES "
+                "('start','start','running','old','dead',NULL,NULL,NULL,''), "
+                "('delete','delete','running','old','dead',NULL,NULL,NULL,'')"
+            )
+        )
+    assert activity_snapshot(url).active_recording_jobs == 2
+    assert not activity_snapshot(url).idle
+    result = quarantine_restored_database(url)
+    assert result["recording_jobs"] == 2
+    with engine.connect() as conn:
+        states = {row.id: row for row in conn.execute(text("SELECT * FROM recording_jobs"))}
+        assert states["start"].status == "failed"
+        assert states["delete"].status == "queued"
+        assert all(row.claim_token is None for row in states.values())
+    engine.dispose()
+
+
+def test_conversation_retention_keeps_durable_recording_deletion(engine, tmp_path):
+    from app.models import Conversation
+    from app.retention import purge_expired_conversations
+    from tests.test_recordings import _available_recording
+
+    _make_call(engine)
+    _create_policy(engine, "call_rec_1")
+    _available_recording(engine, tmp_path)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        conv = session.exec(select(Conversation)).first()
+        conv.started_at = utcnow() - timedelta(days=400)
+        call = session.get(Call, "call_rec_1")
+        call.conversation_id = conv.id
+        session.add(call)
+        session.add(conv)
+        session.commit()
+        purge_expired_conversations(session, retention_days=365)
+        assert session.get(CallRecording, "rec_api").status == "deletion_pending"
+        assert get_policy(session, "call_rec_1").status == "withdrawn"
+
+
+def test_legacy_state_does_not_create_capture_policy(client, engine):
+    _make_call(engine)
+    response = client.get("/api/v1/calls/call_rec_1/recording")
+    assert response.status_code == 200
+    assert response.json()["policy"]["blocked_reason"] == "legacy_no_policy"
+    assert response.json()["recording"] is None
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert get_policy(session, "call_rec_1") is None
+        assert not session.exec(select(RecordingJob)).all()
+
+
+def test_unclassified_start_failure_is_never_replayed(engine, monkeypatch):
+    job_id = _start_job(engine, monkeypatch)
+    calls = []
+
+    def response_failure(*args, **kwargs):
+        calls.append("sent")
+        raise RuntimeError("failure after a possible carrier response")
+
+    result = process_start_job(job_id, DEMO_WORKSPACE_ID, engine=engine, starter=response_failure)
+    assert result["status"] == "ambiguous"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert get_policy(session, "call_rec_1").status == "started"
+    process_start_job(job_id, DEMO_WORKSPACE_ID, engine=engine, starter=response_failure)
+    assert calls == ["sent"]
+
+
+def test_replayed_grant_cannot_reverse_a_newer_denial(engine):
+    from app.recordings import record_consent
+
+    _make_call(engine)
+    _create_policy(engine, "call_rec_1", mode="explicit")
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        policy = get_policy(session, "call_rec_1")
+        record_disclosure_played(session, policy, method="workspace_api")
+        session.commit()
+        record_consent(session, policy, granted=True, method="workspace_api", event_key="grant-one")
+        session.commit()
+        record_consent(session, policy, granted=False, method="workspace_api", event_key="deny-one")
+        session.commit()
+        record_consent(session, policy, granted=True, method="workspace_api", event_key="grant-one")
+        session.commit()
+        assert policy.status == "blocked"
+        record_consent(session, policy, granted=True, method="workspace_api", event_key="grant-two")
+        session.commit()
+        assert policy.status == "ready"

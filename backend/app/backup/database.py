@@ -74,6 +74,7 @@ class ActivitySnapshot:
     active_campaign_jobs: int
     in_progress_calls: int
     running_campaigns: int
+    active_recording_jobs: int = 0
 
     @property
     def idle(self) -> bool:
@@ -84,6 +85,7 @@ class ActivitySnapshot:
             and self.queued_knowledge_index_jobs == 0
             and self.running_knowledge_index_jobs == 0
             and self.active_campaign_jobs == 0
+            and self.active_recording_jobs == 0
         )
 
     @property
@@ -96,6 +98,7 @@ class ActivitySnapshot:
             or self.queued_knowledge_index_jobs
             or self.running_knowledge_index_jobs
             or self.active_campaign_jobs
+            or self.active_recording_jobs
         )
 
     def as_dict(self) -> dict[str, int | bool]:
@@ -106,6 +109,7 @@ class ActivitySnapshot:
             "queued_knowledge_index_jobs": self.queued_knowledge_index_jobs,
             "running_knowledge_index_jobs": self.running_knowledge_index_jobs,
             "active_campaign_jobs": self.active_campaign_jobs,
+            "active_recording_jobs": self.active_recording_jobs,
             "in_progress_calls": self.in_progress_calls,
             "running_campaigns": self.running_campaigns,
             "idle": self.idle,
@@ -408,6 +412,7 @@ def activity_snapshot(database_url: str) -> ActivitySnapshot:
         "queued_knowledge_index_jobs": 0,
         "running_knowledge_index_jobs": 0,
         "active_campaign_jobs": 0,
+        "active_recording_jobs": 0,
         "in_progress_calls": 0,
         "running_campaigns": 0,
     }
@@ -479,6 +484,18 @@ def activity_snapshot(database_url: str) -> ActivitySnapshot:
                             "SELECT count(*) FROM campaign_dispatch_jobs "
                             "WHERE status IN "
                             "('queued','claimed','dialing','accepted','ambiguous')"
+                        )
+                    ).scalar()
+                    or 0
+                )
+            if _table_exists(connection, "recording_jobs") and _column_exists(
+                connection, "recording_jobs", "status"
+            ):
+                counts["active_recording_jobs"] = int(
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM recording_jobs "
+                            "WHERE status IN ('queued','running')"
                         )
                     ).scalar()
                     or 0

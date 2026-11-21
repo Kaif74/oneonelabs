@@ -349,14 +349,11 @@ def delete_number(number_id: str, session: WorkspaceSessionDep) -> Response:
     if call_ids:
         # Deleting a number removes its call history, so request cleanup of the
         # private recordings attached to those calls first.
-        try:
-            from app.recordings import request_recordings_for_calls
+        from app.recordings import request_recordings_for_calls
 
-            request_recordings_for_calls(
-                session, call_ids, reason="number_deleted"
-            )
-        except Exception:  # noqa: BLE001 - cleanup must not block the delete
-            session.rollback()
+        request_recordings_for_calls(
+            session, call_ids, reason="number_deleted"
+        )
     for call in calls:
         session.delete(call)
     session.delete(number)
@@ -879,7 +876,7 @@ async def twilio_recording_gate(request: Request) -> Response:
                     event_key=f"disclosure:{call.id}:twiml",
                 )
             session.commit()
-        elif policy.mode == "explicit":
+        elif policy.mode == "explicit" and policy.status != "withdrawn":
             digits = params.get("Digits", "").strip()
             if digits == "1":
                 record_disclosure_played(
@@ -1040,12 +1037,11 @@ async def twilio_voice(request: Request) -> Response:
                     consent_gate_twiml,
                     enqueue_capture_start,
                     get_or_create_policy,
-                    record_disclosure_played,
                 )
 
                 policy = get_or_create_policy(session, call, number)
                 if policy is not None and policy.enabled:
-                    if policy.mode == "explicit" and policy.status in {
+                    if policy.mode in {"disclosure", "explicit"} and policy.status in {
                         "awaiting_disclosure",
                         "awaiting_consent",
                     }:
@@ -1054,20 +1050,6 @@ async def twilio_voice(request: Request) -> Response:
                             content=consent_gate_twiml(policy, call),
                             media_type="application/xml",
                         )
-                    if (
-                        policy.mode == "disclosure"
-                        and policy.status == "awaiting_disclosure"
-                    ):
-                        record_disclosure_played(
-                            session,
-                            policy,
-                            method="twiml",
-                            actor_type="system",
-                            actor_id="twilio",
-                            event_key=f"disclosure:{call.id}:voice",
-                        )
-                    if policy.mode == "disclosure":
-                        prefix = (policy.disclosure_text or "").strip()[:2000]
                     if policy.status == "ready":
                         start_job = enqueue_capture_start(session, policy, call)
                         if start_job is not None:

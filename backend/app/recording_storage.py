@@ -110,7 +110,7 @@ class FilesystemRecordingStorage:
         if not key_belongs_to_workspace(key, workspace_id):
             raise RecordingStorageError("Storage key is not scoped to this workspace")
         path = (self.root / key).resolve()
-        if self.root not in path.parents:
+        if self._workspace_dir(workspace_id) not in path.parents:
             raise RecordingStorageError("Storage key escapes the private root")
         return path
 
@@ -124,13 +124,10 @@ class FilesystemRecordingStorage:
             raise RecordingStorageError("Recording media is empty")
         key = recording_key(workspace_id, recording_id, suffix=suffix)
         target = self._path(workspace_id, key)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(target.parent, 0o700)
-        except OSError:
-            pass
         temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(target.parent, 0o700)
             with temporary.open("wb") as handle:
                 handle.write(data)
                 handle.flush()
@@ -313,10 +310,12 @@ class S3RecordingStorage:
             )
             body = response["Body"]
             try:
-                while True:
-                    chunk = body.read(64 * 1024)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = body.read(min(64 * 1024, remaining))
                     if not chunk:
                         break
+                    remaining -= len(chunk)
                     yield chunk
             finally:
                 body.close()

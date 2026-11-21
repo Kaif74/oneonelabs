@@ -72,12 +72,18 @@ def _inbound_params(call_sid: str) -> dict[str, str]:
 
 
 @pytest.fixture()
-def media_settings(monkeypatch):
+def media_settings(monkeypatch, engine):
     monkeypatch.setenv("ONEONE_TELEPHONY_PUBLIC_BASE_URL", BASE_URL)
     monkeypatch.setenv("ONEONE_AUDIO_ENABLED", "true")
     monkeypatch.setenv("ONEONE_VOICE_WORKER_SECRET", "media-test-service-secret")
     monkeypatch.setenv("ONEONE_TELEPHONY_SILENCE_TIMEOUT_SECONDS", "0")
     get_settings.cache_clear()
+    from app.models import Workspace
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        workspace = session.get(Workspace, WORKSPACE_ID)
+        workspace.recording_enabled = False
+        session.add(workspace)
+        session.commit()
     yield get_settings()
     get_settings.cache_clear()
 

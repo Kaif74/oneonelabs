@@ -229,6 +229,9 @@ def create_policy(
     if not policy.enabled:
         policy.status = POLICY_DISABLED
         policy.blocked_reason = "recording_disabled"
+    elif policy.disclosure_required and not policy.disclosure_text.strip():
+        policy.status = POLICY_BLOCKED
+        policy.blocked_reason = "disclosure_text_missing"
     elif policy.mode == "none":
         policy.status = POLICY_READY
     elif policy.mode == "prior_consent":
@@ -363,6 +366,8 @@ def record_disclosure_played(
         evidence=evidence,
         occurred_at=current,
     )
+    if event not in session.new:
+        return event
     if policy.status in {POLICY_DISABLED, POLICY_WITHDRAWN}:
         return event
     if policy.disclosure_played_at is None:
@@ -406,7 +411,16 @@ def record_consent(
     payload = dict(evidence or {})
     if granted:
         if payload.get("disclosure_attested") is True and policy.disclosure_played_at is None:
-            policy.disclosure_played_at = current
+            record_disclosure_played(
+                session,
+                policy,
+                method=method,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                event_key=(event_key + ":disclosure") if event_key else None,
+                evidence={"attested": True, **payload},
+                now=current,
+            )
         event = _add_consent_event(
             session,
             policy,
@@ -418,6 +432,8 @@ def record_consent(
             evidence=payload,
             occurred_at=current,
         )
+        if event not in session.new:
+            return event, []
         if policy.disclosure_required and policy.disclosure_played_at is None:
             policy.status = POLICY_AWAITING_DISCLOSURE
             policy.blocked_reason = "disclosure_missing"
@@ -440,6 +456,8 @@ def record_consent(
         evidence=payload,
         occurred_at=current,
     )
+    if event not in session.new:
+        return event, []
     jobs: list[RecordingJob] = []
     if policy.capture_started_at is not None:
         policy.status = POLICY_WITHDRAWN
@@ -620,6 +638,8 @@ def enqueue_capture_start(
     capture intent intact. Duplicate calls reuse the same recording/job.
     """
 
+    session.flush()
+    session.refresh(policy, with_for_update=True)
     current = now or utcnow()
     if not policy.enabled or policy.status != POLICY_READY:
         return None

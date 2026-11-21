@@ -78,6 +78,15 @@ def purge_expired_conversations(
     calls = session.exec(
         select(Call).where(Call.conversation_id.in_(conversation_ids))
     ).all()
+    if calls:
+        from app.recordings import _queue_calls_deletion
+
+        _queue_calls_deletion(
+            session,
+            [call.id for call in calls],
+            reason="conversation_retention",
+            now=now or utcnow(),
+        )
     for call in calls:
         call.conversation_id = None
         session.add(call)

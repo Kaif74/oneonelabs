@@ -1068,6 +1068,35 @@ def test_process_start_job_ambiguous_keeps_requested(engine, monkeypatch) -> Non
     assert recording.failure_reason == "start_ambiguous"
 
 
+def test_process_start_job_does_not_replay_after_crash(engine, monkeypatch) -> None:
+    _configure_base(monkeypatch)
+    _seed_connection(engine)
+    _make_call(engine)
+    _create_policy(engine, "call_rec_1", mode="disclosure")
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        policy = get_policy(session, "call_rec_1")
+        record_disclosure_played(session, policy, method="twiml", event_key="d1")
+        job = enqueue_capture_start(session, policy, session.get(Call, "call_rec_1"))
+        # Simulate a crash after the carrier request but before the SID persisted.
+        policy.capture_started_at = utcnow() - timedelta(minutes=1)
+        policy.status = "started"
+        session.add(policy)
+        session.commit()
+        job_id = job.id
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a crashed start must never be replayed")
+
+    result = process_start_job(
+        job_id, DEMO_WORKSPACE_ID, engine=engine, starter=forbidden
+    )
+    assert result["status"] == "ambiguous"
+    assert result["error"] == "start_replay_ambiguous"
+    recording = _latest_recording(engine, "call_rec_1")
+    assert recording.status == "requested"
+    assert recording.failure_reason == "start_ambiguous"
+
+
 def test_inbound_enqueues_capture_without_carrier_network(engine, monkeypatch) -> None:
     _configure_base(monkeypatch)
     _seed_connection(engine)

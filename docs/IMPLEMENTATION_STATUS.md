@@ -225,9 +225,11 @@ and half-built versions while preserving ready versions, the active pointer and
 release/session references.
 
 Remaining integration work includes off-host S3 delivery and cloud restore acceptance.
-Provider-side recording URLs are backed up as database data. Media capture and private
-recording storage still need implementation. Automated off-host S3 delivery, scheduling and
-AWS restore acceptance remain open. See [backup and restoration](BACKUP_RESTORE.md).
+Provider-side recording URLs remain backed up as database data. Captured recording
+media on the `feature/private-recordings` slice is private and, on the default
+filesystem backend, lives inside the knowledge storage tree so the archive already
+covers it. Automated off-host S3 delivery, scheduling and AWS restore acceptance
+remain open. See [backup and restoration](BACKUP_RESTORE.md).
 
 ## Versioned knowledge indexes and local embeddings
 
@@ -271,7 +273,7 @@ not production sizing or latency guarantees.
 | Milestone | Required work still outstanding |
 | --- | --- |
 | 2 — Execution | Core execution, local CPU e5 and immutable knowledge-index references are implemented. Remaining work covers combined PostgreSQL/Redis/Linux verification, real browser voice, English/Hindi speech and provider-failure qualification, latency and the two-hour ten-call soak. Audio evaluations remain future work beyond the implemented scripted text evaluator. |
-| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Durable campaign jobs/outbox/attempts, consent evidence and DNC/destination/window checks are implemented. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); carrier-audio qualification; DTMF/silence/transfer/failure cleanup under real carrier conditions; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; private recordings with consent, retention/deletion/export. |
+| 3 — Calling | Workspace-owned Twilio accounts with REST-verified number ownership, signature-verified inbound/status callbacks, deduplicated deliveries, an absorbing call state machine and ambiguous-outbound reconciliation are implemented. Durable campaign jobs/outbox/attempts, consent evidence and DNC/destination/window checks are implemented. Consent-gated private recordings with typed disclosure/consent evidence, durable start/retrieve/delete jobs, private filesystem/S3 storage, authenticated play/download/export and durable deletion/retention are implemented on the `feature/private-recordings` slice. Outstanding: live Twilio network verification and number-ownership checks (no live account in CI); carrier-audio qualification; DTMF/silence/transfer/failure cleanup under real carrier conditions; 15-minute and workspace/platform admission limits across all calling; Exotel domestic India adapter; PostgreSQL/Compose and real-carrier qualification of recordings. |
 | 4 — Installation | Local diagnostics/support bundles, manual encrypted local backup/restore and voice-worker draining are implemented. Remaining work covers cross-feature restore correctness, automated off-host backups/retention, signed versioned images, an idempotent image-based installer, CloudFormation, protected single-use first-owner setup, the browser setup wizard, private S3/instance roles, schema-aware upgrades/recovery and independent customer installation/restore exercises. |
 | 5 — Access passes | Implemented: a separately deployed licensing service with an independent database and private Ed25519 signing key; administrative CLI/API pilot issuance with hashed activation tokens; installation-bound, locally verified 7/30-day entitlements; transactional activation/renewal with replay, installation-mismatch, revocation and concurrency handling; key rotation through key ids and a public verification-key set; monotonic clock observation and backward-clock detection; installation identity rotation and documented recovery; explicit labeled development mode; runtime admission and expiry enforcement across preview/API/public/inbound/outbound paths with active-call continuity and campaign pause/resume; migration up/down/up on SQLite and PostgreSQL; and a real-process end-to-end smoke test. Pending: checkout/payment and receipts. |
 
@@ -429,15 +431,23 @@ Durable dispatch is implemented; private recordings remain.
   isolation cover the new records. Restored jobs require explicit review and resume.
 - [x] The campaign UI/client shows queued work, progress, pause reasons, attempts,
   uncertainty and actionable failures, with a manager reconciliation action.
-- [ ] Implement disclosure/consent-gated capture, private playback, retention, deletion and
-  export. Extend backup/storage support to the resulting media.
+- [x] Disclosure/consent-gated capture, private playback, download, export, durable
+  deletion and retention are implemented on the `feature/private-recordings` slice
+  (workspace policy snapshot, typed append-only consent evidence, durable
+  start/retrieve/delete jobs, private filesystem/S3 storage, `RECORDING-001`
+  diagnostic, and the call-recording UI). On the default filesystem backend the
+  media lives inside the knowledge storage tree, so the existing backup archive
+  covers it.
 - [ ] Qualify campaign dispatch against a real Twilio account. Deterministic tests and a
   Linux worker/recovery harness pass, but real carrier timing, billing and callback
   ordering require the separately agreed capped budget and credentials.
+- [ ] Qualify recording capture against a real Twilio account and S3 (or LocalStack):
+  PostgreSQL/Compose migration round trips, restricted-role isolation and live-carrier
+  media retrieval require the separately agreed credentials, budget and environment.
 
 Gate is zero duplicate dispatch in failure tests and complete consent/recording lifecycle checks.
-The dispatch half is verified deterministically; the recording half and real-carrier
-qualification remain outstanding.
+Dispatch and the recording lifecycle are verified deterministically; real-carrier and
+PostgreSQL/Compose qualification remain outstanding.
 
 ### 5. Package installation and operational recovery
 

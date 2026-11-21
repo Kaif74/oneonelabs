@@ -1,6 +1,47 @@
 # Verification record — 2026-11-18
 
-## Durable campaign dispatch — 2026-11-18
+## Private call recordings - 2026-11-21
+
+Branch `feature/private-recordings`, created from the actual merged base
+`aeb34e798ef7df81930521642d38fb2a473a48c7` (the `feature/durable-campaign-dispatch`
+head, which is stacked on `main` `13459f5`). The slice deliberately reuses the
+campaign call/outbound boundary so inbound, individual outbound and campaign calls
+share one recording contract. New customer migration `d4a8c2e6f1b9` (previous head
+`c9a7e3f1b2d4`) adds workspace recording configuration plus
+`call_recording_policies`, `recording_consent_events`, `call_recordings` and
+`recording_jobs`.
+
+| Check | Result |
+| --- | --- |
+| Focused recording suite | 26 passed (`tests/test_recordings.py`) |
+| Recording migration round trip (SQLite) | 1 passed (`tests/test_recording_migration.py`); upgrade/downgrade/upgrade through `d4a8c2e6f1b9` |
+| Recording migration round trip (PostgreSQL) | Skipped: no disposable PostgreSQL available in this run |
+| Call/telephony regressions | `test_call_control.py`, `test_carrier_media.py`, `test_byok.py`, `test_twilio_call_control_routes.py`, `test_telephony.py` PASS |
+| Deletion/retention/data regressions | `test_conversations.py`, `test_agents.py`, `test_data_lifecycle.py`, `test_retention.py` PASS |
+| Diagnostics regressions | `test_diagnostics.py` PASS; new `RECORDING-001` probe; summary now healthy 11 / unconfigured 2 / total 13 |
+| Python lint and whitespace | PASS (`ruff check app tests`; `git diff --check`) |
+| Frontend | `npm ci`; `npm run typecheck` PASS; `npm run build` PASS on retry after the Next.js 16.4.3 security-advisory reminder stopped the first invocation |
+| Full backend suite | See the running entry at the top of this file |
+| PostgreSQL restricted-role isolation | Not run: no disposable PostgreSQL/Docker in this environment |
+| Compose and image builds | Not run: Docker is unavailable in this environment |
+| Real Twilio/AWS qualification | Not run; requires the separately agreed capped budget, credentials and a publicly reachable media URL or LocalStack |
+
+The focused suite covers: policy snapshot and disabled/`none`/`disclosure`/
+`explicit`/`prior_consent` gating; disclosure-before-consent ordering; append-only
+deduplicated consent evidence; deny/withdraw stopping capture and requesting
+deletion; idempotent capture start (one carrier start, one row, one job); ambiguous
+start reconciliation; definite failure persistence; signed recording callbacks with
+duplicate-delivery dedupe and `RecordingUrl` never persisted; account/workspace
+mismatch rejection; late callbacks not recreating deleted media; durable start,
+retrieve and delete jobs; partial-download rejection; lease-recovery requeue;
+delete-during-ingestion discarding in-flight media; filesystem range reads and
+workspace key scoping; retention expiry and tombstone purge; the typed API
+(state/consent/start/range/download/export/delete); and workspace isolation.
+
+Test doubles stand in for the carrier and the object store; no real Twilio, AWS or
+network recording request is made.
+
+## Durable campaign dispatch - 2026-11-18
 
 Branch `feature/durable-campaign-dispatch`, created from the actual merged base
 `13459f5316b21c04661d6970d43c1bef03bb80a1` (carrier media, worker relay and call

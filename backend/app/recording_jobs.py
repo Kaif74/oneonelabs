@@ -777,6 +777,10 @@ def process_start_job(
             )
         call = session.get(Call, recording.call_id)
         number = session.get(PhoneNumber, call.phone_number_id) if call is not None else None
+        # ``capture_started_at`` is set before the carrier request, so a re-claim
+        # after a crash means a start may already have reached the carrier. Never
+        # issue a second start; reconcile from the status callbacks instead.
+        already_attempted = policy.capture_started_at is not None
         credentials = _resolve_credentials(session, recording)
         if credentials is None and call is not None and number is not None:
             from app.recordings import _recording_credentials
@@ -836,20 +840,29 @@ def process_start_job(
         recording_id = recording.id
         sid_for_network = recording.provider_call_sid
 
-    runner = starter or start_call_recording
-    try:
-        result = runner(credentials, sid_for_network, status_callback_url=callback_url)
-    except CarrierAmbiguousError as exc:
+    if already_attempted:
+        # A prior attempt may have reached the carrier; do not start again.
         outcome: dict[str, Any] = {
             "kind": "ambiguous",
-            "error": f"start_ambiguous: {type(exc).__name__}",
+            "error": "start_replay_ambiguous",
         }
-    except (CarrierAuthenticationError, CarrierRequestError) as exc:
-        outcome = {"kind": "failed", "error": f"start_failed: {type(exc).__name__}"}
-    except Exception as exc:  # noqa: BLE001 - never crash the worker
-        outcome = {"kind": "failed", "error": f"start_error: {type(exc).__name__}"}
     else:
-        outcome = {"kind": "started", "result": result}
+        runner = starter or start_call_recording
+        try:
+            result = runner(
+                credentials, sid_for_network, status_callback_url=callback_url
+            )
+        except CarrierAmbiguousError as exc:
+            outcome = {
+                "kind": "ambiguous",
+                "error": f"start_ambiguous: {type(exc).__name__}",
+            }
+        except (CarrierAuthenticationError, CarrierRequestError) as exc:
+            outcome = {"kind": "failed", "error": f"start_failed: {type(exc).__name__}"}
+        except Exception as exc:  # noqa: BLE001 - never crash the worker
+            outcome = {"kind": "failed", "error": f"start_error: {type(exc).__name__}"}
+        else:
+            outcome = {"kind": "started", "result": result}
 
     retrieve_ref: tuple[str, str] | None = None
     with TenantSession(active_engine, workspace_id=workspace_id) as session:

@@ -83,9 +83,8 @@ requests deletion of any media already captured.
 
 Typed evidence producers:
 
-- **TwiML disclosure** (`method=twiml`): the inbound/voice TwiML plays the
-  disclosure before connecting media; disclosure evidence is recorded when that
-  TwiML is served.
+- **TwiML disclosure** (`method=twiml`): Twilio plays the disclosure before
+  connecting media. The signed redirect after the announcement records the evidence.
 - **Caller DTMF** (`method=dtmf`): the explicit-mode gate gathers `1` (grant) or
   `2`/timeout (decline) through `/api/v1/telephony/twilio/recording-gate`.
 - **Workspace API** (`method=workspace_api`): authorized members record
@@ -218,11 +217,11 @@ provider-side durability.
 | Scenario | Behavior |
 | --- | --- |
 | Legacy calls with only `recording_url` | No policy; nothing captured. The URL is exposed as `legacy_recording_url`, distinct from captured media. |
-| Inbound call, disclosure mode | Media TwiML plays the disclosure before the stream; disclosure evidence is recorded and a start job is enqueued. |
-| Inbound call, explicit mode | TwiML redirects to `/voice`, which gathers DTMF; consent then starts capture. |
+| Inbound call, disclosure mode | Twilio plays the announcement and acknowledges it through a signed redirect. Capture can then be queued. |
+| Inbound call, explicit mode | Twilio acknowledges the announcement, then gathers DTMF. A grant allows capture. Declining or timing out continues the call without capture. |
 | Campaign call, `prior_consent` mode | Capture starts only with verified campaign+contact evidence; otherwise blocked and diagnosable. |
-| Consent withdrawal mid-call | Capture stops; any media is marked for deletion and removed locally and at the carrier. |
-| Interrupted disclosure | If the call ends before readiness, the policy never reaches `ready`; nothing is captured (or, for disclosure mode, capture starts only once the disclosure is served). |
+| Consent withdrawal mid-call | Media access is revoked immediately. Durable jobs stop capture and remove local and carrier copies. |
+| Interrupted disclosure | If the call ends before the disclosure acknowledgement or required consent, capture cannot start. |
 | Transfer | The recording continues on the same call; no separate policy is created for the transfer leg. |
 | Provider failure | Persisted as a failed policy/media state; the call continues and the failure is diagnosable and retryable via the API. |
 

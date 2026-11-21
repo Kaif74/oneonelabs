@@ -886,16 +886,16 @@ do not co-locate it with the customer database.
 
 ## Carrier restrictions
 
-Existing carrier/media code is partial and not a supported public calling deployment.
-Twilio callbacks now verify request signatures, resolve only verified workspace numbers and
-deduplicate deliveries, but the legacy media WebSocket remains disabled by default. The
+Twilio Media Streams, human transfer, durable campaign dispatch and private recordings
+are implemented. Live carrier and speech acceptance is pending.
+Twilio callbacks verify request signatures, resolve verified workspace numbers and
+deduplicate deliveries. The legacy media WebSocket is disabled by default. The
 public Caddy route rejects that legacy media WebSocket with 503; browser tickets do not
 authorize carrier streams. Do not expose carrier routes for customer calling until transfer,
 recording consent and license-expiry routing pass Milestone 3/5 acceptance, and until live
 Twilio verification and carrier-audio qualification complete. New campaigns default to
-unconfirmed consent, including the creation UI. Consent evidence and durable dispatch are
-implemented; private recordings and real-carrier campaign qualification remain release
-blockers.
+unconfirmed consent, including the creation UI. For capture setup and lifecycle
+behavior, see [private call recordings](CALL_RECORDINGS.md).
 
 
 ### Carrier media review hardening

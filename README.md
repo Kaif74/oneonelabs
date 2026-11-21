@@ -1,150 +1,108 @@
 # OneOne Labs
 
-Self-hosted, bring-your-own-key voice-agent software in development. Customers own their
-cloud, AI and carrier accounts. The current implementation is the first foundation toward
-7-day/30-day access passes; it is **not a certified or commercially released installation**.
+OneOne Labs is a self-hosted voice agent platform for agencies and technical teams.
+Build inbound support agents and outbound reminder campaigns using your own cloud,
+AI, speech and carrier accounts. The operator workspace brings together agent design,
+testing, call history and private recordings.
 
-The restored operator UI is preserved separately in commit `fc0f051`. Public signup remains
-available at `/register`; every account creates a separate workspace.
+**Status:** Development and pilot baseline. The core application runs from source with
+Docker Compose. Signed customer images, an AWS installer and live carrier and speech
+qualification are still ahead.
 
-## What works now
+## What you can build
 
-| Capability | Current evidence / limit |
+| Capability | What's implemented |
 | --- | --- |
-| Workspace UI, signup, sessions, roles | API-backed; owner/admin/member/viewer. Signup user/workspace/session writes share one transaction. |
-| BYOK provider connections | Settings → AI connections; encrypted keys, masked reads, account tests, rotation/revocation, audit records and agent assignment. Owners/admins manage connections. |
-| Provider endpoint policy | Administrator host allowlist, HTTPS/443, no URL credentials/query/fragment, public DNS only, pinned destination IP and normal TLS hostname verification; redirects and environment proxies disabled. |
-| Browser session access | Same-origin `/api/v1`; 60-second, one-use, session/transport/authentication-bound tickets in WebSocket subprotocols. Cookie/bearer, origin, workspace and current role checked before accept. One active browser socket per session. |
-| Text execution | Compatible chat completion adapter with incremental SSE, tool calls, retrieval, guardrails, procedures, workflow and persisted transcripts. Provider failure returns an error. Output guardrails buffer text until validation. |
-| Publication | Versions → Publish current draft creates an immutable release. Live sessions pin the published configuration; previews pin a draft snapshot. Existing sessions retain their configuration across edits/publications. |
-| Scripted evaluations | Tests → draft/published targets use the shared session engine. Runs preserve release/configuration identity, transcripts and per-turn checks; business tools use fixtures. Text timing excludes speech; audio/telephony qualification remains pending. |
-| Speech preview | Private CPU workers run Nova-3/Flux streaming and Pipecat transcription-to-runtime turns. Signed assignments, Redis capacity/leases, database generation fencing, interruption, drain and abandoned-session recovery are implemented. Two-worker deterministic container checks pass. Real English/Hindi quality, latency and ten-call capacity remain to be qualified. |
-| Knowledge | Durable Celery ingestion jobs, private uploads, recovery/retries and UI job status; Unicode-aware lexical retrieval plus pinned local CPU `multilingual-e5-base` (768-d, MIT) or endpoint embeddings. Workspace-owned immutable index versions are built separately, activated atomically, pinned by releases/sessions/evaluations, and retained while referenced. Failed rebuilds keep the prior ready version; stale sources block new publications. Real English/Hindi retrieval with the pinned artifact passed. Container/PostgreSQL release qualification remains pending. |
-| Tools and data | Tool schemas/execution history, encrypted auth/header secrets, idempotent legacy migration, exports and retention. Real human transfer remains unavailable. |
-| Encrypted backup/restore | Versioned age-encrypted archive (`python -m app.backup`, Compose `backup` service) of the PostgreSQL dump, private storage tree and installation key; verified restore into a fresh database/storage target with credential and release-identity checks. Local only; AWS S3 delivery and cloud qualification pending. See [backup and restoration](docs/BACKUP_RESTORE.md). |
-| Shared limits | Atomic Redis admission for authentication/public traffic/tickets; shared per-session turn locks. Production fails closed if Redis is missing. Local memory is development-only. |
-| Portable deployment | Source-development Compose with Caddy, PostgreSQL/pgvector, restricted runtime DB role and Redis. API/DB/Redis have no published ports. Production images, installer and AWS qualification remain planned. |
-| Telephony and campaigns | Workspace-owned Twilio accounts, signed callbacks, production Media Streams and shared browser/carrier voice capacity. Campaign start/resume/dial is durable: request/job/attempt rows, consent evidence, DNC/window/license rechecks, crash recovery, ambiguous-call reconciliation and a campaign worker/recovery loop. Recording lifecycle and real-carrier campaign qualification remain pending. |
-| Licensing | Deployment-wide administrator allowlist; signed installation-bound 7/30-day passes with offline verification; runtime admission and expiry enforcement for new preview/API/public/inbound/outbound work, with active calls finishing and campaign pause/explicit-resume. Checkout, payments, receipts and the setup wizard remain pending. |
-| AWS, S3 recordings/off-host backups | Not implemented. Encrypted local backups exist; S3 delivery and instance-role qualification do not. |
+| Agent design and testing | Drafts, immutable published releases, procedures, conditional workflows, tools, guardrails, transcripts and scripted text evaluations. Live sessions pin the published release. |
+| Bring your own keys | Workspace-managed LLM and Deepgram connections with encrypted credentials, connection checks and rotation. The LLM adapter uses a compatible chat-completion API. Browser preview supports text and streamed microphone audio with Nova-3 and Flux. |
+| Knowledge | Background ingestion for text, files and URLs. Published agents can pin a versioned knowledge index. Retrieval supports lexical search, local multilingual e5 embeddings on CPU, or an embedding endpoint. |
+| Phone agents | Twilio inbound and outbound media with interruption, DTMF, silence handling and human transfer with a spoken fallback. Twilio and browser audio use the same voice worker pool. |
+| Campaigns | Durable dispatch and attempt history with consent, do-not-call, destination, calling-window, capacity and license checks. Uncertain carrier outcomes require reconciliation before retrying. |
+| Recordings | Per-call disclosure and consent policies, private filesystem or S3 storage, authenticated playback and export, and durable deletion and retention. |
+| Pilot access and operations | Installation-bound 7-day and 30-day passes, diagnostics, redacted support bundles, and encrypted backup and restore for PostgreSQL and private filesystem storage. |
 
-See [implementation status and release gates](docs/IMPLEMENTATION_STATUS.md),
-[security and operator notes](docs/operations.md),
-[encrypted backup and restoration](docs/BACKUP_RESTORE.md),
-[usage costs](docs/USAGE_COSTS.md), and
-[redistribution review](docs/legal/README.md).
+New AI sessions and outbound calls require a valid pass in a standard Compose deployment.
+At expiry, admitted calls can finish within their existing session deadline. Login, renewal
+and data access stay available. Campaigns require an explicit resume after renewal.
+Customers pay their cloud, AI and carrier providers directly. See the [licensing
+guide](docs/LICENSING.md) and [usage cost notes](docs/USAGE_COSTS.md).
 
-## Local development
+## Run locally
 
-Requires Node.js 20+, Python 3.11+ and uv. Read `AGENTS.md` and the installed Next.js guides
-before frontend changes.
+Use Node.js 22, Python 3.12 and uv for the source development setup used in CI.
+From the repository root, start the backend in PowerShell:
 
 ```powershell
 cd backend
-uv sync
-# Set these in backend/.env or the shell. Never commit populated environment files.
-$env:ONEONE_DATABASE_URL='sqlite:///./oneone-dev.db'
-$env:ONEONE_SECRET_KEY='<at-least-32-random-characters>'
-$env:ONEONE_FRONTEND_URL='http://localhost:3000'
+uv sync --frozen --extra audio
+$env:ONEONE_ENVIRONMENT = 'development'
+$env:ONEONE_DATABASE_URL = 'sqlite:///./oneone-dev.db'
+$env:ONEONE_AUTO_CREATE_TABLES = 'true'
+$env:ONEONE_SECRET_KEY = '<replace-with-a-stable-random-secret-of-at-least-32-characters>'
+$env:ONEONE_FRONTEND_URL = 'http://localhost:3000'
+$env:ONEONE_LICENSE_DEV_MODE = 'true'
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
-In another shell:
+From the repository root in a second terminal:
 
 ```powershell
 npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000/register`. Create an agent and open **Settings → AI connections**.
-Create an LLM connection with its HTTPS API base (for example, the base ending in `/v1`),
-exact model ID and your API key. Create a speech connection using `nova-3` and a Flux voice.
-Assign both connections to the agent. Preview supports text and microphone modes.
+Open [localhost:3000/register](http://localhost:3000/register) to create an account
+and workspace. In **Settings → AI connections**, add an LLM connection with its HTTPS
+API base, model ID and key. Add a Deepgram connection for voice, then assign the
+connections to an agent and open **Preview**. Custom LLM hosts must be included in the
+backend's `ONEONE_PROVIDER_ALLOWED_HOSTS`. Keep populated environment files out of Git.
+A connection check verifies account access. Preview exercises the chosen models and
+uses the connected provider accounts.
 
-Connection tests check `/models` for LLMs and `/v1/projects` for Deepgram. A Deepgram key
-without project-list permission may fail that account test even if it can transcribe.
-Neither test certifies model availability, streaming/tool behavior or voice quality.
-Use only providers/models you have separately qualified. Preview sends customer content
-to the assigned providers and incurs their ordinary usage charges.
-
-Browser requests always use `/api/v1`. `ONEONE_API_URL` is server-only and controls server
-fetches and the local development proxy; it is not a public build argument. In Compose,
-Caddy routes API HTTP/WebSockets directly to the backend. Custom LLM hostnames require
-`ONEONE_PROVIDER_ALLOWED_HOSTS` in the backend environment. Installation-wide LLM keys and
-local Whisper/Flite speech are disabled by default; development opt-ins are
-`ONEONE_ALLOW_INSTALLATION_LLM=true` and `ONEONE_ALLOW_LOCAL_AUDIO=true`.
-
-## Compose development installation
+Use Compose for the full stack with PostgreSQL/pgvector, Redis, Caddy and dedicated
+workers for voice, knowledge, campaigns and recordings.
 
 ```powershell
 Copy-Item .env.example .env
-# Set distinct database passwords and ONEONE_SECRET_KEY before running.
+# Replace both database passwords, ONEONE_SECRET_KEY and ONEONE_VOICE_WORKER_SECRET.
 docker compose up -d --build
+docker compose ps
 ```
 
-Only Caddy publishes ports (default `http://localhost:3000`). For a real domain, configure
-`ONEONE_SITE_ADDRESS`, HTTP port 80, HTTPS port 443, the matching frontend origin and
-secure cookies. This remains a developer/pilot deployment, not the planned signed-image
-customer installer.
+The default entry point is [localhost:3000](http://localhost:3000). Caddy routes browser
+HTTP and WebSocket traffic through same-origin `/api/v1`. The API, database and Redis
+stay on the private Compose network. The API uses a restricted database role and a
+separate service applies migrations.
 
-Fresh databases provision `oneone_app` without schema/role/database-creation rights. A
-separate one-shot service applies migrations using the database owner; the API receives
-only runtime credentials. Existing volumes require the documented role-provisioning
-upgrade in [operations.md](docs/operations.md); initialization scripts do not rerun.
+For a pilot deployment, configure the public HTTPS origin, designate the installation
+administrator and activate a pilot pass before running agent sessions or calls. See the
+[operator guide](docs/operations.md), [licensing guide](docs/LICENSING.md) and
+[recording setup](docs/CALL_RECORDINGS.md). Back up existing data before applying
+migrations or changing the application encryption key. See the [backup and restore
+runbook](docs/BACKUP_RESTORE.md).
 
-## Licensing
-
-Pilot access is issued as a separate 7-day or 30-day pass, activated against
-one installation, and verified locally from a signed Ed25519 entitlement. The
-licensing service lives in `licensing/` and has its own database and signing
-keyring; the customer API and verifier live in `backend/app/licensing/`.
-
-```powershell
-cd licensing
-uv sync
-uv run python -m license_service.cli keygen --kid lic-2026-01 --out-dir .license-keys
-uv run alembic upgrade head
-uv run uvicorn license_service.api:app --port 8100
-```
-
-Issue a pass with `uv run python -m license_service.cli issue-pass --days 7`.
-Configure the customer installation with `ONEONE_LICENSE_SERVICE_URL` and
-`ONEONE_LICENSE_PUBLIC_KEYS_FILE`, then `POST /api/v1/license/activate` as a
-deployment administrator. Existing entitlements verify offline, so a
-licensing-service outage does not block login or active calls. New AI sessions
-and outbound dials require a valid local entitlement; at expiry new work stops
-while admitted calls finish.
-
-See [licensing](docs/LICENSING.md) for the signed format, key rotation,
-activation/renewal semantics, clock policy, administrator boundary, recovery
-and the runtime admission contract.
-
-## Verification
+## Verification and release status
 
 ```powershell
 cd backend
-uv run pytest -p no:cacheprovider
+uv sync --frozen --extra audio
 uv run ruff check app tests ../scripts
-# Real-process licensing smoke test; uses both virtual environments.
-uv run python ../scripts/license_smoke.py
-cd ../licensing
-uv run pytest
-uv run ruff check .
+uv run pytest -p no:cacheprovider
 cd ..
+npm ci
 npm run typecheck
 npm run build
 ```
 
-Set `ONEONE_TEST_POSTGRES_URL` (for example
-`postgresql+psycopg://user:password@127.0.0.1:5432/oneone_licensing`) to also run
-the licensing-service PostgreSQL migration/concurrency checks and the
-customer-database PostgreSQL upgrade/downgrade/upgrade check.
+The merged recordings PR passed CI, including PostgreSQL migrations, restricted-role
+PostgreSQL, real Redis and Celery worker tests, and encrypted backup/restore acceptance.
+The carrier adapters in those recording tests are simulated. See the
+[verification guide](docs/VERIFICATION.md) and [recorded results](docs/VERIFICATION_RESULTS.md).
 
-For independent build output, set `ONEONE_NEXT_DIST_DIR=.next-verification`. This avoids
-touching a running developer build. See [verification instructions](docs/VERIFICATION.md)
-for real PostgreSQL role tests, concurrent Redis tests and HTTP/WebSocket proxy smoke tests.
-
-Deterministic speech tests do not prove spoken quality or certified concurrency. No real
-AWS, carrier or paid-provider acceptance run is part of this foundation. The proposed
-10-call installation target, p95 latency targets and English/Hindi qualification remain
-release gates. No infrastructure or subscription purchases are authorized by this repository.
+Release work includes protected first-owner setup, the browser setup wizard, signed
+images, AWS CloudFormation, automated off-host backups and upgrade/restore acceptance.
+Live Twilio and S3 checks, Exotel for domestic India calling, English/Hindi speech
+qualification and the two-hour soak at the proposed ten-call limit remain open.
+Pilot passes use administrative issuance today. Checkout, verified payments and receipts
+are planned. See the [implementation plan](docs/IMPLEMENTATION_STATUS.md) and
+[redistribution inventory](docs/legal/README.md).

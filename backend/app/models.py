@@ -152,6 +152,14 @@ class ApiKey(SQLModel, table=True):
     prefix: str = Field(max_length=24, index=True)
     key_hash: str = Field(max_length=64, unique=True, index=True)
     role: str = Field(default="admin", max_length=16)
+    # "role" is a legacy key whose authority is its workspace role; "scoped" is
+    # a developer key whose authority is the ``scopes`` list and whose workspace
+    # comes from this row, never from a member stand-in.
+    key_type: str = Field(default="role", max_length=16, index=True)
+    scopes: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
     last_used_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
@@ -160,6 +168,27 @@ class ApiKey(SQLModel, table=True):
     )
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class AutomationEvent(SQLModel, table=True):
+    """Audit trail for actions performed by developer API keys.
+
+    Events are attributed to the API key that performed them, which is what
+    lets an operator answer "what did this coding agent change?".
+    """
+
+    __tablename__ = "automation_events"
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    api_key_id: str = Field(max_length=64, index=True)
+    action: str = Field(max_length=80, index=True)
+    target: str = Field(default="", max_length=300)
+    detail: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
     )
 
 

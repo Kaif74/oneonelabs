@@ -1580,6 +1580,8 @@ class AuthSessionRead(BaseModel):
     role: str
     workspaces: list[AuthWorkspaceRead]
     auth_mode: Literal["session", "api_key"] = "session"
+    key_type: Literal["session", "role", "scoped"] = "session"
+    scopes: list[str] = Field(default_factory=list)
     token: str | None = None
 
 
@@ -1669,6 +1671,9 @@ class ApiKeyRead(BaseModel):
     name: str
     prefix: str
     role: str
+    key_type: Literal["role", "scoped"] = "role"
+    scopes: list[str] = Field(default_factory=list)
+    expires_at: datetime | None = None
     last_used_at: datetime | None
     revoked_at: datetime | None
     created_at: datetime
@@ -1680,7 +1685,33 @@ class ApiKeyCreated(ApiKeyRead):
 
 class ApiKeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    # A scoped key is the default. ``role`` is retained for legacy keys.
+    key_type: Literal["role", "scoped"] = "scoped"
     role: Literal["admin", "member", "viewer"] = "admin"
+    preset: str | None = "agent-builder"
+    scopes: list[str] | None = None
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class ApiKeyScopeRead(BaseModel):
+    name: str
+    description: str
+    group: str
+    in_preset: bool
+
+
+class ApiKeyPresetRead(BaseModel):
+    id: str
+    name: str
+    description: str
+    scopes: list[str]
+    ttl_days: int | None
+
+
+class ApiKeyCatalog(BaseModel):
+    presets: list[ApiKeyPresetRead]
+    scopes: list[ApiKeyScopeRead]
+    default_preset: str
 
 
 class InvitationRead(BaseModel):

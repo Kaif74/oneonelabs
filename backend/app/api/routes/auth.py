@@ -1,3 +1,4 @@
+from datetime import UTC
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
@@ -33,9 +34,12 @@ from app.models import (
     utcnow,
 )
 from app.schemas import (
+    ApiKeyCatalog,
     ApiKeyCreate,
     ApiKeyCreated,
+    ApiKeyPresetRead,
     ApiKeyRead,
+    ApiKeyScopeRead,
     AuthSessionRead,
     AuthUserRead,
     AuthWorkspaceRead,
@@ -54,6 +58,13 @@ from app.schemas import (
     WorkspaceMemberUpdate,
     WorkspaceSettingsRead,
     WorkspaceSettingsUpdate,
+)
+from app.scopes import (
+    DEFAULT_PRESET,
+    DEFAULT_TTL_DAYS,
+    PRESETS,
+    SCOPES,
+    validate_scopes,
 )
 from app.security import limiter_key, login_limiter, validate_password
 
@@ -95,10 +106,24 @@ def _read(session: Session, principal: Principal, token: str | None = None) -> A
         for workspace, role in pairs
     ]
     current_role = principal.role
-    for workspace, role in pairs:
-        if workspace.id == principal.workspace.id:
-            current_role = role
-            break
+    if principal.is_scoped_key:
+        # A scoped key sees exactly its own workspace and never a role; its
+        # authority is the scope list.
+        workspaces = [
+            AuthWorkspaceRead(
+                id=principal.workspace.id,
+                name=principal.workspace.name,
+                slug=principal.workspace.slug,
+                plan=principal.workspace.plan,
+                role="scoped",
+            )
+        ]
+        current_role = "scoped"
+    else:
+        for workspace, role in pairs:
+            if workspace.id == principal.workspace.id:
+                current_role = role
+                break
     mode = "api_key" if principal.api_key_id is not None else "session"
     return AuthSessionRead(
         user=AuthUserRead(
@@ -117,6 +142,8 @@ def _read(session: Session, principal: Principal, token: str | None = None) -> A
         role=current_role,
         workspaces=workspaces,
         auth_mode=mode,
+        key_type=principal.key_type,  # type: ignore[arg-type]
+        scopes=sorted(principal.scopes),
         token=token,
     )
 
@@ -186,9 +213,7 @@ def register(
     token, record = create_auth_session(session, user, workspace, commit=False)
     session.commit()
     _set_session_cookie(response, token)
-    principal = Principal(
-        user=user, workspace=workspace, role="owner", session_id=record.id
-    )
+    principal = Principal(user=user, workspace=workspace, role="owner", session_id=record.id)
     return _read(session, principal, token)
 
 
@@ -216,9 +241,7 @@ def login(
     token, record = create_auth_session(session, user, workspace)
     login_limiter.reset(key)
     _set_session_cookie(response, token)
-    principal = Principal(
-        user=user, workspace=workspace, role=role, session_id=record.id
-    )
+    principal = Principal(user=user, workspace=workspace, role=role, session_id=record.id)
     return _read(session, principal, token)
 
 
@@ -275,9 +298,7 @@ def update_password(
     session: SessionDep,
 ) -> dict[str, bool]:
     try:
-        change_password(
-            session, principal.user, payload.current_password, payload.new_password
-        )
+        change_password(session, principal.user, payload.current_password, payload.new_password)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _clear_session_cookie(response)
@@ -414,9 +435,7 @@ def switch_workspace(
 
 
 @router.get("/workspace", response_model=WorkspaceSettingsRead)
-def get_workspace_settings(
-    principal: PrincipalDep, session: SessionDep
-) -> WorkspaceSettingsRead:
+def get_workspace_settings(principal: PrincipalDep, session: SessionDep) -> WorkspaceSettingsRead:
     workspace = principal.workspace
     return WorkspaceSettingsRead(
         id=workspace.id,
@@ -459,9 +478,7 @@ def update_workspace_settings(
 
 
 @router.get("/members", response_model=list[WorkspaceMemberRead])
-def list_members(
-    principal: PrincipalDep, session: SessionDep
-) -> list[WorkspaceMemberRead]:
+def list_members(principal: PrincipalDep, session: SessionDep) -> list[WorkspaceMemberRead]:
     memberships = session.exec(
         select(WorkspaceMember)
         .where(WorkspaceMember.workspace_id == principal.workspace.id)
@@ -471,9 +488,7 @@ def list_members(
 
 
 @router.get("/invitations", response_model=list[InvitationRead])
-def list_invitations(
-    principal: AdminDep, session: SessionDep
-) -> list[InvitationRead]:
+def list_invitations(principal: AdminDep, session: SessionDep) -> list[InvitationRead]:
     invitations = session.exec(
         select(Invitation)
         .where(
@@ -541,9 +556,7 @@ def add_member(
 
 
 @router.delete("/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT)
-def cancel_invitation(
-    invitation_id: str, principal: AdminDep, session: SessionDep
-) -> None:
+def cancel_invitation(invitation_id: str, principal: AdminDep, session: SessionDep) -> None:
     invitation = session.get(Invitation, invitation_id)
     if invitation is None or invitation.workspace_id != principal.workspace.id:
         raise HTTPException(status_code=404, detail="Invitation not found")
@@ -580,9 +593,7 @@ def update_member(
 
 
 @router.delete("/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_member(
-    member_id: str, principal: AdminDep, session: SessionDep
-) -> None:
+def remove_member(member_id: str, principal: AdminDep, session: SessionDep) -> None:
     membership = session.get(WorkspaceMember, member_id)
     if membership is None or membership.workspace_id != principal.workspace.id:
         raise HTTPException(status_code=404, detail="Member not found")
@@ -608,40 +619,122 @@ def list_api_keys(principal: AdminDep, session: SessionDep) -> list[ApiKeyRead]:
         .where(ApiKey.workspace_id == principal.workspace.id)
         .order_by(ApiKey.created_at.desc())
     ).all()
-    return [
-        ApiKeyRead(
-            id=key.id,
-            name=key.name,
-            prefix=key.prefix,
-            role=key.role,
-            last_used_at=key.last_used_at,
-            revoked_at=key.revoked_at,
-            created_at=key.created_at,
-        )
-        for key in keys
-    ]
+    return [_key_read(key) for key in keys]
+
+
+def _key_read(key: ApiKey) -> ApiKeyRead:
+    return ApiKeyRead(
+        id=key.id,
+        name=key.name,
+        prefix=key.prefix,
+        role=key.role,
+        key_type="scoped" if key.key_type == "scoped" else "role",
+        scopes=list(key.scopes or []),
+        expires_at=key.expires_at,
+        last_used_at=key.last_used_at,
+        revoked_at=key.revoked_at,
+        created_at=key.created_at,
+    )
+
+
+@router.get("/api-keys/catalog", response_model=ApiKeyCatalog)
+def api_key_catalog(principal: AdminDep) -> ApiKeyCatalog:
+    default_scopes = set(PRESETS[DEFAULT_PRESET].scopes)
+    return ApiKeyCatalog(
+        default_preset=DEFAULT_PRESET,
+        presets=[
+            ApiKeyPresetRead(
+                id=preset.id,
+                name=preset.name,
+                description=preset.description,
+                scopes=list(preset.scopes),
+                ttl_days=preset.ttl_days,
+            )
+            for preset in PRESETS.values()
+        ],
+        scopes=[
+            ApiKeyScopeRead(
+                name=info.name,
+                description=info.description,
+                group=info.group,
+                in_preset=info.name in default_scopes,
+            )
+            for info in SCOPES.values()
+        ],
+    )
+
+
+def _key_create_options(payload: ApiKeyCreate) -> dict[str, object]:
+    if payload.key_type == "role":
+        return {"role": payload.role, "scopes": None, "ttl_days": None}
+    if payload.scopes is not None:
+        scopes = validate_scopes(payload.scopes)
+        base_ttl = DEFAULT_TTL_DAYS
+    else:
+        preset = PRESETS.get(payload.preset or DEFAULT_PRESET)
+        if preset is None:
+            raise ValueError(f"Unknown preset: {payload.preset}")
+        scopes = list(preset.scopes)
+        base_ttl = preset.ttl_days or DEFAULT_TTL_DAYS
+    if not scopes:
+        raise ValueError("A scoped key needs at least one scope")
+    ttl_days = payload.expires_in_days if payload.expires_in_days is not None else base_ttl
+    return {"role": "scoped", "scopes": scopes, "ttl_days": ttl_days}
 
 
 @router.post("/api-keys", response_model=ApiKeyCreated, status_code=status.HTTP_201_CREATED)
-def create_key(
-    payload: ApiKeyCreate, principal: AdminDep, session: SessionDep
-) -> ApiKeyCreated:
+def create_key(payload: ApiKeyCreate, principal: AdminDep, session: SessionDep) -> ApiKeyCreated:
     try:
+        options = _key_create_options(payload)
         secret, record = create_api_key(
-            session, principal.workspace.id, payload.name, payload.role
+            session,
+            principal.workspace.id,
+            payload.name,
+            options["role"],  # type: ignore[arg-type]
+            scopes=options["scopes"],  # type: ignore[arg-type]
+            ttl_days=options["ttl_days"],  # type: ignore[arg-type]
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return ApiKeyCreated(
-        id=record.id,
-        name=record.name,
-        prefix=record.prefix,
-        role=record.role,
-        last_used_at=record.last_used_at,
-        revoked_at=record.revoked_at,
-        created_at=record.created_at,
-        secret=secret,
+    return ApiKeyCreated(**_key_read(record).model_dump(), secret=secret)
+
+
+@router.post(
+    "/api-keys/{key_id}/rotate",
+    response_model=ApiKeyCreated,
+    status_code=status.HTTP_201_CREATED,
+)
+def rotate_key(key_id: str, principal: AdminDep, session: SessionDep) -> ApiKeyCreated:
+    """Create a replacement key without revoking the original.
+
+    Verify the replacement against the API, then revoke the original with
+    ``DELETE /auth/api-keys/{key_id}``. This keeps rotation a create -> verify
+    -> revoke sequence so a coding agent is never locked out mid-flight.
+    """
+    key = session.get(ApiKey, key_id)
+    if key is None or key.workspace_id != principal.workspace.id:
+        raise HTTPException(status_code=404, detail="API key not found")
+    if key.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="This key is already revoked")
+    ttl_days = None
+    if key.expires_at is not None:
+        created = key.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        expires = key.expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        ttl_days = max(1, round((expires - created).total_seconds() / 86400))
+    scopes = None if key.key_type != "scoped" else list(key.scopes or [])
+    secret, record = create_api_key(
+        session,
+        principal.workspace.id,
+        key.name,
+        key.role,
+        scopes=scopes,
+        ttl_days=ttl_days,
     )
+    return ApiKeyCreated(**_key_read(record).model_dump(), secret=secret)
 
 
 @router.delete("/api-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)

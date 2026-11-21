@@ -410,3 +410,35 @@ def test_replayed_grant_cannot_reverse_a_newer_denial(engine):
         record_consent(session, policy, granted=True, method="workspace_api", event_key="grant-two")
         session.commit()
         assert policy.status == "ready"
+
+
+def test_stop_auth_failure_keeps_deletion_pending(engine, monkeypatch, tmp_path):
+    from app.carrier import CarrierAuthenticationError
+    from app.recording_jobs import process_delete_job
+
+    _start_job(engine, monkeypatch)
+    _seed_recording_job(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = request_recording_deletion(
+            session, session.get(CallRecording, "rec_job"), reason="review"
+        )
+        session.commit()
+        job_id = job.id
+
+    def rejected(*args):
+        raise CarrierAuthenticationError("revoked")
+
+    result = process_delete_job(
+        job_id,
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        storage=FilesystemRecordingStorage(tmp_path / "media"),
+        stopper=rejected,
+    )
+    assert result["status"] == "retried"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(CallRecording, "rec_job").status == "deletion_pending"
+        assert (
+            session.get(RecordingJob, job_id).last_error
+            == "recording_stop_failed: CarrierAuthenticationError"
+        )

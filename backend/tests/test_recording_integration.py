@@ -59,6 +59,7 @@ def recording_installation(pg_engine, monkeypatch, tmp_path):
         "ONEONE_EMBEDDING_WARMUP": "false",
         "ONEONE_RECORDING_STORAGE_DIR": str(tmp_path / "media"),
         "ONEONE_RECORDING_JOB_RETRY_BACKOFF_SECONDS": "5",
+        "ONEONE_RECORDING_RECOVERY_INTERVAL_SECONDS": "5",
         "ONEONE_TEST_RECORDING_AUDIT_FILE": str(tmp_path / "audit.txt"),
     }.items():
         monkeypatch.setenv(key, value)
@@ -162,7 +163,7 @@ def test_postgres_recording_consent_and_tenant_boundaries(pg_engine, recording_i
         assert session.get(CallRecordingPolicy, info["policy"]) is None
 
 
-def _wait_for(predicate, worker, log_path, timeout=75):
+def _wait_for(predicate, worker, log_path, timeout=75, details=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
@@ -170,7 +171,11 @@ def _wait_for(predicate, worker, log_path, timeout=75):
             return value
         assert worker.poll() is None, log_path.read_text(errors="replace")[-4000:]
         time.sleep(0.2)
-    pytest.fail("Recording worker did not finish: " + log_path.read_text(errors="replace")[-4000:])
+    pytest.fail(
+        "Recording worker did not finish: "
+        + log_path.read_text(errors="replace")[-4000:]
+        + (str(details()) if details else "")
+    )
 
 
 @pytest.mark.parametrize("withdraw_during_start", [False, True])
@@ -200,7 +205,36 @@ def test_recording_celery_lifecycle(
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+        processes = [worker]
         try:
+            processes.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "app.recording_recovery",
+                        "--loop",
+                        "--interval",
+                        "1",
+                        "--heartbeat-file",
+                        str(root / "recovery-heartbeat"),
+                    ],
+                    cwd=Path(__file__).parents[1],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=os.environ.copy(),
+                    start_new_session=os.name != "nt",
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            )
+
+            def details():
+                with TenantSession(pg_engine, workspace_id=info["workspace"]) as session:
+                    return [
+                        (job.kind, job.status, job.attempts, job.last_error)
+                        for job in session.exec(select(RecordingJob)).all()
+                    ]
+
             # Duplicate broker deliveries must cause exactly one carrier start.
             for _ in range(2):
                 producer.send_task(
@@ -226,7 +260,7 @@ def test_recording_celery_lifecycle(
                     delete_id = jobs[0].id
                 gate.write_text("continue")
             else:
-                _wait_for(lambda: rec_status() == "available", worker, log_path)
+                _wait_for(lambda: rec_status() == "available", worker, log_path, details=details)
                 assert list((root / "media").rglob("*.mp3"))
                 with TenantSession(pg_engine, workspace_id=info["workspace"]) as session:
                     rec = session.exec(select(CallRecording)).one()
@@ -238,7 +272,7 @@ def test_recording_celery_lifecycle(
                 args=[delete_id, info["workspace"]],
                 queue="recordings",
             )
-            _wait_for(lambda: rec_status() == "deleted", worker, log_path)
+            _wait_for(lambda: rec_status() == "deleted", worker, log_path, details=details)
             assert not list((root / "media").rglob("*.mp3"))
             events = audit.read_text().splitlines()
             assert events.count("start") == 1
@@ -247,13 +281,14 @@ def test_recording_celery_lifecycle(
             with TenantSession(pg_engine, workspace_id=info["workspace"]) as session:
                 assert session.get(CallRecordingPolicy, info["policy"]).status == "withdrawn"
         finally:
-            worker.terminate()
-            try:
-                worker.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    worker.kill()
-                else:
-                    os.killpg(worker.pid, signal.SIGKILL)
-                worker.wait(timeout=10)
+            for process in reversed(processes):
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        process.kill()
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
             producer.close()

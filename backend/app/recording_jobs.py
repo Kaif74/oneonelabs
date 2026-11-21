@@ -604,7 +604,7 @@ def process_delete_job(
             (stopper or stop_call_recording)(
                 credentials, provider_call_sid, provider_sid or "Twilio.CURRENT"
             )
-        except (CarrierRequestError, CarrierUnavailableError) as exc:
+        except Exception as exc:  # noqa: BLE001 - preserve durable stop/delete intent
             return _retry_or_fail(
                 active_engine,
                 job_id=job_id,

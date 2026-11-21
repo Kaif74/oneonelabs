@@ -20,6 +20,11 @@
 - Updated Next.js from 16.4.3 to the assessed safe patch 16.4.6. `npm ci` reports
   zero vulnerabilities; type checking and the production build pass (24 pages).
   Complete regression checks run again on the final PR head.
+- Broader local backend checkpoint: **556 passed, 20 skipped** (770.90 s).
+  The new stop-authentication failure regression passes independently.
+- First real-worker CI attempt exposed that the harness omitted recovery for
+  deferred retrieval. The acceptance harness now starts both real processes,
+  matching the Compose deployment, and includes persisted job state on timeout.
 - No paid provider, carrier, cloud, or object-storage requests were made. Live
   Twilio/S3 qualification and the certified concurrency soak remain outstanding.
 

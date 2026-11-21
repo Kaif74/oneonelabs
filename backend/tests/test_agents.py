@@ -72,11 +72,11 @@ def test_create_update_and_delete_agent(client: TestClient) -> None:
 
     updated = client.patch(
         f"/api/v1/agents/{body['id']}",
-        json={"status": "active", "voice_id": "rms"},
+        json={"status": "active", "voice_id": "aura-2-asteria-en"},
     )
     assert updated.status_code == 200
     assert updated.json()["status"] == "active"
-    assert updated.json()["voice_name"] == "RMS"
+    assert updated.json()["voice_name"] == "Asteria"
 
     invalid_voice = client.patch(
         f"/api/v1/agents/{body['id']}",

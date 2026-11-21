@@ -36,8 +36,8 @@ class AgentCore(BaseModel):
     description: str = Field(default="", max_length=1000)
     color: AgentColor = "stone"
     status: AgentStatus = "draft"
-    voice_id: str = Field(default="slt", max_length=64)
-    voice_name: str = Field(default="SLT", max_length=64)
+    voice_id: str = Field(default="", max_length=64)
+    voice_name: str = Field(default="", max_length=64)
     llm_provider: str = Field(default="Local / vLLM", max_length=80)
     llm_model: str = Field(default="Qwen 3 8B", max_length=80)
     language: str = Field(default="English (US)", max_length=40)

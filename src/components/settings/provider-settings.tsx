@@ -24,7 +24,7 @@ export function ProviderSettings() {
   const [name, setName] = React.useState("");
   const [endpoint, setEndpoint] = React.useState("https://api.openai.com/v1");
   const [model, setModel] = React.useState("");
-  const [voice, setVoice] = React.useState("flux-hannah-en");
+  const [voice, setVoice] = React.useState("aura-2-asteria-en");
   const [secret, setSecret] = React.useState("");
   const [rotating, setRotating] = React.useState("");
   const [rotationKey, setRotationKey] = React.useState("");
@@ -68,7 +68,7 @@ export function ProviderSettings() {
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <Card>
       <CardHeader><CardTitle>Provider connections</CardTitle>
-        <CardDescription>Use your own LLM and Deepgram accounts. One Deepgram key covers both Nova-3 speech-to-text and Flux text-to-speech. Workspace owners and admins manage credentials. Provider usage is billed directly to you.</CardDescription>
+        <CardDescription>Use your own LLM and Deepgram accounts. One Deepgram key covers both Nova-3 speech-to-text and Deepgram text-to-speech. Workspace owners and admins manage credentials. Provider usage is billed directly to you.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {loading ? <p role="status">Loading connections…</p> : connections.length === 0 ? <p className="text-xs text-muted-foreground">Add your first connection below.</p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
@@ -96,11 +96,11 @@ export function ProviderSettings() {
           <label className="space-y-1 text-xs">Provider type<select className={selectClass} value={kind} onChange={(e) => { const next = e.target.value as typeof kind; setKind(next); setEndpoint(next === "speech" ? "https://api.deepgram.com" : "https://api.openai.com/v1"); setModel(next === "speech" ? "nova-3" : ""); }}><option value="llm">Compatible streaming LLM</option><option value="speech">Deepgram speech (STT + TTS)</option></select></label>
           <label className="space-y-1 text-xs">HTTPS endpoint<Input type="url" required value={endpoint} disabled={kind === "speech"} onChange={(e) => setEndpoint(e.target.value)} /></label>
           <label className="space-y-1 text-xs">{kind === "speech" ? "STT model" : "Model"}<Input required value={model} disabled={kind === "speech"} maxLength={100} onChange={(e) => setModel(e.target.value)} /></label>
-          {kind === "speech" && <label className="space-y-1 text-xs">TTS voice (Flux)<Input required value={voice} pattern="flux-[a-z]+-(en|hi)" onChange={(e) => setVoice(e.target.value)} /></label>}
+          {kind === "speech" && <label className="space-y-1 text-xs">TTS voice (Deepgram)<Input required value={voice} pattern="aura-[a-z0-9-]+|flux-[a-z]+-(en|hi)" onChange={(e) => setVoice(e.target.value)} /></label>}
           <label className="space-y-1 text-xs">API key<Input type="password" autoComplete="new-password" required value={secret} maxLength={4096} onChange={(e) => setSecret(e.target.value)} /></label>
           <div className="sm:col-span-2"><Button type="submit" disabled={busy || loading}>Save connection</Button></div>
         </form>
-        <p className="text-xs text-muted-foreground">Custom LLM hosts require the deployment administrator to enable the hostname. One Deepgram key is used for both directions: Nova-3 multilingual transcription (STT) and the selected Flux voice (TTS). Connection tests verify account authentication; they do not certify streaming, model availability or voice quality.</p>
+        <p className="text-xs text-muted-foreground">Custom LLM hosts require the deployment administrator to enable the hostname. One Deepgram key is used for both directions: Nova-3 multilingual transcription (STT) and the selected Deepgram voice (TTS). Connection tests verify account authentication; they do not certify streaming, model availability or voice quality.</p>
       </CardContent>
     </Card>
     <Card><CardHeader><CardTitle>Agent providers</CardTitle><CardDescription>Assign connections, then open the agent preview for a conversation.</CardDescription></CardHeader>

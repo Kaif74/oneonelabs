@@ -68,7 +68,7 @@ export function VoicesView() {
         description="The speech synthesis catalog available to your agents."
         actions={
           <Button variant="secondary" size="sm" asChild>
-            <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
+            <a href="/settings">
               <Settings2 className="size-3.5" /> Provider settings
             </a>
           </Button>
@@ -141,7 +141,7 @@ export function VoicesView() {
             >
               <div className="relative flex items-start gap-3 p-4">
                 <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-[linear-gradient(145deg,#f6f5f0,#e9e7df)] text-[11px] font-semibold uppercase text-muted-foreground">
-                  {voice.id}
+                  {voice.name.slice(0, 2).toUpperCase()}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -174,7 +174,14 @@ export function VoicesView() {
           {filtered.length === 0 ? (
             <div className="col-span-full rounded-xl border border-dashed border-border-strong px-6 py-14 text-center">
               <AudioLines className="mx-auto size-5 text-border-strong" />
-              <p className="mt-2 text-xs font-medium">No voices found</p>
+              <p className="mt-2 text-xs font-medium">
+                {voices.length === 0 ? "No voices configured" : "No voices match"}
+              </p>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {voices.length === 0
+                  ? "Connect a Deepgram speech provider in Settings → Provider connections to load its voices."
+                  : "Try a different search or filter."}
+              </p>
             </div>
           ) : null}
         </div>

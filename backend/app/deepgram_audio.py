@@ -70,7 +70,12 @@ def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
             record = runtime_connection(session, runtime.agent_id, "speech")
         if record is None:
             return None
-        return {"key": decrypt_secret(record.credentials_encrypted), "voice": record.voice}
+        agent = resolve_agent(session, runtime.agent_id)
+        return {
+            "key": decrypt_secret(record.credentials_encrypted),
+            "voice": record.voice,
+            "agent_voice": agent.voice_id if agent is not None else "",
+        }
 
 
 def speech_connection_available(engine, session_id: str, workspace_id: str) -> bool:
@@ -164,12 +169,27 @@ async def stream_deepgram(
             "utterance_end_ms": 1000,
         }
     )
-    tts_url = "wss://api.deepgram.com/v2/speak?" + urlencode(
-        {
-            "model": config["voice"],
-            "encoding": "linear16",
-            "sample_rate": 16000,
-        }
+    # Prefer the agent's selected Deepgram voice; fall back to the speech
+    # connection's voice. Aura uses the v1 TTS socket; Flux-shaped voices keep
+    # the v2 socket.
+    requested = str(config.get("agent_voice") or "").strip()
+    connection_voice = str(config.get("voice") or "").strip()
+    voice = (
+        requested
+        if requested.startswith("aura-") or requested.startswith("flux-")
+        else (connection_voice or "aura-2-asteria-en")
+    )
+    aura = voice.startswith("aura-")
+    interrupt_message = {"type": "Clear"} if aura else {"type": "Interrupt"}
+    tts_url = (
+        ("wss://api.deepgram.com/v1/speak?" if aura else "wss://api.deepgram.com/v2/speak?")
+        + urlencode(
+            {
+                "model": voice,
+                "encoding": "linear16",
+                "sample_rate": 16000,
+            }
+        )
     )
     try:
         address = await asyncio.to_thread(public_address, "api.deepgram.com")
@@ -202,7 +222,7 @@ async def stream_deepgram(
                 "sample_rate": 16000,
                 "channels": 1,
                 "stt_provider": "deepgram-nova-3",
-                "tts_provider": "deepgram-flux",
+                "tts_provider": "deepgram-aura-2" if aura else "deepgram-flux",
             }
             if worker_id is not None:
                 ready_event["worker_id"] = worker_id
@@ -216,7 +236,7 @@ async def stream_deepgram(
                     suppress_audio = True
                     speaking = False
                     await emit({"type": "audio.interrupted"})
-                    await tts.send(json.dumps({"type": "Interrupt"}))
+                    await tts.send(json.dumps(interrupt_message))
                     if turn_task and not turn_task.done():
                         turn_task.cancel()
 
@@ -298,6 +318,9 @@ async def stream_deepgram(
                 async for raw in tts:
                     if isinstance(raw, bytes):
                         if not suppress_audio:
+                            if not speaking:
+                                speaking = True
+                                await emit({"type": "audio.started", "sample_rate": 16000})
                             await send_audio(raw)
                         continue
                     event = json.loads(raw)
@@ -306,11 +329,20 @@ async def stream_deepgram(
                         speaking = True
                         if not suppress_audio:
                             await emit({"type": "audio.started", "sample_rate": 16000})
-                    elif kind in {"SpeechMetadata", "SpeechInterrupted"}:
-                        speaking = False
-                        if kind == "SpeechInterrupted":
+                    elif kind == "Metadata":
+                        # Aura sends connection metadata (request id); it is not
+                        # an audio boundary.
+                        continue
+                    elif kind in {
+                        "SpeechMetadata",
+                        "SpeechInterrupted",
+                        "Flushed",
+                        "Cleared",
+                    }:
+                        if kind in {"SpeechInterrupted", "Cleared"}:
                             suppress_audio = False
                             interrupt_done.set()
+                        speaking = False
                         await emit({"type": "audio.completed"})
                         if terminal_reply.is_set():
                             audio_drained.set()
@@ -343,7 +375,7 @@ async def stream_deepgram(
                             terminal_reply.set()
                         await tts.send(json.dumps({"type": "Flush"}))
                     elif event["type"] == "error":
-                        await tts.send(json.dumps({"type": "Interrupt"}))
+                        await tts.send(json.dumps(interrupt_message))
                         await emit({"type": "audio.interrupted"})
 
             async def dispatch():

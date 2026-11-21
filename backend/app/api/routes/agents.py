@@ -39,7 +39,6 @@ from app.services import (
     record_agent_version,
     unique_agent_id,
 )
-from app.voices import voice_by_id
 
 router = APIRouter(tags=["agents"], prefix="/agents")
 
@@ -51,16 +50,31 @@ def get_agent_or_404(session: Session, agent_id: str) -> Agent:
     return agent
 
 
-def _resolve_voice(voice_id: str | None, voice_name: str | None) -> tuple[str, str] | None:
+def _resolve_voice(
+    session: Session, voice_id: str | None, voice_name: str | None
+) -> tuple[str, str] | None:
     if voice_id is None:
         return None
-    voice = voice_by_id(voice_id)
-    if voice is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown voice '{voice_id}'. Use GET /voices for the catalog.",
-        )
-    return voice.id, voice.name
+    from app.voices import is_deepgram_voice, voice_catalog, voice_name_from_id
+
+    catalog = voice_catalog(session)
+    if not voice_id:
+        if catalog.items:
+            first = catalog.items[0]
+            return first.id, first.name
+        return None
+    match = next((voice for voice in catalog.items if voice.id == voice_id), None)
+    if match is not None:
+        return match.id, match.name
+    if catalog.total == 0:
+        # No live Deepgram catalog is available (no connection configured yet).
+        # Accept a real Deepgram model id so agents can be prepared offline.
+        if is_deepgram_voice(voice_id):
+            return voice_id, (voice_name or voice_name_from_id(voice_id))
+    raise HTTPException(
+        status_code=400,
+        detail=f"Unknown voice '{voice_id}'. Connect Deepgram and use GET /voices for the catalog.",
+    )
 
 
 def _delete_agent_dependencies(session: Session, agent_id: str) -> None:
@@ -197,7 +211,7 @@ def create_agent(
         raise HTTPException(status_code=409, detail=f"Agent '{agent_id}' already exists")
 
     data = payload.model_dump(exclude={"id"})
-    voice = _resolve_voice(payload.voice_id, payload.voice_name)
+    voice = _resolve_voice(session, payload.voice_id, payload.voice_name)
     if voice is not None:
         data["voice_id"], data["voice_name"] = voice
 
@@ -234,7 +248,7 @@ def update_agent(
     data.pop("voice_name", None)
 
     if "voice_id" in data:
-        voice = _resolve_voice(data["voice_id"], None)
+        voice = _resolve_voice(session, data["voice_id"], None)
         if voice is not None:
             data["voice_id"], data["voice_name"] = voice
 

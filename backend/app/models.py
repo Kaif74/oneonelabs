@@ -20,7 +20,7 @@ class ProviderConnection(SQLModel, table=True):
     kind: str = Field(max_length=16)
     endpoint: str = Field(max_length=500)
     model: str = Field(max_length=100)
-    voice: str = Field(default="flux-hannah-en", max_length=100)
+    voice: str = Field(default="aura-2-asteria-en", max_length=100)
     credentials_encrypted: str = Field(sa_column=Column(Text, nullable=False))
     status: str = Field(default="untested", max_length=16)
     updated_at: datetime = Field(default_factory=utcnow)

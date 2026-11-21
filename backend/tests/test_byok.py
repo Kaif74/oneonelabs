@@ -349,6 +349,8 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                         await self.queue.put(json.dumps({"type": "SpeechMetadata"}))
                 elif command["type"] == "Interrupt":
                     await self.queue.put(json.dumps({"type": "SpeechInterrupted"}))
+                elif command["type"] == "Clear":
+                    await self.queue.put(json.dumps({"type": "Cleared"}))
 
     monkeypatch.setattr("app.deepgram_audio.connect", SpeechSocket)
     session_id = start(client)
@@ -389,8 +391,8 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
         kwargs["additional_headers"]["Authorization"] == "Token speech-private-key"
         for _, kwargs in seen
     )
-    assert "/v2/speak?" in seen[1][0]
-    assert any(command["type"] == "Interrupt" for command in commands)
+    assert "/v1/speak?" in seen[1][0]
+    assert any(command["type"] == "Clear" for command in commands)
     assert "speech-private-key" not in json.dumps(detail)
 
 

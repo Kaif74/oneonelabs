@@ -274,12 +274,14 @@ def test_owner_safeguards(client: TestClient) -> None:
 def test_owner_can_add_member_and_api_key(client: TestClient) -> None:
     login(client, "inni@oneonelabs.dev")
     key = client.post(
-        "/api/v1/auth/api-keys", json={"name": "CI key", "role": "admin"}
+        "/api/v1/auth/api-keys",
+        json={"name": "CI key", "key_type": "role", "role": "admin"},
     )
     assert key.status_code == 201
     body = key.json()
     assert body["secret"].startswith("oneone_sk_")
     assert body["prefix"] == body["secret"][:16]
+    assert body["key_type"] == "role"
 
     client.cookies.clear()
     headers = {"Authorization": f"Bearer {body['secret']}"}
@@ -288,9 +290,52 @@ def test_owner_can_add_member_and_api_key(client: TestClient) -> None:
     assert agents.json()["total"] == 4
     assert client.get("/api/v1/auth/me", headers=headers).json()["auth_mode"] == "api_key"
 
-    revoked = client.delete(f"/api/v1/auth/api-keys/{body['id']}", headers=headers)
+    # Key management is interactive-only: even an admin legacy key is refused.
+    denied = client.delete(f"/api/v1/auth/api-keys/{body['id']}", headers=headers)
+    assert denied.status_code == 403
+
+    login(client, "inni@oneonelabs.dev")
+    revoked = client.delete(f"/api/v1/auth/api-keys/{body['id']}")
     assert revoked.status_code == 204
     assert client.get("/api/v1/agents", headers=headers).status_code == 401
+
+
+def test_scoped_key_defaults_to_agent_builder(client: TestClient) -> None:
+    login(client, "inni@oneonelabs.dev")
+    key = client.post("/api/v1/auth/api-keys", json={"name": "builder"})
+    assert key.status_code == 201
+    body = key.json()
+    assert body["key_type"] == "scoped"
+    assert body["role"] == "scoped"
+    assert "agents:read" in body["scopes"]
+    assert "agents:publish" not in body["scopes"]
+    assert body["expires_at"]
+
+    client.cookies.clear()
+    headers = {"Authorization": f"Bearer {body['secret']}"}
+    me = client.get("/api/v1/auth/me", headers=headers).json()
+    assert me["auth_mode"] == "api_key"
+    assert me["key_type"] == "scoped"
+    assert me["role"] == "scoped"
+    # A scoped key sees only its own workspace.
+    assert [item["id"] for item in me["workspaces"]] == ["ws_demo"]
+
+
+def test_legacy_viewer_key_request_retains_read_only_access(client: TestClient) -> None:
+    login(client, "inni@oneonelabs.dev")
+    key = client.post("/api/v1/auth/api-keys", json={"name": "reader", "role": "viewer"})
+    assert key.status_code == 201, key.text
+    body = key.json()
+    assert body["key_type"] == "role"
+    assert body["role"] == "viewer"
+    assert body["scopes"] == []
+
+    client.cookies.clear()
+    headers = {"Authorization": f"Bearer {body['secret']}"}
+    assert client.get("/api/v1/agents", headers=headers).status_code == 200
+    assert client.post(
+        "/api/v1/agents", json={"name": "Should not be created"}, headers=headers
+    ).status_code == 403
 
 
 def test_password_change_revokes_sessions(client: TestClient) -> None:

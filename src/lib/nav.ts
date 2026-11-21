@@ -5,6 +5,7 @@ import {
   BookOpen,
   Bot,
   ClipboardList,
+  Code2,
   FlaskConical,
   GitBranch,
   Home,
@@ -99,6 +100,7 @@ export function workspaceNavWithAgents(agents: Agent[]): NavSection[] {
 }
 
 export const workspaceFooterNav: NavItem[] = [
+  { label: "Developers", href: "/developers", icon: Code2 },
   { label: "Settings", href: "/settings", icon: Settings },
 ];
 

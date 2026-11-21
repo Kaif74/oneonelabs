@@ -10,6 +10,7 @@ from app.api.routes import (
     channels,
     conversations,
     data,
+    developers,
     end_users,
     guardrails,
     integrations,
@@ -41,6 +42,7 @@ api_router.include_router(carrier_accounts.router)
 api_router.include_router(channels.router)
 api_router.include_router(conversations.router)
 api_router.include_router(data.router)
+api_router.include_router(developers.router)
 api_router.include_router(end_users.router)
 api_router.include_router(guardrails.router)
 api_router.include_router(integrations.router)

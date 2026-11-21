@@ -18,8 +18,8 @@ archive, and restores into a freshly created PostgreSQL database and storage dir
 | Application encryption key | `ONEONE_SECRET_KEY` environment secret | Yes, stored inside the encrypted payload |
 | Published releases, conversations, transcripts, agents, provider credentials | PostgreSQL | Yes |
 | Redis sessions, tickets, leases, rate-limit counters | Redis | No; rebuildable runtime state |
-| Carrier recordings (`calls.recording_url`) | Provider-side URL only in this base | No local media to capture yet |
-| Private call recordings (`feature/private-recordings` slice) | Filesystem media inside the knowledge storage tree by default; metadata in PostgreSQL | Yes, on the default filesystem backend. S3-backed media is not archived locally |
+| Legacy recording links (`calls.recording_url`) | Provider-side URL | The archive contains the database field only |
+| Private call recordings | Filesystem media inside the knowledge storage tree by default; metadata in PostgreSQL | Yes, on the default filesystem backend. S3-backed media is not archived locally |
 | Licensing-service private signing keys | Separate service boundary | Never imported; only customer installation artifacts belong here |
 
 The archive format is versioned (`backup_format_version: 1`) and database-agnostic within
@@ -363,10 +363,9 @@ This foundation is deliberately local and portable. It does **not** implement:
   copy;
 - snapshot-consistent capture of a live multi-instance installation without the drain
   window documented above;
-- local recording/media capture (the carrier currently stores `recording_url` references);
-  the `feature/private-recordings` slice stores captured media privately, but S3 media,
-  separate recording roots outside the knowledge tree, and provider-side retention are
-  not yet part of the archive or acceptance;
+- automated backups for S3 recording media, recording roots outside the archived storage
+  tree, and provider-side media. The default filesystem recording directory is included
+  in the encrypted archive;
 - licensing-service artifacts beyond customer-visible files (no private signing keys).
 
 The `create` command already produces a single self-contained encrypted file, so an S3

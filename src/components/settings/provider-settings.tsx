@@ -84,7 +84,7 @@ export function ProviderSettings() {
           </div>
           {rotating === record.id && <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void perform(async () => { const key = rotationKey; setRotationKey(""); await rotateProviderConnection(record.id, key); setRotating(""); }, "Key rotated. Test the connection again."); }}>
             <Input aria-label={`New API key for ${record.name}`} type="password" autoComplete="new-password" required value={rotationKey} onChange={(e) => setRotationKey(e.target.value)} />
-            <Button disabled={busy || !rotationKey}>Save key</Button>
+            <Button type="submit" disabled={busy || !rotationKey}>Save key</Button>
             <Button type="button" variant="outline" onClick={() => { setRotating(""); setRotationKey(""); }}>Cancel</Button>
           </form>}
         </div>)}
@@ -98,7 +98,7 @@ export function ProviderSettings() {
           <label className="space-y-1 text-xs">Model<Input required value={model} disabled={kind === "speech"} maxLength={100} onChange={(e) => setModel(e.target.value)} /></label>
           {kind === "speech" && <label className="space-y-1 text-xs">Flux voice ID<Input required value={voice} pattern="flux-[a-z]+-(en|hi)" onChange={(e) => setVoice(e.target.value)} /></label>}
           <label className="space-y-1 text-xs">API key<Input type="password" autoComplete="new-password" required value={secret} maxLength={4096} onChange={(e) => setSecret(e.target.value)} /></label>
-          <div className="sm:col-span-2"><Button disabled={busy || loading}>Save connection</Button></div>
+          <div className="sm:col-span-2"><Button type="submit" disabled={busy || loading}>Save connection</Button></div>
         </form>
         <p className="text-xs text-muted-foreground">Custom LLM hosts require the deployment administrator to enable the hostname. Speech uses Nova-3 multilingual transcription and the selected Flux voice. Connection tests verify account authentication; they do not certify streaming, model availability or voice quality.</p>
       </CardContent>
@@ -107,7 +107,7 @@ export function ProviderSettings() {
       <CardContent><form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); void perform(() => saveAgentConnections(agentId, binding), "Agent connections saved"); }}>
         <label className="text-xs">Agent<select className={selectClass} value={agentId} onChange={(e) => setAgentId(e.target.value)}><option value="">Choose agent</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
         {(["llm", "speech"] as const).map((providerKind) => <label className="text-xs" key={providerKind}>{providerKind === "llm" ? "LLM connection" : "Speech connection"}<select className={selectClass} disabled={!agentId || bindingLoading || busy} value={binding[`${providerKind}_connection_id`] ?? ""} onChange={(e) => setBinding((prev) => ({ ...prev, [`${providerKind}_connection_id`]: e.target.value || null }))}><option value="">Unassigned</option>{connections.filter((record) => record.kind === providerKind).map((record) => <option key={record.id} value={record.id}>{record.name} ({record.status})</option>)}</select></label>)}
-        <div><Button disabled={!agentId || busy || bindingLoading}>Save agent providers</Button></div>
+        <div><Button type="submit" disabled={!agentId || busy || bindingLoading}>Save agent providers</Button></div>
       </form></CardContent>
     </Card>
   </div>;

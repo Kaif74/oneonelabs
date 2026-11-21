@@ -18,7 +18,7 @@ from sqlalchemy import create_engine, inspect
 from app.core.config import get_settings
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
-PRE_WEBHOOK_REVISION = "d4a8c2e6f1b9"
+PRE_WEBHOOK_REVISION = "a3d9f1c2b4e6"
 WEBHOOK_TABLES = {
     "webhook_delivery_jobs",
     "webhook_delivery_attempts",

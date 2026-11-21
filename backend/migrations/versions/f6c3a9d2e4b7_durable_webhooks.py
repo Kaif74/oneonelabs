@@ -1,7 +1,7 @@
 """Durable webhook delivery queue and attempt history.
 
 Revision ID: f6c3a9d2e4b7
-Revises: d4a8c2e6f1b9
+Revises: a3d9f1c2b4e6
 Create Date: 2026-11-22
 """
 
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "f6c3a9d2e4b7"
-down_revision: str | Sequence[str] | None = "d4a8c2e6f1b9"
+down_revision: str | Sequence[str] | None = "a3d9f1c2b4e6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

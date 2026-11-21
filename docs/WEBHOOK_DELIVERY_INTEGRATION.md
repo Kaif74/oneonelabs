@@ -140,14 +140,9 @@ the public webhook guide.
 
 ## Migration ancestry
 
-This branch adds revision `f6c3a9d2e4b7` (`durable webhooks`) with
-`down_revision = "d4a8c2e6f1b9"`, the current `origin/main` head.
-
-The scoped-key PR (`feature/developer-api`) must **not** branch a second head
-from `d4a8c2e6f1b9`. Before merge, order the two migrations into a single chain:
-either set the scoped-key revision's `down_revision` to `f6c3a9d2e4b7`, or rebase
-this migration onto the scoped-key revision. The combined customer schema must
-have exactly one Alembic head.
+Revision `f6c3a9d2e4b7` (durable webhooks) follows `a3d9f1c2b4e6` (developer
+API keys), which follows `d4a8c2e6f1b9` (private recordings). Merge the Developer
+API PR first so the customer schema upgrades through a single Alembic head.
 
 ## Follow-up PR
 
@@ -156,4 +151,3 @@ have exactly one Alembic head.
 * Retire the inline `deliver_event`/`emit_event` path once parity is confirmed.
 * Update the public webhook guide: at-least-once semantics, dedupe on
   `X-OneOne-Delivery`, `X-OneOne-Event-Id`, and retry/terminal behavior.
-* Reconcile the Alembic ancestry above.

@@ -689,7 +689,6 @@ def test_empty_redis_publish_is_best_effort(engine, monkeypatch) -> None:
 
 def test_celery_task_is_registered_and_routed() -> None:
     import app.webhook_tasks  # noqa: F401 - registers the task on import
-
     from app.celery_app import celery_app
 
     assert "oneone.webhook.process_delivery" in celery_app.tasks

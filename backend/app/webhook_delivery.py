@@ -13,7 +13,7 @@ enqueue time, so every retry sends byte-identical content.
 State machine::
 
     queued --claim--> running --finalize--> succeeded
-      |                    |                   
+      |                    |
       |                    +--> queued (retryable, attempts remain)
       |                    +--> failed (terminal or attempts exhausted)
       +--> blocked / cancelled (restore review or explicit stop)

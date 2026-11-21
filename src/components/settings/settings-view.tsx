@@ -1,12 +1,14 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   ArrowUpRight,
   Bell,
   Building2,
   Check,
+  Code2,
   Copy,
   CreditCard,
   Database,
@@ -73,15 +75,19 @@ import {
 } from "@/lib/oneone-api";
 import {
   createApiKey as createAuthApiKey,
+  getApiKeyCatalog,
   getWorkspaceSettings,
   inviteMember,
   listApiKeys as listAuthApiKeys,
   listMembers as listAuthMembers,
   removeMember,
   revokeApiKey,
+  rotateApiKey,
   updateMemberRole,
   updateWorkspaceSettings,
   type AuthApiKey,
+  type AuthApiKeyCatalog,
+  type AuthApiKeyPreset,
   type AuthMember,
   type WorkspaceSettings,
 } from "@/lib/oneone-auth";
@@ -110,7 +116,8 @@ type SectionId =
   | "billing"
   | "data"
   | "api-keys"
-  | "webhooks";
+  | "webhooks"
+  | "developer-api";
 
 const sections: {
   id: SectionId;
@@ -125,6 +132,7 @@ const sections: {
   { id: "data", label: "Data & privacy", icon: Database, group: "Workspace" },
   { id: "api-keys", label: "API keys", icon: KeyRound, group: "Developers" },
   { id: "webhooks", label: "Webhooks", icon: Webhook, group: "Developers" },
+  { id: "developer-api", label: "Developer API", icon: Code2, group: "Developers" },
 ];
 
 export function SettingsView() {
@@ -179,6 +187,7 @@ export function SettingsView() {
           {active === "data" ? <DataSettings /> : null}
           {active === "api-keys" ? <ApiKeysSettings /> : null}
           {active === "webhooks" ? <WebhooksSettings /> : null}
+          {active === "developer-api" ? <DeveloperApiSettings /> : null}
         </div>
       </div>
     </PageShell>
@@ -994,20 +1003,30 @@ function memberFromApi(member: AuthMember): Member {
   };
 }
 
+function expiryLabel(value: string | null): string {
+  if (!value) return "No expiry";
+  const iso = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "No expiry";
+  const days = Math.ceil((date.getTime() - Date.now()) / 86_400_000);
+  if (days < 0) return "Expired";
+  if (days === 0) return "Expires today";
+  if (days === 1) return "Expires tomorrow";
+  if (days <= 14) return `Expires in ${days} days`;
+  return `Expires ${date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}`;
+}
+
 function apiKeyFromApi(key: AuthApiKey): ApiKey {
-  const scopes =
-    key.role === "admin"
-      ? ["agents:read", "agents:write", "conversations:write"]
-      : key.role === "viewer"
-        ? ["agents:read", "conversations:read"]
-        : ["agents:read", "agents:write", "tools:invoke"];
   return {
     id: key.id,
     name: key.name,
     prefix: key.prefix,
     created: timeAgo(key.createdAt),
     lastUsed: timeAgo(key.lastUsedAt),
-    scopes,
+    expires: expiryLabel(key.expiresAt),
+    keyType: key.keyType,
+    role: key.role,
+    scopes: key.scopes,
   };
 }
 
@@ -1438,13 +1457,83 @@ interface ApiKey {
   prefix: string;
   created: string;
   lastUsed: string;
+  expires: string;
+  keyType: "role" | "scoped";
+  role: string;
   scopes: string[];
 }
 
 const initialKeys: ApiKey[] = [];
 
+function DeveloperApiSettings() {
+  const [origin, setOrigin] = React.useState("");
+  React.useEffect(() => {
+    setOrigin(window.location.origin);
+  }, []);
+  return (
+    <div className="space-y-4">
+      <Panel
+        title="Developer API"
+        description="Build agents, workflows, tests, and webhook integrations with scoped keys."
+      >
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          The Developer API is the supported subset of the OneOne HTTP API mounted under{" "}
+          <code className="font-mono">/api/v1</code>. Authenticate with{" "}
+          <code className="font-mono">Authorization: Bearer oneone_sk_…</code>. Every operation
+          requires an explicit scope; anything not in the reference is refused for scoped keys.
+        </p>
+        <div className="grid gap-2 sm:grid-cols-3">
+          <Link
+            href="/developers"
+            className="flex items-center justify-between rounded-lg border border-border px-3 py-2.5 text-[11px] font-medium transition hover:border-border-strong"
+          >
+            Developer API hub
+            <ArrowUpRight className="size-3.5 text-muted-foreground" />
+          </Link>
+          <a
+            href="/api/v1/openapi.json"
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center justify-between rounded-lg border border-border px-3 py-2.5 font-mono text-[11px] transition hover:border-border-strong"
+          >
+            openapi.json
+            <ExternalLink className="size-3.5 text-muted-foreground" />
+          </a>
+          <a
+            href="/llms.txt"
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center justify-between rounded-lg border border-border px-3 py-2.5 font-mono text-[11px] transition hover:border-border-strong"
+          >
+            llms.txt
+            <ExternalLink className="size-3.5 text-muted-foreground" />
+          </a>
+        </div>
+        {origin ? (
+          <p className="text-[10px] text-subtle-foreground">
+            Installation base URL: <code className="font-mono">{origin}</code>
+          </p>
+        ) : null}
+      </Panel>
+
+      <Panel
+        title="Scope model"
+        description="Scoped keys are default-deny. The Agent Builder preset covers drafting only."
+      >
+        <ul className="space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
+          <li>• Agent Builder (default, 7 days): agent drafts, workflow read/replace, procedures, guardrails, tools, and binding existing provider connections.</li>
+          <li>• Opt-in: publishing (<code className="font-mono">agents:publish</code>) and scripted test execution (<code className="font-mono">tests:run</code>).</li>
+          <li>• Interactive-only, for every key: key management, workspace switching, account changes, team administration, licensing, and webhook signing secrets.</li>
+          <li>• Provider credentials, live dialing, campaign dispatch, and destructive operations are never granted to scoped keys.</li>
+        </ul>
+      </Panel>
+    </div>
+  );
+}
+
 function ApiKeysSettings() {
   const [keys, setKeys] = React.useState<ApiKey[]>(initialKeys);
+  const [catalog, setCatalog] = React.useState<AuthApiKeyCatalog | null>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [revealed, setRevealed] = React.useState<{ name: string; secret: string } | null>(null);
   const [busyId, setBusyId] = React.useState<string | null>(null);
@@ -1454,8 +1543,12 @@ function ApiKeysSettings() {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const remote = await listAuthApiKeys();
+      const [remote, scopeCatalog] = await Promise.all([
+        listAuthApiKeys(),
+        getApiKeyCatalog(),
+      ]);
       setKeys(remote.filter((key) => !key.revokedAt).map(apiKeyFromApi));
+      setCatalog(scopeCatalog);
       setError(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not load API keys.");
@@ -1484,11 +1577,35 @@ function ApiKeysSettings() {
     }
   }
 
-  async function handleCreate(input: { name: string; scope: string }) {
-    const role =
-      input.scope === "read" ? "viewer" : input.scope === "all" ? "admin" : "member";
+  async function handleRotate(key: ApiKey) {
+    if (busyId) return;
+    setBusyId(key.id);
     try {
-      const created = await createAuthApiKey({ name: input.name, role });
+      const replacement = await rotateApiKey(key.id);
+      setKeys((current) => [apiKeyFromApi(replacement), ...current]);
+      setRevealed({ name: replacement.name, secret: replacement.secret });
+      toast.success("Replacement key created", {
+        description: "Verify the new key, then revoke the old one.",
+      });
+    } catch (cause) {
+      toast.error("Could not rotate the key", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleCreate(input: {
+    name: string;
+    keyType: "role" | "scoped";
+    role: string;
+    preset?: string;
+    scopes?: string[];
+    expiresInDays?: number;
+  }) {
+    try {
+      const created = await createAuthApiKey(input);
       setKeys((current) => [apiKeyFromApi(created), ...current]);
       setRevealed({ name: created.name, secret: created.secret });
       toast.success("API key created", {
@@ -1537,7 +1654,7 @@ function ApiKeysSettings() {
       ) : null}
       <Panel
         title="API keys"
-        description="Authenticate server-side SDK calls and webhook management."
+        description="Scoped credentials for the Developer API and server-side SDK calls."
         footer={
           <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
             <Plus className="size-3.5" /> Create key
@@ -1572,23 +1689,34 @@ function ApiKeysSettings() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[11px] font-medium">{key.name}</span>
-                    <Badge variant="success">Active</Badge>
+                    {key.keyType === "scoped" ? (
+                      <Badge variant="success">Scoped</Badge>
+                    ) : (
+                      <Badge variant="outline">Legacy role · {key.role}</Badge>
+                    )}
                   </div>
                   <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
                     {key.prefix}••••••••••••
                   </div>
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {key.scopes.map((scope) => (
-                      <span
-                        key={scope}
-                        className="rounded bg-surface-strong px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground"
-                      >
-                        {scope}
-                      </span>
-                    ))}
-                  </div>
+                  {key.keyType === "scoped" ? (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {key.scopes.map((scope) => (
+                        <span
+                          key={scope}
+                          className="rounded bg-surface-strong px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground"
+                        >
+                          {scope}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="mt-1.5 text-[9px] text-muted-foreground">
+                      Role-based key. Prefer a scoped key for new integrations.
+                    </div>
+                  )}
                   <div className="mt-1.5 text-[9px] text-subtle-foreground">
                     Created {key.created} · Last used {key.lastUsed}
+                    {key.keyType === "scoped" ? ` · ${key.expires}` : ""}
                   </div>
                 </div>
                 <div className="flex items-center gap-1">
@@ -1600,7 +1728,15 @@ function ApiKeysSettings() {
                       toast.success("Key prefix copied");
                     }}
                   >
-                    <Copy className="size-3" /> Copy
+                    <Copy className="size-3" /> Copy prefix
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={busyId === key.id}
+                    onClick={() => void handleRotate(key)}
+                  >
+                    Rotate
                   </Button>
                   <Button
                     variant="ghost"
@@ -1628,8 +1764,10 @@ function ApiKeysSettings() {
           <Lock className="size-3.5 text-[#6d3fc0]" /> Keys are shown once
         </div>
         <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-          Store keys in a secret manager. Requests are scoped, rate-limited, and logged in the
-          audit trail. Rotate a key by creating a new one and revoking the old key.
+          Store keys in a secret manager. Requests are scope-checked, rate-limited, and attributed
+          to the key in the automation audit trail. Key management, workspace switching, account
+          changes, team administration, and licensing always require an interactive session. Rotate
+          a key by creating a replacement, verifying it, then revoking the original.
         </p>
       </div>
 
@@ -1637,6 +1775,7 @@ function ApiKeysSettings() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         onCreate={handleCreate}
+        catalog={catalog}
       />
     </div>
   );
@@ -1646,14 +1785,50 @@ function CreateKeyDialog({
   open,
   onOpenChange,
   onCreate,
+  catalog,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (input: { name: string; scope: string }) => Promise<boolean>;
+  onCreate: (input: {
+    name: string;
+    keyType: "role" | "scoped";
+    role: string;
+    preset?: string;
+    scopes?: string[];
+    expiresInDays?: number;
+  }) => Promise<boolean>;
+  catalog: AuthApiKeyCatalog | null;
 }) {
   const [name, setName] = React.useState("");
-  const [scope, setScope] = React.useState("all");
+  const [keyType, setKeyType] = React.useState<"role" | "scoped">("scoped");
+  const [role, setRole] = React.useState("member");
+  const [preset, setPreset] = React.useState("agent-builder");
+  const [customScopes, setCustomScopes] = React.useState<string[]>([]);
+  const [expiresInDays, setExpiresInDays] = React.useState("7");
   const [busy, setBusy] = React.useState(false);
+
+  const presets: AuthApiKeyPreset[] = catalog?.presets ?? [];
+  const selectedPreset = presets.find((item) => item.id === preset);
+  const scopes = preset === "custom" ? customScopes : selectedPreset?.scopes ?? [];
+
+  React.useEffect(() => {
+    if (open) {
+      setPreset(catalog?.defaultPreset ?? "agent-builder");
+    }
+  }, [open, catalog]);
+
+  React.useEffect(() => {
+    if (preset === "custom") return;
+    const ttl = presets.find((item) => item.id === preset)?.ttlDays ?? 7;
+    setExpiresInDays(String(ttl));
+    // presets is derived from catalog; re-run when the preset changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preset, catalog]);
+
+  const scopeGroups = Array.from(
+    new Set((catalog?.scopes ?? []).map((scope) => scope.group))
+  );
+  const canSubmit = name.trim().length > 0 && (keyType === "role" || scopes.length > 0);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1661,7 +1836,8 @@ function CreateKeyDialog({
         <DialogHeader>
           <DialogTitle>Create API key</DialogTitle>
           <DialogDescription>
-            Scope the key to the smallest set of permissions it needs.
+            Scope the key to the smallest set of permissions it needs. Scoped keys expire;
+            the Agent Builder preset lasts {presets.find((item) => item.id === "agent-builder")?.ttlDays ?? 7} days.
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
@@ -1669,26 +1845,120 @@ function CreateKeyDialog({
             <Input
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="CI pipeline"
+              placeholder="Coding agent"
             />
           </Field>
-          <Field label="Permissions">
-            <Select value={scope} onValueChange={setScope}>
+          <Field label="Key type">
+            <Select value={keyType} onValueChange={(value) => setKeyType(value as "role" | "scoped")}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">Full access</SelectItem>
-                <SelectItem value="read">Read only</SelectItem>
-                <SelectItem value="calls">Calls + conversations</SelectItem>
-                <SelectItem value="config">Agent configuration</SelectItem>
+                <SelectItem value="scoped">Scoped (recommended)</SelectItem>
+                <SelectItem value="role">Legacy role-based</SelectItem>
               </SelectContent>
             </Select>
           </Field>
+
+          {keyType === "scoped" ? (
+            <>
+              <Field label="Preset">
+                <Select value={preset} onValueChange={setPreset}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {presets.map((item) => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.name}
+                      </SelectItem>
+                    ))}
+                    <SelectItem value="custom">Custom scopes</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              {preset !== "custom" && selectedPreset ? (
+                <p className="text-[10px] leading-relaxed text-muted-foreground">
+                  {selectedPreset.description}
+                </p>
+              ) : null}
+              {preset === "custom" ? (
+                <div className="max-h-64 space-y-3 overflow-y-auto rounded-lg border border-border p-3">
+                  {scopeGroups.map((group) => (
+                    <div key={group} className="space-y-1.5">
+                      <div className="text-[9px] uppercase tracking-[0.06em] text-subtle-foreground">
+                        {group}
+                      </div>
+                      {(catalog?.scopes ?? [])
+                        .filter((scope) => scope.group === group)
+                        .map((scope) => (
+                          <label
+                            key={scope.name}
+                            className="flex cursor-pointer items-start gap-2 text-[10px]"
+                          >
+                            <input
+                              type="checkbox"
+                              className="mt-0.5"
+                              checked={customScopes.includes(scope.name)}
+                              onChange={(event) =>
+                                setCustomScopes((current) =>
+                                  event.target.checked
+                                    ? [...current, scope.name]
+                                    : current.filter((item) => item !== scope.name)
+                                )
+                              }
+                            />
+                            <span>
+                              <span className="font-mono text-foreground">{scope.name}</span>
+                              <span className="block text-muted-foreground">{scope.description}</span>
+                            </span>
+                          </label>
+                        ))}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-1">
+                  {scopes.map((scope) => (
+                    <span
+                      key={scope}
+                      className="rounded bg-surface-strong px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground"
+                    >
+                      {scope}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <Field label="Lifetime (days)" description="Whole number between 1 and 3650 days.">
+                <Input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={expiresInDays}
+                  onChange={(event) => setExpiresInDays(event.target.value)}
+                />
+              </Field>
+            </>
+          ) : (
+            <Field label="Role">
+              <Select value={role} onValueChange={setRole}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="admin">Admin · manage workspace</SelectItem>
+                  <SelectItem value="member">Editor · build and publish</SelectItem>
+                  <SelectItem value="viewer">Viewer · read only</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+          )}
+
           <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2.5 text-[10px] leading-relaxed text-muted-foreground">
             <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
-            The key inherits the workspace's data residency and is invalidated if the member who
-            created it is removed.
+            Key management, workspace switching, account changes, team administration, and
+            licensing always require an interactive session. Publishing and scripted test
+            execution are opt-in scopes, not part of the Agent Builder preset.
           </div>
         </DialogBody>
         <DialogFooter>
@@ -1698,11 +1968,20 @@ function CreateKeyDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={!name.trim() || busy}
+            disabled={!canSubmit || busy}
             onClick={() => {
               if (busy) return;
               setBusy(true);
-              void onCreate({ name: name.trim(), scope })
+              void onCreate({
+                name: name.trim(),
+                keyType,
+                role,
+                preset: keyType === "scoped" ? preset : undefined,
+                scopes:
+                  keyType === "scoped" && preset === "custom" ? customScopes : undefined,
+                expiresInDays:
+                  keyType === "scoped" ? Number(expiresInDays) || undefined : undefined,
+              })
                 .then((ok) => {
                   if (ok) setName("");
                 })

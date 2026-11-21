@@ -46,9 +46,33 @@ interface ApiKey {
   name: string;
   prefix: string;
   role: string;
+  key_type?: "role" | "scoped";
+  scopes?: string[];
+  expires_at?: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
   created_at: string;
+}
+
+interface ApiKeyScope {
+  name: string;
+  description: string;
+  group: string;
+  in_preset: boolean;
+}
+
+interface ApiKeyPreset {
+  id: string;
+  name: string;
+  description: string;
+  scopes: string[];
+  ttl_days: number | null;
+}
+
+interface ApiKeyCatalogResponse {
+  presets: ApiKeyPreset[];
+  scopes: ApiKeyScope[];
+  default_preset: string;
 }
 
 export interface AuthMember {
@@ -66,9 +90,33 @@ export interface AuthApiKey {
   name: string;
   prefix: string;
   role: string;
+  keyType: "role" | "scoped";
+  scopes: string[];
+  expiresAt: string | null;
   lastUsedAt: string | null;
   revokedAt: string | null;
   createdAt: string;
+}
+
+export interface AuthApiKeyScope {
+  name: string;
+  description: string;
+  group: string;
+  inPreset: boolean;
+}
+
+export interface AuthApiKeyPreset {
+  id: string;
+  name: string;
+  description: string;
+  scopes: string[];
+  ttlDays: number | null;
+}
+
+export interface AuthApiKeyCatalog {
+  presets: AuthApiKeyPreset[];
+  scopes: AuthApiKeyScope[];
+  defaultPreset: string;
 }
 
 export class AuthApiError extends Error {
@@ -129,9 +177,31 @@ function mapApiKey(key: ApiKey): AuthApiKey {
     name: key.name,
     prefix: key.prefix,
     role: key.role,
+    keyType: key.key_type === "scoped" ? "scoped" : "role",
+    scopes: key.scopes ?? [],
+    expiresAt: key.expires_at ?? null,
     lastUsedAt: key.last_used_at,
     revokedAt: key.revoked_at,
     createdAt: key.created_at,
+  };
+}
+
+function mapApiKeyCatalog(catalog: ApiKeyCatalogResponse): AuthApiKeyCatalog {
+  return {
+    defaultPreset: catalog.default_preset,
+    presets: catalog.presets.map((preset) => ({
+      id: preset.id,
+      name: preset.name,
+      description: preset.description,
+      scopes: preset.scopes,
+      ttlDays: preset.ttl_days,
+    })),
+    scopes: catalog.scopes.map((scope) => ({
+      name: scope.name,
+      description: scope.description,
+      group: scope.group,
+      inPreset: scope.in_preset,
+    })),
   };
 }
 
@@ -401,14 +471,36 @@ export async function listApiKeys(): Promise<AuthApiKey[]> {
   return keys.map(mapApiKey);
 }
 
+export async function getApiKeyCatalog(): Promise<AuthApiKeyCatalog> {
+  return mapApiKeyCatalog(await authRequest<ApiKeyCatalogResponse>("/auth/api-keys/catalog"));
+}
+
 export async function createApiKey(input: {
   name: string;
-  role: string;
+  keyType?: "role" | "scoped";
+  role?: string;
+  preset?: string;
+  scopes?: string[];
+  expiresInDays?: number;
 }): Promise<AuthApiKey & { secret: string }> {
+  const body: Record<string, unknown> = { name: input.name };
+  if (input.keyType) body.key_type = input.keyType;
+  if (input.role) body.role = input.role;
+  if (input.preset) body.preset = input.preset;
+  if (input.scopes) body.scopes = input.scopes;
+  if (input.expiresInDays) body.expires_in_days = input.expiresInDays;
   const key = await authRequest<ApiKey & { secret: string }>("/auth/api-keys", {
     method: "POST",
-    body: { name: input.name, role: input.role },
+    body,
   });
+  return { ...mapApiKey(key), secret: key.secret };
+}
+
+export async function rotateApiKey(keyId: string): Promise<AuthApiKey & { secret: string }> {
+  const key = await authRequest<ApiKey & { secret: string }>(
+    `/auth/api-keys/${encodeURIComponent(keyId)}/rotate`,
+    { method: "POST" }
+  );
   return { ...mapApiKey(key), secret: key.secret };
 }
 

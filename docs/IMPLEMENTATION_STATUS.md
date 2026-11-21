@@ -74,12 +74,13 @@ license expiry cancel `queued`/`claimed` work, while `dialing` is the documented
 in-flight boundary. Restore quarantine blocks active jobs for explicit review, and
 retention/diagnostics/backup counts cover the new records.
 
-The `feature/private-recordings` slice (base: the `feature/durable-campaign-dispatch`
-head `aeb34e7`, because campaign recording must share the same call/recording
-boundary) adds consent-gated private call recordings. Customer migration
-`d4a8c2e6f1b9` (previous head `c9a7e3f1b2d4`) adds workspace recording
-configuration and `call_recording_policies`, `recording_consent_events`,
-`call_recordings` and `recording_jobs`. The per-call policy is an immutable
+The `feature/private-recordings` slice started from the campaign head `aeb34e7`
+(PR #12) so campaign recording shares the same call/recording boundary. PR #12 has
+since merged to `main`; the recording branch was merged with latest `main`
+(`9584862`) before final verification. It adds consent-gated private call
+recordings. Customer migration `d4a8c2e6f1b9` (previous head `c9a7e3f1b2d4`) adds
+workspace recording configuration and `call_recording_policies`,
+`recording_consent_events`, `call_recordings` and `recording_jobs`. The per-call policy is an immutable
 snapshot created with the call row; disclosure and consent are separate typed,
 append-only, deduplicated evidence. A `ready` policy enqueues a durable **start**
 job (never a carrier call from a webhook); the start worker claims it, calls the

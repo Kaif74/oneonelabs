@@ -39,6 +39,7 @@ from app.models import (
     CampaignAttempt,
     CampaignDispatchJob,
     RecordingJob,
+    WebhookDeliveryJob,
 )
 from app.voice_registry import WORKERS_KEY
 
@@ -973,6 +974,146 @@ def check_campaign_dispatch(ctx: DiagnosticContext) -> ProbeResult:
     )
 
 
+def check_webhook_delivery(ctx: DiagnosticContext) -> ProbeResult:
+    """Report durable webhook delivery queue and lease health.
+
+    Read-only: it never claims, delivers, requeues or inspects a payload. It
+    surfaces expired leases, a stalled queue and deliveries parked for operator
+    review after a restore. No endpoint secret or response body is read.
+    """
+
+    missing = _missing_sqlite_file(ctx)
+    if missing is not None:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                "Webhook delivery state cannot be read because the SQLite database "
+                "file is missing."
+            ),
+            remediation="Initialize the development database before checking webhook workers.",
+            details={"database_available": False, "schema_ready": False},
+        )
+    now = ctx.now()
+    try:
+        with _engine_scope(ctx) as engine:
+            inspector = inspect(engine)
+            if not inspector.has_table(
+                "webhook_delivery_jobs"
+            ) or not inspector.has_table("webhook_delivery_attempts"):
+                return ProbeResult(
+                    status="failed",
+                    summary="Webhook delivery tables are missing.",
+                    remediation=(
+                        "Apply the latest database migrations before enabling webhook "
+                        "workers."
+                    ),
+                    details={"schema_ready": False},
+                )
+            with Session(engine) as session:
+                counts = {
+                    str(status): int(count)
+                    for status, count in session.exec(
+                        select(WebhookDeliveryJob.status, func.count()).group_by(
+                            WebhookDeliveryJob.status
+                        )
+                    ).all()
+                }
+                expired = int(
+                    session.exec(
+                        select(func.count())
+                        .select_from(WebhookDeliveryJob)
+                        .where(
+                            WebhookDeliveryJob.status == "running",
+                            or_(
+                                WebhookDeliveryJob.lease_expires_at.is_(None),
+                                WebhookDeliveryJob.lease_expires_at < now,
+                            ),
+                        )
+                    ).one()
+                    or 0
+                )
+                grace = timedelta(
+                    seconds=max(1, int(ctx.settings.webhook_delivery_grace_seconds))
+                )
+                stalled = int(
+                    session.exec(
+                        select(func.count())
+                        .select_from(WebhookDeliveryJob)
+                        .where(
+                            WebhookDeliveryJob.status == "queued",
+                            WebhookDeliveryJob.available_at <= now,
+                            WebhookDeliveryJob.updated_at < now - grace,
+                        )
+                    ).one()
+                    or 0
+                )
+    except Exception as exc:  # noqa: BLE001 - surfaced as a bounded probe
+        return _exception_result(
+            ctx,
+            exc,
+            failure_summary="Could not read webhook delivery health.",
+            remediation=(
+                "Verify database connectivity and the durable webhook migration, then "
+                "rerun diagnostics."
+            ),
+        )
+
+    details = {
+        "jobs": counts,
+        "expired_leases": expired,
+        "stalled_queued": stalled,
+        "blocked_for_review": counts.get("blocked", 0),
+        "failed_deliveries": counts.get("failed", 0),
+    }
+    if expired:
+        return ProbeResult(
+            status="failed",
+            summary=(
+                f"{expired} webhook delivery lease(s) expired; recovery has not "
+                "requeued them."
+            ),
+            remediation=(
+                "Start webhook-recovery or run `python -m app.webhook_recovery`, then "
+                "confirm the queue drains."
+            ),
+            details=details,
+        )
+    if stalled:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                f"{stalled} eligible webhook delivery job(s) have not been dispatched; "
+                "the webhook worker may be stopped."
+            ),
+            remediation=(
+                "Start webhook-worker, confirm queue depth falls, and check the worker "
+                "logs and Redis connectivity."
+            ),
+            details=details,
+        )
+    if details["blocked_for_review"]:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                f"{details['blocked_for_review']} webhook delivery job(s) are parked for "
+                "operator review after a restore."
+            ),
+            remediation=(
+                "Review the restored webhook deliveries and explicitly resume the ones "
+                "that should be delivered."
+            ),
+            details=details,
+        )
+    return ProbeResult(
+        status="healthy",
+        summary=(
+            f"Webhook delivery is idle or progressing; jobs {counts or {}}; no expired "
+            "leases."
+        ),
+        details=details,
+    )
+
+
 def check_recording_storage(ctx: DiagnosticContext) -> ProbeResult:
     """Report private recording storage and durable job health.
 
@@ -1634,6 +1775,13 @@ def default_checks(*, include_external: bool = False) -> list[CheckSpec]:
             "recordings",
             "Private recording storage and job readiness",
             check_recording_storage,
+            depends_on=("DB-001", "SCHEMA-001"),
+        ),
+        _spec(
+            "WEBHOOK-001",
+            "webhooks",
+            "Durable webhook delivery queue and lease readiness",
+            check_webhook_delivery,
             depends_on=("DB-001", "SCHEMA-001"),
         ),
     ]

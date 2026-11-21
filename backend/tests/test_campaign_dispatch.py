@@ -1514,3 +1514,43 @@ def test_callback_between_timeout_and_ambiguity_marking_wins(
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         assert session.exec(select(CampaignAttempt)).one().status == expected
         assert session.get(CampaignDispatchJob, run.job_ids[0]).status == expected
+
+
+def test_terminal_callback_releases_capacity_after_contact_history_deletion(engine, monkeypatch):
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        run = enqueue_run(
+            session,
+            session.get(OutboundCampaign, "camp_dispatch"),
+            limit=1,
+            now=FIXED_NOW,
+            publish=lambda *_: True,
+        )
+    process_job(
+        run.job_ids[0],
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        now=FIXED_NOW,
+        dialer=_fake_dialer(),
+        publish=lambda *_: True,
+    )
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        attempt = session.exec(select(CampaignAttempt)).one()
+        call = session.get(Call, attempt.call_id)
+        session.delete(attempt)
+        session.flush()
+        session.delete(session.get(CampaignDispatchJob, run.job_ids[0]))
+        session.flush()
+        session.delete(
+            session.exec(
+                select(CampaignContact).where(CampaignContact.campaign_id == "camp_dispatch")
+            ).one()
+        )
+        session.commit()
+        call.status = "completed"
+        call.outcome = "Completed"
+        session.add(call)
+        assert sync_attempt_for_call(session, call, received_at=FIXED_NOW) == "missing"
+        session.commit()
+        assert not release_voice_reservation(call.voice_reservation_id, call.workspace_id)

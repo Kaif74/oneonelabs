@@ -600,6 +600,7 @@ def test_postgres_campaign_unsent_failure_preserves_foreign_keys(pg_engine, monk
                 id=number_id,
                 workspace_id=workspace_id,
                 number="+14155550199",
+                label="Dispatch review",
                 provider="Telnyx",
                 status="active",
                 agent_id=agent_id,

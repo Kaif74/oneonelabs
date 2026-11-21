@@ -24,6 +24,10 @@
   51.90 s, including both late active and terminal callback cases.
 - Python lint and whitespace checks passed. Full backend, frontend, migrations,
   PostgreSQL/Redis and encrypted backup/restore checks run on the updated PR head.
+- Follow-up terminal-callback cleanup regression: **1 passed** (2.26 s). Calls
+  release reserved capacity even when contact/attempt history has been deleted.
+- The first CI integration run caught a missing required phone label in the new
+  PostgreSQL fixture; the fixture now supplies it. All existing Redis checks passed.
 - No paid calls were made. Docker is unavailable in this review host, so the Linux
   campaign harness was not rerun here. Its earlier author-run result below remains
   separate from this review. Real carrier qualification remains outstanding.

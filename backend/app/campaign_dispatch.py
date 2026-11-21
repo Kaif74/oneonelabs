@@ -1166,6 +1166,10 @@ def sync_attempt_for_call(
         .execution_options(populate_existing=True)
     ).first()
     if attempt is None:
+        # Contact deletion/retention may remove bookkeeping before a delayed
+        # terminal callback. The surviving call must still release its capacity.
+        if is_terminal(call.status):
+            _release_call_reservation(call)
         return "missing"
     if attempt.workspace_id != call.workspace_id:
         return "mismatch"

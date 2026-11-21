@@ -22,6 +22,22 @@ strict about *capture*:
 Per number, `PhoneNumber.recording_enabled` (default `true`) can opt a line out;
 `PhoneNumber.consent_message` overrides the workspace disclosure text.
 
+Authorized workspace administrators can read and update the workspace recording
+configuration through the typed retention API (the same endpoint that manages
+conversation retention):
+
+```
+GET   /api/v1/data/retention
+PATCH /api/v1/data/retention
+      { "recording_enabled": true,
+        "recording_consent_mode": "disclosure",
+        "recording_retention_days": 90,
+        "recording_disclosure_text": "..." }
+```
+
+Settings changes apply to new calls; an in-flight call keeps its immutable policy
+snapshot. The settings view exposes the same controls.
+
 Capture process settings (all `ONEONE_`-prefixed):
 
 - `ONEONE_RECORDING_STORAGE_BACKEND`: `filesystem` (default) or `s3`.

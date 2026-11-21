@@ -665,7 +665,10 @@ def api_key_catalog(principal: AdminDep) -> ApiKeyCatalog:
 
 
 def _key_create_options(payload: ApiKeyCreate) -> dict[str, object]:
-    if payload.key_type == "role":
+    legacy_request = (
+        "role" in payload.model_fields_set and "key_type" not in payload.model_fields_set
+    )
+    if payload.key_type == "role" or legacy_request:
         return {"role": payload.role, "scopes": None, "ttl_days": None}
     if payload.scopes is not None:
         scopes = validate_scopes(payload.scopes)

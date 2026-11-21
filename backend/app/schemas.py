@@ -1685,7 +1685,7 @@ class ApiKeyCreated(ApiKeyRead):
 
 class ApiKeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    # A scoped key is the default. ``role`` is retained for legacy keys.
+    # An explicit role without key_type retains the legacy request behavior.
     key_type: Literal["role", "scoped"] = "scoped"
     role: Literal["admin", "member", "viewer"] = "admin"
     preset: str | None = "agent-builder"

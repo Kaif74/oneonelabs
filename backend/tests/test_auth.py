@@ -321,6 +321,23 @@ def test_scoped_key_defaults_to_agent_builder(client: TestClient) -> None:
     assert [item["id"] for item in me["workspaces"]] == ["ws_demo"]
 
 
+def test_legacy_viewer_key_request_retains_read_only_access(client: TestClient) -> None:
+    login(client, "inni@oneonelabs.dev")
+    key = client.post("/api/v1/auth/api-keys", json={"name": "reader", "role": "viewer"})
+    assert key.status_code == 201, key.text
+    body = key.json()
+    assert body["key_type"] == "role"
+    assert body["role"] == "viewer"
+    assert body["scopes"] == []
+
+    client.cookies.clear()
+    headers = {"Authorization": f"Bearer {body['secret']}"}
+    assert client.get("/api/v1/agents", headers=headers).status_code == 200
+    assert client.post(
+        "/api/v1/agents", json={"name": "Should not be created"}, headers=headers
+    ).status_code == 403
+
+
 def test_password_change_revokes_sessions(client: TestClient) -> None:
     response = client.post(
         "/api/v1/auth/password",

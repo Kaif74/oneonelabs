@@ -19,6 +19,7 @@ archive, and restores into a freshly created PostgreSQL database and storage dir
 | Published releases, conversations, transcripts, agents, provider credentials | PostgreSQL | Yes |
 | Redis sessions, tickets, leases, rate-limit counters | Redis | No; rebuildable runtime state |
 | Carrier recordings (`calls.recording_url`) | Provider-side URL only in this base | No local media to capture yet |
+| Private call recordings (`feature/private-recordings` slice) | Filesystem media inside the knowledge storage tree by default; metadata in PostgreSQL | Yes, on the default filesystem backend. S3-backed media is not archived locally |
 | Licensing-service private signing keys | Separate service boundary | Never imported; only customer installation artifacts belong here |
 
 The archive format is versioned (`backup_format_version: 1`) and database-agnostic within
@@ -95,31 +96,36 @@ the command line. `pg_dump`/`pg_restore` receive credentials through a temporary
 
 PostgreSQL gives the database dump a single consistent snapshot. The storage tree is a
 separate filesystem, so the two stores are made consistent by a short bounded maintenance
-window: stop API admission first, drain voice sessions and let in-flight knowledge jobs
-finish, then capture. No new API write is accepted while the dump runs.
+window: pause campaigns, stop API admission, drain voice sessions and let in-flight
+knowledge and recording jobs finish, then capture. No new API write is accepted while the dump runs.
 
 `create` refuses to run when `runtime_sessions.status='active'`, `knowledge_jobs.status`
 is `queued`/`running`, `knowledge_index_jobs.status` is `queued`/`running`, a call is
 `in_progress`, an `outbound_campaigns` row is `running`, or a campaign dispatch job is
-`queued`/`claimed`/`dialing`/`accepted`/`ambiguous`.
+`queued`/`claimed`/`dialing`/`accepted`/`ambiguous`, or a recording job is
+`queued`/`running`.
 `--allow-in-flight` captures anyway and records the counts. Restore quarantines captured
 in-flight work **unconditionally**, whether or not the flag was used; the flag only relaxes
 the capture-time gate and downgrades row-count/release drift to warnings. Capture also
 re-reads the installation identity after the dump and refuses the archive if an identity
 rotation or activation raced the capture.
 
-Recommended sequence (Compose):
+Recommended sequence (Compose): pause campaigns in the UI first, and let queued
+recording transfers/deletions finish. Resolve any failed cleanup separately; the
+backup retains its intent but cannot complete provider deletion without credentials.
 
 ```powershell
 # 1. Stop new UI/API writes.
 docker compose stop frontend backend
+# Prevent durable dispatch/recovery from admitting new calls or scheduling media work.
+docker compose stop campaign-worker campaign-recovery recording-recovery
 
 # 2. Drain voice workers; SIGTERM stops admission and lets active calls finish.
 docker compose stop -t 180 voice-worker-a voice-worker-b
 
 # 3. Let document and index-build jobs finish, then stop the workers and recovery loop.
 #    knowledge-worker serves both job kinds; no separate index worker exists.
-docker compose stop -t 600 knowledge-worker knowledge-recovery
+docker compose stop -t 600 knowledge-worker knowledge-recovery recording-worker
 
 # 4. Confirm the database is idle and capture.
 # preflight exits 6 when in-flight or dispatch-capable work remains.
@@ -358,6 +364,9 @@ This foundation is deliberately local and portable. It does **not** implement:
 - snapshot-consistent capture of a live multi-instance installation without the drain
   window documented above;
 - local recording/media capture (the carrier currently stores `recording_url` references);
+  the `feature/private-recordings` slice stores captured media privately, but S3 media,
+  separate recording roots outside the knowledge tree, and provider-side retention are
+  not yet part of the archive or acceptance;
 - licensing-service artifacts beyond customer-visible files (no private signing keys).
 
 The `create` command already produces a single self-contained encrypted file, so an S3

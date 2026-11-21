@@ -1,5 +1,88 @@
 # Verification record — 2026-11-18
 
+## PR #13 owner review - 2026-11-21
+
+- Reproduced five recording lifecycle bugs before fixes: late start responses
+  reversing withdrawal, stale retrieval leaving untracked media, failed cleanup
+  declaring deletion complete, unknown recording SIDs lost after withdrawal, and
+  consent evidence keys exceeding PostgreSQL's limit.
+- Added signed disclosure/DTMF journeys, playback/export expiry and full-range
+  HTTP checks, private-S3 refusal, conversation-retention cleanup, and recording
+  backup/restore quarantine coverage. The recording/carrier focused run passed
+  **88 tests** before the additional restore/expiry cases were added.
+- Added opt-in real Celery subprocess acceptance under the restricted PostgreSQL
+  role and real Redis, covering duplicate starts, retrieval, stop/delete and
+  withdrawal during a pending start. These run in the PR integration gate.
+- Added Compose recording worker/recovery services and shared storage settings;
+  both Compose configurations validate with `.env.example`.
+- Isolated recording/retention/backup suite: **67 passed** in 60.07 s. Additional
+  consent replay regressions passed. Python lint and whitespace checks pass.
+- Updated Next.js from 16.4.3 to the assessed safe patch 16.4.6. `npm ci` reports
+  zero vulnerabilities; type checking and the production build pass (24 pages).
+  Complete regression checks run again on the final PR head.
+- Broader local backend checkpoint: **556 passed, 20 skipped** (770.90 s).
+  The new stop-authentication failure regression passes independently.
+- First real-worker CI attempt exposed that the harness omitted recovery for
+  deferred retrieval. The acceptance harness now starts both real processes,
+  matching the Compose deployment, and includes persisted job state on timeout.
+- Real PostgreSQL/Redis acceptance passed **16 tests**, including the two real
+  Celery/recovery recording lifecycles. A final storage audit also reproduced and
+  fixed cleanup of partial atomic-write files after worker crashes. The complete
+  recording suite then passed **49 tests** in 45.93 s.
+- No paid provider, carrier, cloud, or object-storage requests were made. Live
+  Twilio/S3 qualification and the certified concurrency soak remain outstanding.
+
+## Private call recordings - 2026-11-21
+
+Branch `feature/private-recordings`, originally stacked on the actual campaign head
+`aeb34e798ef7df81930521642d38fb2a473a48c7`. PR #12 has since merged to `main`;
+the branch was merged with latest `main` (`9584862`, which contains the campaign
+fixes `4104029`, `b37472d`, `9d9b709`) so the combined schema and campaign
+recording integration are verified together. The slice deliberately reuses the
+campaign call/outbound boundary so inbound, individual outbound and campaign calls
+share one recording contract. New customer migration `d4a8c2e6f1b9` (previous head
+`c9a7e3f1b2d4`) adds workspace recording configuration plus
+`call_recording_policies`, `recording_consent_events`, `call_recordings` and
+`recording_jobs`. Alembic reports a single head, `d4a8c2e6f1b9`.
+
+| Check | Result |
+| --- | --- |
+| Focused recording suite | 35 passed (`tests/test_recordings.py` 30, `tests/test_recording_review.py` 5) |
+| Recording migration round trip (SQLite) | 1 passed (`tests/test_recording_migration.py`); upgrade/downgrade/upgrade through `d4a8c2e6f1b9` |
+| Recording migration round trip (PostgreSQL) | Skipped: no disposable PostgreSQL available in this run |
+| Campaign + recording combined-schema regressions | `test_campaigns.py`, `test_campaign_dispatch.py`, `test_campaign_dispatch_migration.py`, `test_recordings.py`, `test_recording_migration.py` PASS after merging `main` |
+| Campaign prior-consent association | Covered: verified campaign/contact evidence makes a `prior_consent` policy ready with one `prior_consent` event; withdrawal blocks a later call |
+| Call/telephony regressions | `test_call_control.py`, `test_carrier_media.py`, `test_byok.py`, `test_twilio_call_control_routes.py`, `test_telephony.py` PASS |
+| Deletion/retention/data regressions | `test_conversations.py`, `test_agents.py`, `test_data_lifecycle.py`, `test_retention.py` PASS |
+| Diagnostics regressions | `test_diagnostics.py` PASS; new `RECORDING-001` probe; summary now healthy 11 / unconfigured 2 / total 13 |
+| Python lint and whitespace | PASS (`ruff check app tests`; `git diff --check`) |
+| Frontend | `npm ci`; `npm run typecheck` PASS; `npm run build` PASS on retry after the Next.js 16.4.3 security-advisory reminder stopped the first invocation |
+| Full backend suite | 542 passed, 17 skipped, 0 failed (752.76 s) on the merged tree |
+| PostgreSQL restricted-role isolation | Not run: no disposable PostgreSQL/Docker in this environment |
+| Compose and image builds | Not run: Docker is unavailable in this environment |
+| Real Twilio/AWS qualification | Not run; requires the separately agreed capped budget, credentials and a publicly reachable media URL or LocalStack |
+
+The focused suite covers: policy snapshot and disabled/`none`/`disclosure`/
+`explicit`/`prior_consent` gating; disclosure-before-consent ordering; append-only
+deduplicated consent evidence; deny/withdraw stopping capture and requesting
+deletion; idempotent capture start (one carrier start, one row, one job); ambiguous
+start reconciliation; no replay after a crash; definite failure persistence; signed
+recording callbacks with duplicate-delivery dedupe and `RecordingUrl` never
+persisted; account/workspace mismatch rejection; late callbacks not recreating
+deleted media; durable start, retrieve and delete jobs; partial-download rejection;
+lease-recovery requeue; delete-during-ingestion discarding in-flight media;
+filesystem range reads and workspace key scoping; retention expiry and tombstone
+purge; the typed API (state/consent/start/range/download/export/delete); workspace
+recording configuration; campaign prior-consent association; and workspace
+isolation.
+
+Test doubles stand in for the carrier and the object store; no real Twilio, AWS or
+network recording request is made. The `test_recording_review.py` regressions cover
+consent keys being bounded/scoped, a start response that cannot reverse a
+withdrawal, an expired retrieval claim that cannot leave untracked media, cleanup
+failure preserving deletion intent, and an unknown-SID callback being bound for
+deletion after withdrawal.
+
 ## PR #12 review hardening - 2026-11-21
 
 - Added regression coverage for a recovered worker resuming preparation, a delayed

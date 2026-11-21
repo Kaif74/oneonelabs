@@ -34,7 +34,12 @@ from app.diagnostics.identity import build_identity
 from app.diagnostics.models import CheckStatus
 from app.diagnostics.redaction import SecretRedactor, redact_dsn, sanitize_hostname
 from app.limits import redis_client
-from app.models import CampaignAttempt, CampaignDispatchJob
+from app.models import (
+    CallRecording,
+    CampaignAttempt,
+    CampaignDispatchJob,
+    RecordingJob,
+)
 from app.voice_registry import WORKERS_KEY
 
 QUEUE_NAME = "knowledge"
@@ -968,6 +973,182 @@ def check_campaign_dispatch(ctx: DiagnosticContext) -> ProbeResult:
     )
 
 
+def check_recording_storage(ctx: DiagnosticContext) -> ProbeResult:
+    """Report private recording storage and durable job health.
+
+    Read-only: it never downloads, deletes or requeues media. It surfaces a
+    failing storage backend and backlog that a recovery pass has not cleared.
+    """
+
+    settings = ctx.settings
+    backend = settings.recording_storage_backend
+    details: dict[str, Any] = {"backend": backend, "schema_ready": False}
+    if backend == "filesystem":
+        # Read-only check: diagnostics never create the recording directory. The
+        # storage layer creates it lazily on first capture.
+        path = settings.recording_storage_path
+        details["path"] = ctx.redactor.path(path)
+        if path.exists():
+            details["directory_exists"] = True
+            if not path.is_dir() or not os.access(path, os.W_OK):
+                return ProbeResult(
+                    status="failed",
+                    summary="Recording storage is not a writable directory.",
+                    remediation="Grant the service user write access to the recording directory.",
+                    details=details,
+                )
+        else:
+            parent = path.parent
+            details["directory_exists"] = False
+            details["parent"] = ctx.redactor.path(parent)
+            if not parent.is_dir() or not os.access(parent, os.W_OK):
+                return ProbeResult(
+                    status="failed",
+                    summary="Recording storage parent directory is missing or not writable.",
+                    remediation=(
+                        "Create the private recording directory (or its knowledge_storage "
+                        "parent) and grant the service user access."
+                    ),
+                    details=details,
+                )
+        details["storage"] = {"backend": "filesystem", "ok": True}
+    else:
+        try:
+            from app.recording_storage import get_recording_storage
+
+            storage = get_recording_storage()
+            health = storage.health()
+            details["storage"] = {
+                key: value
+                for key, value in health.items()
+                if key in {"backend", "ok", "bucket_reachable", "public_access_blocked"}
+            }
+            if not health.get("ok"):
+                return ProbeResult(
+                    status="failed",
+                    summary="Recording storage is not writable or not private.",
+                    remediation=(
+                        "Confirm the S3 bucket exists and blocks all public access."
+                    ),
+                    details=details,
+                )
+        except Exception as exc:  # noqa: BLE001 - surfaced as a bounded probe
+            return _exception_result(
+                ctx,
+                exc,
+                failure_summary="Recording storage is unreachable.",
+                remediation=(
+                    "Verify ONEONE_RECORDING_STORAGE_BACKEND and its directory or bucket "
+                    "settings, then rerun diagnostics."
+                ),
+                details=details,
+            )
+
+    missing = _missing_sqlite_file(ctx)
+    if missing is not None:
+        return ProbeResult(
+            status="unavailable",
+            summary="Recording job state cannot be read because the SQLite database is missing.",
+            remediation="Initialize the development database before checking recording jobs.",
+            details=details,
+        )
+    now = ctx.now()
+    try:
+        with _engine_scope(ctx) as engine:
+            inspector = inspect(engine)
+            if not inspector.has_table("recording_jobs") or not inspector.has_table(
+                "call_recordings"
+            ):
+                return ProbeResult(
+                    status="failed",
+                    summary="Recording tables are missing.",
+                    remediation=(
+                        "Apply the latest database migrations before capturing call "
+                        "recordings."
+                    ),
+                    details=details,
+                )
+            details["schema_ready"] = True
+            with Session(engine) as session:
+                job_counts = {
+                    str(status): int(count)
+                    for status, count in session.exec(
+                        select(RecordingJob.status, func.count()).group_by(RecordingJob.status)
+                    ).all()
+                }
+                recording_counts = {
+                    str(status): int(count)
+                    for status, count in session.exec(
+                        select(CallRecording.status, func.count()).group_by(
+                            CallRecording.status
+                        )
+                    ).all()
+                }
+                expired_leases = int(
+                    session.exec(
+                        select(func.count())
+                        .select_from(RecordingJob)
+                        .where(
+                            RecordingJob.status == "running",
+                            or_(
+                                RecordingJob.lease_expires_at.is_(None),
+                                RecordingJob.lease_expires_at < now,
+                            ),
+                        )
+                    ).one()
+                    or 0
+                )
+    except Exception as exc:  # noqa: BLE001 - surfaced as a bounded probe
+        return _exception_result(
+            ctx,
+            exc,
+            failure_summary="Could not read recording job health.",
+            remediation=(
+                "Verify database connectivity and the private recordings migration, then "
+                "rerun diagnostics."
+            ),
+            details=details,
+        )
+
+    details["jobs"] = job_counts
+    details["recordings"] = recording_counts
+    details["expired_leases"] = expired_leases
+    if expired_leases:
+        return ProbeResult(
+            status="failed",
+            summary=(
+                f"{expired_leases} recording job lease(s) expired; recovery has not "
+                "reconciled them."
+            ),
+            remediation=(
+                "Run `python -m app.recording_jobs recover` (or start the recording "
+                "worker) and confirm the backlog clears."
+            ),
+            details=details,
+        )
+    if job_counts.get("queued") and (recording_counts.get("requested") or 0) > 0:
+        return ProbeResult(
+            status="unavailable",
+            summary=(
+                f"{job_counts['queued']} recording job(s) are queued and have not been "
+                "processed; the recording worker may be stopped."
+            ),
+            remediation=(
+                "Start the recording worker, confirm the queue drains, and check Redis "
+                "connectivity and the worker logs."
+            ),
+            details=details,
+        )
+    return ProbeResult(
+        status="healthy",
+        summary=(
+            f"Recording storage ({backend}) is ready; jobs {job_counts or {}}, "
+            f"recordings {recording_counts or {}}."
+        ),
+        details=details,
+    )
+
+
 def _as_utc(value: Any) -> datetime | None:
     if isinstance(value, str):
         try:
@@ -1446,6 +1627,13 @@ def default_checks(*, include_external: bool = False) -> list[CheckSpec]:
             "campaigns",
             "Durable campaign dispatch and reconciliation",
             check_campaign_dispatch,
+            depends_on=("DB-001", "SCHEMA-001"),
+        ),
+        _spec(
+            "RECORDING-001",
+            "recordings",
+            "Private recording storage and job readiness",
+            check_recording_storage,
             depends_on=("DB-001", "SCHEMA-001"),
         ),
     ]

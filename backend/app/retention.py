@@ -78,6 +78,15 @@ def purge_expired_conversations(
     calls = session.exec(
         select(Call).where(Call.conversation_id.in_(conversation_ids))
     ).all()
+    if calls:
+        from app.recordings import _queue_calls_deletion
+
+        _queue_calls_deletion(
+            session,
+            [call.id for call in calls],
+            reason="conversation_retention",
+            now=now or utcnow(),
+        )
     for call in calls:
         call.conversation_id = None
         session.add(call)
@@ -133,6 +142,12 @@ def run_retention(
                 counts,
             )
         results[workspace_id] = counts
+    # Private recording retention is a separate, media-aware sweep. It queues
+    # idempotent deletion of expired media and purges old tombstones while
+    # retaining consent evidence.
+    from app.recordings import expire_recordings
+
+    results["_recordings"] = expire_recordings(active_engine, now=now)
     return results
 
 

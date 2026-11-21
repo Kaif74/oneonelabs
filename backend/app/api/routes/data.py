@@ -6,12 +6,12 @@ itself is read from the authenticated principal because ``Workspace`` has no
 """
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlmodel import select
 
 from app.api.deps import AdminDep, PrincipalDep, WorkspaceSessionDep
@@ -86,12 +86,32 @@ class RetentionRead(BaseModel):
     workspace_id: str
     workspace_name: str
     retention_days: int
+    recording_enabled: bool
+    recording_consent_mode: str
+    recording_retention_days: int
+    recording_disclosure_text: str
     storage: str
     updated_at: datetime
 
 
 class RetentionUpdate(BaseModel):
-    retention_days: int = Field(ge=1, le=3650)
+    retention_days: int | None = Field(default=None, ge=1, le=3650)
+    recording_enabled: bool | None = None
+    recording_consent_mode: Literal[
+        "none", "disclosure", "explicit", "prior_consent"
+    ] | None = None
+    recording_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    recording_disclosure_text: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("recording_consent_mode")
+    @classmethod
+    def _validate_mode(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        normalized = value.strip().lower()
+        if normalized not in {"none", "disclosure", "explicit", "prior_consent"}:
+            raise ValueError("recording_consent_mode is not supported")
+        return normalized
 
 
 def _redact(value: Any) -> Any:
@@ -356,6 +376,20 @@ def _purge_conversations(
     deleted: dict[str, int] = {}
     unlinked: dict[str, int] = {}
 
+    if conversation_ids:
+        # Private recording media must not outlive the conversation it belongs
+        # to. Request deletion before the calls are unlinked.
+        from app.recordings import request_recordings_for_calls
+
+        call_ids = list(
+            session.exec(
+                select(Call.id).where(Call.conversation_id.in_(conversation_ids))
+            ).all()
+        )
+        request_recordings_for_calls(
+            session, call_ids, reason="conversation_purge"
+        )
+
     # Runtime sessions point at conversations with a foreign key, so remove them first.
     deleted["runtime_sessions"] = _delete_rows(session, RuntimeSession)
 
@@ -452,6 +486,15 @@ def _purge_all(
     deleted: dict[str, int] = {}
     unlinked: dict[str, int] = {}
 
+    # Request private recording cleanup before call rows are removed. The
+    # recording rows keep their workspace and account identity, so deletion can
+    # finish asynchronously even after the calls are gone.
+    from app.recordings import request_recordings_for_workspace
+
+    request_recordings_for_workspace(
+        session, session.workspace_id, reason="data_purge"
+    )
+
     for purge in (
         _purge_conversations,
         _purge_end_users,
@@ -533,16 +576,23 @@ def purge_workspace_data(
     )
 
 
-@router.get("/retention", response_model=RetentionRead)
-def get_retention(principal: PrincipalDep) -> RetentionRead:
-    workspace = principal.workspace
+def _retention_read(workspace: Any) -> RetentionRead:
     return RetentionRead(
         workspace_id=workspace.id,
         workspace_name=workspace.name,
         retention_days=workspace.retention_days,
+        recording_enabled=workspace.recording_enabled,
+        recording_consent_mode=workspace.recording_consent_mode,
+        recording_retention_days=workspace.recording_retention_days,
+        recording_disclosure_text=workspace.recording_disclosure_text,
         storage=RETENTION_STORAGE,
         updated_at=workspace.updated_at,
     )
+
+
+@router.get("/retention", response_model=RetentionRead)
+def get_retention(principal: PrincipalDep) -> RetentionRead:
+    return _retention_read(principal.workspace)
 
 
 @router.patch("/retention", response_model=RetentionRead)
@@ -552,15 +602,12 @@ def update_retention(
     session: WorkspaceSessionDep,
 ) -> RetentionRead:
     workspace = principal.workspace
-    workspace.retention_days = payload.retention_days
+    data = payload.model_dump(exclude_unset=True)
+    for field_name, value in data.items():
+        if value is not None:
+            setattr(workspace, field_name, value)
     workspace.updated_at = utcnow()
     session.add(workspace)
     session.commit()
     session.refresh(workspace)
-    return RetentionRead(
-        workspace_id=workspace.id,
-        workspace_name=workspace.name,
-        retention_days=workspace.retention_days,
-        storage=RETENTION_STORAGE,
-        updated_at=workspace.updated_at,
-    )
+    return _retention_read(workspace)

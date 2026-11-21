@@ -682,6 +682,83 @@ class CallList(BaseModel):
     offset: int
 
 
+RecordingConsentAction = Literal[
+    "disclosure_played",
+    "grant",
+    "deny",
+    "withdraw",
+    "prior_consent",
+]
+
+
+class RecordingConsentRequest(BaseModel):
+    action: RecordingConsentAction
+    method: Literal["workspace_api", "agent_attestation"] = "workspace_api"
+    idempotency_key: str = Field(default="", max_length=128)
+    note: str = Field(default="", max_length=500)
+    disclosure_attested: bool = False
+
+
+class RecordingConsentEventRead(BaseModel):
+    event_type: str
+    method: str
+    actor_type: str
+    occurred_at: datetime
+    note: str = ""
+
+
+class RecordingPolicyRead(BaseModel):
+    enabled: bool
+    mode: str
+    status: str
+    blocked_reason: str
+    disclosure_text: str
+    disclosure_required: bool
+    consent_required: bool
+    consent_methods: list[str]
+    disclosure_played_at: datetime | None
+    consent_granted_at: datetime | None
+    consent_withdrawn_at: datetime | None
+    capture_started_at: datetime | None
+
+
+class CallRecordingRead(BaseModel):
+    id: str
+    status: str
+    channels: str
+    format: str
+    duration_sec: int
+    size_bytes: int
+    requested_at: datetime
+    available_at: datetime | None
+    expires_at: datetime | None
+    deleted_at: datetime | None
+    failure_reason: str
+    deletion_status: str
+    can_play: bool
+    can_download: bool
+    can_export: bool
+    can_delete: bool
+
+
+class CallRecordingState(BaseModel):
+    call_id: str
+    policy: RecordingPolicyRead
+    recording: CallRecordingRead | None
+    consent_events: list[RecordingConsentEventRead] = Field(default_factory=list)
+    legacy_recording_url: str = ""
+
+
+class RecordingStartResponse(BaseModel):
+    status: str
+    recording: CallRecordingRead | None = None
+
+
+class RecordingDeleteResponse(BaseModel):
+    status: str
+    recording_id: str
+
+
 class TestCallRequest(BaseModel):
     to_number: str = Field(min_length=3, max_length=40)
 

@@ -576,11 +576,15 @@ def test_postgres_campaign_unsent_failure_preserves_foreign_keys(pg_engine, monk
     from app.carrier import CarrierUnavailableError
     from app.models import (
         Call,
+        CallRecording,
+        CallRecordingPolicy,
         CampaignAttempt,
         CampaignContact,
         CampaignDispatchJob,
         CampaignDispatchRun,
         OutboundCampaign,
+        RecordingConsentEvent,
+        RecordingJob,
     )
     from tests.test_campaign_dispatch import FIXED_NOW, _patch_clock, _seed_campaign
 
@@ -639,6 +643,10 @@ def test_postgres_campaign_unsent_failure_preserves_foreign_keys(pg_engine, monk
     finally:
         with Session(pg_engine) as session:
             for model in (
+                RecordingJob,
+                RecordingConsentEvent,
+                CallRecording,
+                CallRecordingPolicy,
                 CampaignAttempt,
                 CampaignDispatchJob,
                 CampaignDispatchRun,

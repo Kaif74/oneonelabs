@@ -497,6 +497,7 @@ def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
         "knowledge_indexes": 0,
         "calls": 0,
         "campaign_dispatch_jobs": 0,
+        "recording_jobs": 0,
         "campaign_attempts": 0,
         "campaign_contacts": 0,
         "outbound_campaigns": 0,

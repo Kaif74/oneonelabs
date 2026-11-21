@@ -1,6 +1,8 @@
 import base64
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
+from urllib.parse import urlencode
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
@@ -64,6 +66,7 @@ from app.schemas import (
 from app.telephony_media import run_twilio_media_stream
 
 router = APIRouter(tags=["telephony"], prefix="/telephony")
+logger = logging.getLogger("oneone.telephony")
 
 PROVIDERS: tuple[PhoneProvider, ...] = ("Twilio", "Telnyx", "SIP trunk")
 DEFAULT_MONTHLY_COST: dict[PhoneProvider, float] = {
@@ -342,6 +345,15 @@ def delete_number(number_id: str, session: WorkspaceSessionDep) -> Response:
     for registration in registrations:
         session.delete(registration)
     calls = session.exec(select(Call).where(Call.phone_number_id == number_id)).all()
+    call_ids = [call.id for call in calls]
+    if call_ids:
+        # Deleting a number removes its call history, so request cleanup of the
+        # private recordings attached to those calls first.
+        from app.recordings import request_recordings_for_calls
+
+        request_recordings_for_calls(
+            session, call_ids, reason="number_deleted"
+        )
     for call in calls:
         session.delete(call)
     session.delete(number)
@@ -802,6 +814,163 @@ async def twilio_status(request: Request) -> Response:
     return Response(status_code=204)
 
 
+@router.post("/twilio/recording-gate", include_in_schema=False)
+async def twilio_recording_gate(request: Request) -> Response:
+    """TwiML action for disclosure acknowledgement and DTMF consent.
+
+    The route is only reachable from TwiML we generated. It verifies the Twilio
+    signature, the carrier account/call relationship, and the call workspace
+    before recording typed evidence. It always returns a redirect to the media
+    endpoint so a denial or timeout cannot strand the caller.
+    """
+
+    params = await _twilio_form(request)
+    account_sid = params.get("AccountSid", "").strip()
+    if not account_sid:
+        raise HTTPException(status_code=400, detail="AccountSid is required")
+    engine = request.app.state.engine
+    account = _twilio_account(engine, account_sid)
+    if account is None:
+        raise HTTPException(status_code=403, detail="Unknown Twilio account")
+    _require_valid_twilio_signature(request, params, account.credentials.auth_token)
+    call_id = request.query_params.get("call_id", "").strip()
+    stage = request.query_params.get("stage", "").strip().lower()
+    if not call_id or stage not in {"disclosure", "consent"}:
+        raise HTTPException(status_code=400, detail="Invalid recording gate request")
+
+    from app.recordings import (
+        enqueue_capture_start,
+        get_or_create_policy,
+        record_consent,
+        record_disclosure_played,
+    )
+
+    jobs = []
+    job_refs: list[tuple[str, str]] = []
+    with Session(engine) as session:
+        call = session.exec(
+            select(Call).where(Call.id == call_id).with_for_update()
+        ).first()
+        if call is None:
+            raise HTTPException(status_code=404, detail="Call not found")
+        try:
+            _validate_callback_call(session, call, account, params)
+        except CarrierAuthenticationError as exc:
+            raise HTTPException(
+                status_code=403, detail="Carrier call does not match request"
+            ) from exc
+        number = session.get(PhoneNumber, call.phone_number_id)
+        if number is None:
+            raise HTTPException(status_code=404, detail="Call number not found")
+        policy = get_or_create_policy(session, call, number)
+        if policy is None or not policy.enabled:
+            session.commit()
+        elif stage == "disclosure":
+            if policy.mode == "disclosure" or policy.mode == "explicit":
+                record_disclosure_played(
+                    session,
+                    policy,
+                    method="twiml",
+                    actor_type="system",
+                    actor_id="twilio",
+                    event_key=f"disclosure:{call.id}:twiml",
+                )
+            session.commit()
+        elif policy.mode == "explicit" and policy.status != "withdrawn":
+            digits = params.get("Digits", "").strip()
+            if digits == "1":
+                record_disclosure_played(
+                    session,
+                    policy,
+                    method="twiml",
+                    actor_type="system",
+                    actor_id="twilio",
+                    event_key=f"disclosure:{call.id}:dtmf",
+                )
+                _, jobs = record_consent(
+                    session,
+                    policy,
+                    granted=True,
+                    method="dtmf",
+                    actor_type="caller",
+                    actor_id=call.from_number[:200],
+                    event_key=f"consent:{call.id}:dtmf:granted",
+                    evidence={"digits": "1"},
+                )
+            else:
+                _, jobs = record_consent(
+                    session,
+                    policy,
+                    granted=False,
+                    method="dtmf",
+                    actor_type="caller",
+                    actor_id=call.from_number[:200],
+                    event_key=f"consent:{call.id}:dtmf:denied:{digits[:1]}",
+                    evidence={"digits": digits[:1], "reason": "declined_or_timeout"},
+                )
+            if policy.status == "ready":
+                start_job = enqueue_capture_start(session, policy, call)
+                if start_job is not None:
+                    jobs.append(start_job)
+            session.commit()
+        else:
+            session.commit()
+        job_refs = [(job.id, job.workspace_id) for job in jobs]
+    if job_refs:
+        from app.recordings import publish_job_refs
+
+        publish_job_refs(job_refs)
+    query = urlencode({"call_id": call_id})
+    twiml = (
+        "<Response><Redirect method=\"POST\">"
+        f"/api/v1/telephony/twilio/voice?{query}"
+        "</Redirect></Response>"
+    )
+    return Response(content=twiml, media_type="application/xml")
+
+
+@router.post("/twilio/recording-status", include_in_schema=False)
+async def twilio_recording_status(request: Request) -> Response:
+    """Signed Twilio recording status callback.
+
+    Duplicate deliveries are idempotent. A late callback for a deleted or
+    withdrawn recording is audited but never recreates media.
+    """
+
+    params = await _twilio_form(request)
+    account_sid = params.get("AccountSid", "").strip()
+    if not account_sid:
+        raise HTTPException(status_code=400, detail="AccountSid is required")
+    engine = request.app.state.engine
+    account = _twilio_account(engine, account_sid)
+    if account is None:
+        raise HTTPException(status_code=403, detail="Unknown Twilio account")
+    _require_valid_twilio_signature(request, params, account.credentials.auth_token)
+
+    from app.recordings import handle_recording_callback
+
+    try:
+        result = handle_recording_callback(
+            engine,
+            account=account,
+            params=params,
+            call_id_hint=request.query_params.get("call_id"),
+        )
+    except CarrierAuthenticationError as exc:
+        raise HTTPException(
+            status_code=403, detail="Recording callback is not valid for this account"
+        ) from exc
+    except CarrierVerificationError as exc:
+        raise HTTPException(status_code=400, detail="Invalid recording callback") from exc
+    if result.get("status") == "ignored":
+        logger.info(
+            "Recording callback ignored reason=%s recording=%s",
+            result.get("reason"),
+            params.get("RecordingSid", "")[:64],
+        )
+    return Response(status_code=204)
+
+
 @router.api_route("/twilio/voice", methods=["GET", "POST"], include_in_schema=False)
 async def twilio_voice(request: Request) -> Response:
     """Return TwiML that starts a carrier Media Stream for an admitted call.
@@ -829,6 +998,8 @@ async def twilio_voice(request: Request) -> Response:
     _require_valid_twilio_signature(
         request, params if request.method == "POST" else {}, account.credentials.auth_token
     )
+    prefix = ""
+    start_refs: list[tuple[str, str]] = []
     with Session(engine) as session:
         call = session.exec(select(Call).where(Call.id == call_id).with_for_update()).first()
         if call is not None:
@@ -859,10 +1030,44 @@ async def twilio_voice(request: Request) -> Response:
         )
         if runtime is None or runtime.status != "active":
             return Response(content=fallback, media_type="application/xml")
+        number = session.get(PhoneNumber, call.phone_number_id)
+        if number is not None:
+            try:
+                from app.recordings import (
+                    consent_gate_twiml,
+                    enqueue_capture_start,
+                    get_or_create_policy,
+                )
+
+                policy = get_or_create_policy(session, call, number)
+                if policy is not None and policy.enabled:
+                    if policy.mode in {"disclosure", "explicit"} and policy.status in {
+                        "awaiting_disclosure",
+                        "awaiting_consent",
+                    }:
+                        session.commit()
+                        return Response(
+                            content=consent_gate_twiml(policy, call),
+                            media_type="application/xml",
+                        )
+                    if policy.status == "ready":
+                        start_job = enqueue_capture_start(session, policy, call)
+                        if start_job is not None:
+                            start_refs.append((start_job.id, start_job.workspace_id))
+                session.commit()
+            except Exception:  # noqa: BLE001 - recording never blocks media
+                session.rollback()
+                prefix = ""
         try:
-            twiml = media_twiml_for_session(settings, call=call, runtime=runtime)
+            twiml = media_twiml_for_session(
+                settings, call=call, runtime=runtime, prefix=prefix
+            )
         except Exception:  # noqa: BLE001 - never expose internal media errors
             twiml = fallback
+    if start_refs:
+        from app.recordings import publish_job_refs
+
+        publish_job_refs(start_refs)
     return Response(content=twiml, media_type="application/xml")
 
 

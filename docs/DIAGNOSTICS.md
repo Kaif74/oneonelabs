@@ -92,6 +92,7 @@ Status meanings:
 | `VOICE-001` | voice | Registered worker count, capacity, active counts, draining state, and heartbeat freshness from the shared Redis registry. | `CONFIG-001`, `CONFIG-002`, `REDIS-001` |
 | `KNOWLEDGE-001` | knowledge | Bounded Celery liveness ping plus `knowledge` queue depth, durable job counts, oldest queued age, and expired leases. | `DB-001`, `SCHEMA-001`, `REDIS-001` |
 | `CAMPAIGN-001` | campaigns | Campaign dispatch table presence, job/attempt status counts, expired leases, stalled eligible queued jobs, ambiguous attempts, and blocked jobs. Read-only: it never claims, requeues or dials. | `DB-001`, `SCHEMA-001` |
+| `RECORDING-001` | recordings | Private recording storage readiness (filesystem root or private S3 bucket/public-access block) plus recording job/recording status counts and expired leases. Read-only: it never downloads, deletes or requeues media. | `DB-001`, `SCHEMA-001` |
 | `EXTERNAL-001` | external | Optional `--external` DNS + TCP 443 reachability of allowlisted provider hosts within a bounded budget. No HTTP request, credential, or billable call. | `CONFIG-001` |
 
 Voice readiness is read from the same Redis keys used by

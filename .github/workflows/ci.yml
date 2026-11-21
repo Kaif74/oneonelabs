@@ -374,7 +374,7 @@ jobs:
         env:
           ONEONE_TEST_DATABASE_URL: postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test
           ONEONE_TEST_REDIS_URL: redis://127.0.0.1:56379/0
-        run: uv run pytest tests/test_postgres_isolation.py tests/test_shared_limits.py -p no:cacheprovider
+        run: uv run pytest tests/test_postgres_isolation.py tests/test_shared_limits.py tests/test_recording_integration.py -p no:cacheprovider
 
   backup-restore-acceptance:
     name: Encrypted backup and restore acceptance (disposable Docker)

@@ -754,6 +754,38 @@ never changes dispatch state. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 Real Twilio campaign qualification (dial, callback ordering, billing) still requires
 a separately agreed capped budget, credentials and a publicly reachable media URL.
 
+## Private call recordings
+
+Recording is configured on by default but starts only after the per-call policy's
+disclosure/consent prerequisites are satisfied. See
+[CALL_RECORDINGS.md](CALL_RECORDINGS.md) for the full contract, state machine,
+storage/authorization design, deletion/retention behavior and behavior matrix.
+Deployment notes:
+
+- Apply migration `d4a8c2e6f1b9` (`cd backend && uv run alembic upgrade head`).
+- Run the recording worker with the Celery `recordings` queue; it processes
+  `start`, `retrieve` and `delete` jobs. Recovery is
+  `python -m app.recording_jobs recover`; retention is
+  `python -m app.recording_jobs retention` or the shared `python -m app.retention`.
+- Filesystem media defaults inside `ONEONE_KNOWLEDGE_STORAGE_DIR`, so the existing
+  encrypted backup archive already covers it. For S3, use a private bucket that
+  blocks all public access and supply only the standard AWS credential chain; S3
+  media is not part of the local archive.
+- `RECORDING-001` in `python -m app.diagnostics` reports storage readiness,
+  expired job leases and a stalled queue without mutating media.
+
+Required configuration:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ONEONE_RECORDING_STORAGE_BACKEND` | `filesystem` | `filesystem` or `s3` |
+| `ONEONE_RECORDING_STORAGE_DIR` | `knowledge-storage/recordings` | Filesystem root |
+| `ONEONE_RECORDING_S3_BUCKET` | — | Private S3 bucket (required for `s3`) |
+| `ONEONE_RECORDING_MAX_BYTES` | 200000000 | Download size bound |
+| `ONEONE_RECORDING_JOB_MAX_ATTEMPTS` | 5 | Bounded job retries |
+| `ONEONE_RECORDING_JOB_LEASE_SECONDS` | 300 | Claim lease before recovery |
+| `ONEONE_RECORDING_RETENTION_SWEEP_LIMIT` | 500 | Expiry rows per sweep |
+
 ## Licensing
 
 The pass licensing service is separate from the customer installation. See

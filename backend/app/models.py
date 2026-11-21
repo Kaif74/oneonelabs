@@ -1489,6 +1489,97 @@ class WebhookDelivery(SQLModel, table=True):
     )
 
 
+class WebhookDeliveryJob(SQLModel, table=True):
+    """Durable delivery intent for one workspace event and endpoint.
+
+    The row is the source of truth. Celery only carries the job and workspace
+    identifiers. A producer snapshots the matching active subscriptions inside
+    its own business transaction, so a rollback leaves no delivery. Delivery is
+    at-least-once: a successful POST may be repeated when an acknowledgement is
+    lost, and receivers must deduplicate on the stable delivery id.
+    """
+
+    __tablename__ = "webhook_delivery_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "event_id",
+            "endpoint_id",
+            name="uq_webhook_delivery_jobs_event_endpoint",
+        ),
+        Index("ix_webhook_delivery_jobs_status_available", "status", "available_at"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    # The endpoint id is intentionally not a foreign key: an operator may delete
+    # an endpoint while a delivery is still queued. The worker rechecks existence,
+    # activity and workspace ownership immediately before sending.
+    endpoint_id: str = Field(max_length=64, index=True)
+    event_id: str = Field(max_length=80, index=True)
+    event: str = Field(max_length=80, index=True)
+    status: str = Field(default="queued", max_length=16, index=True)
+    attempts: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=5, ge=1, le=20)
+    available_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    claim_token: str | None = Field(default=None, max_length=64)
+    claimed_by: str | None = Field(default=None, max_length=120)
+    lease_expires_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, index=True)
+    )
+    pause_reason: str = Field(default="", max_length=40)
+    payload: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    body_created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    last_status_code: int | None = Field(default=None, ge=100, le=599)
+    last_error: str = Field(default="", max_length=240)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
+class WebhookDeliveryAttempt(SQLModel, table=True):
+    """Append-only history for each delivery attempt.
+
+    Only bounded diagnostic fields are stored. The signing secret and the raw
+    response body are never persisted here, in the job row or in logs.
+    """
+
+    __tablename__ = "webhook_delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id", "attempt_number", name="uq_webhook_delivery_attempts_job_number"
+        ),
+        Index("ix_webhook_delivery_attempts_job_status", "job_id", "status"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    job_id: str = Field(foreign_key="webhook_delivery_jobs.id", max_length=64, index=True)
+    attempt_number: int = Field(ge=1)
+    status: str = Field(default="running", max_length=16, index=True)
+    outcome: str = Field(default="", max_length=40)
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    retryable: bool = Field(default=False)
+    latency_ms: float = Field(default=0, ge=0)
+    error: str = Field(default="", max_length=240)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class RuntimeSession(SQLModel, table=True):
     __tablename__ = "runtime_sessions"
 

@@ -95,6 +95,18 @@ class Settings(BaseSettings):
     campaign_resume_batch_limit: int = Field(default=25, ge=1, le=500)
     voice_reservation_ttl_seconds: int = Field(default=300, ge=30, le=3600)
 
+    # Durable webhook delivery. Delivery intent lives in PostgreSQL; Redis only
+    # carries the job and workspace identifiers. Payloads and response handling
+    # are bounded, and a signing secret is never persisted in the job row.
+    webhook_delivery_max_attempts: int = Field(default=5, ge=1, le=20)
+    webhook_delivery_lease_seconds: int = Field(default=120, ge=30, le=900)
+    webhook_delivery_retry_backoff_seconds: int = Field(default=30, ge=5, le=600)
+    webhook_delivery_recovery_interval_seconds: int = Field(default=30, ge=5, le=300)
+    webhook_delivery_grace_seconds: int = Field(default=30, ge=5, le=300)
+    webhook_delivery_timeout_seconds: float = Field(default=5.0, ge=1, le=30)
+    webhook_delivery_max_payload_bytes: int = Field(default=64_000, ge=1_000, le=1_000_000)
+    webhook_delivery_retention_days: int = Field(default=30, ge=1, le=365)
+
     login_max_attempts: int = 8
     login_window_seconds: int = 300
     redis_url: str = ""

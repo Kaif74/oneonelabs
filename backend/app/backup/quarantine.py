@@ -50,6 +50,8 @@ def quarantine_restored_database(
         "campaign_contacts": 0,
         "outbound_campaigns": 0,
         "conversations": 0,
+        "webhook_delivery_jobs": 0,
+        "webhook_delivery_attempts": 0,
     }
     try:
         tables = _tables(engine)
@@ -385,6 +387,51 @@ def quarantine_restored_database(
                     {"now": timestamp, "error": _RESTORE_ERROR},
                 )
                 counts["recording_jobs"] = int(result.rowcount or 0)
+
+            # Webhook delivery is another durable writer. A restored queued or
+            # running delivery must not be delivered automatically, because a
+            # receiver may already have accepted an earlier attempt. Park it in
+            # ``blocked`` so only an explicit operator review resumes delivery.
+            if "webhook_delivery_jobs" in tables and "status" in columns[
+                "webhook_delivery_jobs"
+            ]:
+                assignments = ["status = 'blocked'", "pause_reason = 'restore_review'"]
+                job_params: dict[str, object] = {"now": timestamp, "error": _RESTORE_ERROR}
+                if "last_error" in columns["webhook_delivery_jobs"]:
+                    assignments.append("last_error = :error")
+                if "updated_at" in columns["webhook_delivery_jobs"]:
+                    assignments.append("updated_at = :now")
+                for clear in ("claim_token", "claimed_by", "lease_expires_at", "dispatched_at"):
+                    if clear in columns["webhook_delivery_jobs"]:
+                        assignments.append(f"{clear} = NULL")
+                result = connection.execute(
+                    text(
+                        "UPDATE webhook_delivery_jobs SET "
+                        + ", ".join(assignments)
+                        + " WHERE status IN ('queued','running')"
+                    ),
+                    job_params,
+                )
+                counts["webhook_delivery_jobs"] = int(result.rowcount or 0)
+
+            if "webhook_delivery_attempts" in tables and "status" in columns[
+                "webhook_delivery_attempts"
+            ]:
+                assignments = ["status = 'abandoned'"]
+                attempt_params: dict[str, object] = {"now": timestamp, "error": _RESTORE_ERROR}
+                if "error" in columns["webhook_delivery_attempts"]:
+                    assignments.append("error = :error")
+                if "updated_at" in columns["webhook_delivery_attempts"]:
+                    assignments.append("updated_at = :now")
+                result = connection.execute(
+                    text(
+                        "UPDATE webhook_delivery_attempts SET "
+                        + ", ".join(assignments)
+                        + " WHERE status = 'running'"
+                    ),
+                    attempt_params,
+                )
+                counts["webhook_delivery_attempts"] = int(result.rowcount or 0)
 
             if conversation_ids and "conversations" in tables and {
                 "outcome",

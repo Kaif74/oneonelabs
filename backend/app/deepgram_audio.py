@@ -259,7 +259,7 @@ async def stream_deepgram(
                         if not audio or len(audio) % 2 or len(audio) > 32_000:
                             raise ValueError("Invalid PCM frame")
                         audio_bytes += len(audio)
-                        if audio_bytes > 32_000 * (time.monotonic() - started + 1):
+                        if audio_bytes > 32_000 * (time.monotonic() - started + 2):
                             raise ValueError("Audio frames exceed real-time input rate")
                         await asyncio.to_thread(check_guard)
                         await stt.send(audio)

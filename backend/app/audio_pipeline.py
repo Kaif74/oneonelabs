@@ -234,7 +234,6 @@ class RuntimeReplyProcessor(FrameProcessor):
 
         for chunk in stream_chunks(reply["message"]["text"]):
             await self._emit({"type": "assistant.delta", "text": chunk})
-            await asyncio.sleep(0.012)
 
         await self._emit({"type": "assistant.completed", **reply})
         if reply.get("session_status") == "ended":

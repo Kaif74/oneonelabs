@@ -8,6 +8,7 @@ request is made.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -590,19 +591,8 @@ def test_silence_monitor_closes_idle_session(monkeypatch):
     assert io.closed is True
 
 
-def test_playback_completion_resets_the_silence_window():
-    import asyncio
-    import time
-
-    class FakeSocket:
-        def __init__(self):
-            self.sent: list[str] = []
-
-        async def send_text(self, data):
-            self.sent.append(data)
-
-    socket = FakeSocket()
-    io = carrier_media.TwilioMediaStreamIO(
+def _media_io(socket, *, silence_timeout_seconds=1):
+    return carrier_media.TwilioMediaStreamIO(
         socket,
         stream_sid="MZ",
         engine=None,
@@ -618,16 +608,134 @@ def test_playback_completion_resets_the_silence_window():
             deadline=None,
         ),
         sample_rate=16000,
-        silence_timeout_seconds=1,
+        silence_timeout_seconds=silence_timeout_seconds,
     )
-    asyncio.run(io.send_json({"type": "audio.started"}))
-    assert io.playing is True
-    io.last_inbound_at -= 30
-    asyncio.run(io.send_json({"type": "audio.completed"}))
-    assert io.playing is False
-    assert time.monotonic() - io.last_inbound_at < 1
-    events = [json.loads(item)["event"] for item in socket.sent]
-    assert events == ["mark"]
+
+
+class _MarkSocket:
+    def __init__(self):
+        self.sent: list[dict[str, Any]] = []
+        self.incoming: asyncio.Queue = asyncio.Queue()
+        self.closed = False
+
+    async def send_text(self, data):
+        self.sent.append(json.loads(data))
+
+    async def receive(self):
+        return await self.incoming.get()
+
+    async def close(self, code=1000):
+        self.closed = True
+
+
+def test_playback_completion_waits_for_the_carrier_mark():
+    import asyncio
+    import time
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 16000)
+        io.last_inbound_at -= 30
+        await io.send_json({"type": "audio.completed"})
+
+        mark = socket.sent[-1]
+        assert mark["event"] == "mark"
+        # Synthesis is finished, but Twilio still has the reply queued.
+        assert io.playing is True
+        assert time.monotonic() - io.last_inbound_at > 30
+
+        reader = asyncio.create_task(io.receive())
+        await socket.incoming.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"event": "mark", "mark": {"name": mark["mark"]["name"]}}
+                ),
+            }
+        )
+        await asyncio.sleep(0.01)
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+        assert io.playing is False
+        assert time.monotonic() - io.last_inbound_at < 1
+
+    asyncio.run(run())
+
+
+def test_terminal_hangup_waits_for_the_final_playback_mark():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed"})
+        mark_name = socket.sent[-1]["mark"]["name"]
+        reader = asyncio.create_task(io.receive())
+
+        ended = asyncio.create_task(
+            io.send_json({"type": "session.ended", "session": {"status": "ended"}})
+        )
+        await asyncio.sleep(0.05)
+        assert not ended.done()
+        assert socket.closed is False
+
+        await socket.incoming.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"event": "mark", "mark": {"name": mark_name}}),
+            }
+        )
+        await asyncio.wait_for(ended, timeout=2)
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        assert socket.closed is True
+
+    asyncio.run(run())
+
+
+def test_barge_in_clear_releases_the_terminal_playback_drain():
+    import asyncio
+    import time
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed"})
+        await io.send_json({"type": "audio.interrupted"})
+        assert io._drain_mark is None
+        events = [event["event"] for event in socket.sent]
+        assert "clear" in events
+
+        started = time.monotonic()
+        await asyncio.wait_for(
+            io.send_json({"type": "session.ended", "session": {"status": "ended"}}),
+            timeout=2,
+        )
+        assert time.monotonic() - started < 1
+        assert socket.closed is True
+
+    asyncio.run(run())
+
+
+def test_playback_drain_timeout_tracks_queued_audio():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 32000)  # Two seconds at 16 kHz mono PCM16.
+        await io.send_json({"type": "audio.completed"})
+        assert io.playback_drain_timeout_seconds >= 7
+
+    asyncio.run(run())
 
 
 # ---------------------------------------------------------------------------

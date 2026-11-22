@@ -1,0 +1,120 @@
+# Voice latency audit
+
+The release target is p95 below 1,200 ms from the caller finishing speech to the first audible
+reply, with reliable barge-in and a complete final reply. The application path is within budget
+under the tested workload. Production qualification remains open because the live-provider and
+real-playout evidence cannot be produced in this environment.
+
+## What changed
+
+Transport and turn setup:
+
+- Browser capture sends 512 samples at 16 kHz (32 ms, previously 128 ms) and uses an AudioWorklet
+  where the browser supports it.
+- The Deepgram adapter opens recognition and synthesis sockets concurrently with session loading,
+  bounds every provider write, splits large PCM packets for the worker protocol, and forwards model
+  deltas to synthesis before the UI.
+- Nova-3 endpointing defaults to 300 ms and is configurable through `ONEONE_VOICE_ENDPOINTING_MS`.
+- The artificial 12 ms delay per streamed chunk in `AudioPipeline` was removed.
+
+Interruption and final-reply playback:
+
+- Worker output re-checks ownership at the send boundary, so a barge-in or ownership change cannot
+  leak stale audio.
+- Twilio queues outbound media, so synthesis completion is not playback completion. `audio.completed`
+  now places a carrier mark (`oneone.playback.N`) after the final chunk, and the terminal
+  `session.ended` waits for that mark to be echoed before closing the media socket
+  (`backend/app/carrier_media.py`). A barge-in `clear` releases the pending mark so a hangup does not
+  wait on abandoned audio.
+- The gateway gives the ordered terminal send the adapter's full drain budget plus a margin, in both
+  the ordered sender and the fallback paths (`backend/app/voice_gateway.py`).
+- The browser player exposes `drained()` and the preview waits for scheduled audio to finish before
+  closing the socket, with a bounded fallback so a suspended `AudioContext` cannot strand the socket
+  (`src/lib/audio-client.ts`, `src/components/agents/agent-preview.tsx`).
+
+## Evidence
+
+Local, deterministic (mocked providers, in-process runtime, SQLite):
+
+- 20-turn Pipecat loopback through the public audio endpoint, 300 ms simulated endpointing, 20 of 20
+  turns completed with no failures, `passed: true`:
+  - final transcript p50 303.17 / p95 304.83 / p99 315.56 ms
+  - first text p50 373.98 / p95 431.03 / p99 608.12 ms
+  - first audible PCM p50 374.48 / p95 436.40 / p99 617.53 ms
+- Same 20-turn workload before and after the transport and setup changes (first audible PCM, ms):
+
+  | stage | before p50/p95/p99 | after p50/p95/p99 |
+  | --- | --- | --- |
+  | final transcript | 302.85 / 306.12 / 307.66 | 303.17 / 304.83 / 315.56 |
+  | first text | 377.11 / 498.74 / 626.57 | 373.98 / 431.03 / 608.12 |
+  | first audible PCM | 377.78 / 500.25 / 632.58 | 374.48 / 436.40 / 617.53 |
+
+  The tail improved most: first-audible p95 fell about 64 ms and p99 about 15 ms, from removing the
+  12 ms per-chunk sleep and starting recognition, synthesis and session loading together. The 300 ms
+  Nova-3 endpointing window is the largest single component and stays at its default because no live
+  English or Hindi recording is available to justify lowering it.
+- Component probe on the in-process runtime: warm turns spend about 18–24 ms in `available_tools`,
+  43–48 ms in `generate`, and 7–18 ms in `finalize`. The cold first turn spends about 395 ms in
+  `available_tools` and 452 ms in `generate` (import and first-call warmup), which is why the first
+  turn dominates p99.
+
+Carrier and worker transport (real gateway and two Linux workers in Docker):
+
+- `scripts/smoke_voice_workers.py` returned exit 0: two-worker assignment and capacity, drain renewal
+  beyond the original lease, interruption preventing a cancelled commit, and a worker kill preserving
+  data and ending the session were all true. Measured `fixture_conversation_ms` 523 and
+  `fixture_interruption_ms` 13.
+- Carrier-media unit tests cover the new semantics: playback completion waits for the carrier mark,
+  a terminal hangup waits for the final mark before closing, a barge-in `clear` releases a pending
+  drain so hangup is immediate, and the drain timeout tracks queued audio.
+
+Browser playout:
+
+- An offline-render harness ran the compiled `PcmPlayer` in headless Edge. Playback was audible,
+  `stop()` silenced queued audio, `drained()` waited for playback, `stop()` resolved an outstanding
+  drain, and play-after-stop started fresh. All five checks passed.
+
+Build and static checks:
+
+- The full backend suite passed: 549 collected, 100% complete, zero failures or errors (exit 0).
+- The focused carrier and worker suites pass, with no slow drain hangs (slowest carrier test 3.71 s).
+- `npm run typecheck` passed.
+- The webpack production build passed (exit 0).
+- The Turbopack production build now also passed on this Windows host; the earlier CSS-worker startup
+  failure no longer reproduces.
+
+Known weak point:
+
+- Five local FFmpeg Whisper runs on a short English clip took 1.39–2.59 seconds for transcription
+  alone, so the local fallback cannot meet the target on this host.
+
+## Concurrency
+
+The loopback fixture is single-call. The worker smoke test exercises two workers at capacity 1 and
+verifies admission, ownership and drain behavior under contention. No live or staging concurrency
+run has been recorded.
+
+## Blockers for a production claim
+
+The passing numbers above come from mocked providers and protocol-level playout. They do not measure
+live model, retrieval, or carrier playout latency, so they cannot alone support a production
+readiness claim.
+
+Exact access needed to close the gap:
+
+1. Staging benchmark: a staging origin, a test user's session token
+   (`ONEONE_BENCH_SESSION_TOKEN`), a published agent bound to a safe tool, and model plus Deepgram
+   credentials. Then run, from the repository root:
+
+   ```powershell
+   backend/.venv/Scripts/python.exe scripts/benchmark_voice.py --origin https://STAGING_HOST --agent AGENT_ID --published --wav caller.wav --calls 2 --turns 10
+   ```
+
+   Run representative English and Hindi turns separately, and record ordinary turns, retrieval,
+   blocking guardrails and tool calls at one call and at expected concurrency.
+
+2. Carrier playout: Twilio credentials and a test number with Media Streams, to confirm a terminal
+   reply is fully heard and that a barge-in during queued audio stays stopped.
+
+3. Browser acoustic playout: a real audio device or a captured `AudioContext` trace to confirm the
+   final word is audible and interrupted audio stays stopped end to end.

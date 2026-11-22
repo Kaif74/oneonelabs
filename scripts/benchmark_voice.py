@@ -1,0 +1,218 @@
+"""Replay a single-utterance WAV through the deployed audio endpoint."""
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import struct
+import wave
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from websockets.asyncio.client import connect
+
+FRAME_BYTES = 640  # 20 ms, 16 kHz, mono PCM16
+SILENCE = bytes(FRAME_BYTES)
+
+
+def audible(frame):
+    samples = struct.iter_unpack("<h", frame)
+    return sum(sample * sample for (sample,) in samples) > (len(frame) // 2) * 100**2
+
+
+def read_frames(path):
+    with wave.open(str(path), "rb") as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (
+            16000,
+            1,
+            2,
+        ):
+            raise ValueError("Provide a mono 16 kHz PCM16 WAV")
+        if wav.getnframes() > 16000 * 30:
+            raise ValueError("Use one utterance of at most 30 seconds")
+        frames = []
+        while frame := wav.readframes(FRAME_BYTES // 2):
+            frames.append(frame.ljust(FRAME_BYTES, b"\0"))
+    while frames and not audible(frames[-1]):
+        frames.pop()
+    if not frames:
+        raise ValueError("The recording has no audible speech")
+    return frames
+
+
+async def measure_turn(ws, frames):
+    clock = asyncio.get_running_loop().time
+    speech_end = None
+
+    async def send_pcm():
+        nonlocal speech_end
+        deadline = clock()
+        index = 0
+        while True:
+            deadline += 0.020
+            await asyncio.sleep(max(0, deadline - clock()))
+            if index == len(frames) - 1:
+                speech_end = clock()
+            await ws.send(frames[index] if index < len(frames) else SILENCE)
+            index += 1
+
+    timings = {}
+    transcript = False
+    sender = asyncio.create_task(send_pcm())
+    try:
+        async with asyncio.timeout(60):
+            while True:
+                raw = await ws.recv()
+                received = clock()
+                if sender.done():
+                    sender.result()
+                if isinstance(raw, bytes):
+                    if "first_audio" in timings or not audible(raw):
+                        continue
+                    stage = "first_audio"
+                else:
+                    kind = json.loads(raw)["type"]
+                    if kind in {"error", "session.ended", "audio.interrupted"}:
+                        raise RuntimeError(f"Turn ended unexpectedly ({kind})")
+                    if kind == "audio.completed":
+                        if "first_audio" not in timings or not transcript:
+                            raise RuntimeError(
+                                "Reply completed without a transcript or audible PCM"
+                            )
+                        return timings
+                    stage = {
+                        "transcript.user": "transcript",
+                        "assistant.delta": "first_text",
+                    }.get(kind)
+                    if not stage or stage in timings:
+                        continue
+                    transcript |= stage == "transcript"
+                if speech_end is None:
+                    raise RuntimeError("Agent responded before the utterance finished")
+                timings[stage] = round((received - speech_end) * 1000, 2)
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+
+
+async def benchmark(args, frames):
+    origin = args.origin.rstrip("/")
+    token = os.environ["ONEONE_BENCH_SESSION_TOKEN"]
+    headers = {"Authorization": f"Bearer {token}"}
+    results, failures = [], []
+    async with httpx.AsyncClient(
+        base_url=origin, headers=headers, timeout=20
+    ) as client:
+
+        async def session():
+            path = None
+            try:
+                response = await client.post(
+                    "/api/v1/runtime/sessions",
+                    json={
+                        "agent_id": args.agent,
+                        "preview": not args.published,
+                    },
+                )
+                response.raise_for_status()
+                path = "/api/v1/runtime/sessions/" + response.json()["id"]
+                response = await client.post(
+                    path + "/connection-ticket?transport=audio"
+                )
+                response.raise_for_status()
+                ticket = response.json()
+                url = urlsplit(origin)
+                scheme = "wss" if url.scheme == "https" else "ws"
+                async with connect(
+                    f"{scheme}://{url.netloc}{path}/audio",
+                    origin=origin,
+                    additional_headers=headers,
+                    subprotocols=[ticket["protocol"], "ticket." + ticket["ticket"]],
+                ) as ws:
+                    async with asyncio.timeout(60):
+                        ready = json.loads(await ws.recv())
+                        if ready["type"] != "audio.ready":
+                            raise RuntimeError("Audio admission failed")
+                        state = ready["session"]
+                        if state["turn_count"] == 0 and any(
+                            m["role"] == "agent" and m["text"]
+                            for m in state["transcript"]
+                        ):
+                            while True:
+                                raw = await ws.recv()
+                                if isinstance(raw, str):
+                                    kind = json.loads(raw)["type"]
+                                    if kind == "audio.completed":
+                                        break
+                                    if kind in {"error", "session.ended"}:
+                                        raise RuntimeError("Greeting failed")
+                    for _ in range(args.turns):
+                        results.append(await measure_turn(ws, frames))
+                    await ws.send(json.dumps({"type": "end"}))
+            except Exception as exc:  # noqa: BLE001 - count failed calls in the SLO report
+                failures.append(
+                    type(exc).__name__
+                    if not isinstance(exc, RuntimeError)
+                    else str(exc)
+                )
+            finally:
+                if path:
+                    try:
+                        response = await client.post(path + "/end", json={})
+                        response.raise_for_status()
+                    except httpx.HTTPError:
+                        failures.append("Session cleanup failed")
+
+        await asyncio.gather(*(session() for _ in range(args.calls)))
+
+    percentiles = {}
+    for stage in ("transcript", "first_text", "first_audio"):
+        values = sorted(turn[stage] for turn in results if stage in turn)
+        if values:
+            percentiles[stage] = {
+                f"p{p}": values[math.ceil(len(values) * p / 100) - 1]
+                for p in (50, 95, 99)
+            }
+    passed = (
+        len(results) == args.calls * args.turns
+        and not failures
+        and percentiles["first_audio"]["p95"] < args.target_ms
+    )
+    print(
+        json.dumps(
+            {
+                "planned": args.calls * args.turns,
+                "completed": len(results),
+                "failures": failures,
+                "milliseconds": percentiles,
+                "passed": passed,
+            },
+            indent=2,
+        )
+    )
+    return passed
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--origin", required=True, help="Same-origin frontend and API URL"
+    )
+    parser.add_argument("--agent", required=True)
+    parser.add_argument(
+        "--published", action="store_true", help="Use the published agent release"
+    )
+    parser.add_argument("--wav", type=Path, required=True)
+    parser.add_argument(
+        "--calls", type=int, default=1, help="Concurrent preview sessions"
+    )
+    parser.add_argument(
+        "--turns", type=int, default=1, help="Sequential turns per session"
+    )
+    parser.add_argument("--target-ms", type=float, default=1200)
+    args = parser.parse_args()
+    if min(args.calls, args.turns, args.target_ms) <= 0:
+        parser.error("Calls, turns, and target must be positive")
+    raise SystemExit(0 if asyncio.run(benchmark(args, read_frames(args.wav))) else 1)

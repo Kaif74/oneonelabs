@@ -749,7 +749,8 @@ def _process_message(
 
     rules = _agent_guardrails(session, agent.id)
     # Full-output policies must inspect the complete reply before any text reaches speech.
-    live_delta = on_delta if not rules else None
+    buffers_output = any(rule.enabled and rule.action in {"redact", "block"} for rule in rules)
+    live_delta = None if buffers_output else on_delta
     input_outcome = evaluate_guardrails(rules, text, direction="input")
     guardrail_events = [event.as_dict() for event in input_outcome.events]
 

@@ -199,6 +199,7 @@ class Settings(BaseSettings):
     stt_language: str = "en"
     tts_voice: str = "slt"
     vad_threshold: float = 0.02
+    voice_endpointing_ms: int = Field(default=300, ge=100, le=1000)
     vad_silence_ms: int = 700
     vad_min_speech_ms: int = 250
     vad_max_utterance_ms: int = 20000

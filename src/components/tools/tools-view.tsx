@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   Code2,
   Copy,
@@ -192,9 +193,9 @@ export function ToolsView({
         actions={
           <>
             <Button variant="secondary" size="sm" asChild>
-              <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
+              <Link href="/developers#tools">
                 <Code2 className="size-3.5" /> Function calling guide
-              </a>
+              </Link>
             </Button>
             <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
               <Plus className="size-3.5" /> Add tool

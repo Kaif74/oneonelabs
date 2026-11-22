@@ -135,8 +135,10 @@ const sections: {
   { id: "developer-api", label: "Developer API", icon: Code2, group: "Developers" },
 ];
 
-export function SettingsView() {
-  const [active, setActive] = React.useState<SectionId>("general");
+export function SettingsView({ initialSection }: { initialSection?: string }) {
+  const [active, setActive] = React.useState<SectionId>(
+    () => sections.find(({ id }) => id === initialSection)?.id ?? "general",
+  );
 
   const groups = Array.from(new Set(sections.map((section) => section.group)));
 

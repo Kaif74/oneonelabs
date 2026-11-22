@@ -14,6 +14,7 @@ qualification are still ahead.
 | Capability | What's implemented |
 | --- | --- |
 | Agent design and testing | Drafts, immutable published releases, procedures, conditional workflows, tools, guardrails, transcripts and scripted text evaluations. Live sessions pin the published release. |
+| Developer API | Scoped, expiring keys for agent configuration, scripted tests, publication, and webhook subscriptions, with an in-product reference generated from the installed API. |
 | Bring your own keys | Workspace-managed LLM and Deepgram connections with encrypted credentials, connection checks and rotation. The LLM adapter uses a compatible chat-completion API. Browser preview supports text and streamed microphone audio with Nova-3 and Flux. |
 | Knowledge | Background ingestion for text, files and URLs. Published agents can pin a versioned knowledge index. Retrieval supports lexical search, local multilingual e5 embeddings on CPU, or an embedding endpoint. |
 | Phone agents | Twilio inbound and outbound media with interruption, DTMF, silence handling and human transfer with a spoken fallback. Twilio and browser audio use the same voice worker pool. |
@@ -58,6 +59,11 @@ connections to an agent and open **Preview**. Custom LLM hosts must be included 
 backend's `ONEONE_PROVIDER_ALLOWED_HOSTS`. Keep populated environment files out of Git.
 A connection check verifies account access. Preview exercises the chosen models and
 uses the connected provider accounts.
+
+Select **Docs** in the application to open the OneOne Labs guides and API reference.
+Create an API key from **Settings → Developers → API keys** and follow the
+[developer quickstart](docs/DEVELOPER_API.md). The installed schema is served at
+`/api/v1/openapi.json` and coding-agent instructions are at `/llms.txt`.
 
 Use Compose for the full stack with PostgreSQL/pgvector, Redis, Caddy and dedicated
 workers for voice, knowledge, campaigns and recordings.

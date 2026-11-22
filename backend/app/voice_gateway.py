@@ -344,6 +344,10 @@ async def _relay_connected(
                     return "disconnect"
                 if message["type"] == "websocket.disconnect":
                     return "disconnect"
+                if ended.is_set():
+                    # The carrier adapter still consumes playback marks inside receive().
+                    # Incoming PCM and commands no longer have a worker to receive them.
+                    continue
                 if message.get("bytes") is not None:
                     audio = message["bytes"]
                     if (
@@ -455,13 +459,21 @@ async def _relay_connected(
                     )
                 if not terminal_event and not owner:
                     return "ownership_lost"
-                async with asyncio.timeout(5):
+                # Carrier adapters block the terminal event until the final
+                # playback mark is echoed. Give that drain its full budget.
+                send_timeout = (
+                    float(getattr(websocket, "playback_drain_timeout_seconds", 5.0)) + 5.0
+                    if terminal_event
+                    else 5.0
+                )
+                async with asyncio.timeout(send_timeout):
                     if kind == "bytes":
                         await websocket.send_bytes(payload)
                     else:
                         await websocket.send_json(payload)
                         if payload.get("type") == "session.ended":
                             ended_sent = True
+                            return "ended"
         except Exception:  # noqa: BLE001 - slow or closed browser
             return "send_error"
 
@@ -554,6 +566,17 @@ async def _relay_connected(
             if worker_sender_task in done:
                 reason = "worker_send_error"
                 break
+        # The worker can finish while its final PCM and completion events are
+        # still queued. Let the ordered sender reach the terminal event first,
+        # including a carrier's playback-mark drain before it closes.
+        if ended.is_set() and not browser_sender_task.done():
+            drain_timeout = (
+                float(getattr(websocket, "playback_drain_timeout_seconds", 5.0)) + 5.0
+            )
+            try:
+                await asyncio.wait_for(browser_sender_task, timeout=drain_timeout)
+            except TimeoutError:
+                pass
     finally:
         for task in all_tasks:
             task.cancel()
@@ -561,7 +584,10 @@ async def _relay_connected(
 
     if ended_payload is not None and not ended_sent:
         try:
-            await asyncio.wait_for(websocket.send_json(ended_payload), timeout=5)
+            await asyncio.wait_for(
+                websocket.send_json(ended_payload),
+                timeout=float(getattr(websocket, "playback_drain_timeout_seconds", 5.0)) + 5.0,
+            )
         except Exception:  # noqa: BLE001 - browser may be gone
             pass
         ended_sent = True
@@ -590,7 +616,9 @@ async def _relay_connected(
         if payload is not None:
             try:
                 await asyncio.wait_for(
-                    websocket.send_json({"type": "session.ended", "session": payload}), timeout=5
+                    websocket.send_json({"type": "session.ended", "session": payload}),
+                    timeout=float(getattr(websocket, "playback_drain_timeout_seconds", 5.0))
+                    + 5.0,
                 )
             except Exception:
                 pass  # A disconnected or slow browser cannot delay capacity release.

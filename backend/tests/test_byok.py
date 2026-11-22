@@ -302,6 +302,8 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
     )
     seen = []
     commands = []
+    both_connecting = asyncio.Event()
+    connecting = []
 
     class SpeechSocket:
         def __init__(self, uri, **kwargs):
@@ -311,6 +313,10 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
             seen.append((uri, kwargs))
 
         async def __aenter__(self):
+            connecting.append(self.uri)
+            if len(connecting) == 2:
+                both_connecting.set()
+            await asyncio.wait_for(both_connecting.wait(), timeout=2)
             return self
 
         async def __aexit__(self, *args):
@@ -341,7 +347,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                 commands.append(command)
                 if command["type"] == "Speak":
                     await self.queue.put(json.dumps({"type": "SpeechStarted"}))
-                    await self.queue.put(b"\x00\x01" * 160)
+                    await self.queue.put(b"\x00\x01" * 17000)
                 elif command["type"] == "Flush":
                     if self.first_flush:
                         self.first_flush = False  # Hold the greeting so interruption is testable.
@@ -374,6 +380,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
         while True:
             raw = ws.receive()
             if raw.get("bytes"):
+                assert len(raw["bytes"]) <= 32000
                 heard_audio = True
             elif raw.get("text"):
                 event = json.loads(raw["text"])

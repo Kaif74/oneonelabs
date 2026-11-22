@@ -58,9 +58,38 @@ export async function startMicrophone(
   });
 
   const context = createContext(sampleRate);
-  await context.resume();
+  try {
+    await context.resume();
+    if (context.audioWorklet && context.sampleRate === sampleRate) {
+      try {
+        await context.audioWorklet.addModule("/voice-capture.js");
+        const capture = new AudioWorkletNode(context, "voice-capture");
+        const source = context.createMediaStreamSource(stream);
+        capture.port.onmessage = (event: MessageEvent<ArrayBuffer>) => onChunk(event.data);
+        source.connect(capture);
+        // The worklet's output is silent. Connecting it keeps the graph rendering.
+        capture.connect(context.destination);
+        return {
+          stop() {
+            capture.port.onmessage = null;
+            capture.port.close();
+            source.disconnect();
+            capture.disconnect();
+            stream.getTracks().forEach((track) => track.stop());
+            void context.close();
+          },
+        };
+      } catch {
+        // Some embedded browsers expose audioWorklet but cannot load modules.
+      }
+    }
+  } catch (error) {
+    stream.getTracks().forEach((track) => track.stop());
+    void context.close();
+    throw error;
+  }
   const source = context.createMediaStreamSource(stream);
-  const processor = context.createScriptProcessor(2048, 1, 1);
+  const processor = context.createScriptProcessor(context.sampleRate === sampleRate ? 512 : 2048, 1, 1);
   const mute = context.createGain();
   mute.gain.value = 0;
 
@@ -93,12 +122,22 @@ export interface PcmPlayer {
   stop: () => void;
   close: () => void;
   resume: () => void;
+  /** Resolves when every scheduled chunk has played or been stopped. */
+  drained: () => Promise<void>;
 }
 
 export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   const context = createContext(sampleRate);
   const sources = new Set<AudioBufferSourceNode>();
+  let drainWaiters: Array<() => void> = [];
   let nextStart = context.currentTime;
+
+  function settleDrain() {
+    if (sources.size > 0) return;
+    const waiters = drainWaiters;
+    drainWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
 
   function stop() {
     for (const source of sources) {
@@ -110,6 +149,7 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     }
     sources.clear();
     nextStart = context.currentTime;
+    settleDrain();
   }
 
   return {
@@ -128,7 +168,10 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       source.start(startAt);
       nextStart = startAt + buffer.duration;
       sources.add(source);
-      source.onended = () => sources.delete(source);
+      source.onended = () => {
+        sources.delete(source);
+        settleDrain();
+      };
     },
     stop,
     close() {
@@ -137,6 +180,10 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     },
     resume() {
       void context.resume();
+    },
+    drained() {
+      if (sources.size === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => drainWaiters.push(resolve));
     },
   };
 }

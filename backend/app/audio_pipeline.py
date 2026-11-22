@@ -60,6 +60,13 @@ class CallerTextFrame(Frame):
     text: str = ""
 
 
+@dataclass
+class SessionEndedFrame(Frame):
+    """Deliver the terminal event after the reply's PCM reaches the sink."""
+
+    session_id: str = ""
+
+
 def pcm_level(audio: bytes) -> float:
     """Return the mean absolute amplitude of PCM16 audio, normalised to 0..1."""
     usable = len(audio) - (len(audio) % 2)
@@ -234,17 +241,11 @@ class RuntimeReplyProcessor(FrameProcessor):
 
         for chunk in stream_chunks(reply["message"]["text"]):
             await self._emit({"type": "assistant.delta", "text": chunk})
-            await asyncio.sleep(0.012)
 
         await self._emit({"type": "assistant.completed", **reply})
-        if reply.get("session_status") == "ended":
-            await self._emit(
-                {
-                    "type": "session.ended",
-                    "session": {"id": self._session_id, "status": "ended"},
-                }
-            )
         await self.push_frame(TextFrame(text=reply["message"]["text"]), direction)
+        if reply.get("session_status") == "ended":
+            await self.push_frame(SessionEndedFrame(session_id=self._session_id), direction)
 
 
 class FliteTTSProcessor(FrameProcessor):
@@ -309,6 +310,14 @@ class WebSocketAudioSink(FrameProcessor):
             return
         if isinstance(frame, TTSStoppedFrame):
             await self._emit({"type": "audio.completed"})
+            return
+        if isinstance(frame, SessionEndedFrame):
+            await self._emit(
+                {
+                    "type": "session.ended",
+                    "session": {"id": frame.session_id, "status": "ended"},
+                }
+            )
             return
         await self.push_frame(frame, direction)
 

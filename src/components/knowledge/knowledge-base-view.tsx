@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   Database,
   FileText,
@@ -280,9 +281,9 @@ export function KnowledgeBaseView({
         actions={
           <>
             <Button variant="secondary" size="sm" asChild>
-              <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
+              <Link href="/developers#knowledge">
                 <Sparkles className="size-3.5" /> RAG guide
-              </a>
+              </Link>
             </Button>
             <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
               <Plus className="size-3.5" /> Add source
@@ -527,9 +528,9 @@ export function KnowledgeBaseView({
               </p>
             ) : null}
             <Button variant="ghost" size="xs" className="mt-2 px-0" asChild>
-              <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
+              <Link href="/developers#knowledge">
                 Read the RAG guide
-              </a>
+              </Link>
             </Button>
           </div>
         </div>

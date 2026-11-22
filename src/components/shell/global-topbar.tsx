@@ -6,7 +6,6 @@ import { usePathname } from "next/navigation";
 import {
   BookOpen,
   Command,
-  ExternalLink,
   Home,
   Menu,
 } from "lucide-react";
@@ -81,10 +80,9 @@ export function GlobalTopbar({ session, agents }: { session: AuthSession; agents
           </kbd>
         </button>
         <Button variant="ghost" size="sm" className="hidden lg:inline-flex" asChild>
-          <a href="https://docs.pipecat.ai" target="_blank" rel="noreferrer">
+          <Link href="/developers">
             <BookOpen className="size-3.5" /> Docs
-            <ExternalLink className="size-2.5 opacity-50" />
-          </a>
+          </Link>
         </Button>
         <UserMenu session={session} />
       </div>

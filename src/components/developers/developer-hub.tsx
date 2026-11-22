@@ -1,19 +1,17 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { Check, Copy, ExternalLink, Loader2 } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
-const REPO_DOC = "https://github.com/Kaif74/oneonelabs/blob/main/docs/DEVELOPER_API.md";
-
-const QUICKSTART = `# List agents with a scoped bearer key
+const QUICKSTART = `# Set ONEONE_API_KEY in your shell or secret store first.
 export ONEONE_BASE_URL="http://localhost:8000"
-export ONEONE_API_KEY="oneone_sk_..."
 
-curl -sS "$ONEONE_BASE_URL/api/v1/agents?limit=5" \\
+curl --fail-with-body -sS "$ONEONE_BASE_URL/api/v1/agents?limit=5" \\
   -H "Authorization: Bearer $ONEONE_API_KEY"`;
 
 const RECIPE = `BASE="$ONEONE_BASE_URL/api/v1"
@@ -121,8 +119,42 @@ const COVERAGE: { area: string; status: "available" | "planned" | "interactive-o
   { area: "Live calls and dialing", status: "interactive-only", detail: "excluded from scoped keys" },
   { area: "Recordings and exports", status: "interactive-only", detail: "excluded from scoped keys" },
   { area: "Analytics", status: "planned", detail: "not yet exposed to keys" },
-  { area: "Durable webhook delivery", status: "planned", detail: "delivery is synchronous today" },
+  { area: "Durable webhook delivery", status: "planned", detail: "queue available; lifecycle cutover pending" },
 ];
+
+const GUIDES = [
+  {
+    id: "agents",
+    title: "Agents and releases",
+    description: "Create an agent draft, bind your existing AI connections, and preview the draft in the console. Edit prompts, procedures, and guardrails before writing a scripted test. Publish to create an immutable release for live sessions. The Agent Builder preset edits drafts. Add the release preset when you want the key to run tests and publish.",
+  },
+  {
+    id: "workflows",
+    title: "Workflows",
+    description: "Read the current graph before replacing it via PUT /api/v1/agents/{agent_id}/workflow. Version 2 supports conditional edges, priorities, and tool results. Resolve validation errors and run a scripted test before publishing. Every save replaces the full graph.",
+  },
+  {
+    id: "tools",
+    title: "Function calling",
+    description: "Create a tool with a descriptive name and a typed input schema, then attach it to the agent. The agent calls your endpoint during a turn and uses its result in the reply. Store authentication in the tool configuration, and use scripted tool fixtures to test without calling your endpoint.",
+  },
+  {
+    id: "knowledge",
+    title: "Knowledge and retrieval",
+    description: "Add text, files, or URLs in Knowledge Base. Wait for ingestion, then build and activate the index from the console. Attach the relevant documents to your agent and verify retrieval in Preview before publishing. A published release can pin the active index version.",
+  },
+  {
+    id: "voice",
+    title: "Providers and voice",
+    description: "Connect and test your LLM and Deepgram accounts under Settings → AI connections. Bind existing connections to a draft and choose a voice in the agent editor. Use microphone preview before publishing. Provider credentials and phone number setup stay in the console.",
+    link: { href: "/settings?section=providers", label: "Open AI connections" },
+  },
+  {
+    id: "calling",
+    title: "Calls, campaigns, and recordings",
+    description: "Connect a Twilio number, route it to a published agent, and verify the route with a diagnostic call. In Campaigns, set the contact consent and calling window before dispatch. Configure disclosure and consent in recording settings. View and export private recordings from the call history. Direct dialing and recording media require a console session.",
+  },
+] as const;
 
 function CopyButton({ value }: { value: string }) {
   const [copied, setCopied] = React.useState(false);
@@ -157,9 +189,9 @@ function Code({ title, value }: { title: string; value: string }) {
   );
 }
 
-function Section({ title, description, children }: { title: string; description?: string; children: React.ReactNode }) {
+function Section({ id, title, description, children }: { id?: string; title: string; description?: string; children: React.ReactNode }) {
   return (
-    <Card>
+    <Card id={id} className="scroll-mt-20">
       <CardHeader>
         <div>
           <CardTitle>{title}</CardTitle>
@@ -175,43 +207,88 @@ interface OpenApiOperation {
   "x-oneone-scope"?: string;
   "x-oneone-any-key"?: boolean;
   summary?: string;
+  parameters?: unknown;
+  requestBody?: unknown;
+  responses?: unknown;
+}
+interface ReferenceOperation {
+  method: string;
+  path: string;
+  scope: string | null;
+  operation: OpenApiOperation;
 }
 interface OpenApiState {
-  operations: { method: string; path: string; scope: string | null; summary: string }[];
+  operations: ReferenceOperation[];
+  schemas: Record<string, unknown>;
   error: string | null;
   loading: boolean;
+}
+
+function operationContract(operation: OpenApiOperation, schemas: Record<string, unknown>) {
+  const contract = {
+    parameters: operation.parameters,
+    requestBody: operation.requestBody,
+    responses: operation.responses,
+  };
+  const referenced: Record<string, unknown> = Object.create(null);
+  function collect(value: unknown) {
+    if (value === null || typeof value !== "object") return;
+    if ("$ref" in value && typeof value.$ref === "string" && value.$ref.startsWith("#/components/schemas/")) {
+      const name = value.$ref.slice("#/components/schemas/".length);
+      if (Object.hasOwn(schemas, name) && !Object.hasOwn(referenced, name)) {
+        referenced[name] = schemas[name];
+        collect(schemas[name]);
+      }
+    }
+    Object.values(value).forEach(collect);
+  }
+  collect(contract);
+  return { ...contract, components: { schemas: referenced } };
 }
 
 export function DeveloperHub() {
   const [openapi, setOpenapi] = React.useState<OpenApiState>({
     operations: [],
+    schemas: {},
     error: null,
     loading: true,
   });
+  const [query, setQuery] = React.useState("");
+  const [installationUrl, setInstallationUrl] = React.useState("https://oneone.example.com");
+  const matchingOperations = openapi.operations.filter(({ method, path, scope, operation }) =>
+    `${method} ${path} ${scope ?? ""} ${operation.summary ?? ""}`
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
 
   React.useEffect(() => {
     let active = true;
+    setInstallationUrl(window.location.origin);
     fetch("/api/v1/openapi.json", { cache: "no-store" })
       .then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json();
       })
-      .then((schema: { paths: Record<string, Record<string, OpenApiOperation>> }) => {
+      .then((schema: {
+        paths: Record<string, Record<string, OpenApiOperation>>;
+        components?: { schemas?: Record<string, unknown> };
+      }) => {
         if (!active) return;
         const operations = Object.entries(schema.paths).flatMap(([path, methods]) =>
           Object.entries(methods).map(([method, operation]) => ({
             method: method.toUpperCase(),
             path,
             scope: operation["x-oneone-scope"] ?? null,
-            summary: operation.summary ?? "",
+            operation,
           }))
         );
-        setOpenapi({ operations, error: null, loading: false });
+        setOpenapi({ operations, schemas: schema.components?.schemas ?? {}, error: null, loading: false });
       })
       .catch((cause: unknown) => {
         if (!active) return;
         setOpenapi({
           operations: [],
+          schemas: {},
           error: cause instanceof Error ? cause.message : "Could not load the reference.",
           loading: false,
         });
@@ -224,30 +301,27 @@ export function DeveloperHub() {
   return (
     <PageShell narrow>
       <PageHeader
-        title="Developer API"
-        description="Build agents, workflows, tests, and webhook integrations against OneOne with scoped API keys."
-        actions={
-          <a
-            href={REPO_DOC}
-            target="_blank"
-            rel="noreferrer"
-            className="flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-[11px] font-medium transition hover:border-border-strong"
-          >
-            GitHub docs <ExternalLink className="size-3.5" />
-          </a>
-        }
+        title="OneOne Labs Docs"
+        description="Configure your installation, build an agent with the Developer API, and connect your tools and webhooks."
       />
 
       <div className="space-y-4">
+        <nav aria-label="Documentation sections" className="flex flex-wrap gap-x-4 gap-y-2 text-xs text-muted-foreground">
+          <a className="underline" href="#quickstart">Quickstart</a>
+          {GUIDES.map((guide) => <a key={guide.id} className="underline" href={`#${guide.id}`}>{guide.title}</a>)}
+          <a className="underline" href="#webhooks">Webhooks</a>
+          <a className="underline" href="#reference">API reference</a>
+        </nav>
         <Section
+          id="quickstart"
           title="Get a key"
           description="An administrator creates a scoped key in Settings → Developers → API keys."
         >
           <ol className="list-decimal space-y-1.5 pl-4 text-[11px] leading-relaxed text-muted-foreground">
-            <li>Open Settings → Developers → API keys and create a key. The default Agent Builder preset lasts seven days and is enough to draft agents and workflows.</li>
+            <li>Open <Link className="underline" href="/settings?section=api-keys">Settings → Developers → API keys</Link> and create a key. The default Agent Builder preset lasts seven days and is enough to draft agents and workflows.</li>
             <li>Copy the secret once, then store it in your coding agent&apos;s secret store as <code className="font-mono">ONEONE_API_KEY</code>.</li>
             <li>Set <code className="font-mono">ONEONE_BASE_URL</code> to the installation URL, for example <code className="font-mono">https://oneone.example.com</code>.</li>
-            <li>Add <code className="font-mono">agents:publish</code> or <code className="font-mono">tests:run</code> only when the agent must ship a release.</li>
+            <li>Use the release preset to run the full recipe, or grant the test and publishing permissions individually.</li>
           </ol>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             Every request sends <code className="font-mono">Authorization: Bearer &lt;key&gt;</code>.
@@ -257,7 +331,7 @@ export function DeveloperHub() {
         </Section>
 
         <Section title="First request" description="List agents with the key you just created.">
-          <Code title="bash" value={QUICKSTART} />
+          <Code title="bash" value={QUICKSTART.replace("http://localhost:8000", installationUrl)} />
         </Section>
 
         <Section
@@ -287,6 +361,13 @@ export function DeveloperHub() {
           <Code title="quickstart.py" value={PYTHON} />
         </Section>
 
+        {GUIDES.map((guide) => (
+          <Section key={guide.id} id={guide.id} title={guide.title}>
+            <p className="text-xs leading-relaxed text-muted-foreground">{guide.description}</p>
+            {"link" in guide ? <Link className="text-xs underline" href={guide.link.href}>{guide.link.label}</Link> : null}
+          </Section>
+        ))}
+
         <Section
           title="Errors, pagination, jobs, and charges"
           description="What to expect from a supported operation."
@@ -301,12 +382,13 @@ export function DeveloperHub() {
         </Section>
 
         <Section
+          id="webhooks"
           title="Webhooks"
           description="Subscribe to lifecycle events, deliver a test event, and read delivery history."
         >
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             Lifecycle events fire when a conversation starts or ends, a tool succeeds or fails, a
-            channel is created, a campaign completes, a test fails, or a contact is created. They
+            channel is created, or a campaign completes. They
             are distinct from HTTP tools called during a conversation: tools are synchronous
             request/response calls the agent makes, while webhooks are asynchronous notifications
             OneOne sends to your endpoint.
@@ -324,11 +406,12 @@ export function DeveloperHub() {
             to the subscription&apos;s <code className="font-mono">max_retries</code> times (0–5)
             with exponential backoff on <code className="font-mono">5xx</code>,{" "}
             <code className="font-mono">429</code>, and network errors. Destination controls are
-            re-checked at delivery time. A durable delivery queue is planned.
+            re-checked at delivery time. The durable worker is available for lifecycle integration.
           </p>
         </Section>
 
         <Section
+          id="reference"
           title="Supported operations"
           description="Generated from the installed routes; internal worker, carrier-callback, and public routes are omitted."
         >
@@ -342,32 +425,29 @@ export function DeveloperHub() {
               <code className="font-mono">/api/v1/openapi.json</code>.
             </p>
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-border">
-              <table className="w-full min-w-[560px] text-left">
-                <thead>
-                  <tr className="border-b border-border bg-surface-subtle/60 text-[10px] uppercase tracking-[0.06em] text-subtle-foreground">
-                    <th className="px-3 py-2 font-medium">Method</th>
-                    <th className="px-3 py-2 font-medium">Path</th>
-                    <th className="px-3 py-2 font-medium">Scope</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {openapi.operations.map((operation) => (
-                    <tr key={`${operation.method} ${operation.path}`} className="border-b border-border last:border-0">
-                      <td className="px-3 py-2 font-mono text-[10px] text-muted-foreground">{operation.method}</td>
-                      <td className="px-3 py-2 font-mono text-[10px]">{operation.path}</td>
-                      <td className="px-3 py-2">
-                        {operation.scope ? (
-                          <code className="font-mono text-[10px] text-muted-foreground">{operation.scope}</code>
-                        ) : (
-                          <span className="text-[10px] text-subtle-foreground">any key</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <>
+              <label className="block space-y-1 text-xs">
+                <span>Filter by method, path, or scope</span>
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="For example, workflow:write"
+                  className="block w-full rounded-md border border-border bg-surface px-3 py-2"
+                />
+              </label>
+              {matchingOperations.length ? matchingOperations.map(({ method, path, scope, operation }) => (
+                <details key={`${method} ${path}`} className="rounded-lg border border-border px-3 py-2">
+                  <summary className="cursor-pointer break-words font-mono text-xs">
+                    {method} {path} <span className="text-muted-foreground">· {scope ?? "any valid key"}</span>
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    {operation.summary ? <p className="text-xs">{operation.summary}</p> : null}
+                    <Code title="Request and response schemas" value={JSON.stringify(operationContract(operation, openapi.schemas), null, 2)} />
+                  </div>
+                </details>
+              )) : <p className="text-xs text-muted-foreground">No operations match your search.</p>}
+            </>
           )}
         </Section>
 

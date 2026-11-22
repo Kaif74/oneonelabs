@@ -5,7 +5,8 @@ keys. It lets a coding agent create a draft agent, edit its workflow, run a
 scripted test, and publish a release when the key is authorized.
 
 The same reference is available inside the installed app at **`/developers`**
-(linked from Settings → Developers → Developer API), and machine-readably at:
+(linked from the global Docs button and Settings → Developers → Developer API),
+and in machine-readable form at:
 
 - [`/api/v1/openapi.json`](../backend/app/api/routes/developers.py) — generated
   from the installed routes; each operation lists its required scope and
@@ -157,7 +158,7 @@ history:
 
 | Operation | Path | Scope |
 | --- | --- | --- |
-| Event catalog | `GET /api/v1/webhooks/events` | none |
+| Event catalog | `GET /api/v1/webhooks/events` | `webhooks:read` |
 | List subscriptions | `GET /api/v1/webhooks` | `webhooks:read` |
 | Create subscription | `POST /api/v1/webhooks` | `webhooks:write` |
 | Update / delete | `PATCH`/`DELETE /api/v1/webhooks/{id}` | `webhooks:write` |

@@ -337,6 +337,20 @@ def start_session(
     record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
+    from app.webhook_delivery import enqueue_lifecycle
+
+    enqueue_lifecycle(
+        session,
+        "conversation.started",
+        runtime.id,
+        {
+            "conversation_id": conversation.id,
+            "agent_id": conversation.agent_id,
+            "agent_name": conversation.agent_name,
+            "channel": conversation.channel,
+            "user_name": conversation.user_name,
+        },
+    )
     if commit:
         session.commit()
     else:
@@ -887,15 +901,13 @@ def end_session(
     runtime.ended_at = now
     runtime.updated_at = now
     session.add(runtime)
-    session.commit()
-    session.refresh(runtime)
     if conversation is not None:
-        session.refresh(conversation)
-        from app.webhooks import emit_event
+        from app.webhook_delivery import enqueue_lifecycle
 
-        emit_event(
+        enqueue_lifecycle(
             session,
             "conversation.ended",
+            runtime.id,
             {
                 "conversation_id": conversation.id,
                 "agent_id": conversation.agent_id,
@@ -907,6 +919,8 @@ def end_session(
                 "summary": conversation.summary,
             },
         )
+    session.commit()
+    session.refresh(runtime)
 
 
 def resolve_agent(session: Session, agent_id: str) -> Agent:

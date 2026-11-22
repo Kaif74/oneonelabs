@@ -891,10 +891,10 @@ interface ApiWebhookEndpoint {
 }
 
 interface ApiWebhookDelivery {
-  id: number;
+  id: number | string;
   endpoint_id: string;
   event: string;
-  status: string;
+  status: WebhookDelivery["status"];
   status_code: number | null;
   attempts: number;
   latency_ms: number;
@@ -1797,7 +1797,7 @@ function mapWebhookDelivery(delivery: ApiWebhookDelivery): WebhookDelivery {
     id: delivery.id,
     endpointId: delivery.endpoint_id,
     event: delivery.event,
-    status: delivery.status === "success" ? "success" : "failed",
+    status: delivery.status,
     statusCode: delivery.status_code,
     attempts: delivery.attempts,
     latencyMs: delivery.latency_ms,

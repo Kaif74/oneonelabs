@@ -212,13 +212,12 @@ def create_channel(payload: ChannelCreate, session: WorkspaceSessionDep) -> Chan
         config=payload.config,
     )
     session.add(channel)
-    session.commit()
-    session.refresh(channel)
-    from app.webhooks import emit_event
+    from app.webhook_delivery import enqueue_lifecycle
 
-    emit_event(
+    enqueue_lifecycle(
         session,
         "channel.created",
+        f"{channel.id}:{channel.created_at.isoformat()}",
         {
             "channel_id": channel.id,
             "kind": channel.kind,
@@ -227,6 +226,8 @@ def create_channel(payload: ChannelCreate, session: WorkspaceSessionDep) -> Chan
             "agent_id": channel.agent_id,
         },
     )
+    session.commit()
+    session.refresh(channel)
     return channel_read(session, channel)
 
 

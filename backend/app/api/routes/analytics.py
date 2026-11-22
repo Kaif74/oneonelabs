@@ -26,11 +26,14 @@ def analytics_timeseries(
     days: Annotated[int, Query(ge=1, le=90)] = 7,
     agent_id: str | None = None,
 ) -> dict:
-    analytics = (
-        agent_analytics(session, agent_id, days)
-        if agent_id
-        else workspace_analytics(session, days)
-    )
+    try:
+        analytics = (
+            agent_analytics(session, agent_id, days)
+            if agent_id
+            else workspace_analytics(session, days)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
         "days": analytics.days,
         "series": analytics.series,

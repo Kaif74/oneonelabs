@@ -91,13 +91,12 @@ def create_conversation(payload: ConversationCreate, session: WorkspaceSessionDe
         **data,
     )
     session.add(conversation)
-    session.commit()
-    session.refresh(conversation)
-    from app.webhooks import emit_event
+    from app.webhook_delivery import enqueue_lifecycle
 
-    emit_event(
+    enqueue_lifecycle(
         session,
         "conversation.started",
+        f"{conversation.id}:{conversation.started_at.isoformat()}",
         {
             "conversation_id": conversation.id,
             "agent_id": conversation.agent_id,
@@ -106,6 +105,8 @@ def create_conversation(payload: ConversationCreate, session: WorkspaceSessionDe
             "user_name": conversation.user_name,
         },
     )
+    session.commit()
+    session.refresh(conversation)
     return conversation
 
 

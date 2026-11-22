@@ -39,18 +39,21 @@ from uuid import uuid4
 
 import httpx
 from sqlalchemy import and_, or_, update
+from sqlalchemy import event as sa_event
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import SessionTransaction
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
 from app.core.db import TenantSession, get_engine
+from app.evaluation_policy import evaluation_policy
 from app.models import (
     WebhookDeliveryAttempt,
     WebhookDeliveryJob,
     WebhookEndpoint,
     utcnow,
 )
-from app.webhooks import ensure_allowed_url, sign_payload
+from app.webhooks import EVENT_IDS, delivery_transport, ensure_allowed_url, sign_payload
 
 logger = logging.getLogger("oneone.webhooks.delivery")
 
@@ -360,6 +363,73 @@ def _default_publish(job_id: str, workspace_id: str) -> bool:
     return publish_job(job_id, workspace_id)
 
 
+def publish_after_commit(session: Session, pending: EnqueueResult) -> None:
+    """Register wake-ups against the transaction that owns the delivery rows."""
+    if not pending.created:
+        return
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    if transaction is None:
+        raise RuntimeError("Webhook delivery requires an active transaction")
+    results = session.info.setdefault("webhook_wakeups", {})
+    results.setdefault(transaction, []).append(pending)
+
+
+@sa_event.listens_for(TenantSession, "after_commit")
+def _publish_committed_deliveries(session: Session) -> None:
+    results = session.info.get("webhook_wakeups", {})
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    pending = results.pop(transaction, [])
+    if transaction is not None and transaction.parent is not None:
+        results.setdefault(transaction.parent, []).extend(pending)
+        return
+    for result in pending:
+        publish_enqueued(result)
+
+
+@sa_event.listens_for(TenantSession, "after_transaction_end")
+def _forget_uncommitted_deliveries(session: Session, transaction: SessionTransaction) -> None:
+    results = session.info.get("webhook_wakeups", {})
+    results.pop(transaction, None)
+
+
+def enqueue_lifecycle(
+    session: Session, event: str, identity: str, data: dict[str, Any]
+) -> None:
+    """Persist the public lifecycle event alongside the originating business change."""
+    if evaluation_policy.get() is not None or event not in EVENT_IDS:
+        return
+    if not isinstance(session, TenantSession) or not session.workspace_id:
+        return
+    digest = hashlib.sha256(f"{session.workspace_id}:{event}:{identity}".encode()).hexdigest()
+    pending = enqueue_event(session, event_id=f"evt_{digest}", event=event, data=data)
+    publish_after_commit(session, pending)
+
+
+def schedule_test_delivery(
+    session: Session, endpoint: WebhookEndpoint, data: dict[str, Any]
+) -> WebhookDeliveryJob:
+    if endpoint.status != "active":
+        raise WebhookDeliveryError("Resume the endpoint before sending a test", code="paused")
+    now = utcnow()
+    event_id = f"evt_{uuid4().hex}"
+    event = "webhook.test"
+    if len(_render_envelope(event_id, event, data, now).encode()) > (
+        get_settings().webhook_delivery_max_payload_bytes
+    ):
+        raise WebhookDeliveryError("Webhook payload exceeds the configured bound", code="payload")
+    job = _new_job(
+        endpoint, event_id=event_id, event=event, payload=data, body_created_at=now, now=now
+    )
+    session.add(job)
+    schedule_delivery_wakeup(session, job)
+    return job
+
+
+def schedule_delivery_wakeup(session: Session, job: WebhookDeliveryJob) -> None:
+    ref = DeliveryRef(job.id, job.workspace_id, job.endpoint_id, job.event_id, created=True)
+    publish_after_commit(session, EnqueueResult(deliveries=[ref], created=1))
+
+
 # ---------------------------------------------------------------------------
 # Claims, finalization and the worker
 # ---------------------------------------------------------------------------
@@ -538,15 +608,22 @@ def deliver_http(request: DeliveryRequest) -> DeliveryOutcome:
     }
     try:
         with httpx.Client(
-            timeout=request.timeout_seconds, follow_redirects=False
+            timeout=request.timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+            transport=delivery_transport(),
         ) as client:
-            response = client.post(request.url, content=request.body, headers=headers)
+            with client.stream(
+                "POST", request.url, content=request.body, headers=headers
+            ) as response:
+                code = response.status_code
+    except ValueError:
+        return DeliveryOutcome(False, None, CATEGORY_INVALID_URL, False, _elapsed_ms(started))
     except httpx.TimeoutException:
         return DeliveryOutcome(False, None, CATEGORY_TIMEOUT, True, _elapsed_ms(started))
     except httpx.HTTPError:
         return DeliveryOutcome(False, None, CATEGORY_CONNECTION, True, _elapsed_ms(started))
     latency = _elapsed_ms(started)
-    code = response.status_code
     if 200 <= code < 300:
         return DeliveryOutcome(True, code, CATEGORY_DELIVERED, False, latency)
     if code == 429:

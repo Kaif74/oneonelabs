@@ -478,22 +478,22 @@ The scoped API and installed `/developers` hub merged in [PR #15](https://github
 Scoped keys already cover agents, workflows, procedures, guardrails, tools, existing provider
 connection bindings, scripted tests, publishing and webhook subscriptions. The durable webhook
 queue, worker and recovery loop merged in [PR #16](https://github.com/Kaif74/oneonelabs/pull/16).
-Production lifecycle producers, webhook tests and delivery history still use the inline path
-on `main` at `70f729c`. These follow-ups can proceed alongside voice work.
+The installed Docs navigation and reference merged in [PR #17](https://github.com/Kaif74/oneonelabs/pull/17).
+Production lifecycle producers, test deliveries and replay use the durable queue.
 
 ### 1. Make OneOne Labs docs the in-product destination
 
-- [ ] Point the global **Docs** button to the installed `/developers` hub in the first docs PR.
+- [x] Point the global **Docs** button to the installed `/developers` hub.
   Route the agent overview, function calling and both knowledge/RAG links to their matching
   OneOne guides. Route the Voices **Provider settings** action to the actual settings page
   and provide a separate link to the OneOne voice setup guide where useful. Pipecat links
   can appear as explicitly labeled upstream references in relevant guides.
-- [ ] Expand `/developers` into the canonical, version-matched docs home for self-hosted
+- [x] Expand `/developers` into the canonical, version-matched docs home for self-hosted
   installs. Cover the browser setup path, scoped keys and presets, the coding-agent quickstart,
   agents and release publication, workflows, tools, procedures, guardrails, knowledge,
   tests, provider/voice setup, campaigns, calls, recordings and webhooks. Identify each
   capability that requires the console and each API operation planned for a later release.
-- [ ] Provide a browsable operation reference generated from installed `/api/v1/openapi.json`,
+- [x] Provide a browsable operation reference generated from installed `/api/v1/openapi.json`,
   with scopes, request and response schemas, errors and runnable examples. Include concise
   curl and Python examples that use the installation's base URL and credentials supplied via
   environment variables. Keep `/llms.txt`, the README and Settings links aligned with the
@@ -501,25 +501,25 @@ on `main` at `70f729c`. These follow-ups can proceed alongside voice work.
 
 ### 2. Switch lifecycle delivery to the durable queue
 
-- [ ] Enqueue conversation start/end, tool success/failure, channel creation and campaign
+- [x] Enqueue conversation start/end, tool success/failure, channel creation and campaign
   completion in the transaction that records each event. Publish the worker wake-up after
   commit. Use stable event IDs and keep evaluation traffic suppressed. Preserve subscription
   and payload contracts through the cutover and remove inline lifecycle sending after parity.
-- [ ] Wire test deliveries, status, paginated delivery and attempt history, and audited replay
+- [x] Wire test deliveries, status, paginated delivery and attempt history, and audited replay
   to the durable records. Preserve access to historical inline deliveries. Scope reads and
   replay to the workspace and endpoint, make replay requests idempotent, and keep restored
   jobs blocked until explicit review. Document test-delivery response changes if needed.
-- [ ] Document supported events and example payloads, signing the raw body, timestamp
+- [x] Document supported events and example payloads, signing the raw body, timestamp
   verification, stable delivery/event IDs, at-least-once delivery, receiver deduplication,
   retryable failures, and the behavior of retries and operator replay. Document how to
   inspect delivery failures without revealing credentials or raw receiver responses.
 
 ### 3. Expand scoped API coverage in order of use
 
-- [ ] Expose knowledge document upload and status, index build and job polling, search, and
+- [x] Expose knowledge document upload and status, index build and job polling, search, and
   agent binding with explicit read/write permissions. Document when an index becomes usable by
   a published release.
-- [ ] Add read-only analytics with documented filters and pagination wherever the data is
+- [x] Add read-only analytics with documented filters and pagination wherever the data is
   paginated. Add campaign read/configuration scopes separately from dispatch/resume. Route
   dispatch through the existing idempotent worker flow, which rechecks consent, DNC, calling
   windows, destination permissions, capacity and licensing.

@@ -5,11 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import delete, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, create_engine, select
 
+from app.api.routes.webhooks import list_deliveries, read_delivery
 from app.core.db import TenantSession
 from app.knowledge_jobs import claim_job, process_job
 from app.models import (
@@ -25,6 +27,10 @@ from app.models import (
     KnowledgeJob,
     PhoneNumber,
     RuntimeSession,
+    WebhookDelivery,
+    WebhookDeliveryAttempt,
+    WebhookDeliveryJob,
+    WebhookEndpoint,
     Workspace,
     utcnow,
 )
@@ -32,6 +38,7 @@ from app.models import (
     TestRun as EvaluationRun,
 )
 from app.publication import AgentRelease
+from app.webhook_delivery import DeliveryOutcome, enqueue_lifecycle, process_delivery_job
 
 
 @pytest.fixture
@@ -122,6 +129,60 @@ def test_postgres_runtime_role_scopes_joins_aliases_counts_and_writes(pg_engine)
             session.commit()
             session.delete(session.get(Workspace, a))
             session.delete(session.get(Workspace, b))
+            session.commit()
+
+
+def test_postgres_webhook_lifecycle_history_under_runtime_role(pg_engine, monkeypatch):
+    suffix = uuid4().hex
+    owner, other, endpoint = f"ws_hook_{suffix}", f"ws_other_{suffix}", f"wh_{suffix}"
+    wakeups = []
+    monkeypatch.setattr(
+        "app.webhook_delivery._default_publish",
+        lambda job_id, workspace_id: not wakeups.append((job_id, workspace_id)),
+    )
+    with Session(pg_engine) as session:
+        session.add_all([Workspace(id=id_, name=id_, slug=id_) for id_ in (owner, other)])
+        session.commit()
+        session.add(
+            WebhookEndpoint(
+                id=endpoint,
+                workspace_id=owner,
+                url="https://example.com/receiver",
+                events=["conversation.ended"],
+                secret="synthetic-secret",
+            )
+        )
+        session.commit()
+    try:
+        with TenantSession(pg_engine, workspace_id=owner) as session:
+            session.add(WebhookDelivery(endpoint_id=endpoint, event="conversation.ended"))
+            enqueue_lifecycle(session, "conversation.ended", "conv_test", {"outcome": "Resolved"})
+            assert not wakeups
+            session.commit()
+            assert len(wakeups) == 1
+        job_id, workspace_id = wakeups[0]
+        result = process_delivery_job(
+            job_id, workspace_id, engine=pg_engine,
+            adapter=lambda _request: DeliveryOutcome(True, 200, "delivered", False, 3),
+        )
+        assert result["status"] == "succeeded"
+        with TenantSession(pg_engine, workspace_id=owner) as session:
+            history = list_deliveries(endpoint, session, limit=1, offset=0)
+            assert history.total == 2
+            assert history.items[0].id == job_id and history.items[0].latency_ms == 3
+            older = list_deliveries(endpoint, session, limit=1, offset=1)
+            assert isinstance(older.items[0].id, int)
+        with TenantSession(pg_engine, workspace_id=other) as session:
+            assert session.get(WebhookDeliveryJob, job_id) is None
+            with pytest.raises(HTTPException) as denied:
+                read_delivery(endpoint, job_id, session)
+            assert denied.value.status_code == 404
+    finally:
+        with Session(pg_engine) as session:
+            for model in (WebhookDeliveryAttempt, WebhookDeliveryJob, WebhookDelivery):
+                session.execute(delete(model).where(model.workspace_id == owner))
+            session.execute(delete(WebhookEndpoint).where(WebhookEndpoint.id == endpoint))
+            session.execute(delete(Workspace).where(Workspace.id.in_((owner, other))))
             session.commit()
 
 

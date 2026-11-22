@@ -283,6 +283,100 @@ def test_slow_consumer_reaches_bounded_backpressure_and_finalizes(client, engine
     assert client.get(f"/api/v1/runtime/sessions/{session_id}").json()["status"] == "ended"
 
 
+def test_terminal_relay_keeps_reading_playback_marks():
+    from app.voice_gateway import _relay_connected
+    from app.voice_protocol import SessionEnded
+
+    async def run():
+        draining = asyncio.Event()
+        mark_received = asyncio.Event()
+        forwarded = []
+
+        class Carrier:
+            remaining = 5
+
+            async def receive(self):
+                await draining.wait()
+                # The carrier keeps sending media before it echoes the mark.
+                if self.remaining:
+                    self.remaining -= 1
+                    return {"type": "websocket.receive", "bytes": b"\0\1"}
+                mark_received.set()
+                await asyncio.Future()
+
+            async def send_json(self, event):
+                assert event["type"] == "session.ended"
+                draining.set()
+                await mark_received.wait()
+
+        class Worker:
+            async def recv(self):
+                return SessionEnded(generation=1, session={"status": "ended"}).model_dump_json()
+
+            async def send(self, payload):
+                forwarded.append(payload)
+                raise OSError("Worker socket closed")
+
+        await asyncio.wait_for(
+            _relay_connected(
+                Carrier(),
+                Worker(),
+                None,
+                "session",
+                WORKSPACE,
+                "worker",
+                1,
+                get_settings().model_copy(update={"voice_worker_queue_size": 2}),
+            ),
+            timeout=2,
+        )
+        assert mark_received.is_set()
+        assert not forwarded
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("synthesizes", [True, False])
+def test_local_pipeline_emits_terminal_event_after_synthesis(monkeypatch, synthesizes):
+    audio_pipeline = pytest.importorskip("app.audio_pipeline", exc_type=ImportError)
+    pcm = b"\0\1" * 3200
+    monkeypatch.setattr(
+        audio_pipeline,
+        "run_runtime_turn",
+        lambda *_: {"session_status": "ended", "message": {"text": "Goodbye."}},
+    )
+    monkeypatch.setattr(audio_pipeline, "synthesize_pcm", lambda *_: pcm if synthesizes else b"")
+
+    async def run():
+        output = []
+        ended = asyncio.Event()
+
+        async def emit(event):
+            output.append(event["type"])
+            if event["type"] == "session.ended":
+                ended.set()
+
+        async def send_audio(data):
+            output.append(data)
+
+        pipeline = audio_pipeline.LocalAudioPipeline(
+            engine=None, session_id="session", emit=emit, send_audio=send_audio
+        )
+        try:
+            await pipeline.start()
+            await pipeline.push_text("Goodbye")
+            await asyncio.wait_for(ended.wait(), timeout=5)
+        finally:
+            await pipeline.stop()
+
+        expected = ["assistant.completed"]
+        if synthesizes:
+            expected += ["audio.started", pcm[:3200], pcm[3200:], "audio.completed"]
+        assert output[output.index("assistant.completed") :] == [*expected, "session.ended"]
+
+    asyncio.run(run())
+
+
 def test_generation_floor_survives_registry_reset(client, engine):
     session_id = start(client)
     old = assign(engine, session_id)

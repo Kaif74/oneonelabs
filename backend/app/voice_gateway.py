@@ -344,6 +344,10 @@ async def _relay_connected(
                     return "disconnect"
                 if message["type"] == "websocket.disconnect":
                     return "disconnect"
+                if ended.is_set():
+                    # The carrier adapter still consumes playback marks inside receive().
+                    # Incoming PCM and commands no longer have a worker to receive them.
+                    continue
                 if message.get("bytes") is not None:
                     audio = message["bytes"]
                     if (

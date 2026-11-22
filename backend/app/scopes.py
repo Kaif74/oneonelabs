@@ -58,6 +58,12 @@ _scope(
 _scope("tests:read", "List scripted tests, their statistics, and run history.", "Testing")
 _scope("tests:write", "Create, edit, and delete scripted tests.", "Testing")
 _scope("tests:run", "Execute scripted tests against a draft or published release.", "Testing")
+_scope("knowledge:read", "Read documents, search, and inspect indexing jobs.", "Knowledge")
+_scope("knowledge:write", "Submit and attach documents and build or activate indexes.", "Knowledge")
+_scope("analytics:read", "Read workspace and agent analytics.", "Analytics")
+_scope("campaigns:read", "Read campaigns, contacts, and dispatch progress.", "Campaigns")
+_scope("campaigns:write", "Configure campaigns and manage contacts.", "Campaigns")
+_scope("campaigns:dispatch", "Start, resume, dispatch, and pause campaigns.", "Campaigns")
 _scope("webhooks:read", "List webhook subscriptions and delivery history.", "Webhooks")
 _scope("webhooks:write", "Create, edit, delete, and test webhook subscriptions.", "Webhooks")
 
@@ -210,6 +216,45 @@ ROUTES: dict[tuple[str, str], str] = {
     ("DELETE", "/tests/{test_id}"): "tests:write",
     ("POST", "/tests/{test_id}/run"): "tests:run",
     ("GET", "/tests/{test_id}/runs"): "tests:read",
+    # Knowledge ingestion and immutable indexes.
+    ("GET", "/knowledge/documents"): "knowledge:read",
+    ("GET", "/knowledge/documents/{document_id}"): "knowledge:read",
+    ("GET", "/knowledge/documents/{document_id}/chunks"): "knowledge:read",
+    ("GET", "/knowledge/jobs"): "knowledge:read",
+    ("GET", "/knowledge/jobs/{job_id}"): "knowledge:read",
+    ("GET", "/knowledge/stats"): "knowledge:read",
+    ("GET", "/knowledge/indexes"): "knowledge:read",
+    ("GET", "/knowledge/indexes/jobs/{job_id}"): "knowledge:read",
+    ("POST", "/knowledge/search"): "knowledge:read",
+    ("POST", "/knowledge/documents"): "knowledge:write",
+    ("POST", "/knowledge/documents/upload"): "knowledge:write",
+    ("PATCH", "/knowledge/documents/{document_id}"): "knowledge:write",
+    ("POST", "/knowledge/documents/{document_id}/reindex"): "knowledge:write",
+    ("POST", "/knowledge/jobs/{job_id}/retry"): "knowledge:write",
+    ("POST", "/knowledge/indexes/build"): "knowledge:write",
+    ("POST", "/knowledge/indexes/{version_id}/activate"): "knowledge:write",
+    # Read-only analytics.
+    ("GET", "/analytics/overview"): "analytics:read",
+    ("GET", "/analytics/timeseries"): "analytics:read",
+    ("GET", "/analytics/agents"): "analytics:read",
+    ("GET", "/analytics/agents/{agent_id}"): "analytics:read",
+    # Campaign compliance and carrier administration stay separate.
+    ("GET", "/campaigns"): "campaigns:read",
+    ("GET", "/campaigns/stats"): "campaigns:read",
+    ("GET", "/campaigns/{campaign_id}"): "campaigns:read",
+    ("GET", "/campaigns/{campaign_id}/contacts"): "campaigns:read",
+    ("GET", "/campaigns/{campaign_id}/dispatch"): "campaigns:read",
+    ("GET", "/campaigns/{campaign_id}/calls"): "campaigns:read",
+    ("POST", "/campaigns"): "campaigns:write",
+    ("PATCH", "/campaigns/{campaign_id}"): "campaigns:write",
+    ("POST", "/campaigns/{campaign_id}/contacts"): "campaigns:write",
+    ("POST", "/campaigns/{campaign_id}/contacts/import"): "campaigns:write",
+    ("POST", "/campaigns/{campaign_id}/contacts/{contact_id}/consent"): "campaigns:write",
+    ("POST", "/campaigns/{campaign_id}/duplicate"): "campaigns:write",
+    ("POST", "/campaigns/{campaign_id}/pause"): "campaigns:dispatch",
+    ("POST", "/campaigns/{campaign_id}/resume"): "campaigns:dispatch",
+    ("POST", "/campaigns/{campaign_id}/run"): "campaigns:dispatch",
+    ("POST", "/campaigns/{campaign_id}/dial"): "campaigns:dispatch",
     # Webhooks.
     ("GET", "/webhooks"): "webhooks:read",
     ("POST", "/webhooks"): "webhooks:write",
@@ -221,6 +266,9 @@ ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/webhooks/{endpoint_id}/test"): "webhooks:write",
     ("GET", "/webhooks/{endpoint_id}/deliveries"): "webhooks:read",
     ("POST", "/webhooks/{endpoint_id}/deliveries"): "webhooks:write",
+    ("GET", "/webhooks/{endpoint_id}/deliveries/{delivery_id}"): "webhooks:read",
+    ("GET", "/webhooks/{endpoint_id}/deliveries/{delivery_id}/attempts"): "webhooks:read",
+    ("POST", "/webhooks/{endpoint_id}/deliveries/{delivery_id}/replay"): "webhooks:write",
 }
 
 #: Path prefixes that require an interactive browser session for every API key.

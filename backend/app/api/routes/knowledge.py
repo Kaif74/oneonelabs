@@ -55,6 +55,7 @@ from app.schemas import (
     KnowledgeDocumentUpdate,
     KnowledgeIndexBuildRequest,
     KnowledgeIndexBuildResponse,
+    KnowledgeIndexJobRead,
     KnowledgeIndexList,
     KnowledgeIndexVersionRead,
     KnowledgeJobList,
@@ -798,6 +799,21 @@ def build_index_version(
         job_id=job.id,
         job_status=job.status,
         created=created,
+    )
+
+
+@router.get("/indexes/jobs/{job_id}", response_model=KnowledgeIndexJobRead)
+def get_index_job(job_id: str, session: WorkspaceSessionDep) -> KnowledgeIndexJobRead:
+    job = session.get(KnowledgeIndexJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Index build job not found")
+    return KnowledgeIndexJobRead(
+        id=job.id,
+        version_id=job.version_id,
+        status=job.status,
+        attempts=job.attempts,
+        created_at=job.created_at,
+        finished_at=job.finished_at,
     )
 
 

@@ -84,25 +84,21 @@ agent = requests.post(
 agent.raise_for_status()
 print(agent.json()["id"])`;
 
-const RECEIVER = `# receiver.py - verify the signature over the raw body, then dedupe.
+const RECEIVER = `# receiver.py - verify the signature before processing the event.
 import hashlib, hmac, json, os, time
 
 SECRET = os.environ["ONEONE_WEBHOOK_SECRET"].encode()
-SEEN: set[str] = set()
 
-def verify_and_handle(raw: bytes, signature_header: str) -> dict:
+def verify_event(raw: bytes, signature_header: str) -> dict:
     parts = dict(p.split("=", 1) for p in signature_header.split(","))
     timestamp, provided = int(parts["t"]), parts["v1"]
     if abs(time.time() - timestamp) > 300:          # reject stale deliveries
         raise ValueError("stale webhook")
-    expected = hmac.new(SECRET, f"{timestamp}.{raw.decode()}".encode(), hashlib.sha256).hexdigest()
+    signed = str(timestamp).encode("ascii") + b"." + raw
+    expected = hmac.new(SECRET, signed, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, provided):
         raise ValueError("bad signature")
-    envelope = json.loads(raw)
-    if envelope["id"] in SEEN:                       # idempotent replay guard
-        return envelope
-    SEEN.add(envelope["id"])
-    return envelope`;
+    return json.loads(raw)`;
 
 const COVERAGE: { area: string; status: "available" | "planned" | "interactive-only"; detail: string }[] = [
   { area: "Agents, drafts, versions", status: "available", detail: "agents:read, agents:write" },
@@ -113,13 +109,13 @@ const COVERAGE: { area: string; status: "available" | "planned" | "interactive-o
   { area: "Scripted tests", status: "available", detail: "tests:read, tests:write, tests:run" },
   { area: "Publishing releases", status: "available", detail: "agents:publish" },
   { area: "Webhook subscriptions", status: "available", detail: "webhooks:read, webhooks:write" },
-  { area: "Knowledge and indexing", status: "planned", detail: "not yet exposed to keys" },
+  { area: "Knowledge and indexing", status: "available", detail: "knowledge:read, knowledge:write" },
   { area: "Provider and number configuration", status: "interactive-only", detail: "credentials stay in the console" },
-  { area: "Campaigns and dispatch", status: "planned", detail: "not yet exposed to keys" },
+  { area: "Campaigns and dispatch", status: "available", detail: "campaigns:read, campaigns:write, campaigns:dispatch" },
   { area: "Live calls and dialing", status: "interactive-only", detail: "excluded from scoped keys" },
   { area: "Recordings and exports", status: "interactive-only", detail: "excluded from scoped keys" },
-  { area: "Analytics", status: "planned", detail: "not yet exposed to keys" },
-  { area: "Durable webhook delivery", status: "planned", detail: "queue available; lifecycle cutover pending" },
+  { area: "Analytics", status: "available", detail: "analytics:read" },
+  { area: "Durable webhook delivery", status: "available", detail: "test, history, attempts, and replay" },
 ];
 
 const GUIDES = [
@@ -141,7 +137,7 @@ const GUIDES = [
   {
     id: "knowledge",
     title: "Knowledge and retrieval",
-    description: "Add text, files, or URLs in Knowledge Base. Wait for ingestion, then build and activate the index from the console. Attach the relevant documents to your agent and verify retrieval in Preview before publishing. A published release can pin the active index version.",
+    description: "Add text, files, or URLs and attach documents to an agent. Use knowledge:write to submit a document or build an index, and knowledge:read to poll jobs and search. Activate a ready index and publish a release to pin that version.",
   },
   {
     id: "voice",
@@ -153,6 +149,11 @@ const GUIDES = [
     id: "calling",
     title: "Calls, campaigns, and recordings",
     description: "Connect a Twilio number, route it to a published agent, and verify the route with a diagnostic call. In Campaigns, set the contact consent and calling window before dispatch. Configure disclosure and consent in recording settings. View and export private recordings from the call history. Direct dialing and recording media require a console session.",
+  },
+  {
+    id: "analytics",
+    title: "Analytics",
+    description: "Use analytics:read to get workspace and agent metrics. Pass days=30 to GET /api/v1/analytics/overview for a 30-day lookback. The default is 7 days and the maximum is 90.",
   },
 ] as const;
 
@@ -375,9 +376,9 @@ export function DeveloperHub() {
           <ul className="space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
             <li><strong className="text-foreground">Errors.</strong> <code className="font-mono">401</code> means the key is missing, expired, or revoked. <code className="font-mono">403</code> names the missing scope or says the operation is not part of the developer surface. <code className="font-mono">404</code> means the resource is not in this key&apos;s workspace. <code className="font-mono">422</code> includes field-level validation messages.</li>
             <li><strong className="text-foreground">Pagination.</strong> List endpoints accept <code className="font-mono">limit</code> (1–200) and <code className="font-mono">offset</code>, and return <code className="font-mono">items</code>, <code className="font-mono">total</code>, <code className="font-mono">limit</code>, and <code className="font-mono">offset</code>.</li>
-            <li><strong className="text-foreground">Idempotency.</strong> Agent and test creates accept a caller-supplied <code className="font-mono">id</code>; reusing it returns <code className="font-mono">409</code>. Workflow replacement (<code className="font-mono">PUT …/workflow</code>) is naturally idempotent. There is no request-id idempotency key yet.</li>
-            <li><strong className="text-foreground">Long-running work.</strong> Knowledge indexing and campaign dispatch run asynchronously and are not part of the scoped surface yet. When they are added, callers will poll the job resource rather than block the request.</li>
-            <li><strong className="text-foreground">Provider charges.</strong> Publishing freezes configuration but does not place calls. Scripted test execution uses the installation or bound provider and can incur model cost; live dialing and campaign dispatch always require the console.</li>
+            <li><strong className="text-foreground">Idempotency.</strong> Reuse the same <code className="font-mono">Idempotency-Key</code> when retrying a campaign run or dial request. Agent and test creates accept a caller-supplied resource ID. Reusing that ID returns <code className="font-mono">409</code>.</li>
+            <li><strong className="text-foreground">Long-running work.</strong> Poll the returned knowledge job or campaign dispatch resource. A <code className="font-mono">202</code> confirms acceptance, before indexing or dialing finishes.</li>
+            <li><strong className="text-foreground">Provider charges.</strong> Scripted tests can incur model costs. Campaign dispatch needs the explicit <code className="font-mono">campaigns:dispatch</code> scope and can incur model and carrier charges.</li>
           </ul>
         </Section>
 
@@ -396,17 +397,15 @@ export function DeveloperHub() {
           <ul className="space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
             <li><code className="font-mono">GET /api/v1/webhooks/events</code> — discover the event catalog.</li>
             <li><code className="font-mono">GET /api/v1/webhooks</code> / <code className="font-mono">POST /api/v1/webhooks</code> — list and create subscriptions (<code className="font-mono">webhooks:read</code>, <code className="font-mono">webhooks:write</code>).</li>
-            <li><code className="font-mono">POST /api/v1/webhooks/&#123;id&#125;/test</code> — send a signed test delivery.</li>
+            <li><code className="font-mono">POST /api/v1/webhooks/&#123;id&#125;/test</code> — queue a signed test and return its delivery ID with HTTP 202.</li>
             <li><code className="font-mono">GET /api/v1/webhooks/&#123;id&#125;/deliveries</code> — read delivery history.</li>
             <li>Signing-secret read and rotation are interactive-only; a scoped key never sees the secret.</li>
           </ul>
           <Code title="receiver.py" value={RECEIVER} />
           <p className="text-[11px] leading-relaxed text-muted-foreground">
-            Delivery is synchronous today: OneOne posts the event and retries a failed delivery up
-            to the subscription&apos;s <code className="font-mono">max_retries</code> times (0–5)
-            with exponential backoff on <code className="font-mono">5xx</code>,{" "}
-            <code className="font-mono">429</code>, and network errors. Destination controls are
-            re-checked at delivery time. The durable worker is available for lifecycle integration.
+            Delivery is at least once. Retries retain the event body and the <code className="font-mono">X-OneOne-Delivery</code> ID.
+            Store the delivery ID and the signed event ID with your side effect before acknowledging success. Check attempt history for status and timing.
+            Replay a failed or restore-blocked delivery with an <code className="font-mono">Idempotency-Key</code>.
           </p>
         </Section>
 

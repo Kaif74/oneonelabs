@@ -1126,11 +1126,12 @@ def _maybe_complete_campaign(
     campaign.status = "completed"
     campaign.updated_at = now
     session.add(campaign)
-    from app.webhooks import emit_event
+    from app.webhook_delivery import enqueue_lifecycle
 
-    emit_event(
+    enqueue_lifecycle(
         session,
         "campaign.completed",
+        f"{campaign.id}:{campaign.created_at.isoformat()}",
         {
             "campaign_id": campaign.id,
             "name": campaign.name,

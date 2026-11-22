@@ -1,10 +1,9 @@
 # Durable webhook delivery integration note
 
-This note is the integration boundary between the durable webhook queue (this
-branch, `feature/durable-webhooks`) and the producers/routes/docs owned by the
-parallel `feature/developer-api` branch. The existing inline emitter and its
-routes are unchanged; this branch adds the persisted queue, worker and recovery
-loop and leaves production producers to the follow-up PR.
+OneOne persists lifecycle and test deliveries in the webhook queue. This note
+describes the transaction, worker, and recovery contract. The
+[Developer API guide](DEVELOPER_API.md#webhooks) documents subscriptions, status,
+attempt history, replay, and receiver verification.
 
 ## At-least-once delivery
 
@@ -47,6 +46,9 @@ session.commit()                              # producer owns the commit
 publish_enqueued(result)                      # Redis carries only ids
 ```
 
+`enqueue_lifecycle` registers this wake-up against the current transaction.
+Savepoint commit promotes wake-ups to the parent transaction. Rollback drops
+them. A successful outer commit publishes only persisted delivery references.
 `publish_enqueued` sends only the job id and workspace id to the `webhooks`
 Celery queue. If the broker is down, `recover_deliveries` republishes committed
 rows whose wake-up was lost.
@@ -60,7 +62,7 @@ not call it after the commit, and do not open a second session: the
 row-lock/unique-constraint dedupe depends on the caller's transaction.
 
 ```python
-# producer sketch (follow-up PR wires the real producers)
+# producer sketch
 session.add(conversation)                     # business write
 enqueue_event(session, event_id=..., event="conversation.ended", data={...})
 session.commit()
@@ -122,9 +124,7 @@ is never retried automatically.
 
 ## Signed header mapping
 
-The existing inline emitter sets `X-OneOne-Delivery` to per-attempt random
-`event_id` and uses the same value as the envelope `id`. The durable queue
-separates the two:
+Durable deliveries have distinct delivery and event IDs:
 
 | Header | Durable value | Meaning |
 | --- | --- | --- |
@@ -133,21 +133,21 @@ separates the two:
 | `X-OneOne-Event-Id` | `event_id` | stable event id (the envelope `id`) |
 | `X-OneOne-Signature` | `t=<ts>,v1=<hmac>` | HMAC-SHA256 over `<ts>.<body>` with the endpoint secret |
 
-Both the inline emitter and the durable worker use `app.webhooks.sign_payload`,
-so the signature algorithm is identical. The follow-up PR should make the inline
-emitter emit `X-OneOne-Delivery` as the stable id and document the new header in
-the public webhook guide.
+The signing algorithm is unchanged from the legacy sender. The history endpoint
+includes legacy rows with numeric IDs. Durable jobs have string IDs, and
+attempts expose bounded status and timing fields. Legacy response bodies are
+excluded from the history response.
 
 ## Migration ancestry
 
 Revision `f6c3a9d2e4b7` (durable webhooks) follows `a3d9f1c2b4e6` (developer
-API keys), which follows `d4a8c2e6f1b9` (private recordings). Merge the Developer
-API PR first so the customer schema upgrades through a single Alembic head.
+API keys), which follows `d4a8c2e6f1b9` (private recordings). The customer schema
+upgrades through this single Alembic head.
 
-## Follow-up PR
+## Manual replay
 
-* Wire the real lifecycle producers to `enqueue_event` + `publish_enqueued`
-  inside their business transactions.
-* Retire the inline `deliver_event`/`emit_event` path once parity is confirmed.
-* Update the public webhook guide: at-least-once semantics, dedupe on
-  `X-OneOne-Delivery`, `X-OneOne-Event-Id`, and retry/terminal behavior.
+Replay accepts a failed or restore-blocked job on an active endpoint and a
+caller-supplied `Idempotency-Key`. The job row and audit record commit together.
+It keeps the original event body and IDs and appends new attempts. A retry
+with the same key returns current state. Deleting an endpoint removes its
+delivery records. Any send already in progress can still reach the receiver.

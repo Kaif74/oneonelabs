@@ -636,6 +636,8 @@ def test_campaign_dispatch_pauses_and_resume_requires_license(
 def test_campaign_dial_persists_licensing_admission_evidence(
     client: TestClient, engine, license_service, monkeypatch
 ) -> None:
+    # Outbound preparation rechecks admission with the licensing clock.
+    monkeypatch.setattr("app.licensing.service._now_or_default", lambda now: now or FIXED_NOW)
     _install_entitlement(
         engine,
         license_service,

@@ -48,7 +48,6 @@ from app.publication import AgentPublication, AgentRelease
 from app.security import encrypt_secret
 from tests.test_licensing import (
     _install_entitlement,
-    licensing,  # noqa: F401 - pytest discovers the fixture
     real_now,
 )
 

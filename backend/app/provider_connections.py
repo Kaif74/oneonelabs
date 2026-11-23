@@ -26,7 +26,10 @@ class ConnectionCreate(BaseModel):
     endpoint: str = Field(max_length=500)
     model: str = Field(min_length=1, max_length=100)
     api_key: SecretStr = Field(min_length=1, max_length=4096)
-    voice: str = Field(default="flux-hannah-en", pattern=r"^flux-[a-z]+-(en|hi)$")
+    voice: str = Field(
+        default="aura-2-asteria-en",
+        pattern=r"^(aura-[a-z0-9-]+|flux-[a-z]+-(en|hi))$",
+    )
 
 
 class ConnectionRead(BaseModel):

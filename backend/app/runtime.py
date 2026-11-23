@@ -1,7 +1,11 @@
+import atexit
 import json
+import logging
 import re
+import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -50,6 +54,29 @@ from app.workflow_engine import (
 
 _WHITESPACE = re.compile(r"\s+")
 _MAX_TOOL_ROUNDS = 4
+
+logger = logging.getLogger("oneone.runtime")
+_installation_client: httpx.Client | None = None
+_llm_clients_lock = threading.Lock()
+
+
+def _installation_llm_client() -> httpx.Client:
+    """Reuse installation LLM connections, keyed by the client's normal TLS origin."""
+    global _installation_client
+    with _llm_clients_lock:
+        if _installation_client is None or _installation_client.is_closed:
+            _installation_client = httpx.Client(follow_redirects=False, trust_env=False)
+        return _installation_client
+
+
+@atexit.register
+def clear_llm_clients() -> None:
+    """Close the shared installation client."""
+    global _installation_client
+    with _llm_clients_lock:
+        if _installation_client is not None:
+            _installation_client.close()
+            _installation_client = None
 
 
 class RuntimeSessionError(ValueError):
@@ -488,30 +515,39 @@ def _post_completion(
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+    timeout = settings.llm_timeout_seconds
     try:
-        with httpx.Client(
-            timeout=settings.llm_timeout_seconds,
-            follow_redirects=False,
-            trust_env=False,
-            transport=PublicProviderTransport() if not settings.allow_installation_llm else None,
-        ) as client:
+        # The public transport rewrites URLs to pinned IPs. Keep its lifetime
+        # within one request so a socket cannot be reused for a different hostname.
+        client_context = (
+            nullcontext(_installation_llm_client())
+            if settings.allow_installation_llm
+            else httpx.Client(
+                follow_redirects=False,
+                trust_env=False,
+                transport=PublicProviderTransport(),
+            )
+        )
+        with client_context as client:
             if on_delta is not None:
-                return _stream_completion(client, url, headers, payload, on_delta)
-            response = client.post(url, headers=headers, json=payload)
+                return _stream_completion(client, url, headers, payload, on_delta, timeout)
+            response = client.post(url, headers=headers, json=payload, timeout=timeout)
             response.raise_for_status()
             data = response.json()
-        return data["choices"][0]["message"]
+            return data["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise RuntimeProviderError(
             "LLM provider request failed; check the assigned connection"
         ) from exc
 
 
-def _stream_completion(client, url, headers, payload, on_delta) -> dict[str, Any]:
+def _stream_completion(client, url, headers, payload, on_delta, timeout=None) -> dict[str, Any]:
     content = ""
     calls: dict[int, dict] = {}
     finished = False
-    with client.stream("POST", url, headers=headers, json={**payload, "stream": True}) as response:
+    with client.stream(
+        "POST", url, headers=headers, json={**payload, "stream": True}, timeout=timeout
+    ) as response:
         response.raise_for_status()
         for line in response.iter_lines():
             if len(line) > 100_000:
@@ -783,9 +819,15 @@ def _process_message(
             if prompt:
                 instructions.append(prompt)
 
+        retrieval_started = time.perf_counter()
         citations = search_knowledge(
             session, input_outcome.text, agent_id=agent.id, top_k=3
         ).results
+        logger.info(
+            "turn retrieval ms=%.0f session=%s",
+            (time.perf_counter() - retrieval_started) * 1000,
+            runtime.id,
+        )
         closing_guidance = None
         if turn is not None and turn.resolve_closing_after_tools:
 
@@ -793,6 +835,12 @@ def _process_message(
                 return workflow_closing_guidance(workflow, turn.state, input_outcome.text, events)
 
             live_delta = None
+        logger.info(
+            "turn pre-llm ms=%.0f session=%s",
+            (time.perf_counter() - started) * 1000,
+            runtime.id,
+        )
+        generate_started = time.perf_counter()
         reply_text, tool_events, tool_items = generate_reply(
             session,
             agent,
@@ -804,6 +852,11 @@ def _process_message(
             live_delta,
             check_cancelled,
             closing_guidance,
+        )
+        logger.info(
+            "turn generate ms=%.0f session=%s",
+            (time.perf_counter() - generate_started) * 1000,
+            runtime.id,
         )
 
         transcript.extend(tool_items)

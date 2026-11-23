@@ -72,11 +72,11 @@ def test_create_update_and_delete_agent(client: TestClient) -> None:
 
     updated = client.patch(
         f"/api/v1/agents/{body['id']}",
-        json={"status": "active", "voice_id": "rms"},
+        json={"status": "active", "voice_id": "aura-2-asteria-en"},
     )
     assert updated.status_code == 200
     assert updated.json()["status"] == "active"
-    assert updated.json()["voice_name"] == "RMS"
+    assert updated.json()["voice_name"] == "Asteria"
 
     invalid_voice = client.patch(
         f"/api/v1/agents/{body['id']}",
@@ -102,6 +102,15 @@ def test_explicit_id_validation(client: TestClient) -> None:
     )
     assert created.status_code == 201
     assert created.json()["id"] == "custom-agent"
+
+
+def test_legacy_voice_can_be_saved_without_a_catalog(client: TestClient) -> None:
+    path = "/api/v1/agents/hotel-reservation-agent"
+    agent = client.get(path).json()
+    assert agent["voice_id"] == "aria"
+    updated = client.patch(path, json={"voice_id": agent["voice_id"], "description": "Updated"})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["voice_name"] == agent["voice_name"]
 
 
 def test_duplicate_agent_resets_metrics(client: TestClient) -> None:

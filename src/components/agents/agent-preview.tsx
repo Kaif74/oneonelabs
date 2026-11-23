@@ -89,6 +89,7 @@ export function AgentPreviewProvider({
   const micRef = React.useRef<MicrophoneCapture | null>(null);
   const playerRef = React.useRef<PcmPlayer | null>(null);
   const mutedRef = React.useRef(false);
+  const audioReadyRef = React.useRef(false);
   const hangupAfterAudioRef = React.useRef(false);
 
   React.useEffect(() => {
@@ -203,6 +204,7 @@ export function AgentPreviewProvider({
       }
 
       if (payload.type === "audio.ready") {
+        audioReadyRef.current = true;
         setCallState("live");
         return;
       }
@@ -276,6 +278,7 @@ export function AgentPreviewProvider({
     socket.onclose = () => {
       if (socketRef.current !== socket) return;
       socketRef.current = null;
+      audioReadyRef.current = false;
       if (voice) stopMicrophone();
       setSpeaking(false);
       setCallState((current) => current === "connecting" || current === "live" ? "ended" : current);
@@ -295,6 +298,7 @@ export function AgentPreviewProvider({
     setTransport(null);
     setSpeaking(false);
     setCallState("connecting");
+    audioReadyRef.current = false;
 
     if (audioMode) {
       playerRef.current?.close();
@@ -303,7 +307,7 @@ export function AgentPreviewProvider({
       playerRef.current = player;
       try {
         const microphone = await startMicrophone((chunk) => {
-          if (mutedRef.current) return;
+          if (!audioReadyRef.current || mutedRef.current) return;
           const socket = socketRef.current;
           if (socket?.readyState === WebSocket.OPEN) socket.send(chunk);
         });

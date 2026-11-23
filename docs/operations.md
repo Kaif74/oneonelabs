@@ -5,11 +5,14 @@
 Public signup creates a workspace owner, not an installation administrator. Do not
 infer installation-admin privilege from the first public signup or from any
 workspace role. Installation license administration and installation-identity
-changes are a deployment-wide authority designated by the
-`ONEONE_LICENSE_ADMIN_EMAILS` allowlist; production fails closed with
-`503 admin_unconfigured` while it is empty. A protected first-owner setup wizard
-remains a later milestone. Bootstrap environment variables remain optional
-development provisioning, not that wizard.
+changes are a deployment-wide authority designated by either the first-owner
+`/setup` claim (a one-time, host-issued code bound to an immutable user id) or
+the `ONEONE_LICENSE_ADMIN_EMAILS` allowlist. Production fails closed with
+`503 admin_unconfigured` while neither path is configured. Bootstrap environment
+variables remain optional development provisioning, not the setup flow. The full
+guided setup wizard (HTTPS, providers, number routing, diagnostic call) is a
+later milestone; the claim page only records the administrator and lists next
+steps.
 
 The browser calls same-origin `/api/v1`. Only Caddy publishes ports in Compose; PostgreSQL,
 Redis, backend HTTP and management routes remain private. Set the public hostname/origin
@@ -795,21 +798,38 @@ admission hook.
 
 ### Installation administration
 
-License administration is deployment-wide. Set `ONEONE_LICENSE_ADMIN_EMAILS` to
-the JSON array of designated administrator addresses:
+License administration is deployment-wide. The recommended path is the
+first-owner setup: the host operator issues a one-time code for an existing
+account, and that account claims it at `/setup`.
+
+```bash
+# Inside the backend container, after migrations:
+python -m app.installation_cli issue-code --email owner@example.com
+python -m app.installation_cli status --email owner@example.com
+```
+
+The command prints the plaintext code once; only its digest and the intended
+account's immutable user id are stored. The code expires
+(`ONEONE_INSTALLATION_SETUP_CODE_TTL_MINUTES`, default 60) and reissuing a code
+invalidates the outstanding one for that account. Deliver it privately, open
+`/setup` while signed in as that account, select an owned workspace, and claim.
+Concurrent submissions produce exactly one winner. After the claim the page
+shows the next steps; see [LICENSING.md](LICENSING.md) for the full lifecycle
+and recovery, including clearing the binding with trusted host access.
+
+`ONEONE_LICENSE_ADMIN_EMAILS` remains supported as a JSON array of designated
+administrator addresses for existing installations and recovery:
 
 ```dotenv
 ONEONE_LICENSE_ADMIN_EMAILS=["owner@example.com"]
 ```
 
-The designated account must also hold at least the `admin` role in the
-workspace its session selects, and must not use a workspace API key. A workspace
-owner that is not listed is denied. With the allowlist empty, production answers
-`503 admin_unconfigured` for activation, renewal, and identity rotation; status
-stays readable and login/data remain available. Development keeps the
-historical workspace-owner fallback so existing local flows keep working. To
-replace or recover an administrator, edit the allowlist and restart the
-backend. See [LICENSING.md](LICENSING.md) for the full lifecycle.
+Either way the account must hold at least the `admin` role in the workspace its
+session selects and must not use a workspace API key. When neither path is
+configured, production answers `503 admin_unconfigured` for activation,
+renewal, and identity rotation; status stays readable and login/data remain
+available. Development keeps the historical workspace-owner fallback so
+existing local flows keep working.
 
 ### Runtime admission and expiry
 

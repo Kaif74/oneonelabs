@@ -283,18 +283,32 @@ own. The customer API exposes:
 * `POST /api/v1/license/renew` — deployment administrator.
 * `POST /api/v1/license/installation/rotate` — deployment administrator.
 
-A deployment administrator is an authenticated account whose email appears in
-`ONEONE_LICENSE_ADMIN_EMAILS` (a JSON array of addresses). The account must
-also hold at least the `admin` role in the workspace that its session currently
-selects, and must not act through a workspace API key. The strongest workspace
-owner cannot administer the installation unless it is designated.
+There are two ways to designate a deployment administrator:
 
-Authority is deliberately **not** derived from `owner` when the allowlist is
-empty:
+1. **First-owner setup (recommended)** — the host operator issues a one-time
+   code for an existing account, and that account claims it at the same-origin
+   `/setup` page. The claim stores the account's immutable user id in the
+   `installation_administrator` singleton, so renaming or changing the account's
+   email address cannot transfer authority.
+2. **Legacy allowlist** — the account's current email appears in
+   `ONEONE_LICENSE_ADMIN_EMAILS` (a JSON array of addresses). This path remains
+   supported for existing installations and for recovery.
 
-* With `ONEONE_LICENSE_ADMIN_EMAILS` set, a non-listed account (even a
-  workspace owner) is denied `403 not_authorized`.
-* With the allowlist empty, production answers `503 admin_unconfigured` and
+Either way the account must be authenticated interactively (not through a
+workspace API key) and must hold at least the `admin` role in the workspace that
+its session currently selects. The strongest workspace owner cannot administer
+the installation unless one of the two paths designates it.
+
+Precedence and failure rules:
+
+* The two paths are alternatives: authority is granted when the persisted user
+  id matches **or** the account's email is allowlisted. When a binding exists,
+  a workspace owner that matches neither is denied `403 not_authorized`, even
+  with an empty allowlist.
+* With no persisted administrator and a non-empty allowlist, only listed
+  addresses are authorized; a non-listed workspace owner is denied
+  `403 not_authorized`.
+* With neither path configured, production answers `503 admin_unconfigured` and
   performs no state change. This is the fail-closed rule that stops a public
   signup — which becomes a workspace owner — from becoming the installation
   administrator.
@@ -302,33 +316,60 @@ empty:
   workspace-owner fallback is retained so existing local flows and single-host
   development keep working. It is not a production boundary.
 
-Designation and lifecycle:
+### Issuing and claiming a setup code
 
-1. **Initial designation** — before the first activation, set
-   `ONEONE_LICENSE_ADMIN_EMAILS` to the operator account(s) and restart the
-   backend. Ensure the account exists and holds at least `admin` in the
-   workspace it will use.
-2. **Replacement** — edit the allowlist to the replacement address and
-   restart. Authority does not persist anywhere else, so removing an address
-   removes that account's administration immediately.
-3. **Recovery** — if the only administrator account is lost, an operator with
-   environment access sets the allowlist to a recovered account and restarts.
-   There is no self-service escalation path, and the public signup flow never
-   grants installation administration.
+Run the command inside the backend container after migrations, with the
+installation's normal environment:
+
+```bash
+python -m app.installation_cli issue-code --email owner@example.com
+```
+
+The command prints the plaintext code exactly once on stdout. Only its SHA-256
+digest, the intended immutable user id, an expiry, and consumption state are
+stored. Deliver the code to the intended account through a private channel;
+never put it in a URL, ticket, chat log, or the browser address bar.
+
+The intended account signs in, opens `/setup`, selects a workspace it owns, and
+submits the code. The claim:
+
+* requires an interactive session and rejects workspace API keys;
+* confirms the account owns the selected workspace;
+* consumes the code and writes the administrator binding in one transaction;
+* produces exactly one winner when concurrent submissions race.
+
+The code is submitted in the request body. It is never reflected in a response,
+logged, or placed in a URL. The page reports only whether a code is pending and
+when it expires. After the claim, the page shows the next steps: activate or
+renew the license, then finish HTTPS, provider credentials, number routing, and
+a diagnostic call. The full guided wizard is a later milestone.
+
+### Replacement and recovery
+
+1. **Expired or lost code** — re-run `issue-code` for the same account. Issuing
+   a replacement deletes any outstanding unconsumed code for that account, so
+   the previous code stops working immediately.
+2. **Different account** — issue a code for the new account and claim it. If an
+   administrator is already bound, clear the singleton with trusted host access
+   first; the claim refuses to overwrite an existing binding.
+3. **Recovery with host access** — if the bound account is lost, an operator
+   with database access deletes the `installation_administrator` row, issues a
+   code for a recovered account, and has that account claim it. Alternatively,
+   set `ONEONE_LICENSE_ADMIN_EMAILS` and restart; the allowlist still works
+   while no binding exists.
+4. **Backup restore** — the binding is ordinary database state and is restored
+   unchanged. Outstanding setup codes are invalidated during post-restore
+   quarantine, so a code captured in an archive cannot be claimed later. Issue a
+   fresh code after a restore if the administrator needs to change.
+
+There is no self-service escalation path, and the public signup flow never
+grants installation administration.
 
 The licensing service's `/admin/v1` API uses a separate bearer token,
 `ONEONE_LICENSE_ADMIN_TOKEN`, compared in constant time. It is not a customer
 credential, is never accepted by the customer API, and must not be placed in
 the customer image or browser bundle. For pilots the CLI is the recommended
 issuance path.
-
-Non-designated accounts cannot activate, renew, or replace the installation
-identity. Management endpoints stay available after a pass expires so an
-operator can renew; only runtime admission is a later enforcement slice.
-Designation by email remains weaker than a verified, user-id-bound setup flow:
-email ownership is not verified, so register the administrator account before
-listing its address. A protected first-owner setup wizard belongs to a later
-milestone.
 
 ## Service API
 

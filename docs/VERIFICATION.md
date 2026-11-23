@@ -152,6 +152,32 @@ Harnesses that create sessions through the API must set `ONEONE_LICENSE_DEV_MODE
 for its containers; for `scripts/smoke_same_origin.py`, add it to the verification backend
 environment.
 
+## First-owner installation setup
+
+`tests/test_installation_setup.py` covers the one-time code lifecycle and the
+administrator boundary: wrong-account, missing-session, and API-key rejection; expired,
+replayed, and reissued codes; workspace-ownership confirmation; transaction rollback when
+the administrator insert conflicts; a fresh public signup that confers no production
+administrator; the legacy allowlist still authorizing; and a claim that then authorizes a
+real license activation. `tests/test_installation_setup_migration.py` round-trips the
+migration (upgrade/downgrade/upgrade) on SQLite and on PostgreSQL when
+`ONEONE_TEST_POSTGRES_URL` is set.
+
+The concurrent-claim check runs on SQLite by default. Run it under the restricted
+application role on the disposable PostgreSQL service (the URL is the runtime role, not the
+migration owner) to prove exactly one winner under real row locking:
+
+```powershell
+cd backend
+$env:ONEONE_TEST_DATABASE_URL='postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_test'
+uv run pytest tests/test_installation_setup.py -p no:cacheprovider
+```
+
+The harness asserts it is connected as `oneone_app` and not a superuser before racing the
+claims. Reissue a code with `python -m app.installation_cli issue-code --email <address>`
+inside the backend container after migrations; the plaintext code is printed once and is
+never written to the database or a log.
+
 ## Dedicated voice workers
 
 Install the locked audio extra for worker tests with `uv sync --frozen --extra audio`

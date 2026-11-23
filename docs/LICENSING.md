@@ -350,13 +350,16 @@ a diagnostic call. The full guided wizard is a later milestone.
    a replacement deletes any outstanding unconsumed code for that account, so
    the previous code stops working immediately.
 2. **Different account** — issue a code for the new account and claim it. If an
-   administrator is already bound, clear the singleton with trusted host access
+   administrator is already bound, run
+   `python -m app.installation_cli clear-administrator --confirm clear-installation-administrator`
    first; the claim refuses to overwrite an existing binding.
 3. **Recovery with host access** — if the bound account is lost, an operator
-   with database access deletes the `installation_administrator` row, issues a
-   code for a recovered account, and has that account claim it. Alternatively,
-   set `ONEONE_LICENSE_ADMIN_EMAILS` and restart; the allowlist still works
-   while no binding exists.
+   with host access runs
+   `python -m app.installation_cli clear-administrator --confirm clear-installation-administrator`
+   to remove the binding and any outstanding setup codes, issues a code for a
+   recovered account, and has that account claim it. Alternatively, set
+   `ONEONE_LICENSE_ADMIN_EMAILS` and restart; the allowlist still works while no
+   binding exists.
 4. **Backup restore** — the binding is ordinary database state and is restored
    unchanged. Outstanding setup codes are invalidated during post-restore
    quarantine, so a code captured in an archive cannot be claimed later. Issue a

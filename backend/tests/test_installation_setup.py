@@ -156,6 +156,41 @@ def test_code_can_only_be_claimed_once(client, engine):
     assert replay.json()["code"] == "code_used"
 
 
+def test_host_recovery_clears_binding_and_outstanding_codes(client, engine):
+    from app.installation_setup import clear_installation_administrator
+
+    first, _ = _issue(engine)
+    assert _claim(client, first).status_code == 200
+    # Replace the binding with an outstanding code for the recovery path.
+    with Session(engine) as session:
+        removed, invalidated = clear_installation_administrator(session)
+    assert removed is True
+    assert invalidated == 0
+
+    with Session(engine) as session:
+        assert get_installation_administrator(session) is None
+
+    second, _ = _issue(engine)
+    reclaimed = _claim(client, second)
+    assert reclaimed.status_code == 200, reclaimed.text
+    with Session(engine) as session:
+        administrator = get_installation_administrator(session)
+        assert administrator is not None
+        assert administrator.user_id == OWNER_ID
+
+
+def test_clear_invalidates_outstanding_codes_too(engine):
+    from app.installation_setup import clear_installation_administrator
+
+    _issue(engine)
+    with Session(engine) as session:
+        removed, invalidated = clear_installation_administrator(session)
+    assert removed is False
+    assert invalidated == 1
+    with Session(engine) as session:
+        assert session.exec(select(InstallationSetupCode)).all() == []
+
+
 def test_reissue_invalidates_the_outstanding_code(client, engine):
     first, _ = _issue(engine)
     second, _ = _issue(engine)

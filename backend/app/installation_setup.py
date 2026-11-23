@@ -257,11 +257,45 @@ def claim_setup_code(
     return administrator
 
 
+def clear_installation_administrator(
+    session: Session,
+    *,
+    invalidate_codes: bool = True,
+) -> tuple[bool, int]:
+    """Unbind the installation administrator for host-assisted recovery.
+
+    This is the trusted-host recovery path: the operator removes the durable
+    binding (and, by default, any outstanding setup codes) and then issues a
+    fresh code for the recovered account. Returns ``(binding_removed,
+    codes_invalidated)``.
+    """
+
+    administrator = get_installation_administrator(session)
+    removed = administrator is not None
+    if administrator is not None:
+        session.delete(administrator)
+
+    invalidated = 0
+    if invalidate_codes:
+        outstanding = session.exec(
+            select(InstallationSetupCode).where(
+                InstallationSetupCode.consumed_at.is_(None)
+            )
+        ).all()
+        for row in outstanding:
+            session.delete(row)
+        invalidated = len(outstanding)
+
+    session.commit()
+    return removed, invalidated
+
+
 __all__ = [
     "ADMINISTRATOR_ROW_KEY",
     "SETUP_CODE_PREFIX",
     "SetupError",
     "claim_setup_code",
+    "clear_installation_administrator",
     "get_installation_administrator",
     "get_pending_setup_code",
     "hash_setup_code",

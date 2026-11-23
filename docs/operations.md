@@ -806,6 +806,7 @@ account, and that account claims it at `/setup`.
 # Inside the backend container, after migrations:
 python -m app.installation_cli issue-code --email owner@example.com
 python -m app.installation_cli status --email owner@example.com
+python -m app.installation_cli clear-administrator --confirm clear-installation-administrator
 ```
 
 The command prints the plaintext code once; only its digest and the intended

@@ -5,11 +5,14 @@ normal environment (``ONEONE_DATABASE_URL`` and friends):
 
     python -m app.installation_cli issue-code --email owner@example.com
     python -m app.installation_cli status --email owner@example.com
+    python -m app.installation_cli clear-administrator --confirm clear-installation-administrator
 
 ``issue-code`` prints the one-time code exactly once on stdout. Store it in the
 operator's password manager or hand it directly to the intended account; do not
 paste it into a URL, ticket, or log. Re-running ``issue-code`` invalidates the
-outstanding code for that account.
+outstanding code for that account. ``clear-administrator`` is the trusted-host
+recovery path: it removes the durable binding and any outstanding setup codes so
+a recovered account can claim a fresh code.
 """
 
 from __future__ import annotations
@@ -24,11 +27,14 @@ from sqlmodel import Session, select
 from app.core.db import get_engine
 from app.installation_setup import (
     SetupError,
+    clear_installation_administrator,
     get_installation_administrator,
     get_pending_setup_code,
     issue_setup_code,
 )
 from app.models import User
+
+CLEAR_CONFIRMATION = "clear-installation-administrator"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -63,6 +69,19 @@ def _parser() -> argparse.ArgumentParser:
         help="Report whether an administrator is configured and whether a code is pending.",
     )
     status.add_argument("--email", required=True, help="Account email to inspect")
+
+    clear = subcommands.add_parser(
+        "clear-administrator",
+        help=(
+            "Unbind the administrator and invalidate outstanding setup codes "
+            "for host-assisted recovery."
+        ),
+    )
+    clear.add_argument(
+        "--confirm",
+        required=True,
+        help=f"Type {CLEAR_CONFIRMATION} to proceed.",
+    )
     return parser
 
 
@@ -98,6 +117,35 @@ def main(argv: list[str] | None = None) -> int:
                             "user_id": record.user_id,
                             "expires_at": _iso(record.expires_at),
                             "note": "This code is shown once. Reissuing invalidates it.",
+                        },
+                        sort_keys=True,
+                    )
+                )
+                return 0
+
+            if args.command == "clear-administrator":
+                if args.confirm != CLEAR_CONFIRMATION:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "code": "confirmation_required",
+                                "message": (
+                                    "Re-run with --confirm "
+                                    f"{CLEAR_CONFIRMATION} to unbind the administrator."
+                                ),
+                            },
+                            sort_keys=True,
+                        )
+                    )
+                    return 2
+                removed, invalidated = clear_installation_administrator(session)
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "binding_removed": removed,
+                            "codes_invalidated": invalidated,
                         },
                         sort_keys=True,
                     )

@@ -132,10 +132,12 @@ def fetch_deepgram_voices(endpoint: str, api_key: str) -> tuple[VoiceRead, ...]:
 
 def _speech_connection(session: Session) -> ProviderConnection | None:
     record = session.exec(
-        select(ProviderConnection).where(ProviderConnection.kind == "speech")
+        select(ProviderConnection).where(
+            ProviderConnection.kind == "speech",
+            ProviderConnection.status != "revoked",
+            ProviderConnection.credentials_encrypted != "",
+        )
     ).first()
-    if record is None or record.status == "revoked" or not record.credentials_encrypted:
-        return None
     return record
 
 

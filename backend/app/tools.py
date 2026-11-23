@@ -162,25 +162,26 @@ def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool)
     tool.status = "ready" if success else "error"
     session.add(tool)
     session.add(call)
+    session.flush()
+    from app.webhook_delivery import enqueue_lifecycle
+
+    enqueue_lifecycle(
+        session,
+        "tool.succeeded" if success else "tool.failed",
+        f"{call.id}:{call.created_at.isoformat()}",
+        {
+            "tool_id": tool.id,
+            "tool_name": tool.name,
+            "agent_id": call.agent_id,
+            "conversation_id": call.conversation_id,
+            "status_code": call.status_code,
+            "attempts": call.attempts,
+            **({} if success else {"error": "Tool call failed"}),
+        },
+    )
     session.commit()
     session.refresh(tool)
     session.refresh(call)
-    if not success:
-        from app.webhooks import emit_event
-
-        emit_event(
-            session,
-            "tool.failed",
-            {
-                "tool_id": tool.id,
-                "tool_name": tool.name,
-                "agent_id": call.agent_id,
-                "conversation_id": call.conversation_id,
-                "status_code": call.status_code,
-                "attempts": call.attempts,
-                "error": call.error,
-            },
-        )
     return call
 
 

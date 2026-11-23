@@ -472,6 +472,69 @@ Gate is a documented customer handoff completed without developer edits.
 Speech qualification can start alongside the integration work. Installer and carrier work
 can proceed in isolated branches once their shared contracts are agreed.
 
+## Developer API, webhooks and documentation
+
+The scoped API and installed `/developers` hub merged in [PR #15](https://github.com/Kaif74/oneonelabs/pull/15).
+Scoped keys already cover agents, workflows, procedures, guardrails, tools, existing provider
+connection bindings, scripted tests, publishing and webhook subscriptions. The durable webhook
+queue, worker and recovery loop merged in [PR #16](https://github.com/Kaif74/oneonelabs/pull/16).
+The installed Docs navigation and reference merged in [PR #17](https://github.com/Kaif74/oneonelabs/pull/17).
+Production lifecycle producers, test deliveries and replay use the durable queue.
+
+### 1. Make OneOne Labs docs the in-product destination
+
+- [x] Point the global **Docs** button to the installed `/developers` hub.
+  Route the agent overview, function calling and both knowledge/RAG links to their matching
+  OneOne guides. Route the Voices **Provider settings** action to the actual settings page
+  and provide a separate link to the OneOne voice setup guide where useful. Pipecat links
+  can appear as explicitly labeled upstream references in relevant guides.
+- [x] Expand `/developers` into the canonical, version-matched docs home for self-hosted
+  installs. Cover the browser setup path, scoped keys and presets, the coding-agent quickstart,
+  agents and release publication, workflows, tools, procedures, guardrails, knowledge,
+  tests, provider/voice setup, campaigns, calls, recordings and webhooks. Identify each
+  capability that requires the console and each API operation planned for a later release.
+- [x] Provide a browsable operation reference generated from installed `/api/v1/openapi.json`,
+  with scopes, request and response schemas, errors and runnable examples. Include concise
+  curl and Python examples that use the installation's base URL and credentials supplied via
+  environment variables. Keep `/llms.txt`, the README and Settings links aligned with the
+  installed guides. Make documented examples exercise the real API with deterministic adapters.
+
+### 2. Switch lifecycle delivery to the durable queue
+
+- [x] Enqueue conversation start/end, tool success/failure, channel creation and campaign
+  completion in the transaction that records each event. Publish the worker wake-up after
+  commit. Use stable event IDs and keep evaluation traffic suppressed. Preserve subscription
+  and payload contracts through the cutover and remove inline lifecycle sending after parity.
+- [x] Wire test deliveries, status, paginated delivery and attempt history, and audited replay
+  to the durable records. Preserve access to historical inline deliveries. Scope reads and
+  replay to the workspace and endpoint, make replay requests idempotent, and keep restored
+  jobs blocked until explicit review. Document test-delivery response changes if needed.
+- [x] Document supported events and example payloads, signing the raw body, timestamp
+  verification, stable delivery/event IDs, at-least-once delivery, receiver deduplication,
+  retryable failures, and the behavior of retries and operator replay. Document how to
+  inspect delivery failures without revealing credentials or raw receiver responses.
+
+### 3. Expand scoped API coverage in order of use
+
+- [x] Expose knowledge document upload and status, index build and job polling, search, and
+  agent binding with explicit read/write permissions. Document when an index becomes usable by
+  a published release.
+- [x] Add read-only analytics with documented filters and pagination wherever the data is
+  paginated. Add campaign read/configuration scopes separately from dispatch/resume. Route
+  dispatch through the existing idempotent worker flow, which rechecks consent, DNC, calling
+  windows, destination permissions, capacity and licensing.
+- [ ] Keep key management, provider credentials, carrier account/number setup, webhook signing
+  secrets, direct live dialing, recording media/exports and installation administration
+  interactive-only. Update the generated reference and [coverage inventory](DEVELOPER_API_COVERAGE.md)
+  with each scope change.
+
+The gate is a browser journey from **Docs** to a OneOne guide and from **Settings → Developers**
+to key creation, plus a coding-agent run that creates and tests an agent and publishes it only
+with the required scope. Verify contextual links, OpenAPI and example consistency, tenant and
+scope denial, and a signed webhook lifecycle from transaction to worker to receiver. Include
+rollback, duplicate events, broker outage, worker recovery, history and replay tests on
+restricted-role PostgreSQL with Redis and a loopback receiver.
+
 ## Acceptance checklist
 
 - [ ] All deterministic tests, PostgreSQL migration/role checks, frontend types/build and

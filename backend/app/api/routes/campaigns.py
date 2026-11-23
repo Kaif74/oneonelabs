@@ -590,6 +590,11 @@ def create_campaign(
     session: WorkspaceSessionDep,
     principal: PrincipalDep,
 ) -> CampaignRead:
+    if principal.is_scoped_key and payload.status not in {"draft", "scheduled"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Create a draft or scheduled campaign and use /resume to start dispatch",
+        )
     agent = validate_agent(session, payload.agent_id)
     validate_window(payload.calling_window_start, payload.calling_window_end)
     consent_source = payload.consent_source.strip()
@@ -710,6 +715,11 @@ def update_campaign(
 ) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
     data = payload.model_dump(exclude_unset=True)
+    if principal.is_scoped_key and data.get("status") is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Use /pause or /resume to change dispatch state with an API key",
+        )
 
     if "agent_id" in data:
         validate_agent(session, data["agent_id"])

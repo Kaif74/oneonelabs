@@ -14,6 +14,7 @@ from sqlmodel import Session, select
 from app.core.config import Settings
 from app.models import ApiKey, AutomationEvent, ProviderConnection, utcnow
 from app.security import encrypt_secret
+from app.webhook_delivery import process_delivery_job
 
 BRANCHING_WORKFLOW = {
     "schema_version": 2,
@@ -269,6 +270,71 @@ def test_secret_redaction(client: TestClient) -> None:
     assert listed["key_type"] == "scoped"
 
 
+def test_scoped_knowledge_submission_and_index_polling(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setattr("app.api.routes.knowledge.publish_job", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        "app.api.routes.knowledge.publish_index_job", lambda *_args, **_kwargs: True
+    )
+    write = bearer(create_key(client, scopes=["knowledge:write"])["secret"])
+    read = bearer(create_key(client, scopes=["knowledge:read"])["secret"])
+    base = "/api/v1/knowledge"
+
+    response = client.post(
+        f"{base}/documents/upload",
+        files={"file": ("guide.txt", b"A workspace guide", "text/plain")},
+        data={"name": "Guide"},
+        headers=write,
+    )
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job"]["id"]
+    assert client.get(f"{base}/jobs/{job_id}", headers=read).status_code == 200
+    assert client.get(f"{base}/jobs/{job_id}", headers=write).status_code == 403
+    assert client.post(f"{base}/indexes/build", json={}, headers=read).status_code == 403
+    build = client.post(f"{base}/indexes/build", json={}, headers=write)
+    assert build.status_code == 202, build.text
+    index_job_url = f"{base}/indexes/jobs/{build.json()['job_id']}"
+    job = client.get(index_job_url, headers=read)
+    assert job.status_code == 200, job.text
+    assert job.json()["version_id"] == build.json()["version"]["id"]
+
+    client.post("/api/v1/auth/workspace", json={"workspace_id": "ws_acme"})
+    other = bearer(create_key(client, scopes=["knowledge:read"])["secret"])
+    assert client.get(index_job_url, headers=other).status_code == 404
+    assert client.get(f"{base}/jobs/{job_id}", headers=other).status_code == 404
+
+
+def test_scoped_analytics_and_campaign_dispatch_boundary(client: TestClient) -> None:
+    writer = bearer(create_key(client, scopes=["campaigns:write"])["secret"])
+    reader = bearer(create_key(client, scopes=["campaigns:read", "analytics:read"])["secret"])
+    dispatch = bearer(create_key(client, scopes=["campaigns:dispatch"])["secret"])
+    agent = client.post("/api/v1/agents", json={"name": "Campaign agent"}).json()
+    payload = {"name": "Reminder campaign", "agent_id": agent["id"]}
+    base = "/api/v1/campaigns"
+
+    rejected = client.post(base, json={**payload, "status": "running"}, headers=writer)
+    assert rejected.status_code == 422
+    campaign = client.post(base, json=payload, headers=writer)
+    assert campaign.status_code == 201, campaign.text
+    url = f"{base}/{campaign.json()['id']}"
+    assert client.patch(url, json={"status": "running"}, headers=writer).status_code == 422
+    assert client.post(f"{url}/resume", headers=writer).status_code == 403
+    assert client.patch(url, json={"name": "Updated"}, headers=dispatch).status_code == 403
+    resumed = client.post(f"{url}/resume", headers=dispatch)
+    assert resumed.status_code == 200, resumed.text
+    assert client.get(url, headers=reader).json()["status"] == "running"
+    assert client.get(f"{url}/dispatch", headers=reader).status_code == 200
+
+    analytics = "/api/v1/analytics"
+    assert client.get(f"{analytics}/overview?days=30", headers=reader).status_code == 200
+    assert client.get(f"{analytics}/overview", headers=writer).status_code == 403
+    assert client.get(f"{analytics}/timeseries?agent_id=unknown", headers=reader).status_code == 404
+
+    client.post("/api/v1/auth/workspace", json={"workspace_id": "ws_acme"})
+    other = bearer(create_key(client, scopes=["campaigns:read", "analytics:read"])["secret"])
+    assert client.get(url, headers=other).status_code == 404
+    assert client.get(f"{analytics}/agents/{agent['id']}", headers=other).status_code == 404
+
+
 def test_automation_events_are_attributed_to_the_key(client: TestClient, engine) -> None:
     key = create_key(client, name="audited", preset="agent-builder")
     headers = bearer(key["secret"])
@@ -298,6 +364,10 @@ def test_openapi_reference_exposes_scopes_and_omits_internal_routes(
     assert agents["x-oneone-scope"] == "agents:read"
     assert paths["/api/v1/agents/{agent_id}/publish"]["post"]["x-oneone-scope"] == "agents:publish"
     assert paths["/api/v1/auth/me"]["get"]["x-oneone-any-key"] is True
+    assert paths["/api/v1/knowledge/search"]["post"]["x-oneone-scope"] == "knowledge:read"
+    assert paths["/api/v1/analytics/overview"]["get"]["x-oneone-scope"] == "analytics:read"
+    dispatch = paths["/api/v1/campaigns/{campaign_id}/run"]["post"]
+    assert dispatch["x-oneone-scope"] == "campaigns:dispatch"
 
     # Unclassified operations must never appear in the reference.
     for internal in (
@@ -353,7 +423,7 @@ class _Receiver(BaseHTTPRequestHandler):
 
 
 def test_scoped_webhook_subscription_and_signature(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, engine
 ) -> None:
     monkeypatch.setattr("app.webhooks.get_settings", lambda: Settings(allow_private_webhooks=True))
     captured: list[dict] = []
@@ -386,9 +456,12 @@ def test_scoped_webhook_subscription_and_signature(
 
         # The secret is available to the session; verify the delivery signature.
         secret = client.get("/api/v1/webhooks/signing-secret").json()["secret"]
-        delivered = client.post("/api/v1/webhooks/wh_key/test", headers=headers)
-        assert delivered.status_code == 200, delivered.text
-        assert delivered.json()["delivery"]["status"] == "success"
+        queued = client.post("/api/v1/webhooks/wh_key/test", headers=headers)
+        assert queued.status_code == 202, queued.text
+        job = queued.json()["delivery"]
+        assert job["status"] == "queued"
+        assert not captured
+        assert process_delivery_job(job["id"], "ws_demo", engine=engine)["status"] == "succeeded"
         assert len(captured) == 1
         timestamp, digest = captured[0]["signature"].split(",")
         ts = timestamp.split("=")[1]

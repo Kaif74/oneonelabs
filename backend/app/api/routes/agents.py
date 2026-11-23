@@ -247,7 +247,7 @@ def update_agent(
     # The catalog owns display names; callers only select a voice id.
     data.pop("voice_name", None)
 
-    if "voice_id" in data:
+    if "voice_id" in data and data["voice_id"] != agent.voice_id:
         voice = _resolve_voice(session, data["voice_id"], None)
         if voice is not None:
             data["voice_id"], data["voice_name"] = voice

@@ -135,8 +135,10 @@ const sections: {
   { id: "developer-api", label: "Developer API", icon: Code2, group: "Developers" },
 ];
 
-export function SettingsView() {
-  const [active, setActive] = React.useState<SectionId>("general");
+export function SettingsView({ initialSection }: { initialSection?: string }) {
+  const [active, setActive] = React.useState<SectionId>(
+    () => sections.find(({ id }) => id === initialSection)?.id ?? "general",
+  );
 
   const groups = Array.from(new Set(sections.map((section) => section.group)));
 
@@ -2049,16 +2051,10 @@ function WebhooksSettings() {
   async function handleTest(endpoint: WebhookEndpoint) {
     setBusyId(endpoint.id);
     try {
-      const result = await testWebhookEndpoint(endpoint.id);
-      if (result.delivery.status === "success") {
-        toast.success("Test event delivered", {
-          description: `HTTP ${result.delivery.statusCode} · ${result.delivery.latencyMs} ms`,
-        });
-      } else {
-        toast.error("Test event failed", {
-          description: result.delivery.error || "No response from the endpoint.",
-        });
-      }
+      await testWebhookEndpoint(endpoint.id);
+      toast.success("Test event queued", {
+        description: "Open delivery history to check the result.",
+      });
       await refresh();
     } catch (cause) {
       toast.error("Could not test the endpoint", {
@@ -2347,7 +2343,7 @@ function WebhooksSettings() {
                     className="flex flex-wrap items-center gap-2 rounded-lg border border-border px-3 py-2 text-[10px]"
                   >
                     <Badge
-                      variant={delivery.status === "success" ? "success" : "danger"}
+                      variant={delivery.status === "success" ? "success" : delivery.status === "failed" ? "danger" : "outline"}
                       dot
                     >
                       {delivery.status}

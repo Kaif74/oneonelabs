@@ -327,6 +327,15 @@ class KnowledgeIndexBuildResponse(BaseModel):
     created: bool
 
 
+class KnowledgeIndexJobRead(BaseModel):
+    id: str
+    version_id: str
+    status: KnowledgeJobStatus
+    attempts: int
+    created_at: datetime
+    finished_at: datetime | None
+
+
 ToolKind = Literal["webhook", "system"]
 ToolMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "-"]
 ToolStatus = Literal["ready", "error", "disabled"]
@@ -1515,16 +1524,37 @@ class WebhookEndpointList(BaseModel):
 
 
 class WebhookDeliveryRead(BaseModel):
-    id: int
+    id: int | str
     endpoint_id: str
     event: str
-    status: WebhookDeliveryStatus
+    event_id: str | None = None
+    status: Literal["success", "failed", "queued", "running", "blocked", "cancelled"]
     status_code: int | None
     attempts: int
     latency_ms: float
     response_body: str
     error: str
     created_at: datetime
+
+
+class WebhookDeliveryAttemptRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    attempt_number: int
+    status: Literal["running", "succeeded", "failed", "retried", "abandoned"]
+    outcome: str
+    status_code: int | None
+    retryable: bool
+    latency_ms: float
+    created_at: datetime
+    updated_at: datetime
+
+
+class WebhookDeliveryAttemptList(BaseModel):
+    items: list[WebhookDeliveryAttemptRead]
+    total: int
+    limit: int
+    offset: int
 
 
 class WebhookDeliveryList(BaseModel):

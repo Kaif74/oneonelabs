@@ -837,7 +837,7 @@ export interface AgentAnalytics {
 
 export type WebhookStatus = "active" | "paused";
 export type WebhookHealth = "healthy" | "failing";
-export type WebhookDeliveryStatus = "success" | "failed";
+export type WebhookDeliveryStatus = "success" | "failed" | "queued" | "running" | "blocked" | "cancelled";
 
 export interface WebhookEndpoint {
   id: string;
@@ -857,7 +857,7 @@ export interface WebhookEndpoint {
 }
 
 export interface WebhookDelivery {
-  id: number;
+  id: number | string;
   endpointId: string;
   event: string;
   status: WebhookDeliveryStatus;

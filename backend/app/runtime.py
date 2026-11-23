@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -55,41 +56,27 @@ _WHITESPACE = re.compile(r"\s+")
 _MAX_TOOL_ROUNDS = 4
 
 logger = logging.getLogger("oneone.runtime")
-_llm_clients: dict[bool, httpx.Client] = {}
+_installation_client: httpx.Client | None = None
 _llm_clients_lock = threading.Lock()
 
 
-def _llm_client(settings) -> httpx.Client:  # noqa: ANN001 - Settings without import cycle
-    """Reuse HTTP connections across turns to avoid a TLS handshake per reply."""
-
-    key = bool(settings.allow_installation_llm)
+def _installation_llm_client() -> httpx.Client:
+    """Reuse installation LLM connections, keyed by the client's normal TLS origin."""
+    global _installation_client
     with _llm_clients_lock:
-        client = _llm_clients.get(key)
-        if client is None or client.is_closed:
-            client = httpx.Client(
-                follow_redirects=False,
-                trust_env=False,
-                transport=None
-                if settings.allow_installation_llm
-                else PublicProviderTransport(),
-            )
-            _llm_clients[key] = client
-        return client
+        if _installation_client is None or _installation_client.is_closed:
+            _installation_client = httpx.Client(follow_redirects=False, trust_env=False)
+        return _installation_client
 
 
 @atexit.register
-def _close_llm_clients() -> None:
-    for client in list(_llm_clients.values()):
-        client.close()
-
-
 def clear_llm_clients() -> None:
-    """Close and drop cached clients (tests and configuration changes)."""
-
+    """Close the shared installation client."""
+    global _installation_client
     with _llm_clients_lock:
-        for client in list(_llm_clients.values()):
-            client.close()
-        _llm_clients.clear()
+        if _installation_client is not None:
+            _installation_client.close()
+            _installation_client = None
 
 
 class RuntimeSessionError(ValueError):
@@ -377,6 +364,20 @@ def start_session(
     record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
+    from app.webhook_delivery import enqueue_lifecycle
+
+    enqueue_lifecycle(
+        session,
+        "conversation.started",
+        runtime.id,
+        {
+            "conversation_id": conversation.id,
+            "agent_id": conversation.agent_id,
+            "agent_name": conversation.agent_name,
+            "channel": conversation.channel,
+            "user_name": conversation.user_name,
+        },
+    )
     if commit:
         session.commit()
     else:
@@ -516,13 +517,24 @@ def _post_completion(
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     timeout = settings.llm_timeout_seconds
     try:
-        client = _llm_client(settings)
-        if on_delta is not None:
-            return _stream_completion(client, url, headers, payload, on_delta, timeout)
-        response = client.post(url, headers=headers, json=payload, timeout=timeout)
-        response.raise_for_status()
-        data = response.json()
-        return data["choices"][0]["message"]
+        # The public transport rewrites URLs to pinned IPs. Keep its lifetime
+        # within one request so a socket cannot be reused for a different hostname.
+        client_context = (
+            nullcontext(_installation_llm_client())
+            if settings.allow_installation_llm
+            else httpx.Client(
+                follow_redirects=False,
+                trust_env=False,
+                transport=PublicProviderTransport(),
+            )
+        )
+        with client_context as client:
+            if on_delta is not None:
+                return _stream_completion(client, url, headers, payload, on_delta, timeout)
+            response = client.post(url, headers=headers, json=payload, timeout=timeout)
+            response.raise_for_status()
+            data = response.json()
+            return data["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise RuntimeProviderError(
             "LLM provider request failed; check the assigned connection"
@@ -773,7 +785,8 @@ def _process_message(
 
     rules = _agent_guardrails(session, agent.id)
     # Full-output policies must inspect the complete reply before any text reaches speech.
-    live_delta = on_delta if not rules else None
+    buffers_output = any(rule.enabled and rule.action in {"redact", "block"} for rule in rules)
+    live_delta = None if buffers_output else on_delta
     input_outcome = evaluate_guardrails(rules, text, direction="input")
     guardrail_events = [event.as_dict() for event in input_outcome.events]
 
@@ -942,15 +955,13 @@ def end_session(
     runtime.ended_at = now
     runtime.updated_at = now
     session.add(runtime)
-    session.commit()
-    session.refresh(runtime)
     if conversation is not None:
-        session.refresh(conversation)
-        from app.webhooks import emit_event
+        from app.webhook_delivery import enqueue_lifecycle
 
-        emit_event(
+        enqueue_lifecycle(
             session,
             "conversation.ended",
+            runtime.id,
             {
                 "conversation_id": conversation.id,
                 "agent_id": conversation.agent_id,
@@ -962,6 +973,8 @@ def end_session(
                 "summary": conversation.summary,
             },
         )
+    session.commit()
+    session.refresh(runtime)
 
 
 def resolve_agent(session: Session, agent_id: str) -> Agent:

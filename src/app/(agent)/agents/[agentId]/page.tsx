@@ -7,7 +7,6 @@ import {
   Check,
   ChevronRight,
   Circle,
-  ExternalLink,
   FlaskConical,
   LayoutDashboard,
   Phone,
@@ -164,23 +163,21 @@ export default async function SpotlightPage({
                   </span>
                   <ChevronRight className="size-4 text-subtle-foreground transition group-hover:translate-x-0.5 group-hover:text-foreground" />
                 </Link>
-                <a
-                  href="https://docs.pipecat.ai"
-                  target="_blank"
-                  rel="noreferrer"
+                <Link
+                  href="/developers#agents"
                   className="group flex items-center gap-3 rounded-lg border border-transparent px-2 py-2 text-left transition hover:border-border hover:bg-surface sm:col-span-2"
                 >
                   <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-surface">
                     <BookOpen className="size-4" />
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block text-xs font-medium">Read the Pipecat docs</span>
+                    <span className="block text-xs font-medium">OneOne agent guide</span>
                     <span className="block text-[10px] text-muted-foreground">
-                      Learn how the open-source voice pipeline fits together
+                      Configure, test, and publish your agent
                     </span>
                   </span>
-                  <ExternalLink className="size-3.5 text-subtle-foreground transition group-hover:text-foreground" />
-                </a>
+                  <ChevronRight className="size-3.5 text-subtle-foreground transition group-hover:text-foreground" />
+                </Link>
               </div>
             </div>
 

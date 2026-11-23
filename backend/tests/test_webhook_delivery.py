@@ -47,6 +47,7 @@ from app.webhook_delivery import (
     claim_job,
     deliver_http,
     enqueue_event,
+    enqueue_lifecycle,
     process_delivery_job,
     publish_enqueued,
     recover_deliveries,
@@ -100,6 +101,36 @@ def _job(engine, job_id: str) -> WebhookDeliveryJob:
 
 def _outcome(success: bool, retryable: bool, category: str) -> DeliveryOutcome:
     return DeliveryOutcome(success, 200 if success else 503, category, retryable, 3.5)
+
+
+def test_lifecycle_wakeup_waits_for_outer_commit_and_discards_rollback(
+    engine, monkeypatch
+) -> None:
+    _add_endpoint(engine)
+    published: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "app.webhook_delivery._default_publish",
+        lambda job, workspace: not published.append((job, workspace)),
+    )
+    with TenantSession(engine, workspace_id=ACME_WORKSPACE_ID) as session:
+        enqueue_lifecycle(session, "conversation.ended", "outer", {"conversation_id": "outer"})
+        with session.begin_nested():
+            enqueue_lifecycle(
+                session, "conversation.ended", "nested", {"conversation_id": "nested"}
+            )
+        rolled_back = session.begin_nested()
+        enqueue_lifecycle(session, "conversation.ended", "discard", {"conversation_id": "discard"})
+        rolled_back.rollback()
+        assert not published
+        session.commit()
+        assert len(published) == 2
+        jobs = session.exec(select(WebhookDeliveryJob)).all()
+        assert {job.payload["conversation_id"] for job in jobs} == {"outer", "nested"}
+        assert {job.id for job in jobs} == {job_id for job_id, _ in published}
+        enqueue_lifecycle(session, "conversation.ended", "abort", {"conversation_id": "abort"})
+        session.rollback()
+        session.commit()
+        assert len(published) == 2
 
 
 def test_rollback_creates_no_delivery(engine) -> None:

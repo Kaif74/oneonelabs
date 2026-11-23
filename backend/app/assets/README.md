@@ -4,7 +4,7 @@
 end-of-speech and accelerate the Deepgram turn handoff.
 
 - Source: https://github.com/snakers4/silero-vad (`src/silero_vad/data/silero_vad.onnx`)
-- License: MIT
+- License: [MIT](SILERO-LICENSE.txt)
 - Runs on CPU through `onnxruntime` (no torch dependency).
 
 Operators can point `ONEONE_SILERO_VAD_MODEL_PATH` at a different copy, or disable

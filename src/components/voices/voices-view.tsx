@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   AudioLines,
@@ -68,9 +69,9 @@ export function VoicesView() {
         description="The speech synthesis catalog available to your agents."
         actions={
           <Button variant="secondary" size="sm" asChild>
-            <a href="/settings">
+            <Link href="/settings?section=providers">
               <Settings2 className="size-3.5" /> Provider settings
-            </a>
+            </Link>
           </Button>
         }
       />

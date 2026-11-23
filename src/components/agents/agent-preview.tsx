@@ -176,6 +176,20 @@ export function AgentPreviewProvider({
     socket.binaryType = "arraybuffer";
     socketRef.current = socket;
 
+    function closeAfterPlayback() {
+      const player = playerRef.current;
+      const drained = player ? player.drained() : Promise.resolve();
+      // A suspended AudioContext (for example a backgrounded tab) may never
+      // fire ``onended``; bound the wait so the socket cannot stay open.
+      const bounded = Promise.race([
+        drained,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 15_000)),
+      ]);
+      void bounded.then(() => {
+        if (socketRef.current === socket) closeSocket();
+      });
+    }
+
     socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
       if (typeof event.data !== "string") {
         if (voice) playerRef.current?.play(event.data);
@@ -235,16 +249,21 @@ export function AgentPreviewProvider({
         setStreamingText("");
         streamingRef.current = "";
       } else if (payload.type === "audio.completed") {
-        setSpeaking(false);
+        const player = playerRef.current;
+        const drained = player ? player.drained() : Promise.resolve();
+        void drained.then(() => setSpeaking(false));
         if (hangupAfterAudioRef.current) {
           hangupAfterAudioRef.current = false;
-          closeSocket();
+          closeAfterPlayback();
         }
       } else if (payload.type === "session.ended") {
         setCallState("ended");
         if (voice) {
           stopMicrophone();
-          hangupAfterAudioRef.current = true;
+          // The terminal reply's PCM is already ordered ahead of this event;
+          // let the scheduled chunks finish before tearing down the socket.
+          hangupAfterAudioRef.current = false;
+          closeAfterPlayback();
         } else {
           closeSocket();
         }

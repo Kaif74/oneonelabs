@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.webhook_delivery import DeliveryOutcome, process_delivery_job
 
 CAPTURED: list[dict] = []
 
@@ -132,7 +133,7 @@ def test_webhook_validation(client: TestClient) -> None:
     assert bad_url.status_code == 422
 
 
-def test_test_delivery_signs_and_records(client: TestClient) -> None:
+def test_test_delivery_signs_and_records(client: TestClient, engine) -> None:
     CAPTURED.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -151,11 +152,12 @@ def test_test_delivery_signs_and_records(client: TestClient) -> None:
         assert created.status_code == 201
 
         result = client.post("/api/v1/webhooks/wh_local/test")
-        assert result.status_code == 200
+        assert result.status_code == 202
         delivery = result.json()["delivery"]
-        assert delivery["status"] == "success"
-        assert delivery["status_code"] == 200
-        assert delivery["attempts"] == 1
+        assert delivery["status"] == "queued"
+        assert not CAPTURED
+        processed = process_delivery_job(delivery["id"], "ws_demo", engine=engine)
+        assert processed["status"] == "succeeded"
 
         assert len(CAPTURED) == 1
         captured = CAPTURED[0]
@@ -174,6 +176,11 @@ def test_test_delivery_signs_and_records(client: TestClient) -> None:
         deliveries = client.get("/api/v1/webhooks/wh_local/deliveries").json()
         assert deliveries["total"] == 1
         assert deliveries["items"][0]["event"] == "webhook.test"
+        assert deliveries["items"][0]["status_code"] == 200
+        assert deliveries["items"][0]["attempts"] == 1
+        attempt_url = f"/api/v1/webhooks/wh_local/deliveries/{delivery['id']}/attempts"
+        attempts = client.get(attempt_url).json()
+        assert attempts["items"][0]["status"] == "succeeded"
 
         refreshed = client.get("/api/v1/webhooks/wh_local").json()
         assert refreshed["deliveries_7d"] == 1
@@ -182,3 +189,30 @@ def test_test_delivery_signs_and_records(client: TestClient) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_replay_preserves_delivery_identity_and_explicit_review(client: TestClient, engine) -> None:
+    endpoint = "/api/v1/webhooks/wh_events"
+    job = client.post(f"{endpoint}/test").json()["delivery"]
+    failed = process_delivery_job(
+        job["id"], "ws_demo", engine=engine,
+        adapter=lambda _request: DeliveryOutcome(False, 422, "client_error", False, 1.0),
+    )
+    assert failed["status"] == "failed"
+    delivery_url = f"{endpoint}/deliveries/{job['id']}"
+    replay = f"{delivery_url}/replay"
+    requested = client.post(replay, headers={"Idempotency-Key": "incident-1"})
+    assert requested.status_code == 202, requested.text
+    assert requested.json()["id"] == job["id"]
+    assert requested.json()["event_id"] == job["event_id"]
+    assert client.post(replay, headers={"Idempotency-Key": "incident-2"}).status_code == 409
+    assert client.post(replay, headers={"Idempotency-Key": "incident-1"}).status_code == 202
+    assert client.get("/api/v1/webhooks/wh_crm/deliveries/" + job["id"]).status_code == 404
+    succeeded = process_delivery_job(
+        job["id"], "ws_demo", engine=engine,
+        adapter=lambda _request: DeliveryOutcome(True, 200, "delivered", False, 1.0),
+    )
+    assert succeeded["attempts"] == 2
+    duplicate = client.post(replay, headers={"Idempotency-Key": "incident-1"})
+    assert duplicate.json()["status"] == "success"
+    assert client.get(f"{delivery_url}/attempts").json()["total"] == 2

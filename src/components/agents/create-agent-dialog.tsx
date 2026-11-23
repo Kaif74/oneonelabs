@@ -57,7 +57,7 @@ function CreateAgentDialog({
         if (cancelled) return;
         setVoices(items);
         setVoice(items[0]?.id ?? "");
-        setVoicesError(items.length === 0 ? "No voices are configured on the server." : null);
+        setVoicesError(null);
       })
       .catch((cause) => {
         if (cancelled) return;
@@ -71,7 +71,7 @@ function CreateAgentDialog({
   }, [open, voices.length]);
 
   async function create() {
-    if (!name.trim() || !voice || creating) return;
+    if (!name.trim() || creating) return;
     setCreating(true);
     try {
       const agent = await createAgent({
@@ -138,7 +138,7 @@ function CreateAgentDialog({
                 </SelectContent>
               </Select>
             </Field>
-            <Field label="Voice">
+            <Field label="Voice" hint="Optional">
               <Select value={voice} onValueChange={setVoice} disabled={voices.length === 0}>
                 <SelectTrigger>
                   <SelectValue placeholder={voices.length === 0 ? "No voices" : "Select a voice"} />
@@ -174,7 +174,7 @@ function CreateAgentDialog({
             variant="primary"
             size="sm"
             onClick={() => void create()}
-            disabled={!name.trim() || !voice || creating}
+            disabled={!name.trim() || creating}
           >
             {creating ? <Loader2 className="size-3.5 animate-spin" /> : null}
             Create agent

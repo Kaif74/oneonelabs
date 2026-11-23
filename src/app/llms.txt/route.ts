@@ -14,9 +14,9 @@ export function GET(request: NextRequest) {
 > /api/v1 and require a scoped API key sent as "Authorization: Bearer oneone_sk_...".
 
 ## Start here
-- [Developer API hub](${origin}/developers): scopes, quickstart, and the tested recipe
+- [OneOne Labs Docs](${origin}/developers): installation guides, API key setup, and the tested recipe
 - [OpenAPI reference](${origin}/api/v1/openapi.json): every supported operation with its required scope
-- [Webhook event catalog](${origin}/api/v1/webhooks/events): lifecycle events you can subscribe to
+- [Webhook guide](${origin}/developers#webhooks): lifecycle events, subscriptions, and signing
 
 ## Authentication
 - Create a scoped key in Settings -> Developers -> API keys. The default Agent

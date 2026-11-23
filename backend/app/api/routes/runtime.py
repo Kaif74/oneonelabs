@@ -438,6 +438,8 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
             await run_in_threadpool(finish_audio, engine, session_id, workspace_id, close.outcome)
         except LookupError:
             pass
+        if close.reason == "ended":
+            await websocket.close()
         return
 
     if not settings.allow_local_audio or not audio_available(settings):

@@ -423,6 +423,9 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     break
         assert heard_audio
         ws.send_json({"type": "end"})
+        with pytest.raises(WebSocketDisconnect) as ended:
+            ws.receive_json()
+        assert ended.value.code == 1000
     detail = client.get(f"/api/v1/runtime/sessions/{session_id}").json()
     assert detail["status"] == "ended" and detail["turn_count"] == 1
     assert all(

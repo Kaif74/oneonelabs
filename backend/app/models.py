@@ -1854,6 +1854,55 @@ class LicenseEntitlement(SQLModel, table=True):
     renewed_from: str | None = Field(default=None, max_length=64)
 
 
+class InstallationSetupCode(SQLModel, table=True):
+    """One-time host-issued code for designating the first administrator.
+
+    The installation is global, so the code is bound to the immutable ``users.id``
+    of the account that must claim it. Only the SHA-256 digest of the code is
+    stored; issuing a replacement deletes any outstanding unconsumed code for
+    that account.
+    """
+
+    __tablename__ = "installation_setup_codes"
+
+    id: str = Field(primary_key=True, max_length=64)
+    user_id: str = Field(foreign_key="users.id", max_length=64, index=True)
+    code_hash: str = Field(max_length=64, unique=True, index=True)
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+    )
+    consumed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class InstallationAdministrator(SQLModel, table=True):
+    """Singleton binding of installation administration to one account.
+
+    The row is keyed by ``"installation"`` and stores the immutable user id, not
+    an email, so a later address change cannot transfer authority. The unique
+    user id and singleton key make concurrent claims resolve to one winner.
+    """
+
+    __tablename__ = "installation_administrator"
+
+    id: str = Field(default="installation", primary_key=True, max_length=32)
+    user_id: str = Field(foreign_key="users.id", max_length=64, unique=True, index=True)
+    setup_code_id: str | None = Field(default=None, max_length=64)
+    claimed_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class Integration(SQLModel, table=True):
     __tablename__ = "integrations"
 

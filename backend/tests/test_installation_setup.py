@@ -393,6 +393,40 @@ def test_first_public_signup_has_no_production_administrator(
         assert get_installation_administrator(session) is None
 
 
+def test_fresh_signup_claims_setup_then_administers(
+    anonymous_client, engine, licensing
+):
+    licensing.handler.base = real_now()
+    email = f"fresh-{uuid4().hex}@example.test"
+    registered = anonymous_client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "password": "Strong-Passw0rd-123",
+            "name": "Fresh Owner",
+            "workspace_name": "Fresh Workspace",
+        },
+    )
+    assert registered.status_code == 201, registered.text
+    workspace_id = registered.json()["workspace"]["id"]
+
+    # The deterministic adapter has the allowlist empty, so only the claim can
+    # authorize this brand-new account.
+    token, _ = _issue(engine, email=email)
+    claimed = anonymous_client.post(
+        "/api/v1/installation/setup/claim",
+        json={"code": token, "workspace_id": workspace_id},
+    )
+    assert claimed.status_code == 200, claimed.text
+    assert token not in claimed.text
+
+    activated = anonymous_client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "W" * 43}
+    )
+    assert activated.status_code == 200, activated.text
+    assert activated.json()["status"] == "active"
+
+
 @pytest.mark.skipif(
     not os.environ.get("ONEONE_TEST_DATABASE_URL"),
     reason="set ONEONE_TEST_DATABASE_URL to run PostgreSQL concurrency checks",

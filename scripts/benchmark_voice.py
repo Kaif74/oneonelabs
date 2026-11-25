@@ -74,6 +74,10 @@ async def measure_turn(ws, frames):
                     stage = "first_audio"
                 else:
                     kind = json.loads(raw)["type"]
+                    if kind == "audio.interrupted" and not transcript:
+                        # The server can clear the previous turn's queued playback
+                        # before dispatching this turn's transcript.
+                        continue
                     if kind in {"error", "session.ended", "audio.interrupted"}:
                         raise RuntimeError(f"Turn ended unexpectedly ({kind})")
                     if kind == "audio.completed":

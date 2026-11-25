@@ -376,6 +376,39 @@ jobs:
           ONEONE_TEST_REDIS_URL: redis://127.0.0.1:56379/0
         run: uv run pytest tests/test_postgres_isolation.py tests/test_shared_limits.py tests/test_recording_integration.py -p no:cacheprovider
 
+      - name: Create a dedicated installation setup database
+        run: |
+          uv run python - <<'PY'
+          import os
+          from sqlalchemy import create_engine
+
+          engine = create_engine(os.environ["ONEONE_DATABASE_URL"], isolation_level="AUTOCOMMIT")
+          with engine.connect() as connection:
+              connection.exec_driver_sql("CREATE DATABASE oneone_setup_test")
+          engine.dispose()
+          PY
+
+      - name: Verify the installation setup migration and provision the runtime role
+        env:
+          ONEONE_TEST_INSTALLATION_MIGRATION_URL: postgresql+psycopg://oneone_migration:local-verification-only@127.0.0.1:55432/oneone_setup_test
+        run: |
+          uv run pytest tests/test_installation_setup_migration.py::test_postgres_installation_setup_migration_upgrade_downgrade_upgrade -p no:cacheprovider
+          uv run python - <<'PY'
+          import os
+          from pathlib import Path
+          from sqlalchemy import create_engine
+
+          engine = create_engine(os.environ["ONEONE_TEST_INSTALLATION_MIGRATION_URL"])
+          with engine.begin() as connection:
+              connection.exec_driver_sql(Path("tests/provision_test_role.sql").read_text())
+          engine.dispose()
+          PY
+
+      - name: Verify concurrent setup issuance and claims under the runtime role
+        env:
+          ONEONE_TEST_INSTALLATION_DATABASE_URL: postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_setup_test
+        run: uv run pytest tests/test_installation_setup.py -k postgres -p no:cacheprovider
+
   backup-restore-acceptance:
     name: Encrypted backup and restore acceptance (disposable Docker)
     runs-on: ubuntu-latest

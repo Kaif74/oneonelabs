@@ -504,7 +504,64 @@ def test_quarantine_skips_missing_tables(tmp_path: Path) -> None:
         "conversations": 0,
         "webhook_delivery_jobs": 0,
         "webhook_delivery_attempts": 0,
+        "installation_setup_codes": 0,
     }
+
+
+def test_quarantine_invalidates_outstanding_setup_codes_but_keeps_binding(
+    tmp_path: Path,
+) -> None:
+    url = _sqlite_url(tmp_path)
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE users (id TEXT PRIMARY KEY)"))
+        connection.execute(
+            text(
+                "CREATE TABLE installation_setup_codes (id TEXT PRIMARY KEY, "
+                "user_id TEXT, code_hash TEXT, expires_at TEXT, consumed_at TEXT, "
+                "created_at TEXT)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE installation_administrator (id TEXT PRIMARY KEY, "
+                "user_id TEXT, setup_code_id TEXT, claimed_at TEXT, created_at TEXT, "
+                "updated_at TEXT)"
+            )
+        )
+        connection.execute(text("INSERT INTO users VALUES ('usr_admin')"))
+        connection.execute(
+            text(
+                "INSERT INTO installation_setup_codes VALUES "
+                "('setup_pending','usr_admin','hash_pending','2026-12-01T00:00:00Z',"
+                "NULL,'2026-11-01T00:00:00Z'),"
+                "('setup_used','usr_admin','hash_used','2026-12-01T00:00:00Z',"
+                "'2026-11-01T01:00:00Z','2026-11-01T00:00:00Z')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO installation_administrator VALUES "
+                "('installation','usr_admin','setup_used','2026-11-01T01:00:00Z',"
+                "'2026-11-01T01:00:00Z','2026-11-01T01:00:00Z')"
+            )
+        )
+    engine.dispose()
+
+    counts = quarantine_restored_database(url)
+    assert counts["installation_setup_codes"] == 1
+
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        remaining = connection.execute(
+            text("SELECT id FROM installation_setup_codes")
+        ).scalars().all()
+        administrator = connection.execute(
+            text("SELECT user_id FROM installation_administrator")
+        ).scalar()
+    engine.dispose()
+    assert remaining == ["setup_used"]
+    assert administrator == "usr_admin"
 
 
 def test_subprocess_import_is_used_for_clients() -> None:

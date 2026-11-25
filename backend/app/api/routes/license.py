@@ -3,9 +3,10 @@
 The status endpoint is readable by any authenticated member. Activation,
 renewal, and installation-identity rotation are restricted to a deployment
 administrator. Administration is *deployment-wide*: authority comes from the
+first-owner ``/setup`` claim (an immutable user-id binding) or the legacy
 ``ONEONE_LICENSE_ADMIN_EMAILS`` allowlist, never from a workspace role on its
-own. Production fails closed with ``503 admin_unconfigured`` while that
-allowlist is empty. In development only, an installation with no configured
+own. Production fails closed with ``503 admin_unconfigured`` while neither path
+is configured. In development only, an installation with no configured
 administrator keeps the historical workspace-owner behaviour for local use.
 Responses never include activation tokens, token hashes, private keys, or the
 signed entitlement blob.
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.api.deps import PrincipalDep, SessionDep
 from app.auth import ROLE_RANK, Principal
 from app.core.config import get_settings
+from app.installation_setup import get_installation_administrator
 from app.licensing import client
 from app.licensing.service import (
     LicenseStatus,
@@ -58,20 +60,28 @@ class RotateRequest(BaseModel):
     confirm: str = Field(min_length=1, max_length=64)
 
 
-def license_administrator(principal: PrincipalDep) -> Principal:
+def license_administrator(
+    principal: PrincipalDep,
+    session: SessionDep,
+) -> Principal:
     """Explicit deployment-wide boundary for installation administration.
 
     License state is installation-global, so authority must not be derived from
-    membership in whichever workspace the session happens to select. A
-    deployment administrator is an authenticated account whose email is listed
-    in ``ONEONE_LICENSE_ADMIN_EMAILS``. The account must still hold at least the
-    ``admin`` role in the current workspace, and may not act through a
-    workspace API key.
+    membership in whichever workspace the session happens to select. An
+    administrator is either:
 
-    When no administrator is configured, production fails closed so a public
-    signup cannot become the installation administrator by becoming a workspace
-    owner. Development keeps the historical workspace-owner fallback so
-    existing local flows and installations keep working.
+    * the account bound by the first-owner ``/setup`` claim (immutable user id,
+      stored in ``installation_administrator``), or
+    * an authenticated account whose email is listed in the legacy
+      ``ONEONE_LICENSE_ADMIN_EMAILS`` allowlist.
+
+    Either way the account must still hold at least the ``admin`` role in the
+    current workspace and may not act through a workspace API key.
+
+    When neither path is configured, production fails closed so a public signup
+    cannot become the installation administrator by becoming a workspace owner.
+    Development keeps the historical workspace-owner fallback so existing local
+    flows and installations keep working.
     """
 
     settings = get_settings()
@@ -89,6 +99,10 @@ def license_administrator(principal: PrincipalDep) -> Principal:
             "Only a workspace owner or administrator may administer the installation license",
         )
 
+    administrator = get_installation_administrator(session)
+    if administrator is not None and administrator.user_id == principal.user.id:
+        return principal
+
     allowlist = set(settings.license_admin_emails)
     email = principal.user.email.strip().lower()
     if allowlist:
@@ -100,13 +114,24 @@ def license_administrator(principal: PrincipalDep) -> Principal:
             )
         return principal
 
+    if administrator is not None:
+        # An administrator is configured, but it is a different immutable
+        # account. Do not fall back to a workspace owner or report the
+        # installation as unconfigured.
+        raise LicenseApiError(
+            403,
+            "not_authorized",
+            "This account is not the designated installation administrator",
+        )
+
     if settings.is_production:
         # Fail closed: an unconfigured deployment administrator must never be
         # inferred from a self-service workspace owner.
         raise LicenseApiError(
             503,
             "admin_unconfigured",
-            "Installation administration is not configured; set "
+            "Installation administration is not configured; run the first-owner "
+            "setup command and claim the code at /setup, or set "
             "ONEONE_LICENSE_ADMIN_EMAILS to designate a deployment administrator",
         )
     if principal.role != "owner":

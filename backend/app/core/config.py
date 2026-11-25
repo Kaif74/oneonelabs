@@ -110,7 +110,30 @@ class Settings(BaseSettings):
     login_max_attempts: int = 8
     login_window_seconds: int = 300
     redis_url: str = ""
-    provider_allowed_hosts: list[str] = ["api.openai.com", "api.deepgram.com"]
+    # Public provider hosts allowed for BYOK LLM connections (plus the Deepgram
+    # speech host, which is independently pinned by the speech adapter). Every
+    # host must still resolve to a public address and be reached over HTTPS/443.
+    # Operators can tighten or extend this with ONEONE_PROVIDER_ALLOWED_HOSTS.
+    provider_allowed_hosts: list[str] = [
+        "api.openai.com",
+        "api.anthropic.com",
+        "api.groq.com",
+        "api.together.xyz",
+        "api.mistral.ai",
+        "api.deepseek.com",
+        "api.fireworks.ai",
+        "api.perplexity.ai",
+        "api.x.ai",
+        "openrouter.ai",
+        "api.cerebras.ai",
+        "api.sambanova.ai",
+        "api.novita.ai",
+        "api.hyperbolic.xyz",
+        "api.moonshot.cn",
+        "api.cohere.com",
+        "generativelanguage.googleapis.com",
+        "api.deepgram.com",
+    ]
     allow_installation_llm: bool = False
     allow_unpublished_agents: bool = False
     # Absolute lifetime of a runtime session, applied to every continuation path
@@ -191,6 +214,9 @@ class Settings(BaseSettings):
     license_http_timeout_seconds: float = Field(default=10, ge=1, le=60)
     license_dev_mode: bool = False
     license_admin_emails: list[str] = []
+    # One-time first-owner setup codes. A replacement invalidates the
+    # outstanding code for the same account.
+    installation_setup_code_ttl_minutes: int = Field(default=60, ge=5, le=10080)
 
     audio_enabled: bool = True
     allow_local_audio: bool = False
@@ -203,6 +229,19 @@ class Settings(BaseSettings):
     vad_silence_ms: int = 700
     vad_min_speech_ms: int = 250
     vad_max_utterance_ms: int = 20000
+
+    # Local Silero VAD accelerates end-of-speech detection for the Deepgram
+    # preview/voice path. When active, Deepgram's own endpointing is kept as a
+    # slower fallback; without the model the fallback values are used directly.
+    silero_vad_enabled: bool = True
+    silero_vad_model_path: str = ""
+    silero_vad_threshold: float = Field(default=0.5, ge=0.1, le=0.9)
+    silero_vad_min_speech_ms: int = Field(default=200, ge=50, le=1000)
+    silero_vad_min_silence_ms: int = Field(default=350, ge=100, le=1500)
+    deepgram_endpointing_ms: int = Field(default=1000, ge=100, le=5000)
+    deepgram_utterance_end_ms: int = Field(default=1500, ge=200, le=5000)
+    deepgram_fallback_endpointing_ms: int = Field(default=300, ge=100, le=5000)
+    deepgram_fallback_utterance_end_ms: int = Field(default=1000, ge=200, le=5000)
 
     # Dedicated voice workers. The worker boundary is disabled by default so
     # existing single-process preview and local-audio development keep working.

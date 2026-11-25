@@ -28,6 +28,9 @@ from app.seed import (
     seed_webhooks_data,
 )
 
+# Re-export the shared licensing fixtures so every suite can request them.
+from tests.licensing_fixtures import licensing, viewer_client  # noqa: F401
+
 TEST_PASSWORD = "Test-Password-123"
 ACME_WORKSPACE_ID = "ws_acme"
 VIEWER_USER_ID = "usr_viewer"
@@ -53,24 +56,28 @@ def isolated_settings(monkeypatch, tmp_path):
     get_settings.cache_clear()
     from app.embeddings import clear_embedding_cache
     from app.recording_storage import clear_recording_storage_cache
+    from app.runtime import clear_llm_clients
     from app.storage import clear_storage_cache
     from app.voice_registry import reset_local_voice_registry
 
     clear_embedding_cache()
     clear_storage_cache()
     clear_recording_storage_cache()
+    clear_llm_clients()
     reset_local_voice_registry()
     from app.security import login_limiter
     login_limiter.clear()
     yield
     from app.embeddings import clear_embedding_cache
     from app.recording_storage import clear_recording_storage_cache
+    from app.runtime import clear_llm_clients
     from app.storage import clear_storage_cache
     from app.voice_registry import reset_local_voice_registry
 
     clear_embedding_cache()
     clear_storage_cache()
     clear_recording_storage_cache()
+    clear_llm_clients()
     reset_local_voice_registry()
     get_settings.cache_clear()
 

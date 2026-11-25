@@ -9,8 +9,10 @@ from sqlalchemy import text
 from sqlmodel import Session, select
 from starlette.websockets import WebSocketDisconnect
 
+from app.deepgram_audio import speech_config, stream_deepgram
 from app.models import ConnectionTicket, ProviderConnection, ProviderEvent, utcnow
 from app.provider_connections import validate_endpoint
+from app.schemas import VoiceRead
 from app.security import decrypt_secret
 
 AGENT = "hotel-reservation-agent"
@@ -133,6 +135,29 @@ def test_connections_are_encrypted_rotatable_audited_and_scoped(client, engine, 
         ).status_code
         == 404
     )
+
+
+def test_voice_catalog_uses_active_replacement_connection(client, monkeypatch, provider_http):
+    path = "/api/v1/voices"
+    assert client.get(path).json() == {"items": [], "total": 0}
+    old = create_connection(client, "speech", "old-speech-key")
+    assert client.post(f"{BASE}/{old['id']}/revoke").is_success
+    create_connection(client, "speech", "replacement-speech-key")
+    voice = VoiceRead(
+        id="aura-2-asteria-en",
+        name="Asteria",
+        provider="Deepgram",
+        language="English",
+        gender="female",
+        description="Test voice",
+    )
+
+    def fetch(_endpoint, key):
+        assert key == "replacement-speech-key"
+        return (voice,)
+
+    monkeypatch.setattr("app.voices.fetch_deepgram_voices", fetch)
+    assert client.get(path).json() == {"items": [voice.model_dump()], "total": 1}
 
 
 def test_viewer_cannot_configure_or_open_sockets(client, provider_http):
@@ -294,6 +319,8 @@ def test_byok_streaming_knowledge_and_tools(client, provider_http):
 
 
 def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
+    from app.runtime_stream import turn_events
+
     llm = create_connection(client)
     speech = create_connection(client, "speech", "speech-private-key")
     client.put(
@@ -330,33 +357,48 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
 
         async def send(self, data):
             if isinstance(data, bytes):
+                return
+            command = json.loads(data)
+            commands.append(command)
+            if command["type"] == "Finalize":
                 await self.queue.put(
                     json.dumps(
                         {
                             "type": "Results",
                             "is_final": True,
-                            "speech_final": True,
+                            "from_finalize": True,
                             "channel": {
                                 "alternatives": [{"transcript": "When does the pool close?"}]
                             },
                         }
                     )
                 )
-            else:
-                command = json.loads(data)
-                commands.append(command)
-                if command["type"] == "Speak":
-                    await self.queue.put(json.dumps({"type": "SpeechStarted"}))
-                    await self.queue.put(b"\x00\x01" * 17000)
-                elif command["type"] == "Flush":
-                    if self.first_flush:
-                        self.first_flush = False  # Hold the greeting so interruption is testable.
-                    else:
-                        await self.queue.put(json.dumps({"type": "SpeechMetadata"}))
-                elif command["type"] == "Interrupt":
-                    await self.queue.put(json.dumps({"type": "SpeechInterrupted"}))
+            elif command["type"] == "Speak":
+                await self.queue.put(b"\x00\x01" * 17000)
+            elif command["type"] == "Flush":
+                if self.first_flush:
+                    self.first_flush = False  # Hold the greeting so interruption is testable.
+                else:
+                    await self.queue.put(json.dumps({"type": "Flushed"}))
+            elif command["type"] == "Clear":
+                await self.queue.put(b"\x03\x04")  # Old PCM already in flight.
+                await self.queue.put(json.dumps({"type": "Cleared"}))
+
+    class EndOfSpeech:
+        def push(self, _audio):
+            return "end"
+
+    async def events(engine, session_id, workspace_id, text, **options):
+        if text == "Simulate a turn failure":
+            yield {"type": "assistant.delta", "text": "Partial reply"}
+            yield {"type": "error", "detail": "Test error"}
+        else:
+            async for event in turn_events(engine, session_id, workspace_id, text, **options):
+                yield event
 
     monkeypatch.setattr("app.deepgram_audio.connect", SpeechSocket)
+    monkeypatch.setattr("app.deepgram_audio.build_silero_gate", EndOfSpeech)
+    monkeypatch.setattr("app.deepgram_audio.turn_events", events)
     session_id = start(client)
     with client.websocket_connect(
         f"/api/v1/runtime/sessions/{session_id}/audio",
@@ -377,28 +419,165 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     break
         ws.send_bytes(b"\x00\x01" * 160)
         heard_audio = False
+        assistant_completed = False
         while True:
             raw = ws.receive()
             if raw.get("bytes"):
                 assert len(raw["bytes"]) <= 32000
+                assert raw["bytes"] != b"\x03\x04"
                 heard_audio = True
             elif raw.get("text"):
                 event = json.loads(raw["text"])
                 assert event["type"] != "error", event
                 if event["type"] == "assistant.completed":
                     assert event["citations"]
+                    assistant_completed = True
+                if event["type"] == "audio.completed" and assistant_completed:
                     break
         assert heard_audio
+        ws.send_json({"type": "user_message", "text": "Simulate a turn failure"})
+        saw_error = False
+        while True:
+            raw = ws.receive()
+            assert raw.get("bytes") != b"\x03\x04"
+            if raw.get("text"):
+                event = json.loads(raw["text"])
+                if event["type"] == "error":
+                    assert event["detail"] == "Test error"
+                    saw_error = True
+                if event["type"] == "audio.completed" and saw_error:
+                    break
         ws.send_json({"type": "end"})
+        with pytest.raises(WebSocketDisconnect) as ended:
+            ws.receive_json()
+        assert ended.value.code == 1000
     detail = client.get(f"/api/v1/runtime/sessions/{session_id}").json()
     assert detail["status"] == "ended" and detail["turn_count"] == 1
     assert all(
         kwargs["additional_headers"]["Authorization"] == "Token speech-private-key"
         for _, kwargs in seen
     )
-    assert "/v2/speak?" in seen[1][0]
-    assert any(command["type"] == "Interrupt" for command in commands)
+    assert "/v1/speak?" in seen[1][0]
+    assert sum(command["type"] == "Clear" for command in commands) == 2
+    assert all(command["type"] != "Interrupt" for command in commands)
+    assert sum(command["type"] == "Finalize" for command in commands) == 1
+    assert sum(command["type"] == "Flush" for command in commands) == 2
     assert "speech-private-key" not in json.dumps(detail)
+
+
+@pytest.mark.parametrize("interrupt_greeting", [False, True])
+def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_greeting):
+    async def exercise():
+        incoming = asyncio.Queue()
+        played = []
+        flushes = 0
+        stt = asyncio.Queue()
+
+        class IO:
+            async def send_json(self, event):
+                if event["type"] == "audio.completed":
+                    played.append("completed")
+                    if interrupt_greeting and flushes == 1:
+                        stt.put_nowait(json.dumps({
+                            "type": "Results",
+                            "is_final": True,
+                            "speech_final": True,
+                            "channel": {"alternatives": [{"transcript": "Bye"}]},
+                        }))
+                elif event["type"] == "audio.interrupted":
+                    played.append("interrupted")
+
+            async def send_bytes(self, data):
+                played.append(data)
+
+            async def receive(self):
+                return await incoming.get()
+
+        class Socket:
+            def __init__(self, url, **_options):
+                self.queue = stt if "/v1/listen?" in url else asyncio.Queue()
+                if "/v2/speak?" in url and not interrupt_greeting:
+                    incoming.put_nowait(
+                        {
+                            "type": "websocket.receive",
+                            "text": '{"type":"user_message","text":"Bye"}',
+                        }
+                    )
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await self.queue.get()
+
+            async def send(self, raw):
+                nonlocal flushes
+                kind = json.loads(raw)["type"]
+                assert kind != "Interrupt", "Raw voice activity must not interrupt synthesis"
+                if kind == "Flush":
+                    flushes += 1
+                    if interrupt_greeting and flushes == 1:
+                        stt.put_nowait('{"type":"SpeechStarted"}')
+                    self.queue.put_nowait('{"type":"Flushed"}')
+                    # Give the receive task a chance to process Flushed before audio arrives.
+                    await asyncio.sleep(0.01)
+                    self.queue.put_nowait(b"\x01\x02")
+                    self.queue.put_nowait('{"type":"SpeechMetadata"}')
+
+        async def events(*_args, **_kwargs):
+            yield {"type": "assistant.delta", "text": "Thanks. "}
+            yield {"type": "assistant.delta", "text": "Goodbye."}
+            yield {"type": "assistant.completed", "session_status": "ended"}
+
+        monkeypatch.setattr("app.deepgram_audio.connect", Socket)
+        monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
+        monkeypatch.setattr("app.deepgram_audio.build_silero_gate", lambda: None)
+        transcript = [{"role": "agent", "text": "Hello"}] if interrupt_greeting else []
+        monkeypatch.setattr(
+            "app.deepgram_audio.load_payload",
+            lambda *_: {"transcript": transcript, "turn_count": 0},
+        )
+        close = await asyncio.wait_for(
+            stream_deepgram(
+                IO(), None, "session", "workspace", {"key": "test", "voice": "flux-haley-en"},
+                turn_runner=events,
+            ),
+            timeout=2,
+        )
+        assert close.reason == "ended"
+        expected = [b"\x01\x02", "completed"]
+        if interrupt_greeting:
+            assert flushes == 2
+            assert played == [*expected, "interrupted", *expected]
+        else:
+            assert flushes == 1
+            assert played == expected
+
+    asyncio.run(exercise())
+
+
+def test_speech_config_preserves_the_voice_pinned_to_a_release(client, engine, provider_http):
+    llm = create_connection(client)
+    speech = create_connection(client, "speech", "speech-private-key")
+    configured = client.put(
+        f"{BASE}/agents/{AGENT}",
+        json={"llm_connection_id": llm["id"], "speech_connection_id": speech["id"]},
+    )
+    assert configured.is_success, configured.text
+    agent_path = f"/api/v1/agents/{AGENT}"
+    assert client.patch(agent_path, json={"voice_id": "aura-2-asteria-en"}).is_success
+    assert client.post(f"{agent_path}/publish", json={"label": "Published voice"}).is_success
+    assert client.patch(agent_path, json={"voice_id": "flux-haley-en"}).is_success
+    live = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT})
+    assert live.status_code == 201, live.text
+    assert speech_config(engine, live.json()["id"], "ws_demo")["agent_voice"] == "aura-2-asteria-en"
+    assert speech_config(engine, start(client), "ws_demo")["agent_voice"] == "flux-haley-en"
 
 
 def test_speech_failure_is_redacted_and_finalizes_without_fallback(

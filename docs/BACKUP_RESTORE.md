@@ -278,6 +278,12 @@ Restored in-flight work is quarantined, never replayed:
 | contacts with an active attempt | `ambiguous` (not eligible for automatic redial) |
 | `campaign_contacts.status='in_progress'` | `interrupted` (legacy state) |
 | active conversations | `outcome='Interrupted by restore'` when still "In progress" |
+| unconsumed `installation_setup_codes` | deleted, so a captured setup code cannot be claimed |
+
+The installation-administrator binding (`installation_administrator`) is ordinary
+database state and survives restore unchanged, so the restored installation keeps
+its designated administrator. Only outstanding one-time setup codes are discarded;
+issue a fresh code after a restore if the administrator needs to change.
 
 The knowledge recovery loop only republishes `queued`/`running` rows, so a restored
 installation cannot automatically repeat indexing, an index build, tool calls or outbound

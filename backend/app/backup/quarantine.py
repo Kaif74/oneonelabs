@@ -52,6 +52,7 @@ def quarantine_restored_database(
         "conversations": 0,
         "webhook_delivery_jobs": 0,
         "webhook_delivery_attempts": 0,
+        "installation_setup_codes": 0,
     }
     try:
         tables = _tables(engine)
@@ -432,6 +433,20 @@ def quarantine_restored_database(
                     attempt_params,
                 )
                 counts["webhook_delivery_attempts"] = int(result.rowcount or 0)
+
+            # A restored one-time setup code must not remain claimable. The
+            # administrator binding itself is ordinary database state and is
+            # preserved; only outstanding unconsumed codes are discarded.
+            if "installation_setup_codes" in tables and "consumed_at" in columns[
+                "installation_setup_codes"
+            ]:
+                result = connection.execute(
+                    text(
+                        "DELETE FROM installation_setup_codes "
+                        "WHERE consumed_at IS NULL"
+                    )
+                )
+                counts["installation_setup_codes"] = int(result.rowcount or 0)
 
             if conversation_ids and "conversations" in tables and {
                 "outcome",

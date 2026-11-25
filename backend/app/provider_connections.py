@@ -27,8 +27,8 @@ class ConnectionCreate(BaseModel):
     model: str = Field(min_length=1, max_length=100)
     api_key: SecretStr = Field(min_length=1, max_length=4096)
     voice: str = Field(
-        default="flux-hannah-en",
-        pattern=r"^(flux-[a-z]+-(en|hi)|aura(-2)?-[a-z]+-[a-z]{2})$",
+        default="aura-2-asteria-en",
+        pattern=r"^(aura-[a-z0-9-]+|flux-[a-z]+-(en|hi))$",
     )
 
 

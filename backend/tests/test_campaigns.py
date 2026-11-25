@@ -10,7 +10,6 @@ from app.models import Call, CampaignDispatchJob
 from tests.conftest import DEMO_WORKSPACE_ID
 from tests.test_licensing import (
     _install_entitlement,
-    licensing,  # noqa: F401 - pytest discovers the fixture
 )
 
 
@@ -636,6 +635,8 @@ def test_campaign_dispatch_pauses_and_resume_requires_license(
 def test_campaign_dial_persists_licensing_admission_evidence(
     client: TestClient, engine, license_service, monkeypatch
 ) -> None:
+    # Outbound preparation rechecks admission with the licensing clock.
+    monkeypatch.setattr("app.licensing.service._now_or_default", lambda now: now or FIXED_NOW)
     _install_entitlement(
         engine,
         license_service,

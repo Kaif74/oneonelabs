@@ -9,4 +9,4 @@ router = APIRouter(tags=["voices"], prefix="/voices")
 
 @router.get("", response_model=VoiceList)
 def list_voices(session: WorkspaceSessionDep) -> VoiceList:
-    return voice_catalog()
+    return voice_catalog(session)

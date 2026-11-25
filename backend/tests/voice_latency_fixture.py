@@ -31,6 +31,9 @@ def test_latency_probe(client, monkeypatch):
         f"{BASE}/agents/{AGENT}",
         json={"llm_connection_id": llm["id"], "speech_connection_id": speech["id"]},
     ).raise_for_status()
+    client.patch(
+        f"/api/v1/agents/{AGENT}", json={"voice_id": "flux-haley-en"}
+    ).raise_for_status()
 
     class Socket:
         def __init__(self, *args, **kwargs):

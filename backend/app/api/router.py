@@ -13,6 +13,7 @@ from app.api.routes import (
     developers,
     end_users,
     guardrails,
+    installation,
     integrations,
     issues,
     knowledge,
@@ -45,6 +46,7 @@ api_router.include_router(data.router)
 api_router.include_router(developers.router)
 api_router.include_router(end_users.router)
 api_router.include_router(guardrails.router)
+api_router.include_router(installation.router)
 api_router.include_router(integrations.router)
 api_router.include_router(issues.router)
 api_router.include_router(knowledge.router)

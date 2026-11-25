@@ -214,6 +214,9 @@ class Settings(BaseSettings):
     license_http_timeout_seconds: float = Field(default=10, ge=1, le=60)
     license_dev_mode: bool = False
     license_admin_emails: list[str] = []
+    # One-time first-owner setup codes. A replacement invalidates the
+    # outstanding code for the same account.
+    installation_setup_code_ttl_minutes: int = Field(default=60, ge=5, le=10080)
 
     audio_enabled: bool = True
     allow_local_audio: bool = False

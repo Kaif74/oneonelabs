@@ -28,6 +28,9 @@ from app.seed import (
     seed_webhooks_data,
 )
 
+# Re-export the shared licensing fixtures so every suite can request them.
+from tests.licensing_fixtures import licensing, viewer_client  # noqa: F401
+
 TEST_PASSWORD = "Test-Password-123"
 ACME_WORKSPACE_ID = "ws_acme"
 VIEWER_USER_ID = "usr_viewer"

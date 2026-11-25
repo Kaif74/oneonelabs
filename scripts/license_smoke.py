@@ -4,12 +4,14 @@ Runs the separately deployed licensing service and the customer API as real
 uvicorn processes over HTTP, then checks:
 
 1. the licensing service starts, migrates, and reports healthy;
-2. a 7-day pass activates with an exact expiry;
-3. local verification keeps working while the licensing service is stopped;
-4. renewal fails closed while the service is down;
-5. renewal after restart extends the active entitlement exactly once and
+2. a one-time first-owner setup code is issued from the CLI, claimed through
+   the same-origin API, and binds the account without reflecting the code;
+3. a 7-day pass activates with an exact expiry;
+4. local verification keeps working while the licensing service is stopped;
+5. renewal fails closed while the service is down;
+6. renewal after restart extends the active entitlement exactly once and
    repeated renewal returns the original result;
-6. installation-identity rotation requires the explicit confirmation string.
+7. installation-identity rotation requires the explicit confirmation string.
 
 Run with the backend virtual environment:
 
@@ -114,6 +116,19 @@ def _cli(python: str, env: dict[str, str], *args: str) -> dict:
     return json.loads(result.stdout)
 
 
+def _backend_cli(python: str, env: dict[str, str], *args: str) -> dict:
+    result = subprocess.run(
+        [python, "-m", "app.installation_cli", *args],
+        cwd=str(BACKEND),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"installation CLI {' '.join(args)} failed: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
 def _fail(message: str) -> None:
     print(f"[smoke] FAIL: {message}")
     raise SystemExit(1)
@@ -215,6 +230,32 @@ def main() -> int:
             )
             if login.status_code != 200:
                 _fail(f"login failed: {login.status_code} {login.text}")
+
+            issued = _backend_cli(
+                backend_python, customer_env, "issue-code", "--email", OWNER_EMAIL
+            )
+            if not issued.get("setup_code"):
+                _fail("first-owner setup code was not issued")
+            pending = client.get("/api/v1/installation/setup")
+            if (
+                pending.status_code != 200
+                or not pending.json()["code_pending_for_current_user"]
+            ):
+                _fail(f"setup status did not report a pending code: {pending.text}")
+            claim_payload = {
+                "code": issued["setup_code"],
+                "workspace_id": pending.json()["workspaces"][0]["id"],
+            }
+            claimed = client.post("/api/v1/installation/setup/claim", json=claim_payload)
+            if claimed.status_code != 200:
+                _fail(f"setup claim failed: {claimed.status_code} {claimed.text}")
+            if issued["setup_code"] in claimed.text:
+                _fail("setup claim reflected the plaintext code")
+            if not client.get("/api/v1/installation/setup").json()[
+                "administrator_is_current_user"
+            ]:
+                _fail("setup claim did not bind the current account")
+            results["first_owner_setup"] = "claimed"
 
             before = client.get("/api/v1/license/status")
             if before.status_code != 200:

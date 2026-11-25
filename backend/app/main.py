@@ -14,6 +14,7 @@ from sqlalchemy.engine import Engine
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.router import api_router, embed_router, meta_router
+from app.api.routes.installation import InstallationSetupApiError
 from app.api.routes.license import LicenseApiError
 from app.core.config import get_settings
 from app.core.db import get_engine, init_db
@@ -134,7 +135,8 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
         logger.warning(
             "ONEONE_LICENSE_ADMIN_EMAILS is empty in production; installation "
             "license administration will fail closed until a deployment "
-            "administrator is designated"
+            "administrator is designated with a first-owner /setup claim or the "
+            "allowlist is set"
         )
 
     app = FastAPI(
@@ -217,6 +219,16 @@ def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> Fa
 
     @app.exception_handler(LicenseApiError)
     async def _license_error(_request: Request, exc: LicenseApiError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail, "code": exc.code},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(InstallationSetupApiError)
+    async def _installation_setup_error(
+        _request: Request, exc: InstallationSetupApiError
+    ):
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail, "code": exc.code},

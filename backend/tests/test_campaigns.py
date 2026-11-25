@@ -10,7 +10,6 @@ from app.models import Call, CampaignDispatchJob
 from tests.conftest import DEMO_WORKSPACE_ID
 from tests.test_licensing import (
     _install_entitlement,
-    licensing,  # noqa: F401 - pytest discovers the fixture
 )
 
 

@@ -4,8 +4,8 @@ DO $$ BEGIN
         CREATE ROLE oneone_app LOGIN PASSWORD 'local-app-verification-only'
             NOSUPERUSER NOCREATEDB NOCREATEROLE;
     END IF;
+    EXECUTE 'GRANT CONNECT ON DATABASE ' || quote_ident(current_database()) || ' TO oneone_app';
 END $$;
-GRANT CONNECT ON DATABASE oneone_test TO oneone_app;
 GRANT USAGE ON SCHEMA public TO oneone_app;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO oneone_app;

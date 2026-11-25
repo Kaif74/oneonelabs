@@ -152,6 +152,35 @@ Harnesses that create sessions through the API must set `ONEONE_LICENSE_DEV_MODE
 for its containers; for `scripts/smoke_same_origin.py`, add it to the verification backend
 environment.
 
+## First-owner installation setup
+
+`tests/test_installation_setup.py` covers the one-time code lifecycle and the
+administrator boundary: wrong-account, missing-session, and API-key rejection; expired,
+replayed, and reissued codes; workspace ownership and switching; transaction rollback when
+the administrator insert conflicts; a fresh public signup that confers no production
+administrator; the legacy allowlist still authorizing; and a claim that then authorizes a
+real license activation. `tests/test_installation_setup_migration.py` round-trips the
+migrations on SQLite and PostgreSQL, including the unique pending-code index.
+
+Concurrent issuance and claim tests run on SQLite by default. CI creates a separate
+`oneone_setup_test` PostgreSQL database and runs the migration round trip before
+provisioning the restricted runtime role. To reproduce locally, create an empty
+`oneone_setup_test` database in the disposable PostgreSQL service and run:
+
+```powershell
+cd backend
+$env:ONEONE_TEST_INSTALLATION_MIGRATION_URL='postgresql+psycopg://oneone_migration:local-verification-only@127.0.0.1:55432/oneone_setup_test'
+uv run pytest tests/test_installation_setup_migration.py -k postgres -p no:cacheprovider
+Get-Content tests/provision_test_role.sql -Raw | docker compose -f ../docker-compose.test.yml exec -T db psql -U oneone_migration -d oneone_setup_test -v ON_ERROR_STOP=1
+$env:ONEONE_TEST_INSTALLATION_DATABASE_URL='postgresql+psycopg://oneone_app:local-app-verification-only@127.0.0.1:55432/oneone_setup_test'
+uv run pytest tests/test_installation_setup.py -k postgres -p no:cacheprovider
+```
+
+The harness verifies the database and restricted role, then removes only rows created by
+the test. Reissue a code with `python -m app.installation_cli issue-code --email <address>`
+inside the backend container after migrations; the plaintext code is printed once and is
+never written to the database or a log.
+
 ## Dedicated voice workers
 
 Install the locked audio extra for worker tests with `uv sync --frozen --extra audio`

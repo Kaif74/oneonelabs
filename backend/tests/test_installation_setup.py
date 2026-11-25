@@ -6,10 +6,11 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, delete, event, text
 from sqlmodel import Session, SQLModel, select
 
 from app.auth import create_api_key
@@ -18,6 +19,7 @@ from app.installation_setup import (
     SetupError,
     claim_setup_code,
     get_installation_administrator,
+    hash_setup_code,
     issue_setup_code,
 )
 from app.models import (
@@ -221,6 +223,38 @@ def test_claim_requires_a_workspace_the_account_owns(client, engine):
         assert record.consumed_at is None
 
 
+def test_claim_selects_the_owned_workspace_before_license_activation(client, engine, licensing):
+    with Session(engine) as session:
+        membership = session.exec(
+            select(WorkspaceMember).where(
+                WorkspaceMember.user_id == OWNER_ID,
+                WorkspaceMember.workspace_id == ACME_WORKSPACE_ID,
+            )
+        ).one()
+        membership.role = "viewer"
+        session.add(membership)
+        session.commit()
+
+    switched = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["role"] == "viewer"
+    token, _ = _issue(engine)
+    rejected = _claim(client, "oneone_setup_" + "x" * 43)
+    assert rejected.status_code == 403
+    assert client.get("/api/v1/auth/me").json()["workspace"]["id"] == ACME_WORKSPACE_ID
+
+    claimed = _claim(client, token)
+    assert claimed.status_code == 200, claimed.text
+    current = client.get("/api/v1/auth/me").json()
+    assert current["workspace"]["id"] == DEMO_WORKSPACE_ID
+    assert current["role"] == "owner"
+    licensing.handler.base = real_now()
+    activated = client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "J" * 43}
+    )
+    assert activated.status_code == 200, activated.text
+
+
 def test_claim_rolls_back_when_the_administrator_insert_conflicts(
     client, engine, monkeypatch
 ):
@@ -241,9 +275,12 @@ def test_claim_rolls_back_when_the_administrator_insert_conflicts(
     monkeypatch.setattr(
         "app.installation_setup.get_installation_administrator", lambda _session: None
     )
+    switched = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switched.status_code == 200, switched.text
     response = _claim(client, token)
     assert response.status_code == 409
     assert response.json()["code"] == "already_configured"
+    assert client.get("/api/v1/auth/me").json()["workspace"]["id"] == ACME_WORKSPACE_ID
     with Session(engine) as session:
         stored = session.get(InstallationSetupCode, record.id)
         assert stored is not None
@@ -253,54 +290,84 @@ def test_claim_rolls_back_when_the_administrator_insert_conflicts(
         assert administrator.user_id == VIEWER_USER_ID
 
 
-def test_concurrent_claims_have_exactly_one_winner(tmp_path):
-    engine = create_engine(
-        f"sqlite:///{tmp_path / 'setup-claims.db'}",
-        connect_args={"check_same_thread": False, "timeout": 30},
-    )
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param(
+            "postgres",
+            marks=pytest.mark.skipif(
+                not os.environ.get("ONEONE_TEST_INSTALLATION_DATABASE_URL"),
+                reason="requires the dedicated oneone_setup_test PostgreSQL database",
+            ),
+        ),
+    ]
+)
+def setup_concurrency_account(request, tmp_path):
+    if request.param == "postgres":
+        url = os.environ["ONEONE_TEST_INSTALLATION_DATABASE_URL"]
+        engine = create_engine(url)
+    else:
+        engine = create_engine(
+            f"sqlite:///{(tmp_path / 'concurrent-setup.db').as_posix()}",
+            connect_args={"check_same_thread": False, "timeout": 30},
+        )
 
-    @event.listens_for(engine, "connect")
-    def _sqlite_wal(dbapi_connection, _record):  # noqa: ANN001
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=30000")
-        cursor.close()
+        @event.listens_for(engine, "connect")
+        def _sqlite_wal(dbapi_connection, _record):  # noqa: ANN001
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.close()
 
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.add(
-            User(
-                id="usr_concurrent",
-                email="concurrent@example.test",
-                name="Concurrent",
-                password_hash="",
+        SQLModel.metadata.create_all(engine)
+
+    suffix = uuid4().hex
+    user_id = f"usr_setup_{suffix}"
+    workspace_id = f"ws_setup_{suffix}"
+    email = f"setup-{suffix}@example.test"
+    try:
+        if request.param == "postgres":
+            with engine.connect() as connection:
+                assert connection.scalar(text("SELECT current_database()")) == "oneone_setup_test"
+                assert connection.scalar(text("SELECT current_user")) == "oneone_app"
+                assert not connection.scalar(
+                    text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+                )
+        with Session(engine) as session:
+            assert get_installation_administrator(session) is None, (
+                "The dedicated setup test database must start without a binding"
             )
-        )
-        session.add(
-            Workspace(id="ws_concurrent", name="Concurrent", slug="concurrent")
-        )
-        session.commit()
-        session.add(
-            WorkspaceMember(
-                id="wsm_concurrent",
-                workspace_id="ws_concurrent",
-                user_id="usr_concurrent",
-                role="owner",
+            session.add(User(id=user_id, email=email, name="Setup", password_hash=""))
+            session.add(Workspace(id=workspace_id, name="Setup", slug=f"setup-{suffix}"))
+            session.flush()
+            session.add(
+                WorkspaceMember(
+                    id=f"wsm_{suffix}", workspace_id=workspace_id, user_id=user_id, role="owner"
+                )
             )
-        )
-        session.commit()
-        token, _ = issue_setup_code(
-            session, email="concurrent@example.test", ttl_minutes=60
-        )
+            session.commit()
+        try:
+            yield engine, user_id, workspace_id, email
+        finally:
+            with Session(engine) as session:
+                for model in (InstallationAdministrator, InstallationSetupCode, WorkspaceMember):
+                    session.execute(delete(model).where(model.user_id == user_id))
+                session.execute(delete(Workspace).where(Workspace.id == workspace_id))
+                session.execute(delete(User).where(User.id == user_id))
+                session.commit()
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_claims_have_exactly_one_winner(setup_concurrency_account):
+    engine, user_id, workspace_id, email = setup_concurrency_account
+    token, _ = _issue(engine, email=email)
 
     def claim(_index: int) -> str:
         with Session(engine) as session:
             try:
                 claim_setup_code(
-                    session,
-                    code=token,
-                    user_id="usr_concurrent",
-                    workspace_id="ws_concurrent",
+                    session, code=token, user_id=user_id, workspace_id=workspace_id
                 )
                 return "ok"
             except SetupError as exc:
@@ -314,11 +381,37 @@ def test_concurrent_claims_have_exactly_one_winner(tmp_path):
     with Session(engine) as session:
         administrator = get_installation_administrator(session)
         assert administrator is not None
-        assert administrator.user_id == "usr_concurrent"
-        rows = session.exec(select(InstallationSetupCode)).all()
-        assert len(rows) == 1
-        assert rows[0].consumed_at is not None
-    engine.dispose()
+        assert administrator.user_id == user_id
+        code = session.exec(
+            select(InstallationSetupCode).where(InstallationSetupCode.user_id == user_id)
+        ).one()
+        assert code.consumed_at is not None
+
+
+@pytest.mark.parametrize("has_pending_code", [False, True])
+def test_concurrent_issuance_leaves_one_pending_code(setup_concurrency_account, has_pending_code):
+    engine, user_id, _workspace_id, email = setup_concurrency_account
+    original = _issue(engine, email=email)[0] if has_pending_code else None
+    start = Barrier(4)
+
+    def issue(_index: int) -> str:
+        start.wait(timeout=10)
+        return _issue(engine, email=email)[0]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        issued = list(pool.map(issue, range(4)))
+    assert len(set(issued)) == 4
+
+    with Session(engine) as session:
+        code = session.exec(
+            select(InstallationSetupCode).where(
+                InstallationSetupCode.user_id == user_id,
+                InstallationSetupCode.consumed_at.is_(None),
+            )
+        ).one()
+        assert code.code_hash in {hash_setup_code(token) for token in issued}
+        if original is not None:
+            assert code.code_hash != hash_setup_code(original)
 
 
 def test_persisted_administrator_denies_other_workspace_admins(
@@ -425,85 +518,3 @@ def test_fresh_signup_claims_setup_then_administers(
     )
     assert activated.status_code == 200, activated.text
     assert activated.json()["status"] == "active"
-
-
-@pytest.mark.skipif(
-    not os.environ.get("ONEONE_TEST_DATABASE_URL"),
-    reason="set ONEONE_TEST_DATABASE_URL to run PostgreSQL concurrency checks",
-)
-def test_postgres_concurrent_claims_under_the_runtime_role():
-    url = os.environ["ONEONE_TEST_DATABASE_URL"]
-    engine = create_engine(url)
-    with engine.connect() as connection:
-        assert connection.scalar(text("SELECT current_database()")) == "oneone_test"
-        assert connection.scalar(text("SELECT current_user")) == "oneone_app"
-        assert (
-            connection.scalar(
-                text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-            )
-            is False
-        )
-
-    suffix = uuid4().hex
-    user_id = f"usr_setup_{suffix}"
-    workspace_id = f"ws_setup_{suffix}"
-    email = f"setup-{suffix}@example.test"
-    try:
-        with Session(engine) as session:
-            # The disposable verification database may retain a binding from a
-            # previous interrupted run.
-            session.execute(text("DELETE FROM installation_administrator"))
-            session.execute(text("DELETE FROM installation_setup_codes"))
-            session.commit()
-            session.add(User(id=user_id, email=email, name="Setup", password_hash=""))
-            session.add(
-                Workspace(id=workspace_id, name="Setup", slug=f"setup-{suffix}")
-            )
-            session.commit()
-            session.add(
-                WorkspaceMember(
-                    id=f"wsm_{suffix}",
-                    workspace_id=workspace_id,
-                    user_id=user_id,
-                    role="owner",
-                )
-            )
-            session.commit()
-            token, _ = issue_setup_code(session, email=email, ttl_minutes=60)
-
-        def claim(_index: int) -> str:
-            with Session(engine) as session:
-                try:
-                    claim_setup_code(
-                        session,
-                        code=token,
-                        user_id=user_id,
-                        workspace_id=workspace_id,
-                    )
-                    return "ok"
-                except SetupError as exc:
-                    return exc.code
-
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(claim, range(8)))
-        assert results.count("ok") == 1
-        assert set(results) <= {"ok", "code_used", "already_configured"}
-
-        with Session(engine) as session:
-            administrator = get_installation_administrator(session)
-            assert administrator is not None
-            assert administrator.user_id == user_id
-    finally:
-        with Session(engine) as session:
-            session.execute(text("DELETE FROM installation_administrator"))
-            session.execute(text("DELETE FROM installation_setup_codes"))
-            session.execute(
-                text("DELETE FROM workspace_members WHERE workspace_id = :id"),
-                {"id": workspace_id},
-            )
-            session.execute(
-                text("DELETE FROM workspaces WHERE id = :id"), {"id": workspace_id}
-            )
-            session.execute(text("DELETE FROM users WHERE id = :id"), {"id": user_id})
-            session.commit()
-        engine.dispose()

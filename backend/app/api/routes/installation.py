@@ -134,6 +134,7 @@ def claim_installation_setup(
             code=payload.code,
             user_id=principal.user.id,
             workspace_id=payload.workspace_id,
+            auth_session_id=principal.session_id,
         )
     except SetupError as exc:
         raise InstallationSetupApiError(

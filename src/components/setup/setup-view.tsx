@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowRight,
   CheckCircle2,
@@ -57,6 +58,7 @@ export function SetupView({
   workspaces: SetupWorkspace[];
   currentWorkspaceId: string;
 }) {
+  const router = useRouter();
   const [status, setStatus] = React.useState<SetupStatus | null>(null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [code, setCode] = React.useState("");
@@ -124,6 +126,7 @@ export function SetupView({
             }
           : current
       );
+      router.refresh();
     } catch (error) {
       setSubmitError(
         error instanceof ApiError
@@ -288,7 +291,7 @@ export function SetupView({
                 ) : (
                   <Field
                     label="Workspace you own"
-                    description="The claim confirms ownership of the selected workspace. License administration is deployment-wide after the claim."
+                    description="A successful claim opens this workspace and grants installation-wide license administration."
                   >
                     <select
                       value={activeWorkspaceId}

@@ -335,7 +335,8 @@ submits the code. The claim:
 
 * requires an interactive session and rejects workspace API keys;
 * confirms the account owns the selected workspace;
-* consumes the code and writes the administrator binding in one transaction;
+* consumes the code, writes the administrator binding, and switches the session
+  to the selected workspace in one transaction;
 * produces exactly one winner when concurrent submissions race.
 
 The code is submitted in the request body. It is never reflected in a response,

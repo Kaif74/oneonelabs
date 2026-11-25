@@ -18,13 +18,14 @@ import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.auth import normalize_email
 from app.core.config import Settings, get_settings
 from app.models import (
+    AuthSession,
     InstallationAdministrator,
     InstallationSetupCode,
     User,
@@ -119,10 +120,12 @@ def issue_setup_code(
 
     current_settings = settings or get_settings()
     issued_at = _now_or_default(now)
-    user = session.exec(
-        select(User).where(User.email == normalize_email(email))
+    # Lock the account even when it has no pending code. PostgreSQL's NO KEY
+    # UPDATE lock allows the foreign-key checks of a simultaneous claim.
+    user_id = session.exec(
+        select(User.id).where(User.email == normalize_email(email)).with_for_update(key_share=True)
     ).first()
-    if user is None:
+    if user_id is None:
         raise SetupError(
             "user_not_found",
             "No account exists with that email address. Register or sign in first.",
@@ -137,26 +140,27 @@ def issue_setup_code(
     if ttl < 1:
         raise SetupError("invalid_ttl", "The setup code lifetime must be positive", 422)
 
-    outstanding = session.exec(
-        select(InstallationSetupCode).where(
-            InstallationSetupCode.user_id == user.id,
+    # On SQLite this write serializes issuers before either inserts its replacement.
+    session.execute(
+        delete(InstallationSetupCode).where(
+            InstallationSetupCode.user_id == user_id,
             InstallationSetupCode.consumed_at.is_(None),
         )
-    ).all()
-    for row in outstanding:
-        session.delete(row)
+    )
 
     token = f"{SETUP_CODE_PREFIX}{secrets.token_urlsafe(32)}"
     record = InstallationSetupCode(
         id=f"setup_{secrets.token_hex(16)}",
-        user_id=user.id,
+        user_id=user_id,
         code_hash=hash_setup_code(token),
         expires_at=issued_at + timedelta(minutes=ttl),
         created_at=issued_at,
     )
     session.add(record)
+    session.flush()
+    # A subsequent issuance can delete this row as soon as we commit.
+    session.expunge(record)
     session.commit()
-    session.refresh(record)
     return token, record
 
 
@@ -166,6 +170,7 @@ def claim_setup_code(
     code: str,
     user_id: str,
     workspace_id: str,
+    auth_session_id: str | None = None,
     now: datetime | None = None,
 ) -> InstallationAdministrator:
     """Consume a setup code and persist the installation administrator.
@@ -232,6 +237,21 @@ def claim_setup_code(
     if consumed.rowcount != 1:
         session.rollback()
         raise SetupError("code_used", "This setup code has already been used", 409)
+
+    if auth_session_id is not None:
+        switched = session.execute(
+            update(AuthSession)
+            .where(
+                AuthSession.id == auth_session_id,
+                AuthSession.user_id == user_id,
+                AuthSession.expires_at > claimed_at,
+            )
+            .values(workspace_id=workspace_id, last_seen_at=claimed_at)
+            .execution_options(synchronize_session=False)
+        )
+        if switched.rowcount != 1:
+            session.rollback()
+            raise SetupError("session_expired", "Sign in again before claiming setup", 401)
 
     administrator = InstallationAdministrator(
         id=ADMINISTRATOR_ROW_KEY,

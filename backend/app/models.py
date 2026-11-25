@@ -1864,6 +1864,15 @@ class InstallationSetupCode(SQLModel, table=True):
     """
 
     __tablename__ = "installation_setup_codes"
+    __table_args__ = (
+        Index(
+            "uq_installation_setup_codes_pending_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text("consumed_at IS NULL"),
+            postgresql_where=text("consumed_at IS NULL"),
+        ),
+    )
 
     id: str = Field(primary_key=True, max_length=64)
     user_id: str = Field(foreign_key="users.id", max_length=64, index=True)

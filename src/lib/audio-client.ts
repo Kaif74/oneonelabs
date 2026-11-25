@@ -41,6 +41,19 @@ function createContext(sampleRate: number): AudioContext {
   }
 }
 
+/**
+ * Output context for the reply player. Rendered at the device's native rate so
+ * Web Audio resamples our 16 kHz buffers; forcing a non-native context rate can
+ * leave some output devices silent even though the graph is running.
+ */
+function createOutputContext(bufferRate: number): AudioContext {
+  try {
+    return new AudioContext();
+  } catch {
+    return createContext(bufferRate);
+  }
+}
+
 export async function startMicrophone(
   onChunk: (chunk: ArrayBuffer) => void,
   sampleRate = 16000
@@ -127,7 +140,7 @@ export interface PcmPlayer {
 }
 
 export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
-  const context = createContext(sampleRate);
+  const context = createOutputContext(sampleRate);
   const sources = new Set<AudioBufferSourceNode>();
   let drainWaiters: Array<() => void> = [];
   let nextStart = context.currentTime;
@@ -155,7 +168,9 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   return {
     play(chunk) {
       if (chunk.byteLength < 2) return;
-      const pcm = new Int16Array(chunk);
+      if (context.state === "suspended") void context.resume();
+      const usable = chunk.byteLength - (chunk.byteLength % 2);
+      const pcm = new Int16Array(chunk, 0, usable / 2);
       const buffer = context.createBuffer(1, pcm.length, sampleRate);
       const channel = buffer.getChannelData(0);
       for (let index = 0; index < pcm.length; index += 1) {

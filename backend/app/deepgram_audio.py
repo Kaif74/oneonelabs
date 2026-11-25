@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from contextlib import AsyncExitStack
@@ -27,6 +28,8 @@ from app.provider_network import public_address
 from app.runtime import end_session, resolve_agent, resolve_runtime, session_payload
 from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
+
+logger = logging.getLogger("oneone.voice")
 
 
 class VoiceIO(Protocol):
@@ -128,9 +131,15 @@ async def stream_deepgram(
     interrupt_done.set()
     close_reason = "disconnected"
     end_outcome: str | None = None
+    played_audio = 0
+    skipped_audio = 0
     terminal_reply = asyncio.Event()
     audio_drained = asyncio.Event()
     run_events = turn_runner or turn_events
+    # The caller starts streaming as soon as the socket opens, before the
+    # provider handshake below completes. Measure the real-time audio budget
+    # from here so the queued handshake backlog is not mistaken for a burst.
+    transport_started = time.monotonic()
     receive_timeout = (
         idle_timeout_seconds
         if idle_timeout_seconds is not None
@@ -156,6 +165,12 @@ async def stream_deepgram(
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
 
     headers = {"Authorization": f"Token {config['key']}"}
+    voice = config["voice"]
+    # Deepgram serves its low-latency Flux voices on /v2/speak and its natural
+    # Aura voices on /v1/speak. The two endpoints also use different control
+    # and event vocabulary.
+    aura_tts = voice.startswith("aura")
+    barge_in_message = {"type": "Clear"} if aura_tts else {"type": "Interrupt"}
     stt_url = "wss://api.deepgram.com/v1/listen?" + urlencode(
         {
             "model": "nova-3",
@@ -169,9 +184,9 @@ async def stream_deepgram(
             "utterance_end_ms": 1000,
         }
     )
-    tts_url = "wss://api.deepgram.com/v2/speak?" + urlencode(
+    tts_url = f"wss://api.deepgram.com/{'v1' if aura_tts else 'v2'}/speak?" + urlencode(
         {
-            "model": config["voice"],
+            "model": voice,
             "encoding": "linear16",
             "sample_rate": 16000,
         }
@@ -209,7 +224,7 @@ async def stream_deepgram(
                 "sample_rate": 16000,
                 "channels": 1,
                 "stt_provider": "deepgram-nova-3",
-                "tts_provider": "deepgram-flux",
+                "tts_provider": "deepgram-aura" if aura_tts else "deepgram-flux",
             }
             if worker_id is not None:
                 ready_event["worker_id"] = worker_id
@@ -219,17 +234,28 @@ async def stream_deepgram(
             async def interrupt():
                 nonlocal suppress_audio, speaking
                 if interrupt_done.is_set() and (speaking or (turn_task and not turn_task.done())):
+                    logger.info(
+                        "voice %s barge-in: speaking=%s turn_running=%s",
+                        session_id,
+                        speaking,
+                        bool(turn_task and not turn_task.done()),
+                    )
                     interrupt_done.clear()
                     suppress_audio = True
                     speaking = False
                     if turn_task and not turn_task.done():
                         turn_task.cancel()
                     await emit({"type": "audio.interrupted"})
-                    await send_provider(tts, json.dumps({"type": "Interrupt"}))
+                    await send_provider(tts, json.dumps(barge_in_message))
+                    if aura_tts:
+                        # Aura confirms the clear with ``Cleared`` but does not
+                        # stream ``SpeechInterrupted``; allow the next turn to
+                        # speak immediately.
+                        suppress_audio = False
+                        interrupt_done.set()
 
             async def receive_browser():
                 nonlocal close_reason, end_outcome
-                started = time.monotonic()
                 audio_bytes = 0
                 while True:
                     message = await asyncio.wait_for(io.receive(), timeout=receive_timeout)
@@ -241,7 +267,7 @@ async def stream_deepgram(
                         if not audio or len(audio) % 2 or len(audio) > 32_000:
                             raise ValueError("Invalid PCM frame")
                         audio_bytes += len(audio)
-                        if audio_bytes > 32_000 * (time.monotonic() - started + 1):
+                        if audio_bytes > 32_000 * (time.monotonic() - transport_started + 1):
                             raise ValueError("Audio frames exceed real-time input rate")
                         await check_provider_access()
                         await send_provider(stt, audio)
@@ -276,12 +302,15 @@ async def stream_deepgram(
                 async for raw in stt:
                     event = json.loads(raw)
                     kind = event.get("type")
-                    if kind == "SpeechStarted":
-                        await interrupt()
-                    elif kind == "Results":
+                    if kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
                         text = alternatives[0].get("transcript", "") if alternatives else ""
                         if event.get("is_final") and text:
+                            # Barge in only on transcribed caller speech. Raw
+                            # voice activity (``SpeechStarted``) also fires for
+                            # the agent's own audio leaking into the microphone,
+                            # which would cut every reply off after its first word.
+                            await interrupt()
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
@@ -300,12 +329,20 @@ async def stream_deepgram(
                 raise RuntimeError("Speech recognition disconnected")
 
             async def receive_tts():
-                nonlocal suppress_audio, speaking
+                nonlocal suppress_audio, speaking, played_audio, skipped_audio
                 async for raw in tts:
                     if isinstance(raw, bytes):
                         if not suppress_audio:
+                            if not speaking:
+                                # Aura has no ``SpeechStarted`` event, so the
+                                # first audio frame opens playback.
+                                speaking = True
+                                await emit({"type": "audio.started", "sample_rate": 16000})
+                            played_audio += len(raw)
                             for offset in range(0, len(raw), 32_000):
                                 await send_audio(raw[offset : offset + 32_000])
+                        else:
+                            skipped_audio += len(raw)
                         continue
                     event = json.loads(raw)
                     kind = event.get("type")
@@ -313,9 +350,12 @@ async def stream_deepgram(
                         speaking = True
                         if not suppress_audio:
                             await emit({"type": "audio.started", "sample_rate": 16000})
-                    elif kind in {"SpeechMetadata", "SpeechInterrupted"}:
+                    elif kind in {"SpeechMetadata", "SpeechInterrupted"} or kind in {
+                        "Flushed",
+                        "Cleared",
+                    }:
                         speaking = False
-                        if kind == "SpeechInterrupted":
+                        if kind in {"SpeechInterrupted", "Cleared"}:
                             suppress_audio = False
                             interrupt_done.set()
                         await emit({"type": "audio.completed"})
@@ -420,12 +460,15 @@ async def stream_deepgram(
     except asyncio.CancelledError:
         close_reason = "cancelled"
         raise
-    except Exception:
+    except Exception as exc:
         close_reason = "error"
+        logger.exception("Deepgram voice stream failed")
+        detail = "Voice connection failed; check the assigned providers"
+        if not get_settings().is_production:
+            # Development keeps the underlying cause visible in the preview UI.
+            detail = f"{detail} ({type(exc).__name__}: {exc})"[:300]
         try:
-            await emit(
-                {"type": "error", "detail": "Voice connection failed; check the assigned providers"}
-            )
+            await emit({"type": "error", "detail": detail})
         except Exception:
             pass
     finally:
@@ -434,4 +477,11 @@ async def stream_deepgram(
         if turn_task:
             turn_task.cancel()
         await asyncio.gather(*tasks, *([turn_task] if turn_task else []), return_exceptions=True)
+    logger.info(
+        "voice %s closed: reason=%s played=%d bytes suppressed=%d bytes",
+        session_id,
+        close_reason,
+        played_audio,
+        skipped_audio,
+    )
     return VoiceClose(reason=close_reason, outcome=end_outcome)

@@ -96,11 +96,11 @@ export function ProviderSettings() {
           <label className="space-y-1 text-xs">Provider type<select className={selectClass} value={kind} onChange={(e) => { const next = e.target.value as typeof kind; setKind(next); setEndpoint(next === "speech" ? "https://api.deepgram.com" : "https://api.openai.com/v1"); setModel(next === "speech" ? "nova-3" : ""); }}><option value="llm">Compatible streaming LLM</option><option value="speech">Deepgram speech</option></select></label>
           <label className="space-y-1 text-xs">HTTPS endpoint<Input type="url" required value={endpoint} disabled={kind === "speech"} onChange={(e) => setEndpoint(e.target.value)} /></label>
           <label className="space-y-1 text-xs">Model<Input required value={model} disabled={kind === "speech"} maxLength={100} onChange={(e) => setModel(e.target.value)} /></label>
-          {kind === "speech" && <label className="space-y-1 text-xs">Flux voice ID<Input required value={voice} pattern="flux-[a-z]+-(en|hi)" onChange={(e) => setVoice(e.target.value)} /></label>}
+          {kind === "speech" && <label className="space-y-1 text-xs">Voice ID<Input required value={voice} pattern="(flux-[a-z]+-(en|hi)|aura(-2)?-[a-z]+-[a-z]{2})" title="Flux (e.g. flux-hannah-en) or Aura (e.g. aura-2-thalia-en) voice ID" onChange={(e) => setVoice(e.target.value)} /></label>}
           <label className="space-y-1 text-xs">API key<Input type="password" autoComplete="new-password" required value={secret} maxLength={4096} onChange={(e) => setSecret(e.target.value)} /></label>
           <div className="sm:col-span-2"><Button type="submit" disabled={busy || loading}>Save connection</Button></div>
         </form>
-        <p className="text-xs text-muted-foreground">Custom LLM hosts require the deployment administrator to enable the hostname. Speech uses Nova-3 multilingual transcription and the selected Flux voice. Connection tests verify account authentication; they do not certify streaming, model availability or voice quality.</p>
+        <p className="text-xs text-muted-foreground">Custom LLM hosts require the deployment administrator to enable the hostname. Speech uses Nova-3 multilingual transcription and the selected Flux or Aura voice. Connection tests verify account authentication; they do not certify streaming, model availability or voice quality.</p>
       </CardContent>
     </Card>
     <Card><CardHeader><CardTitle>Agent providers</CardTitle><CardDescription>Assign connections, then open the agent preview for a conversation.</CardDescription></CardHeader>

@@ -99,9 +99,12 @@ class EnergyVADProcessor(FrameProcessor):
         self._min_speech_ms = min_speech_ms
         self._max_utterance_ms = max_utterance_ms
         self._preroll_ms = preroll_ms
-        self._preroll: deque[tuple[bytes, float]] = deque()
+        # Pre-roll entries carry their own loudness so the voiced-duration gate
+        # is not satisfied by buffered silence or trailing quiet.
+        self._preroll: deque[tuple[bytes, float, bool]] = deque()
         self._speech = bytearray()
         self._speech_ms = 0.0
+        self._voiced_ms = 0.0
         self._quiet_ms = 0.0
         self._talking = False
 
@@ -118,7 +121,7 @@ class EnergyVADProcessor(FrameProcessor):
         loud = pcm_level(audio) >= self._threshold
 
         if not self._talking:
-            self._preroll.append((audio, duration_ms))
+            self._preroll.append((audio, duration_ms, loud))
             preroll_total = sum(item[1] for item in self._preroll)
             while self._preroll and preroll_total - self._preroll[0][1] >= self._preroll_ms:
                 preroll_total -= self._preroll.popleft()[1]
@@ -126,23 +129,31 @@ class EnergyVADProcessor(FrameProcessor):
                 self._talking = True
                 self._speech = bytearray()
                 self._speech_ms = 0.0
-                for chunk, chunk_ms in self._preroll:
+                self._voiced_ms = 0.0
+                for chunk, chunk_ms, chunk_loud in self._preroll:
                     self._speech.extend(chunk)
                     self._speech_ms += chunk_ms
+                    if chunk_loud:
+                        self._voiced_ms += chunk_ms
                 self._preroll.clear()
                 self._quiet_ms = 0.0
             return
 
         self._speech.extend(audio)
         self._speech_ms += duration_ms
+        if loud:
+            self._voiced_ms += duration_ms
         self._quiet_ms = 0.0 if loud else self._quiet_ms + duration_ms
 
         if self._speech_ms >= self._max_utterance_ms or self._quiet_ms >= self._silence_ms:
-            should_emit = self._speech_ms >= self._min_speech_ms
+            # Only actual voiced frames count toward the minimum; pre-roll and
+            # trailing silence are recognition context, not speech evidence.
+            should_emit = self._voiced_ms >= self._min_speech_ms
             utterance = bytes(self._speech)
             self._talking = False
             self._speech = bytearray()
             self._speech_ms = 0.0
+            self._voiced_ms = 0.0
             self._quiet_ms = 0.0
             self._preroll.clear()
             if should_emit and utterance:

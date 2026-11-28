@@ -484,6 +484,14 @@ def _provider_messages(
     system_prompt = agent.system_prompt.strip() or (
         f"You are {agent.name}, a helpful voice assistant. Keep replies concise and spoken."
     )
+    language = (agent.language or "").strip()
+    if language and language.lower() not in {"auto", "default"}:
+        # The draft's saved reply language must reach the model that actually
+        # runs; previously it was stored but never sent.
+        system_prompt += (
+            f"\n\nReply in {language}. Keep the selected language unless the caller "
+            "clearly switches."
+        )
     for instruction in instructions or []:
         if instruction.strip():
             system_prompt += f"\n\n{instruction.strip()}"

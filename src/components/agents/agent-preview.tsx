@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AudioLines,
   Mic,
@@ -18,11 +19,13 @@ import {
   createRuntimeSession,
   createConnectionTicket,
   endRuntimeSession,
+  getVoiceReadiness,
   runtimeAudioSocketUrl,
   runtimeSocketUrl,
   sendRuntimeMessage,
   type RuntimeCitation,
   type RuntimeEvent,
+  type VoiceReadiness,
 } from "@/lib/runtime-client";
 import {
   createPcmPlayer,
@@ -44,6 +47,15 @@ const bars = Array.from({ length: 42 }, (_, index) => {
   const wave = Math.sin(index * 0.7) * 0.5 + Math.cos(index * 0.31) * 0.5;
   return 18 + Math.abs(wave) * 54;
 });
+
+function engineLabel(provider: string): string {
+  if (provider.startsWith("deepgram-aura")) return "Deepgram Aura";
+  if (provider === "deepgram-flux") return "Deepgram Flux";
+  if (provider === "deepgram-nova-3") return "Deepgram Nova-3";
+  if (provider === "ffmpeg-whisper") return "local Whisper";
+  if (provider === "ffmpeg-flite") return "local Flite";
+  return provider;
+}
 
 const previewContext = React.createContext<{
   openPreview: () => void;
@@ -82,6 +94,13 @@ export function AgentPreviewProvider({
   const [streamingText, setStreamingText] = React.useState("");
   const [audioMode, setAudioMode] = React.useState(false);
   const [speaking, setSpeaking] = React.useState(false);
+  const [voiceEngine, setVoiceEngine] = React.useState<{
+    stt: string;
+    tts: string;
+    sampleRate: number;
+  } | null>(null);
+  const [effectiveModel, setEffectiveModel] = React.useState(agent.llmModel);
+  const [readinessIssue, setReadinessIssue] = React.useState<VoiceReadiness | null>(null);
   const socketRef = React.useRef<WebSocket | null>(null);
   const streamingRef = React.useRef("");
   const callTokenRef = React.useRef(0);
@@ -91,6 +110,11 @@ export function AgentPreviewProvider({
   const mutedRef = React.useRef(false);
   const audioReadyRef = React.useRef(false);
   const hangupAfterAudioRef = React.useRef(false);
+  // Only binary frames that belong to the current, non-interrupted reply may
+  // play. ``audio.started`` opens the window; an interrupt or completion closes
+  // it so a late packet from a stopped reply stays silent.
+  const liveAudioRef = React.useRef(false);
+  const audioGenerationRef = React.useRef(0);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -136,6 +160,7 @@ export function AgentPreviewProvider({
     playerRef.current = null;
     mutedRef.current = false;
     hangupAfterAudioRef.current = false;
+    liveAudioRef.current = false;
     setSpeaking(false);
   }
 
@@ -145,6 +170,18 @@ export function AgentPreviewProvider({
       mutedRef.current = next;
       return next;
     });
+  }
+
+  function stopPlayback() {
+    // Stop the scheduled reply and tell the server to stop producing it, so a
+    // packet already in flight cannot start playing again.
+    liveAudioRef.current = false;
+    playerRef.current?.stop();
+    setSpeaking(false);
+    const socket = socketRef.current;
+    if (audioMode && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "interrupt" }));
+    }
   }
 
   function reset() {
@@ -192,7 +229,7 @@ export function AgentPreviewProvider({
 
     socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
       if (typeof event.data !== "string") {
-        if (voice) playerRef.current?.play(event.data);
+        if (voice && liveAudioRef.current) playerRef.current?.play(event.data);
         return;
       }
 
@@ -205,6 +242,12 @@ export function AgentPreviewProvider({
 
       if (payload.type === "audio.ready") {
         audioReadyRef.current = true;
+        liveAudioRef.current = false;
+        setVoiceEngine({
+          stt: payload.stt_provider,
+          tts: payload.tts_provider,
+          sampleRate: payload.sample_rate,
+        });
         setCallState("live");
         return;
       }
@@ -241,14 +284,20 @@ export function AgentPreviewProvider({
           }
         }
       } else if (payload.type === "audio.started") {
+        liveAudioRef.current = true;
+        if (typeof payload.generation === "number") {
+          audioGenerationRef.current = payload.generation;
+        }
         setSpeaking(true);
       } else if (payload.type === "audio.interrupted") {
+        liveAudioRef.current = false;
         playerRef.current?.stop();
         setSpeaking(false);
         setPendingReply(false);
         setStreamingText("");
         streamingRef.current = "";
       } else if (payload.type === "audio.completed") {
+        liveAudioRef.current = false;
         const player = playerRef.current;
         const drained = player ? player.drained() : Promise.resolve();
         void drained.then(() => setSpeaking(false));
@@ -301,15 +350,44 @@ export function AgentPreviewProvider({
     audioReadyRef.current = false;
 
     if (audioMode) {
+      setReadinessIssue(null);
+      try {
+        const readiness = await getVoiceReadiness(agent.id);
+        if (callTokenRef.current !== token) return;
+        if (readiness.llm_model) setEffectiveModel(readiness.llm_model);
+        if (!readiness.ready) {
+          // Explain the actual missing prerequisite before asking for the
+          // microphone, and never prompt for access on an unusable draft.
+          setReadinessIssue(readiness);
+          setCallState("idle");
+          toast.error(readiness.detail ?? "This draft cannot start a voice preview yet.");
+          return;
+        }
+      } catch (error) {
+        if (callTokenRef.current !== token) return;
+        setCallState("idle");
+        toast.error(
+          error instanceof Error ? error.message : "Could not check voice readiness."
+        );
+        return;
+      }
       playerRef.current?.close();
       const player = createPcmPlayer(16000);
       player.resume();
       playerRef.current = player;
       try {
         const microphone = await startMicrophone((chunk) => {
-          if (!audioReadyRef.current || mutedRef.current) return;
+          if (!audioReadyRef.current) return;
           const socket = socketRef.current;
-          if (socket?.readyState === WebSocket.OPEN) socket.send(chunk);
+          if (socket?.readyState !== WebSocket.OPEN) return;
+          if (mutedRef.current) {
+            // Keep the audio cadence while muted by sending silence in place of
+            // the microphone samples, so the speech detector can still observe
+            // the trailing silence it needs to finalize the last utterance.
+            socket.send(new ArrayBuffer(chunk.byteLength));
+            return;
+          }
+          socket.send(chunk);
         });
         if (callTokenRef.current !== token) {
           microphone.stop();
@@ -369,6 +447,7 @@ export function AgentPreviewProvider({
     streamingRef.current = "";
     stopMicrophone();
     hangupAfterAudioRef.current = false;
+    liveAudioRef.current = false;
     if (audioMode) playerRef.current?.stop();
 
     if (transport !== "backend" || !sessionId) return;
@@ -464,7 +543,7 @@ export function AgentPreviewProvider({
                 </div>
                 <SheetDescription className="mt-0.5 flex items-center gap-1.5">
                   <span className="size-1.5 rounded-full bg-success" />
-                  {agent.voiceName} · {agent.llmModel}
+                  {agent.voiceName} · {effectiveModel}
                 </SheetDescription>
               </div>
             </div>
@@ -516,6 +595,17 @@ export function AgentPreviewProvider({
                       ? "Live voice preview · uses your assigned speech and LLM connections"
                       : "Live text preview · uses the assigned workspace LLM connection"}
                   </p>
+                  {audioMode && readinessIssue ? (
+                    <div
+                      role="alert"
+                      className="mt-3 max-w-[330px] rounded-lg border border-warning/25 bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning"
+                    >
+                      <span>{readinessIssue.detail}</span>{" "}
+                      <Link href="/settings" className="font-medium underline">
+                        Open AI connections
+                      </Link>
+                    </div>
+                  ) : null}
                 </div>
               ) : (
                 <div className="flex h-full flex-col">
@@ -586,7 +676,7 @@ export function AgentPreviewProvider({
                         <Button
                           variant="secondary"
                           size="icon-sm"
-                          onClick={() => playerRef.current?.stop()}
+                          onClick={stopPlayback}
                           disabled={!audioMode}
                           aria-label="Stop playback"
                           title="Stop playback"
@@ -728,7 +818,11 @@ export function AgentPreviewProvider({
               <Sparkles className="size-3 text-[#8b5cf6]" />
               {transport === "backend"
                 ? audioMode
-                  ? "Voice preview — local Whisper STT, Pipecat pipeline, and Flite TTS."
+                  ? voiceEngine
+                    ? `Voice preview — ${engineLabel(voiceEngine.stt)} listening, ${engineLabel(
+                        voiceEngine.tts
+                      )} speaking.`
+                    : "Voice preview — connecting to the speech engine."
                   : "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Switch to Voice for the audio pipeline."
                 : "Start a preview to connect to OneOne. Assign LLM and speech providers in Settings → AI connections."}
               <AudioLines className="ml-auto size-3.5" />

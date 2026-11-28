@@ -268,12 +268,14 @@ class FliteTTSProcessor(FrameProcessor):
         emit: EmitEvent,
         voice: str,
         sample_rate: int,
+        interrupted: asyncio.Event,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._emit = emit
         self._voice = voice
         self._sample_rate = sample_rate
+        self._interrupted = interrupted
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -284,6 +286,8 @@ class FliteTTSProcessor(FrameProcessor):
         text = frame.text.strip()
         if not text:
             return
+        # A new reply consumes any pending interrupt so it is not cut short.
+        self._interrupted.clear()
         try:
             audio = await asyncio.to_thread(synthesize_pcm, text, self._voice, self._sample_rate)
         except Exception as exc:  # noqa: BLE001 - report synthesis failures over the socket
@@ -295,6 +299,8 @@ class FliteTTSProcessor(FrameProcessor):
         await self._emit({"type": "audio.started", "sample_rate": self._sample_rate})
         await self.push_frame(TTSStartedFrame(), direction)
         for index in range(0, len(audio), _TTS_CHUNK_BYTES):
+            if self._interrupted.is_set():
+                break
             await self.push_frame(
                 TTSAudioRawFrame(
                     audio=audio[index : index + _TTS_CHUNK_BYTES],
@@ -345,6 +351,7 @@ class LocalAudioPipeline:
         send_audio: SendAudio,
     ) -> None:
         settings = get_settings()
+        self._interrupted = asyncio.Event()
         self._worker = PipelineWorker(
             Pipeline(
                 [
@@ -366,6 +373,7 @@ class LocalAudioPipeline:
                         emit=emit,
                         voice=settings.tts_voice,
                         sample_rate=settings.audio_sample_rate,
+                        interrupted=self._interrupted,
                     ),
                     WebSocketAudioSink(emit=emit, send_audio=send_audio),
                 ]
@@ -418,6 +426,11 @@ class LocalAudioPipeline:
         if not text.strip() or self._stopped:
             return
         await self._worker.queue_frame(TextFrame(text=text.strip()))
+
+    async def interrupt(self) -> None:
+        """Stop the current reply's synthesis; the next reply clears the flag."""
+
+        self._interrupted.set()
 
     async def stop(self) -> None:
         if self._stopped:

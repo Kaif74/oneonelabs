@@ -1,0 +1,150 @@
+"""Whether an agent draft can start a voice preview, with distinct reasons.
+
+The runtime resolves providers in several places, so a missing prerequisite used
+to surface late as a generic "Assigned speech connection is unavailable" - even
+when the real gap was the LLM. This module applies the same resolution rules the
+runtime uses and reports the first blocking reason with an actionable message,
+so the preview can explain the problem before requesting the microphone.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlmodel import Session
+
+from app.audio import audio_available
+from app.core.config import Settings, get_settings
+from app.provider_connections import runtime_connection
+
+LLM_MISSING = "llm_missing"
+LLM_UNAVAILABLE = "llm_unavailable"
+LLM_UNCONFIGURED = "llm_unconfigured"
+SPEECH_MISSING = "speech_missing"
+SPEECH_UNAVAILABLE = "speech_unavailable"
+
+_ASSIGNMENT_HINT = "Assign providers in Settings > AI connections."
+
+
+@dataclass(frozen=True)
+class VoiceReadiness:
+    """The first blocking reason for a voice preview, if any."""
+
+    ready: bool
+    code: str | None
+    detail: str | None
+    llm_connection_id: str | None
+    speech_connection_id: str | None
+    local_fallback: bool
+    llm_model: str | None = None
+
+
+def _resolve(session: Session, agent_id: str, kind: str):
+    """Return ``(connection, error)``; ``error`` marks an unusable assignment."""
+
+    try:
+        return runtime_connection(session, agent_id, kind), None
+    except (RuntimeError, ValueError) as exc:
+        return None, str(exc) or "unavailable"
+
+
+def preview_readiness(
+    session: Session,
+    agent_id: str,
+    *,
+    settings: Settings | None = None,
+) -> VoiceReadiness:
+    """Report whether the agent can start a voice preview and why not."""
+
+    settings = settings or get_settings()
+    local_fallback = bool(settings.allow_local_audio and audio_available(settings))
+
+    llm, llm_error = _resolve(session, agent_id, "llm")
+    speech, speech_error = _resolve(session, agent_id, "speech")
+
+    llm_connection_id = llm.id if llm is not None else None
+    speech_connection_id = speech.id if speech is not None else None
+
+    if llm_error:
+        return VoiceReadiness(
+            False,
+            LLM_UNAVAILABLE,
+            "The LLM connection assigned to this agent is unavailable. "
+            f"{_ASSIGNMENT_HINT}",
+            llm_connection_id,
+            speech_connection_id,
+            local_fallback,
+        )
+    if llm is None:
+        if settings.allow_installation_llm and not settings.llm_configured:
+            return VoiceReadiness(
+                False,
+                LLM_UNCONFIGURED,
+                "No LLM provider is configured. Ask the deployment administrator to set "
+                "the installation LLM settings, or assign a connection to this agent.",
+                None,
+                speech_connection_id,
+                local_fallback,
+            )
+        if not settings.allow_installation_llm:
+            return VoiceReadiness(
+                False,
+                LLM_MISSING,
+                "Assign an LLM connection to this agent before starting a voice preview. "
+                f"{_ASSIGNMENT_HINT}",
+                None,
+                speech_connection_id,
+                local_fallback,
+            )
+
+    if speech_error:
+        if local_fallback:
+            return VoiceReadiness(
+                True,
+                None,
+                None,
+                llm_connection_id,
+                speech_connection_id,
+                True,
+                llm.model if llm is not None else None,
+            )
+        return VoiceReadiness(
+            False,
+            SPEECH_UNAVAILABLE,
+            "The speech connection assigned to this agent is unavailable. "
+            f"{_ASSIGNMENT_HINT}",
+            llm_connection_id,
+            speech_connection_id,
+            False,
+        )
+    if speech is None and not local_fallback:
+        return VoiceReadiness(
+            False,
+            SPEECH_MISSING,
+            "Assign a Deepgram speech connection to this agent in Settings > AI "
+            "connections. Local audio requires explicit deployment opt-in.",
+            llm_connection_id,
+            None,
+            False,
+        )
+
+    return VoiceReadiness(
+        True,
+        None,
+        None,
+        llm_connection_id,
+        speech_connection_id,
+        local_fallback,
+        llm.model if llm is not None else (settings.llm_model or None),
+    )
+
+
+__all__ = [
+    "LLM_MISSING",
+    "LLM_UNAVAILABLE",
+    "LLM_UNCONFIGURED",
+    "SPEECH_MISSING",
+    "SPEECH_UNAVAILABLE",
+    "VoiceReadiness",
+    "preview_readiness",
+]

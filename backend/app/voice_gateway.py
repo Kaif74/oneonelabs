@@ -300,7 +300,7 @@ async def _browser_error(websocket: WebSocket, detail: str, *, code: int) -> Non
         pass
     try:
         await websocket.close(code=code)
-    except RuntimeError:
+    except Exception:  # noqa: BLE001 - the browser may already be gone
         pass
 
 

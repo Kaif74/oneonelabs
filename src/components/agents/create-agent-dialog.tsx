@@ -56,7 +56,6 @@ function CreateAgentDialog({
       .then((items) => {
         if (cancelled) return;
         setVoices(items);
-        setVoice(items[0]?.id ?? "");
         setVoicesError(null);
       })
       .catch((cause) => {
@@ -139,11 +138,13 @@ function CreateAgentDialog({
               </Select>
             </Field>
             <Field label="Voice" hint="Optional">
-              <Select value={voice} onValueChange={setVoice} disabled={voices.length === 0}>
+              <Select value={voice || "connection-default"}
+                onValueChange={(value) => setVoice(value === "connection-default" ? "" : value)}>
                 <SelectTrigger>
-                  <SelectValue placeholder={voices.length === 0 ? "No voices" : "Select a voice"} />
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="connection-default">Use connection’s TTS model</SelectItem>
                   {voices.map((item) => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.name} · {item.provider}

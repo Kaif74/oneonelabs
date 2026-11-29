@@ -17,7 +17,32 @@ export interface AgentConnections {
   speech_connection_id: string | null;
 }
 
+export interface ModelOption {
+  id: string;
+  name: string;
+}
+
+export interface ProviderModelCatalog {
+  llm: ModelOption[];
+  stt: ModelOption[];
+  tts: ModelOption[];
+}
+
+export const GROQ_ENDPOINT = "https://api.groq.com/openai/v1";
+export const DEEPGRAM_ENDPOINT = "https://api.deepgram.com";
 const base = "/provider-connections";
+export const previewProviderModels = (provider: "deepgram" | "groq", api_key: string) =>
+  request<ProviderModelCatalog>(`${base}/model-catalog`, {
+    method: "POST",
+    body: { provider, api_key },
+  });
+export const listConnectionModels = (id: string) =>
+  request<ProviderModelCatalog>(`${base}/${encodeURIComponent(id)}/models`);
+export const saveConnectionModels = (id: string, model: string, voice?: string) =>
+  request<ProviderConnection>(`${base}/${encodeURIComponent(id)}/models`, {
+    method: "PATCH",
+    body: { model, voice },
+  });
 export const listProviderConnections = () => request<ProviderConnection[]>(base);
 export const createProviderConnection = (body: {
   name: string; kind: "llm" | "speech"; endpoint: string; model: string; voice: string; api_key: string;

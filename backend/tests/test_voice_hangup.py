@@ -86,7 +86,7 @@ def _install(monkeypatch, *, terminal: bool, hold_terminal_audio: bool = False) 
             command = json.loads(data)
             kind = command["type"]
             if kind == "Speak":
-                if hold_terminal_audio and command["text"] == "Final reply":
+                if hold_terminal_audio and command["text"].strip() == "Final reply":
                     held_socket = self
                 else:
                     await self.queue.put(b"\x00\x01" * 512)
@@ -109,7 +109,7 @@ def _install(monkeypatch, *, terminal: bool, hold_terminal_audio: bool = False) 
 
     async def events(engine, session_id, workspace_id, text, **options):
         if hold_terminal_audio:
-            yield {"type": "assistant.delta", "text": "Final reply"}
+            yield {"type": "assistant.delta", "text": "Final reply "}
         yield {
             "type": "assistant.completed",
             "message": {

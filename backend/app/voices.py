@@ -21,13 +21,14 @@ import httpx
 from sqlmodel import Session, select
 
 from app.models import ProviderConnection
+from app.provider_models import DEEPGRAM_VOICE_PATTERN
 from app.provider_network import PublicProviderTransport
 from app.schemas import VoiceList, VoiceRead
 from app.security import decrypt_secret
 
 logger = logging.getLogger("oneone.voices")
 
-_DEEPGRAM_VOICE = re.compile(r"^(aura-[a-z0-9-]+|flux-[a-z]+-(en|hi))$")
+_DEEPGRAM_VOICE = re.compile(DEEPGRAM_VOICE_PATTERN)
 _CACHE_TTL_SECONDS = 300.0
 _cache: dict[str, tuple[float, tuple[VoiceRead, ...]]] = {}
 _cache_lock = threading.Lock()

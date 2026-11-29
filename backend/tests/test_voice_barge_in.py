@@ -42,7 +42,7 @@ def test_interrupt_stops_local_reply_waiting_for_model(monkeypatch) -> None:
     def fake_reply(*args):
         generating.set()
         assert release.wait(3)
-        return {"message": {"text": "reply"}}
+        return {"message": {"text": "**reply** 😊"}}
 
     def fake_synthesize(text, *_args):
         rendered.append(text)

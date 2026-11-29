@@ -74,6 +74,8 @@ async def turn_events(
         token = voice_llm_request.set(request_completion if cancellable_llm else None)
         try:
             with TenantSession(engine, workspace_id=workspace_id) as session:
+                if cancellable_llm:
+                    session.info["voice_output"] = True
                 if guard is not None:
                     session.info["voice_fence"] = guard
                 runtime = resolve_runtime(session, session_id)

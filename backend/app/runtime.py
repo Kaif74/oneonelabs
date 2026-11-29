@@ -44,6 +44,7 @@ from app.schemas import (
 )
 from app.security import decrypt_secret
 from app.services import unique_conversation_id
+from app.speech_text import VOICE_REPLY_INSTRUCTION
 from app.tools import ToolArgumentError, ToolConfigError, execute_tool
 from app.workflow_engine import (
     advance_state,
@@ -875,6 +876,8 @@ def _process_message(
         terminal = False
     else:
         instructions: list[str] = []
+        if session.info.get("voice_output"):
+            instructions.append(VOICE_REPLY_INSTRUCTION)
         procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
         if procedures_prompt:
             instructions.append(procedures_prompt)

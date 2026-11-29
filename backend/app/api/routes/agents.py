@@ -211,7 +211,11 @@ def create_agent(
         raise HTTPException(status_code=409, detail=f"Agent '{agent_id}' already exists")
 
     data = payload.model_dump(exclude={"id"})
-    voice = _resolve_voice(session, payload.voice_id, payload.voice_name)
+    voice = (
+        ("", "Connection default")
+        if payload.voice_id == "" and "voice_id" in payload.model_fields_set
+        else _resolve_voice(session, payload.voice_id, payload.voice_name)
+    )
     if voice is not None:
         data["voice_id"], data["voice_name"] = voice
 
@@ -248,7 +252,11 @@ def update_agent(
     data.pop("voice_name", None)
 
     if "voice_id" in data and data["voice_id"] != agent.voice_id:
-        voice = _resolve_voice(session, data["voice_id"], None)
+        voice = (
+            ("", "Connection default")
+            if data["voice_id"] == ""
+            else _resolve_voice(session, data["voice_id"], None)
+        )
         if voice is not None:
             data["voice_id"], data["voice_name"] = voice
 

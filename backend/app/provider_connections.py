@@ -14,6 +14,14 @@ from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.core.config import get_settings
 from app.execution_config import current_config
 from app.models import Agent, AgentConnection, ProviderConnection, ProviderEvent, utcnow
+from app.provider_models import (
+    DEEPGRAM_ENDPOINT,
+    DEEPGRAM_STT_MODELS,
+    DEEPGRAM_VOICE_PATTERN,
+    GROQ_ENDPOINT,
+    ModelCatalog,
+    fetch_model_catalog,
+)
 from app.provider_network import PublicProviderTransport, public_address
 from app.security import decrypt_secret, encrypt_secret
 
@@ -28,7 +36,8 @@ class ConnectionCreate(BaseModel):
     api_key: SecretStr = Field(min_length=1, max_length=4096)
     voice: str = Field(
         default="aura-2-asteria-en",
-        pattern=r"^(aura-[a-z0-9-]+|flux-[a-z]+-(en|hi))$",
+        max_length=100,
+        pattern=DEEPGRAM_VOICE_PATTERN,
     )
 
 
@@ -46,6 +55,15 @@ class ConnectionRead(BaseModel):
 
 class RotateRequest(BaseModel):
     api_key: SecretStr = Field(min_length=1, max_length=4096)
+
+
+class CatalogRequest(RotateRequest):
+    provider: Literal["deepgram", "groq"]
+
+
+class ModelSelection(BaseModel):
+    model: str = Field(min_length=1, max_length=100)
+    voice: str | None = Field(default=None, max_length=100, pattern=DEEPGRAM_VOICE_PATTERN)
 
 
 class BindingRequest(BaseModel):
@@ -75,8 +93,8 @@ def validate_endpoint(endpoint: str, kind: str) -> str:
         raise ValueError(
             "Use an HTTPS endpoint on port 443 without credentials or query parameters"
         )
-    if kind == "speech" and endpoint.rstrip("/") != "https://api.deepgram.com":
-        raise ValueError("Speech connections require https://api.deepgram.com")
+    if kind == "speech" and endpoint.rstrip("/") != DEEPGRAM_ENDPOINT:
+        raise ValueError(f"Speech connections require {DEEPGRAM_ENDPOINT}")
     allowed = get_settings().provider_allowed_hosts
     if parsed.hostname.lower() not in allowed:
         raise ValueError("Provider host must be enabled by the deployment administrator")
@@ -106,6 +124,34 @@ def audit(session, record: ProviderConnection, action: str, actor: str) -> None:
     )
 
 
+def _catalog(endpoint: str, kind: str, key: str) -> ModelCatalog:
+    try:
+        validate_endpoint(endpoint, kind)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return fetch_model_catalog(endpoint, key)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in {401, 403}:
+            raise HTTPException(422, "The provider rejected this API key") from None
+        raise HTTPException(502, "The provider model catalog is unavailable") from None
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "The provider model catalog is unavailable") from None
+
+
+def _validate_model(kind: str, model: str) -> None:
+    if kind == "speech" and model not in DEEPGRAM_STT_MODELS:
+        raise HTTPException(422, "Choose a supported Deepgram streaming STT model")
+
+
+@router.post("/model-catalog", response_model=ModelCatalog)
+def preview_models(payload: CatalogRequest, admin: AdminDep):
+    endpoint, kind = (
+        (DEEPGRAM_ENDPOINT, "speech") if payload.provider == "deepgram" else (GROQ_ENDPOINT, "llm")
+    )
+    return _catalog(endpoint, kind, payload.api_key.get_secret_value())
+
+
 @router.get("", response_model=list[ConnectionRead])
 def list_connections(session: WorkspaceSessionDep):
     return [read_connection(row) for row in session.exec(select(ProviderConnection)).all()]
@@ -127,8 +173,7 @@ def create_connection(payload: ConnectionCreate, session: WorkspaceSessionDep, a
         endpoint = validate_endpoint(payload.endpoint, payload.kind)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    if payload.kind == "speech" and payload.model != "nova-3":
-        raise HTTPException(422, "The initial speech adapter requires nova-3")
+    _validate_model(payload.kind, payload.model)
     record = ProviderConnection(
         id=f"pc_{uuid4().hex}",
         **payload.model_dump(exclude={"api_key", "endpoint"}),
@@ -137,6 +182,39 @@ def create_connection(payload: ConnectionCreate, session: WorkspaceSessionDep, a
     )
     session.add(record)
     audit(session, record, "created", admin.user.id)
+    session.commit()
+    session.refresh(record)
+    return read_connection(record)
+
+
+@router.get("/{connection_id}/models", response_model=ModelCatalog)
+def connection_models(connection_id: str, session: WorkspaceSessionDep, admin: AdminDep):
+    record = connection_or_404(session, connection_id)
+    if record.endpoint not in {DEEPGRAM_ENDPOINT, GROQ_ENDPOINT}:
+        raise HTTPException(422, "Model discovery is available for Deepgram and Groq")
+    if record.status == "revoked" or not record.credentials_encrypted:
+        raise HTTPException(409, "Rotate the key before loading models")
+    try:
+        key = decrypt_secret(record.credentials_encrypted)
+    except RuntimeError:
+        raise HTTPException(409, "Rotate the key before loading models") from None
+    return _catalog(record.endpoint, record.kind, key)
+
+
+@router.patch("/{connection_id}/models", response_model=ConnectionRead)
+def update_models(
+    connection_id: str, payload: ModelSelection, session: WorkspaceSessionDep, admin: AdminDep
+):
+    record = connection_or_404(session, connection_id)
+    _validate_model(record.kind, payload.model)
+    if payload.voice is not None:
+        if record.kind != "speech":
+            raise HTTPException(422, "TTS models require a speech connection")
+        record.voice = payload.voice
+    record.model = payload.model
+    record.updated_at = utcnow()
+    audit(session, record, "models_updated", admin.user.id)
+    session.add(record)
     session.commit()
     session.refresh(record)
     return read_connection(record)

@@ -33,7 +33,11 @@ def provider_http(client, monkeypatch):
         if "messages" not in payload:
             return httpx.Response(200, json={"accepted": True})  # Workspace event webhook.
         last = payload["messages"][-1]
-        if last["role"] == "user" and "goodbye" in last["content"].lower():
+        formatting_probe = "Format the pool answer" in last["content"]
+        if formatting_probe:
+            formatted_reply = ["- *", "*The pool closes** at 10 ", "PM [", "1]. 😊"]
+            message = {"content": "".join(formatted_reply)}
+        elif last["role"] == "user" and "goodbye" in last["content"].lower():
             message = {
                 "content": "",
                 "tool_calls": [
@@ -49,6 +53,8 @@ def provider_http(client, monkeypatch):
         if payload.get("stream"):
             if message.get("tool_calls"):
                 pieces = [{"tool_calls": [{"index": 0, **message["tool_calls"][0]}]}]
+            elif formatting_probe:
+                pieces = [{"content": chunk} for chunk in formatted_reply]
             else:
                 pieces = [{"content": "The pool closes "}, {"content": "at 10 PM [1]."}]
             events = [{"choices": [{"delta": piece, "finish_reason": None}]} for piece in pieces]
@@ -331,6 +337,9 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
         f"{BASE}/agents/{AGENT}",
         json={"llm_connection_id": llm["id"], "speech_connection_id": speech["id"]},
     )
+    client.patch(
+        f"/api/v1/agents/{AGENT}", json={"first_message": "**Welcome!** 😊"}
+    ).raise_for_status()
     seen = []
     commands = []
     both_connecting = asyncio.Event()
@@ -372,7 +381,9 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                             "is_final": True,
                             "from_finalize": True,
                             "channel": {
-                                "alternatives": [{"transcript": "When does the pool close?"}]
+                                "alternatives": [
+                                    {"transcript": "Format the pool answer. When does it close?"}
+                                ]
                             },
                         }
                     )
@@ -435,6 +446,8 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                 assert event["type"] != "error", event
                 if event["type"] == "assistant.completed":
                     assert event["citations"]
+                    assert "**The pool closes**" in event["message"]["text"]
+                    assert "😊" in event["message"]["text"]
                     assistant_completed = True
                 if event["type"] == "audio.completed" and assistant_completed:
                     break
@@ -466,6 +479,13 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
     assert all(command["type"] != "Interrupt" for command in commands)
     assert sum(command["type"] == "Finalize" for command in commands) == 1
     assert sum(command["type"] == "Flush" for command in commands) == 2
+    spoken = "".join(command["text"] for command in commands if command["type"] == "Speak")
+    assert "Welcome!" in spoken and "The pool closes at 10 PM" in spoken
+    assert all(markup not in spoken for markup in ("*", "😊", "[1]", "-"))
+    model_request = next(req for req in provider_http if req.url.path.endswith("/chat/completions"))
+    assert (
+        "Write for someone listening" in json.loads(model_request.content)["messages"][0]["content"]
+    )
     assert "speech-private-key" not in json.dumps(detail)
 
 

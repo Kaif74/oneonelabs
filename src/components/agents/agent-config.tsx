@@ -412,31 +412,32 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                 </div>
               ) : null}
               <Select
-                value={voiceId}
+                value={voiceId || "connection-default"}
                 onValueChange={(value) => {
-                  setVoiceId(value);
+                  setVoiceId(value === "connection-default" ? "" : value);
                   mark();
                 }}
-                disabled={voicesLoading || voices.length === 0}
+                disabled={voicesLoading}
               >
                 <SelectTrigger className="h-auto py-2">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <AgentAvatar
-                      initials={(voice?.name ?? voiceId).slice(0, 2).toUpperCase()}
+                      initials={(voice?.name ?? (voiceId || "DG")).slice(0, 2).toUpperCase()}
                       color="stone"
                       size="sm"
                     />
                     <div className="min-w-0 text-left">
                       <div className="truncate text-xs font-medium">
-                        {voice?.name ?? voiceId}
+                        {voice?.name ?? (voiceId || "Connection default")}
                       </div>
                       <div className="truncate text-[10px] text-muted-foreground">
-                        {voice ? `${voice.provider} · ${voice.language}` : "Loading catalog..."}
+                        {voice ? `${voice.provider} · ${voice.language}` : "Deepgram"}
                       </div>
                     </div>
                   </div>
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="connection-default">Use connection’s TTS model</SelectItem>
                   {voices.map((item) => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.name} · {item.provider}
@@ -446,10 +447,10 @@ export function AgentConfig({ agent }: { agent: Agent }) {
               </Select>
               <div className="rounded-lg border border-border bg-surface-subtle p-2.5">
                 <div className="text-[10px] font-medium">
-                  {voice ? voice.name : voiceId || "No voice selected"}
+                  {voice ? voice.name : voiceId || "Connection default"}
                 </div>
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-                  {voice?.description || "Pick a voice from the server catalog."}
+                  {voice?.description || "The assigned speech connection supplies the default voice."}
                 </p>
               </div>
               <Button variant="secondary" size="sm" asChild className="w-full">

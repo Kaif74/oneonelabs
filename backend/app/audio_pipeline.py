@@ -35,6 +35,7 @@ from app.audio import synthesize_pcm, transcribe_pcm
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.runtime import process_message, resolve_agent, resolve_runtime, stream_chunks
+from app.speech_text import speech_text
 
 EmitEvent = Callable[[dict], Awaitable[None]]
 SendAudio = Callable[[bytes], Awaitable[None]]
@@ -220,6 +221,7 @@ def run_runtime_turn(engine: Engine, session_id: str, text: str) -> dict:
         runtime = resolve_runtime(session, session_id)
         workspace_id = runtime.workspace_id
     with TenantSession(engine, workspace_id=workspace_id) as session:
+        session.info["voice_output"] = True
         runtime = resolve_runtime(session, session_id)
         agent = resolve_agent(session, runtime.agent_id)
         return process_message(session, runtime, agent, text).model_dump(mode="json")
@@ -308,7 +310,7 @@ class FliteTTSProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
             return
 
-        text = frame.text.strip()
+        text = speech_text(frame.text).strip()
         if not text or frame.generation != self._playback.generation:
             return
         try:

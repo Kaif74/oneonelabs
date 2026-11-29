@@ -51,7 +51,7 @@ const bars = Array.from({ length: 42 }, (_, index) => {
 function engineLabel(provider: string): string {
   if (provider.startsWith("deepgram-aura")) return "Deepgram Aura";
   if (provider === "deepgram-flux") return "Deepgram Flux";
-  if (provider === "deepgram-nova-3") return "Deepgram Nova-3";
+  if (provider.startsWith("deepgram-")) return `Deepgram ${provider.slice("deepgram-".length)}`;
   if (provider === "ffmpeg-whisper") return "local Whisper";
   if (provider === "ffmpeg-flite") return "local Flite";
   return provider;

@@ -64,6 +64,14 @@ def preview_readiness(
 
     llm_connection_id = llm.id if llm is not None else None
     speech_connection_id = speech.id if speech is not None else None
+    # The model that actually runs: the bound connection's model, else the
+    # installation default when it is enabled.
+    bound_model = llm.model if llm is not None else None
+    installation_model = (
+        (settings.llm_model or None)
+        if settings.allow_installation_llm and settings.llm_configured
+        else None
+    )
 
     if llm_error:
         return VoiceReadiness(
@@ -74,6 +82,7 @@ def preview_readiness(
             llm_connection_id,
             speech_connection_id,
             local_fallback,
+            bound_model,
         )
     if llm is None:
         if settings.allow_installation_llm and not settings.llm_configured:
@@ -85,6 +94,7 @@ def preview_readiness(
                 None,
                 speech_connection_id,
                 local_fallback,
+                None,
             )
         if not settings.allow_installation_llm:
             return VoiceReadiness(
@@ -95,8 +105,10 @@ def preview_readiness(
                 None,
                 speech_connection_id,
                 local_fallback,
+                None,
             )
 
+    effective_model = bound_model or installation_model
     if speech_error:
         if local_fallback:
             return VoiceReadiness(
@@ -106,7 +118,7 @@ def preview_readiness(
                 llm_connection_id,
                 speech_connection_id,
                 True,
-                llm.model if llm is not None else None,
+                effective_model,
             )
         return VoiceReadiness(
             False,
@@ -116,6 +128,7 @@ def preview_readiness(
             llm_connection_id,
             speech_connection_id,
             False,
+            effective_model,
         )
     if speech is None and not local_fallback:
         return VoiceReadiness(
@@ -126,6 +139,7 @@ def preview_readiness(
             llm_connection_id,
             None,
             False,
+            effective_model,
         )
 
     return VoiceReadiness(
@@ -135,7 +149,7 @@ def preview_readiness(
         llm_connection_id,
         speech_connection_id,
         local_fallback,
-        llm.model if llm is not None else (settings.llm_model or None),
+        effective_model,
     )
 
 

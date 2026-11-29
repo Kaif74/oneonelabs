@@ -51,6 +51,7 @@ def test_missing_speech_is_reported_after_the_llm(client, provider_http):
     body = _readiness(client)
     assert body["ready"] is False
     assert body["code"] == "speech_missing"
+    assert body["llm_model"] == "test-model"
 
 
 def test_bound_connections_are_ready_and_report_the_model(client, provider_http):

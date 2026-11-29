@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 import type { Agent, Voice } from "@/lib/types";
 import { listVoices, updateAgent } from "@/lib/oneone-api";
+import { getVoiceReadiness } from "@/lib/runtime-client";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -47,6 +48,10 @@ export function AgentConfig({ agent }: { agent: Agent }) {
   const [language, setLanguage] = React.useState(agent.language);
   const [provider, setProvider] = React.useState(agent.llmProvider);
   const [model, setModel] = React.useState(agent.llmModel);
+  const [effectiveModel, setEffectiveModel] = React.useState<string | null>(null);
+  const [modelSource, setModelSource] = React.useState<
+    "connection" | "installation" | null
+  >(null);
   const [temperature, setTemperature] = React.useState([agent.temperature]);
   const [voiceId, setVoiceId] = React.useState(agent.voiceId);
   const [voices, setVoices] = React.useState<Voice[]>([]);
@@ -81,6 +86,33 @@ export function AgentConfig({ agent }: { agent: Agent }) {
   }, []);
 
   const voice = voices.find((item) => item.id === voiceId) ?? null;
+
+  React.useEffect(() => {
+    // The runtime uses the bound connection's model (or the installation
+    // default), not the editable label, so show the model that actually runs.
+    let cancelled = false;
+    getVoiceReadiness(agent.id)
+      .then((readiness) => {
+        if (cancelled) return;
+        setEffectiveModel(readiness.llm_model);
+        setModelSource(
+          readiness.llm_connection_id
+            ? "connection"
+            : readiness.llm_model
+              ? "installation"
+              : null
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setEffectiveModel(null);
+          setModelSource(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.id]);
 
   function mark() {
     setDirty(true);
@@ -318,25 +350,22 @@ export function AgentConfig({ agent }: { agent: Agent }) {
                   </SelectContent>
                 </Select>
               </Field>
-              <Field label="Model">
-                <Select
-                  value={model}
-                  onValueChange={(value) => {
-                    setModel(value);
-                    mark();
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {(llmProviders[provider] ?? [model]).map((item) => (
-                      <SelectItem key={item} value={item}>
-                        {item}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              <Field
+                label="Model"
+                description={
+                  modelSource === "connection"
+                    ? "Set by the assigned LLM connection (Settings → AI connections)."
+                    : modelSource === "installation"
+                      ? "Using the installation default model."
+                      : "Assign an LLM connection or configure the installation model."
+                }
+              >
+                <Input
+                  readOnly
+                  aria-readonly="true"
+                  value={effectiveModel ?? model}
+                  className="bg-surface-subtle"
+                />
               </Field>
               <Field
                 label="Temperature"

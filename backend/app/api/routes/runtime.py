@@ -59,6 +59,26 @@ async def _close_browser_socket(websocket: WebSocket, code: int = 1000) -> None:
         pass
 
 
+def _finalize_audio_session(websocket: WebSocket, session_id: str, engine) -> None:
+    """Release the lease and finalize the session synchronously.
+
+    A client disconnect cancels the handler before the transport can call
+    ``finish_audio``; doing this work synchronously in the ``finally`` means the
+    lease release and session finalization cannot be skipped by that
+    cancellation. ``end_session`` is idempotent.
+    """
+
+    token = websocket.scope.get("oneone_socket_lease")
+    if token:
+        release_socket(session_id, token)
+    try:
+        _end_for_websocket(engine, session_id)
+    except LookupError:
+        pass
+    except Exception:  # noqa: BLE001 - cleanup must never mask the close
+        pass
+
+
 
 def get_runtime_or_404(session: Session, session_id: str) -> RuntimeSession:
     try:
@@ -388,14 +408,19 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
 
 @router.websocket("/sessions/{session_id}/audio")
 async def stream_audio(websocket: WebSocket, session_id: str) -> None:
+    engine = websocket.app.state.engine
     try:
         async with asyncio.timeout(900):
             await _stream_audio(websocket, session_id)
     finally:
-        token = websocket.scope.get("oneone_socket_lease")
-        if token:
-            await run_in_threadpool(release_socket, session_id, token)
-        await _close_browser_socket(websocket)
+        # A client disconnect cancels this handler. Release the lease and
+        # finalize synchronously so cancellation cannot skip them, then close
+        # through the guarded path.
+        _finalize_audio_session(websocket, session_id, engine)
+        try:
+            await _close_browser_socket(websocket)
+        except asyncio.CancelledError:
+            pass
 
 
 async def _stream_audio(websocket: WebSocket, session_id: str) -> None:

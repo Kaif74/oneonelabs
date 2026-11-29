@@ -85,13 +85,17 @@ def test_model_deltas_flow_when_all_voice_turn_threads_are_busy(monkeypatch):
     )
 
     class Session:
+        def __init__(self):
+            self.info = {}
+
         def __enter__(self):
             return self
 
         def __exit__(self, *_args):
             pass
 
-    def process(*_args, on_delta, check_cancelled):
+    def process(session, *_args, on_delta, check_cancelled):
+        assert session.info["voice_output"] is True
         runtime._post_completion({}, settings, on_delta)
         return SimpleNamespace(model_dump=lambda **_: {})
 

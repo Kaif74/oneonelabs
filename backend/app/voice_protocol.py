@@ -45,6 +45,9 @@ class UserMessage(VoiceMessage):
 
 class Interrupt(VoiceMessage):
     type: Literal["interrupt"] = "interrupt"
+    request_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class End(VoiceMessage):
@@ -110,6 +113,9 @@ class AudioCompleted(VoiceMessage):
 
 class AudioInterrupted(VoiceMessage):
     type: Literal["audio.interrupted"] = "audio.interrupted"
+    request_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class SessionEnded(VoiceMessage):
@@ -225,7 +231,7 @@ def event_to_message(event: dict[str, Any], *, generation: int) -> VoiceMessage:
     if kind == "audio.completed":
         return AudioCompleted(**base)
     if kind == "audio.interrupted":
-        return AudioInterrupted(**base)
+        return AudioInterrupted(**base, request_id=event.get("request_id"))
     if kind == "session.ended":
         return SessionEnded(**base, session=event["session"])
     if kind == "error":
@@ -269,7 +275,10 @@ def message_to_event(message: VoiceMessage) -> dict[str, Any] | None:
     if isinstance(message, AudioCompleted):
         return {"type": "audio.completed"}
     if isinstance(message, AudioInterrupted):
-        return {"type": "audio.interrupted"}
+        event = {"type": "audio.interrupted"}
+        if message.request_id is not None:
+            event["request_id"] = message.request_id
+        return event
     if isinstance(message, SessionEnded):
         return {"type": "session.ended", "session": message.session}
     if isinstance(message, VoiceError):
@@ -284,7 +293,10 @@ def command_payload(message: VoiceMessage) -> str:
     if isinstance(message, UserMessage):
         return json.dumps({"type": "user_message", "text": message.text})
     if isinstance(message, Interrupt):
-        return json.dumps({"type": "interrupt"})
+        command = {"type": "interrupt"}
+        if message.request_id is not None:
+            command["request_id"] = message.request_id
+        return json.dumps(command)
     if isinstance(message, End):
         return json.dumps({"type": "end", "outcome": message.outcome})
     if isinstance(message, Ping):

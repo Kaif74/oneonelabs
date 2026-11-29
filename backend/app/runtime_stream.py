@@ -4,10 +4,13 @@ import asyncio
 import concurrent.futures
 import threading
 from collections.abc import AsyncIterator
+from contextvars import copy_context
 
 from app.core.db import TenantSession
-from app.runtime import process_message, resolve_agent, resolve_runtime
+from app.runtime import process_message, resolve_agent, resolve_runtime, voice_llm_request
 from app.voice_ownership import VoiceOwnershipLost
+
+_voice_turn_executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="voice-turn")
 
 
 class TurnCancelled(RuntimeError):
@@ -21,6 +24,7 @@ async def turn_events(
     text: str,
     *,
     guard=None,
+    cancellable_llm: bool = False,
 ) -> AsyncIterator[dict]:
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
@@ -41,7 +45,33 @@ async def turn_events(
             pending.cancel()
             raise TurnCancelled("Slow consumer") from exc
 
+    async def put_model_delta(piece):
+        if cancelled.is_set():
+            raise TurnCancelled("Turn cancelled")
+        try:
+            async with asyncio.timeout(5):
+                await queue.put({"type": "assistant.delta", "text": piece})
+        except TimeoutError as exc:
+            raise TurnCancelled("Slow consumer") from exc
+
+    def request_completion(request, stream: bool):
+        if cancelled.is_set():
+            raise TurnCancelled("Turn cancelled")
+        pending = asyncio.run_coroutine_threadsafe(
+            request(put_model_delta if stream else None), loop
+        )
+        while True:
+            if cancelled.is_set():
+                pending.cancel()
+                raise TurnCancelled("Turn cancelled")
+            try:
+                return pending.result(timeout=0.05)
+            except concurrent.futures.TimeoutError:
+                if pending.done():
+                    return pending.result()
+
     def run():
+        token = voice_llm_request.set(request_completion if cancellable_llm else None)
         try:
             with TenantSession(engine, workspace_id=workspace_id) as session:
                 if guard is not None:
@@ -62,8 +92,15 @@ async def turn_events(
         except Exception:
             if not cancelled.is_set():
                 put({"type": "error", "detail": "Agent turn failed; check provider connections"})
+        finally:
+            voice_llm_request.reset(token)
 
-    task = asyncio.create_task(asyncio.to_thread(run))
+    if cancellable_llm:
+        # A turn can occupy a thread while it waits on provider I/O. Keep the
+        # transport's ownership checks and audio processing on their own pool.
+        task = loop.run_in_executor(_voice_turn_executor, copy_context().run, run)
+    else:
+        task = asyncio.create_task(asyncio.to_thread(run))
     event_task = None
     try:
         async with asyncio.timeout(120):

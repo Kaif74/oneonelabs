@@ -110,14 +110,16 @@ export type RuntimeEvent =
       channels: number;
       stt_provider: string;
       tts_provider: string;
+      worker_id?: string;
+      worker_pid?: number;
     }
   | { type: "transcript.user"; text: string; final: boolean }
   | { type: "assistant.started" }
   | { type: "assistant.delta"; text: string }
   | ({ type: "assistant.completed" } & RuntimeReply)
-  | { type: "audio.started"; sample_rate?: number }
-  | { type: "audio.completed" }
-  | { type: "audio.interrupted" }
+  | { type: "audio.started"; sample_rate?: number; generation?: number }
+  | { type: "audio.completed"; generation?: number }
+  | { type: "audio.interrupted"; generation?: number; request_id?: string }
   | {
       type: "session.ended";
       session: RuntimeSession | { id: string; status: RuntimeSessionStatus };
@@ -171,6 +173,23 @@ async function runtimeRequest<T>(path: string, init: RequestInit): Promise<T> {
   } finally {
     window.clearTimeout(timeout);
   }
+}
+
+export interface VoiceReadiness {
+  ready: boolean;
+  code: string | null;
+  detail: string | null;
+  llm_connection_id: string | null;
+  speech_connection_id: string | null;
+  local_fallback: boolean;
+  llm_model: string | null;
+}
+
+export function getVoiceReadiness(agentId: string): Promise<VoiceReadiness> {
+  return runtimeRequest<VoiceReadiness>(
+    `/runtime/voice-readiness?agent_id=${encodeURIComponent(agentId)}`,
+    { method: "GET" }
+  );
 }
 
 export function createRuntimeSession(input: {

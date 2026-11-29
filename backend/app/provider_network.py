@@ -1,5 +1,6 @@
 """Public-address DNS pinning with normal TLS hostname verification."""
 
+import asyncio
 import ipaddress
 import socket
 
@@ -19,9 +20,17 @@ def public_address(hostname: str) -> str:
 
 class PublicProviderTransport(httpx.HTTPTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        hostname = request.url.host
-        address = public_address(hostname)
-        request.headers["Host"] = request.url.netloc.decode("ascii")
-        request.extensions["sni_hostname"] = hostname
-        request.url = request.url.copy_with(host=address)
+        _pin_request(request, public_address(request.url.host))
         return super().handle_request(request)
+
+
+class AsyncPublicProviderTransport(httpx.AsyncHTTPTransport):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        _pin_request(request, await asyncio.to_thread(public_address, request.url.host))
+        return await super().handle_async_request(request)
+
+
+def _pin_request(request: httpx.Request, address: str) -> None:
+    request.headers["Host"] = request.url.netloc.decode("ascii")
+    request.extensions["sni_hostname"] = request.url.host
+    request.url = request.url.copy_with(host=address)

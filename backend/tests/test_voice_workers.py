@@ -90,6 +90,7 @@ def guard_for(session_id, admission):
         {"type": "assistant.delta", "text": "Hello"},
         {"type": "assistant.started"},
         {"type": "audio.interrupted"},
+        {"type": "audio.interrupted", "request_id": "stop-1"},
         {"type": "audio.completed"},
         {"type": "pong"},
         {"type": "session.ended", "session": {"id": "s", "status": "ended"}},

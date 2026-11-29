@@ -300,7 +300,7 @@ async def _browser_error(websocket: WebSocket, detail: str, *, code: int) -> Non
         pass
     try:
         await websocket.close(code=code)
-    except RuntimeError:
+    except Exception:  # noqa: BLE001 - the browser may already be gone
         pass
 
 
@@ -396,7 +396,9 @@ async def _relay_connected(
                             generation=generation, text=text.strip()
                         )
                     elif kind == "interrupt":
-                        message_model = Interrupt(generation=generation)
+                        message_model = Interrupt(
+                            generation=generation, request_id=command.get("request_id")
+                        )
                     elif kind == "end":
                         outcome = command.get("outcome")
                         browser_outcome = str(outcome)[:200] if outcome else None

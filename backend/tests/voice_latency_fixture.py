@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,11 +21,15 @@ def test_latency_probe(client, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
     from benchmark_voice import FRAME_BYTES, benchmark
 
+    from app.deepgram_audio import stream_deepgram
     from app.voice_pipeline import pipecat_turn_events
 
     # Exercise the worker's turn runner through the public audio route while
     # keeping this single-process fixture independent of a Redis installation.
-    monkeypatch.setattr("app.deepgram_audio.turn_events", pipecat_turn_events)
+    monkeypatch.setattr(
+        "app.deepgram_audio.stream_deepgram",
+        partial(stream_deepgram, turn_runner=pipecat_turn_events),
+    )
     llm = create_connection(client)
     speech = create_connection(client, "speech")
     client.put(

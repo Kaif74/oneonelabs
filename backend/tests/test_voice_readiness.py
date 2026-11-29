@@ -66,7 +66,14 @@ def test_bound_connections_are_ready_and_report_the_model(client, provider_http)
     assert body["llm_model"] == "test-model"
 
 
-def test_unusable_assigned_speech_is_reported_distinctly(client, engine, provider_http):
+def test_unusable_assigned_speech_is_reported_distinctly(
+    client, engine, monkeypatch, provider_http
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("ONEONE_ALLOW_LOCAL_AUDIO", "true")
+    monkeypatch.setattr("app.voice_readiness.audio_available", lambda _: True)
+    get_settings.cache_clear()
     llm = create_connection(client, "llm")
     speech = create_connection(client, "speech")
     _bind(client, llm=llm["id"], speech=speech["id"])
@@ -104,3 +111,47 @@ def test_blank_language_adds_no_instruction():
     agent = Agent(id="agent_blank", workspace_id="ws_demo", name="Plain", language="")
     messages = _provider_messages(agent, [], [])
     assert "Reply in" not in messages[0]["content"]
+
+
+def test_installation_llm_passes_preflight_and_socket_admission(client, monkeypatch, provider_http):
+    from app.core.config import get_settings
+    from app.deepgram_audio import VoiceClose
+    from tests.test_byok import ORIGIN, start, ticket
+
+    monkeypatch.setenv("ONEONE_ALLOW_INSTALLATION_LLM", "true")
+    monkeypatch.setenv("ONEONE_LLM_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("ONEONE_LLM_MODEL", "installation-model")
+    get_settings.cache_clear()
+    speech = create_connection(client, "speech")
+    _bind(client, speech=speech["id"])
+
+    async def stream(io, *_args):
+        await io.send_json({"type": "audio.ready"})
+        return VoiceClose(reason="ended")
+
+    monkeypatch.setattr("app.deepgram_audio.stream_deepgram", stream)
+    readiness = _readiness(client)
+    assert readiness["ready"]
+    assert readiness["llm_model"] == "installation-model"
+    session_id = start(client)
+    with client.websocket_connect(
+        f"/api/v1/runtime/sessions/{session_id}/audio",
+        headers=ORIGIN.copy(),
+        subprotocols=ticket(client, session_id, "audio"),
+    ) as socket:
+        assert socket.receive_json()["type"] == "audio.ready"
+
+
+def test_disabled_audio_reports_not_ready(client, monkeypatch, provider_http):
+    from app.core.config import get_settings
+
+    llm = create_connection(client)
+    speech = create_connection(client, "speech")
+    _bind(client, llm=llm["id"], speech=speech["id"])
+    monkeypatch.setenv("ONEONE_AUDIO_ENABLED", "false")
+    get_settings.cache_clear()
+
+    body = _readiness(client)
+    assert not body["ready"]
+    assert body["code"] == "audio_disabled"
+    assert body["llm_model"] == "test-model"

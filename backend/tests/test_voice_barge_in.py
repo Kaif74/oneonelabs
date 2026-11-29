@@ -24,38 +24,84 @@ def test_short_or_backchannel_interims_are_ignored(text: str) -> None:
     assert _is_deliberate_interim(text) is False
 
 
-def test_interrupt_stops_local_flite_synthesis(monkeypatch) -> None:
+def test_interrupt_stops_local_reply_waiting_for_model(monkeypatch) -> None:
     audio_pipeline = pytest.importorskip("app.audio_pipeline", exc_type=ImportError)
-    from pipecat.frames.frames import TextFrame
-    from pipecat.processors.frame_processor import FrameDirection
+    import threading
 
-    interrupted = asyncio.Event()
-    pushed: list[object] = []
-    emitted: list[str] = []
+    generating = threading.Event()
+    release = threading.Event()
+    output = []
+    rendered = []
 
-    async def emit(event):  # noqa: ANN001 - test double
-        emitted.append(event["type"])
+    async def emit(event):
+        output.append(event["type"])
 
-    processor = audio_pipeline.FliteTTSProcessor(
-        emit=emit, voice="slt", sample_rate=16000, interrupted=interrupted
-    )
+    async def send_audio(data):
+        output.append(data)
 
-    async def record(frame, direction=None):  # noqa: ANN001 - test double
-        pushed.append(frame)
+    def fake_reply(*args):
+        generating.set()
+        assert release.wait(3)
+        return {"message": {"text": "reply"}}
 
-    processor.push_frame = record  # type: ignore[assignment]
-    pcm = b"\x00\x01" * 16000  # ten 3200-byte chunks
+    def fake_synthesize(text, *_args):
+        rendered.append(text)
+        return b"\x00\x01" * 512
 
-    def fake_synthesize(*_args):  # noqa: ANN002 - test double
-        # The interrupt lands while synthesis is still running.
-        interrupted.set()
-        return pcm
-
+    monkeypatch.setattr(audio_pipeline, "run_runtime_turn", fake_reply)
     monkeypatch.setattr(audio_pipeline, "synthesize_pcm", fake_synthesize)
 
-    asyncio.run(processor.process_frame(TextFrame(text="hello"), FrameDirection.DOWNSTREAM))
+    async def run():
+        pipeline = audio_pipeline.LocalAudioPipeline(
+            engine=None, session_id="session", emit=emit, send_audio=send_audio
+        )
+        await pipeline.start()
+        try:
+            await pipeline.push_text("first reply")
+            assert await asyncio.to_thread(generating.wait, 2)
+            await pipeline.interrupt()
+            release.set()
+            await pipeline.push_text("follow-up")
+        finally:
+            release.set()
+            await pipeline.stop()
 
-    audio_frames = [f for f in pushed if isinstance(f, audio_pipeline.TTSAudioRawFrame)]
-    assert audio_frames == []
-    assert any(isinstance(f, audio_pipeline.TTSStoppedFrame) for f in pushed)
-    assert "audio.started" in emitted
+    asyncio.run(run())
+
+    assert rendered == ["reply"]
+    assert output.count("audio.started") == 1
+    assert output.count("audio.completed") == 1
+    assert output.count(b"\x00\x01" * 512) == 1
+
+
+def test_local_sink_discards_audio_already_queued_when_stopped() -> None:
+    audio_pipeline = pytest.importorskip("app.audio_pipeline", exc_type=ImportError)
+    from pipecat.processors.frame_processor import FrameDirection
+
+    output = []
+
+    async def emit(event):
+        output.append(event["type"])
+
+    async def send_audio(data):
+        output.append(data)
+
+    async def run():
+        playback = audio_pipeline.LocalPlayback()
+        sink = audio_pipeline.WebSocketAudioSink(
+            emit=emit, send_audio=send_audio, playback=playback
+        )
+        await sink.interrupt()
+        await sink.process_frame(
+            audio_pipeline.LocalAudioBoundary(generation=0, started=True, sample_rate=16000),
+            FrameDirection.DOWNSTREAM,
+        )
+        await sink.process_frame(
+            audio_pipeline.LocalAudioFrame(
+                generation=0, audio=b"\0\1", sample_rate=16000, num_channels=1
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+
+    asyncio.run(run())
+    assert output == ["audio.interrupted"]

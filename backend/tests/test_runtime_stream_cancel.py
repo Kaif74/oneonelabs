@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import httpx
+
+from app import runtime
 from app.runtime_stream import turn_events
 
 
@@ -69,3 +73,65 @@ def test_cancelled_turn_does_not_commit_or_repeat_a_tool(monkeypatch):
     assert state["tools"] == 1
     assert state["commits"] == 0
     assert [event["type"] for event in events] == ["assistant.delta"]
+
+
+def test_model_deltas_flow_when_all_voice_turn_threads_are_busy(monkeypatch):
+    opened = []
+    settings = SimpleNamespace(
+        allow_installation_llm=True,
+        llm_api_key="",
+        llm_base_url="https://example.com",
+        llm_timeout_seconds=2,
+    )
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+    def process(*_args, on_delta, check_cancelled):
+        runtime._post_completion({}, settings, on_delta)
+        return SimpleNamespace(model_dump=lambda **_: {})
+
+    async def run():
+        all_opened = asyncio.Event()
+
+        async def provider(request):
+            opened.append(request)
+            if len(opened) == 2:
+                all_opened.set()
+            await all_opened.wait()
+            return httpx.Response(
+                200, text='data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+            )
+
+        monkeypatch.setattr(
+            "app.runtime._voice_http_client",
+            lambda _: httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+        )
+
+        async def consume(session_id):
+            return [
+                event
+                async for event in turn_events(
+                    None, session_id, "workspace", "hello", cancellable_llm=True
+                )
+            ]
+
+        async with asyncio.timeout(2):
+            return await asyncio.gather(consume("a"), consume("b"))
+
+    monkeypatch.setattr("app.runtime_stream.TenantSession", lambda *_a, **_k: Session())
+    monkeypatch.setattr(
+        "app.runtime_stream.resolve_runtime", lambda *_: SimpleNamespace(agent_id="agent")
+    )
+    monkeypatch.setattr("app.runtime_stream.resolve_agent", lambda *_: object())
+    monkeypatch.setattr("app.runtime_stream.process_message", process)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        monkeypatch.setattr("app.runtime_stream._voice_turn_executor", executor)
+        assert (
+            asyncio.run(run())
+            == [[{"type": "assistant.delta", "text": "hi"}, {"type": "assistant.completed"}]] * 2
+        )

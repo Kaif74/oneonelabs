@@ -21,11 +21,8 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InputAudioRawFrame,
-    TextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
-    TTSStartedFrame,
-    TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import WorkerRunner
@@ -65,6 +62,29 @@ class SessionEndedFrame(Frame):
     """Deliver the terminal event after the reply's PCM reaches the sink."""
 
     session_id: str = ""
+
+
+@dataclass
+class LocalReplyFrame(Frame):
+    text: str = ""
+    generation: int = 0
+
+
+@dataclass
+class LocalAudioFrame(TTSAudioRawFrame):
+    generation: int = 0
+
+
+@dataclass
+class LocalAudioBoundary(Frame):
+    generation: int = 0
+    started: bool = False
+    sample_rate: int = 0
+
+
+@dataclass
+class LocalPlayback:
+    generation: int = 0
 
 
 def pcm_level(audio: bytes) -> float:
@@ -214,11 +234,13 @@ class RuntimeReplyProcessor(FrameProcessor):
         engine: Engine,
         session_id: str,
         emit: EmitEvent,
+        playback: LocalPlayback,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._engine = engine
         self._session_id = session_id
+        self._playback = playback
         self._emit = emit
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -243,6 +265,7 @@ class RuntimeReplyProcessor(FrameProcessor):
         await self.push_frame(frame, direction)
 
     async def _reply(self, text: str, direction: FrameDirection) -> None:
+        generation = self._playback.generation
         await self._emit({"type": "assistant.started"})
         try:
             reply = await asyncio.to_thread(run_runtime_turn, self._engine, self._session_id, text)
@@ -254,7 +277,9 @@ class RuntimeReplyProcessor(FrameProcessor):
             await self._emit({"type": "assistant.delta", "text": chunk})
 
         await self._emit({"type": "assistant.completed", **reply})
-        await self.push_frame(TextFrame(text=reply["message"]["text"]), direction)
+        await self.push_frame(
+            LocalReplyFrame(text=reply["message"]["text"], generation=generation), direction
+        )
         if reply.get("session_status") == "ended":
             await self.push_frame(SessionEndedFrame(session_id=self._session_id), direction)
 
@@ -268,65 +293,85 @@ class FliteTTSProcessor(FrameProcessor):
         emit: EmitEvent,
         voice: str,
         sample_rate: int,
-        interrupted: asyncio.Event,
+        playback: LocalPlayback,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._emit = emit
         self._voice = voice
         self._sample_rate = sample_rate
-        self._interrupted = interrupted
+        self._playback = playback
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if not isinstance(frame, TextFrame):
+        if not isinstance(frame, LocalReplyFrame):
             await self.push_frame(frame, direction)
             return
 
         text = frame.text.strip()
-        if not text:
+        if not text or frame.generation != self._playback.generation:
             return
-        # A new reply consumes any pending interrupt so it is not cut short.
-        self._interrupted.clear()
         try:
             audio = await asyncio.to_thread(synthesize_pcm, text, self._voice, self._sample_rate)
         except Exception as exc:  # noqa: BLE001 - report synthesis failures over the socket
             await self._emit({"type": "error", "detail": f"Speech synthesis failed: {exc}"})
             return
-        if not audio:
+        if not audio or frame.generation != self._playback.generation:
             return
 
-        await self._emit({"type": "audio.started", "sample_rate": self._sample_rate})
-        await self.push_frame(TTSStartedFrame(), direction)
+        await self.push_frame(
+            LocalAudioBoundary(
+                generation=frame.generation, started=True, sample_rate=self._sample_rate
+            ),
+            direction,
+        )
         for index in range(0, len(audio), _TTS_CHUNK_BYTES):
-            if self._interrupted.is_set():
+            if frame.generation != self._playback.generation:
                 break
             await self.push_frame(
-                TTSAudioRawFrame(
+                LocalAudioFrame(
+                    generation=frame.generation,
                     audio=audio[index : index + _TTS_CHUNK_BYTES],
                     sample_rate=self._sample_rate,
                     num_channels=1,
                 ),
                 direction,
             )
-        await self.push_frame(TTSStoppedFrame(), direction)
+        await self.push_frame(LocalAudioBoundary(generation=frame.generation), direction)
 
 
 class WebSocketAudioSink(FrameProcessor):
     """Forward synthesized audio to the WebSocket and signal end of playback."""
 
-    def __init__(self, *, emit: EmitEvent, send_audio: SendAudio, **kwargs) -> None:
+    def __init__(
+        self, *, emit: EmitEvent, send_audio: SendAudio, playback: LocalPlayback, **kwargs
+    ) -> None:
         super().__init__(**kwargs)
         self._emit = emit
         self._send_audio = send_audio
+        self._playback = playback
+        self._send_lock = asyncio.Lock()
+
+    async def interrupt(self, request_id: str | None = None) -> None:
+        self._playback.generation += 1
+        async with self._send_lock:
+            event = {"type": "audio.interrupted"}
+            if request_id is not None:
+                event["request_id"] = request_id
+            await self._emit(event)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if isinstance(frame, TTSAudioRawFrame):
-            await self._send_audio(frame.audio)
-            return
-        if isinstance(frame, TTSStoppedFrame):
-            await self._emit({"type": "audio.completed"})
+        if isinstance(frame, (LocalAudioFrame, LocalAudioBoundary)):
+            async with self._send_lock:
+                if frame.generation != self._playback.generation:
+                    return
+                if isinstance(frame, LocalAudioFrame):
+                    await self._send_audio(frame.audio)
+                elif frame.started:
+                    await self._emit({"type": "audio.started", "sample_rate": frame.sample_rate})
+                else:
+                    await self._emit({"type": "audio.completed"})
             return
         if isinstance(frame, SessionEndedFrame):
             await self._emit(
@@ -351,7 +396,8 @@ class LocalAudioPipeline:
         send_audio: SendAudio,
     ) -> None:
         settings = get_settings()
-        self._interrupted = asyncio.Event()
+        self._playback = LocalPlayback()
+        self._sink = WebSocketAudioSink(emit=emit, send_audio=send_audio, playback=self._playback)
         self._worker = PipelineWorker(
             Pipeline(
                 [
@@ -368,14 +414,15 @@ class LocalAudioPipeline:
                         engine=engine,
                         session_id=session_id,
                         emit=emit,
+                        playback=self._playback,
                     ),
                     FliteTTSProcessor(
                         emit=emit,
                         voice=settings.tts_voice,
                         sample_rate=settings.audio_sample_rate,
-                        interrupted=self._interrupted,
+                        playback=self._playback,
                     ),
-                    WebSocketAudioSink(emit=emit, send_audio=send_audio),
+                    self._sink,
                 ]
             ),
             params=PipelineParams(
@@ -425,12 +472,13 @@ class LocalAudioPipeline:
 
         if not text.strip() or self._stopped:
             return
-        await self._worker.queue_frame(TextFrame(text=text.strip()))
+        await self._worker.queue_frame(
+            LocalReplyFrame(text=text.strip(), generation=self._playback.generation)
+        )
 
-    async def interrupt(self) -> None:
-        """Stop the current reply's synthesis; the next reply clears the flag."""
-
-        self._interrupted.set()
+    async def interrupt(self, request_id: str | None = None) -> None:
+        """Stop current and queued audio from replies already in progress."""
+        await self._sink.interrupt(request_id)
 
     async def stop(self) -> None:
         if self._stopped:

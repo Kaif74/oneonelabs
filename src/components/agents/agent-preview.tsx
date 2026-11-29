@@ -114,7 +114,8 @@ export function AgentPreviewProvider({
   // play. ``audio.started`` opens the window; an interrupt or completion closes
   // it so a late packet from a stopped reply stays silent.
   const liveAudioRef = React.useRef(false);
-  const audioGenerationRef = React.useRef(0);
+  const stopSequenceRef = React.useRef(0);
+  const pendingStopRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -161,6 +162,7 @@ export function AgentPreviewProvider({
     mutedRef.current = false;
     hangupAfterAudioRef.current = false;
     liveAudioRef.current = false;
+    pendingStopRef.current = null;
     setSpeaking(false);
   }
 
@@ -179,8 +181,10 @@ export function AgentPreviewProvider({
     playerRef.current?.stop();
     setSpeaking(false);
     const socket = socketRef.current;
-    if (audioMode && socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "interrupt" }));
+    if (audioMode && socket?.readyState === WebSocket.OPEN && pendingStopRef.current === null) {
+      const requestId = String(++stopSequenceRef.current);
+      pendingStopRef.current = requestId;
+      socket.send(JSON.stringify({ type: "interrupt", request_id: requestId }));
     }
   }
 
@@ -228,6 +232,7 @@ export function AgentPreviewProvider({
     }
 
     socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
+      if (socketRef.current !== socket) return;
       if (typeof event.data !== "string") {
         if (voice && liveAudioRef.current) playerRef.current?.play(event.data);
         return;
@@ -284,13 +289,13 @@ export function AgentPreviewProvider({
           }
         }
       } else if (payload.type === "audio.started") {
+        // An old start can already be on the wire when the user presses Stop.
+        if (pendingStopRef.current !== null) return;
         liveAudioRef.current = true;
-        if (typeof payload.generation === "number") {
-          audioGenerationRef.current = payload.generation;
-        }
         setSpeaking(true);
       } else if (payload.type === "audio.interrupted") {
         liveAudioRef.current = false;
+        if (payload.request_id === pendingStopRef.current) pendingStopRef.current = null;
         playerRef.current?.stop();
         setSpeaking(false);
         setPendingReply(false);
@@ -327,6 +332,7 @@ export function AgentPreviewProvider({
     socket.onclose = () => {
       if (socketRef.current !== socket) return;
       socketRef.current = null;
+      pendingStopRef.current = null;
       audioReadyRef.current = false;
       if (voice) stopMicrophone();
       setSpeaking(false);
@@ -601,7 +607,7 @@ export function AgentPreviewProvider({
                       className="mt-3 max-w-[330px] rounded-lg border border-warning/25 bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning"
                     >
                       <span>{readinessIssue.detail}</span>{" "}
-                      <Link href="/settings" className="font-medium underline">
+                      <Link href="/settings?section=providers" className="font-medium underline">
                         Open AI connections
                       </Link>
                     </div>

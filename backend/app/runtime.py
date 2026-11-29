@@ -6,7 +6,9 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -30,7 +32,7 @@ from app.models import (
     Tool,
     utcnow,
 )
-from app.provider_network import PublicProviderTransport
+from app.provider_network import AsyncPublicProviderTransport, PublicProviderTransport
 from app.schemas import (
     KnowledgeSearchHit,
     RuntimeProvider,
@@ -58,6 +60,8 @@ _MAX_TOOL_ROUNDS = 4
 logger = logging.getLogger("oneone.runtime")
 _installation_client: httpx.Client | None = None
 _llm_clients_lock = threading.Lock()
+# Voice turns run the HTTP request on their transport loop so barge-in can cancel it.
+voice_llm_request: ContextVar[Callable | None] = ContextVar("voice_llm_request", default=None)
 
 
 def _installation_llm_client() -> httpx.Client:
@@ -315,9 +319,7 @@ def start_session(
     with execution_config(snapshot):
         workflow = load_workflow(session, agent.id)
     workflow_state = initial_state(workflow) if workflow is not None else {}
-    session_deadline_at = now + timedelta(
-        seconds=get_settings().runtime_session_max_seconds
-    )
+    session_deadline_at = now + timedelta(seconds=get_settings().runtime_session_max_seconds)
     transcript: list[dict[str, Any]] = []
     if agent.first_message.strip():
         transcript.append(_transcript_item("agent", agent.first_message, 0))
@@ -525,6 +527,11 @@ def _post_completion(
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     timeout = settings.llm_timeout_seconds
     try:
+        run_voice_request = voice_llm_request.get()
+        if run_voice_request is not None:
+            return run_voice_request(
+                partial(_async_completion, url, headers, payload, settings), on_delta is not None
+            )
         # The public transport rewrites URLs to pinned IPs. Keep its lifetime
         # within one request so a socket cannot be reused for a different hostname.
         client_context = (
@@ -549,59 +556,108 @@ def _post_completion(
         ) from exc
 
 
+def _voice_http_client(settings) -> httpx.AsyncClient:
+    transport = None if settings.allow_installation_llm else AsyncPublicProviderTransport()
+    return httpx.AsyncClient(follow_redirects=False, trust_env=False, transport=transport)
+
+
+async def _async_completion(url, headers, payload, settings, on_delta) -> dict[str, Any]:
+    async with _voice_http_client(settings) as client:
+        if on_delta is None:
+            response = await client.post(
+                url, headers=headers, json=payload, timeout=settings.llm_timeout_seconds
+            )
+            response.raise_for_status()
+            return response.json()["choices"][0]["message"]
+
+        parser = _completion_parser()
+        next(parser)
+        async with client.stream(
+            "POST",
+            url,
+            headers=headers,
+            json={**payload, "stream": True},
+            timeout=settings.llm_timeout_seconds,
+        ) as response:
+            response.raise_for_status()
+            try:
+                async for line in response.aiter_lines():
+                    piece = parser.send(line)
+                    if piece:
+                        await on_delta(piece)
+                parser.send(None)
+            except StopIteration as done:
+                return done.value
+
+
 def _stream_completion(client, url, headers, payload, on_delta, timeout=None) -> dict[str, Any]:
-    content = ""
-    calls: dict[int, dict] = {}
-    finished = False
+    parser = _completion_parser()
+    next(parser)
     with client.stream(
         "POST", url, headers=headers, json={**payload, "stream": True}, timeout=timeout
     ) as response:
         response.raise_for_status()
-        for line in response.iter_lines():
-            if len(line) > 100_000:
-                raise RuntimeProviderError("Provider stream event is too large")
-            if not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if raw == "[DONE]":
-                finished = True
-                break
-            data = json.loads(raw)
-            if data.get("error"):
-                raise RuntimeProviderError("Provider stream failed")
-            choices = data.get("choices") or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta = choice.get("delta") or {}
-            piece = delta.get("content") or ""
-            if piece:
-                content += piece
-                if len(content) > 32_000:
-                    raise RuntimeProviderError("Provider reply is too large")
-                on_delta(piece)
-            for fragment in delta.get("tool_calls") or []:
-                index = fragment["index"]
-                if index not in calls and len(calls) >= 8:
-                    raise RuntimeProviderError("Too many tool calls in one turn")
-                call = calls.setdefault(
-                    index,
-                    {
-                        "id": "",
-                        "type": "function",
-                        "function": {
-                            "name": "",
-                            "arguments": "",
-                        },
+        try:
+            for line in response.iter_lines():
+                piece = parser.send(line)
+                if piece:
+                    on_delta(piece)
+            parser.send(None)
+        except StopIteration as done:
+            return done.value
+
+
+def _completion_parser():
+    content = ""
+    calls: dict[int, dict] = {}
+    finished = False
+    emitted = None
+    while (line := (yield emitted)) is not None:
+        emitted = None
+        if len(line) > 100_000:
+            raise RuntimeProviderError("Provider stream event is too large")
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == "[DONE]":
+            finished = True
+            break
+        data = json.loads(raw)
+        if data.get("error"):
+            raise RuntimeProviderError("Provider stream failed")
+        choices = data.get("choices") or []
+        if not choices:
+            continue
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        piece = delta.get("content") or ""
+        if piece:
+            content += piece
+            if len(content) > 32_000:
+                raise RuntimeProviderError("Provider reply is too large")
+            emitted = piece
+        for fragment in delta.get("tool_calls") or []:
+            index = fragment["index"]
+            if index not in calls and len(calls) >= 8:
+                raise RuntimeProviderError("Too many tool calls in one turn")
+            call = calls.setdefault(
+                index,
+                {
+                    "id": "",
+                    "type": "function",
+                    "function": {
+                        "name": "",
+                        "arguments": "",
                     },
-                )
-                call["id"] += fragment.get("id", "")
-                for key in ("name", "arguments"):
-                    call["function"][key] += (fragment.get("function") or {}).get(key, "")
-                    if len(call["function"][key]) > 16_000:
-                        raise RuntimeProviderError("Tool arguments are too large")
-            if choice.get("finish_reason"):
-                finished = True
+                },
+            )
+            call["id"] += fragment.get("id", "")
+            for key in ("name", "arguments"):
+                call["function"][key] += (fragment.get("function") or {}).get(key, "")
+                if len(call["function"][key]) > 16_000:
+                    raise RuntimeProviderError("Tool arguments are too large")
+        if choice.get("finish_reason"):
+            finished = True
     if not finished:
         raise RuntimeProviderError("Provider stream ended before completion")
     return {"content": content, "tool_calls": list(calls.values())}

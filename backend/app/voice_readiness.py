@@ -17,6 +17,7 @@ from app.audio import audio_available
 from app.core.config import Settings, get_settings
 from app.provider_connections import runtime_connection
 
+AUDIO_DISABLED = "audio_disabled"
 LLM_MISSING = "llm_missing"
 LLM_UNAVAILABLE = "llm_unavailable"
 LLM_UNCONFIGURED = "llm_unconfigured"
@@ -73,12 +74,22 @@ def preview_readiness(
         else None
     )
 
+    if not settings.audio_enabled:
+        return VoiceReadiness(
+            False,
+            AUDIO_DISABLED,
+            "Audio is disabled by the administrator",
+            llm_connection_id,
+            speech_connection_id,
+            False,
+            bound_model or installation_model,
+        )
+
     if llm_error:
         return VoiceReadiness(
             False,
             LLM_UNAVAILABLE,
-            "The LLM connection assigned to this agent is unavailable. "
-            f"{_ASSIGNMENT_HINT}",
+            f"The LLM connection assigned to this agent is unavailable. {_ASSIGNMENT_HINT}",
             llm_connection_id,
             speech_connection_id,
             local_fallback,
@@ -110,21 +121,10 @@ def preview_readiness(
 
     effective_model = bound_model or installation_model
     if speech_error:
-        if local_fallback:
-            return VoiceReadiness(
-                True,
-                None,
-                None,
-                llm_connection_id,
-                speech_connection_id,
-                True,
-                effective_model,
-            )
         return VoiceReadiness(
             False,
             SPEECH_UNAVAILABLE,
-            "The speech connection assigned to this agent is unavailable. "
-            f"{_ASSIGNMENT_HINT}",
+            f"The speech connection assigned to this agent is unavailable. {_ASSIGNMENT_HINT}",
             llm_connection_id,
             speech_connection_id,
             False,
@@ -154,6 +154,7 @@ def preview_readiness(
 
 
 __all__ = [
+    "AUDIO_DISABLED",
     "LLM_MISSING",
     "LLM_UNAVAILABLE",
     "LLM_UNCONFIGURED",

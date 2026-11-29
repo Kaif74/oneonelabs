@@ -68,8 +68,15 @@ def test_interim_transcript_stops_the_reply(client, monkeypatch, provider_http):
     async def events(engine, session_id, workspace_id, text, **options):
         yield {
             "type": "assistant.completed",
-            "message": {"id": "m", "role": "agent", "text": text, "time": "",
-                        "tool_name": None, "tool_status": None, "latency_ms": None},
+            "message": {
+                "id": "m",
+                "role": "agent",
+                "text": text,
+                "time": "",
+                "tool_name": None,
+                "tool_status": None,
+                "latency_ms": None,
+            },
             "citations": [],
             "tool_calls": [],
             "guardrails": [],
@@ -95,17 +102,20 @@ def test_interim_transcript_stops_the_reply(client, monkeypatch, provider_http):
             event = ws.receive()
             if event.get("text") and json.loads(event["text"])["type"] == "audio.started":
                 break
-        # The caller starts speaking over the greeting; the interim transcript is
-        # deliberate, so the reply stops now rather than at the final segment.
-        sockets["stt"].queue.put_nowait(
-            json.dumps(
-                {
-                    "type": "Results",
-                    "is_final": False,
-                    "channel": {"alternatives": [{"transcript": "wait"}]},
-                }
+        stt = sockets["stt"].queue
+        stt.put_nowait(json.dumps({"type": "SpeechStarted"}))
+        # One tentative hypothesis is superseded. Only the later repeated
+        # prefix is stable enough to interrupt before a final transcript.
+        for text in ("echo", "", "wait", "wait please"):
+            stt.put_nowait(
+                json.dumps(
+                    {
+                        "type": "Results",
+                        "is_final": False,
+                        "channel": {"alternatives": [{"transcript": text}]},
+                    }
+                )
             )
-        )
         interrupted_generation = None
         while interrupted_generation is None:
             raw = ws.receive()
@@ -114,7 +124,139 @@ def test_interim_transcript_stops_the_reply(client, monkeypatch, provider_http):
                 if event["type"] == "audio.interrupted":
                     interrupted_generation = event.get("generation")
         assert interrupted_generation >= 1
+        assert stt.empty()
         ws.send_json({"type": "end"})
         with pytest.raises(WebSocketDisconnect):
             while True:
                 ws.receive_json()
+
+
+@pytest.mark.parametrize("use_worker_pipeline", [False, True])
+def test_follow_up_waits_for_interrupted_runtime_to_release_lock(
+    client, engine, monkeypatch, provider_http, use_worker_pipeline
+):
+    import httpx
+
+    from app.deepgram_audio import stream_deepgram
+
+    if use_worker_pipeline:
+        pytest.importorskip("pipecat")
+        from app.voice_pipeline import pipecat_turn_events
+
+        turn_runner = pipecat_turn_events
+    else:
+        turn_runner = None
+
+    llm = create_connection(client)
+    speech = create_connection(client, "speech")
+    client.put(
+        f"{BASE}/agents/{AGENT}",
+        json={"llm_connection_id": llm["id"], "speech_connection_id": speech["id"]},
+    ).raise_for_status()
+    session_id = start(client)
+
+    async def run():
+        incoming = asyncio.Queue()
+        completed = asyncio.Event()
+        read_started = asyncio.Event()
+        read_cancelled = asyncio.Event()
+        requested = []
+        errors = []
+
+        class BlockedResponse(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                read_started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    read_cancelled.set()
+                yield b""
+
+        async def provider(request):
+            payload = json.loads(request.content)
+            user = next(m["content"] for m in reversed(payload["messages"]) if m["role"] == "user")
+            requested.append(user)
+            if len(requested) == 1:
+                return httpx.Response(200, stream=BlockedResponse())
+            return httpx.Response(
+                200,
+                text='data: {"choices":[{"delta":{"content":"Follow-up answer."}}]}\n\n'
+                "data: [DONE]\n\n",
+            )
+
+        class IO:
+            async def receive(self):
+                return await incoming.get()
+
+            async def send_json(self, event):
+                if event["type"] == "error":
+                    errors.append(event)
+                    completed.set()
+                elif event["type"] == "assistant.completed":
+                    completed.set()
+
+            async def send_bytes(self, _data):
+                pass
+
+        class SpeechSocket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await asyncio.Future()
+
+            async def send(self, _data):
+                pass
+
+        def send_text(text):
+            incoming.put_nowait(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps({"type": "user_message", "text": text}),
+                }
+            )
+
+        monkeypatch.setattr(
+            "app.runtime._voice_http_client",
+            lambda _: httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+        )
+        monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
+        monkeypatch.setattr("app.deepgram_audio.connect", lambda *_a, **_k: SpeechSocket())
+        monkeypatch.setattr("app.deepgram_audio.build_silero_gate", lambda: None)
+        monkeypatch.setattr(
+            "app.deepgram_audio.load_payload", lambda *_a: {"transcript": [], "turn_count": 0}
+        )
+        transport = asyncio.create_task(
+            stream_deepgram(
+                IO(),
+                engine,
+                session_id,
+                "ws_demo",
+                {"key": "test", "voice": "aura-2-asteria-en"},
+                turn_runner=turn_runner,
+            )
+        )
+        try:
+            send_text("First request")
+            await asyncio.wait_for(read_started.wait(), timeout=5)
+            send_text("Follow-up")
+            await asyncio.wait_for(completed.wait(), timeout=3)
+            assert read_cancelled.is_set()
+            assert requested == ["First request", "Follow-up"]
+            assert errors == []
+        finally:
+            incoming.put_nowait({"type": "websocket.disconnect"})
+            await asyncio.wait_for(transport, timeout=5)
+
+    asyncio.run(run())
+    detail = client.get(f"/api/v1/runtime/sessions/{session_id}").json()
+    assert detail["turn_count"] == 1
+    assert [item["text"] for item in detail["transcript"] if item["role"] == "user"] == [
+        "Follow-up"
+    ]

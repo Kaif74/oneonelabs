@@ -1,8 +1,10 @@
 import asyncio
 import importlib.util
 import json
+import logging
 from typing import Annotated
 
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
 from sqlalchemy.engine import Engine
@@ -10,7 +12,7 @@ from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
-from app.audio import audio_available, audio_status
+from app.audio import audio_status
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.limits import release_socket
@@ -40,6 +42,7 @@ from app.schemas import (
 from app.session_access import PROTOCOL, TicketRead, authorize_socket, issue_ticket
 
 router = APIRouter(tags=["runtime"], prefix="/runtime")
+logger = logging.getLogger(__name__)
 
 
 async def _close_browser_socket(websocket: WebSocket, code: int = 1000) -> None:
@@ -59,25 +62,14 @@ async def _close_browser_socket(websocket: WebSocket, code: int = 1000) -> None:
         pass
 
 
-def _finalize_audio_session(websocket: WebSocket, session_id: str, engine) -> None:
-    """Release the lease and finalize the session synchronously.
-
-    A client disconnect cancels the handler before the transport can call
-    ``finish_audio``; doing this work synchronously in the ``finally`` means the
-    lease release and session finalization cannot be skipped by that
-    cancellation. ``end_session`` is idempotent.
-    """
-
-    token = websocket.scope.get("oneone_socket_lease")
-    if token:
-        release_socket(session_id, token)
-    try:
-        _end_for_websocket(engine, session_id)
-    except LookupError:
-        pass
-    except Exception:  # noqa: BLE001 - cleanup must never mask the close
-        pass
-
+def _finalize_audio_session(engine: Engine, session_id: str, workspace_id: str) -> None:
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        runtime = session.exec(
+            select(RuntimeSession).where(RuntimeSession.id == session_id).with_for_update()
+        ).first()
+        # Worker sessions are finalized by the gateway, worker or lease recovery.
+        if runtime is not None and runtime.voice_worker_id is None:
+            end_session(session, runtime)
 
 
 def get_runtime_or_404(session: Session, session_id: str) -> RuntimeSession:
@@ -409,21 +401,35 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
 @router.websocket("/sessions/{session_id}/audio")
 async def stream_audio(websocket: WebSocket, session_id: str) -> None:
     engine = websocket.app.state.engine
+    workspace_id = None
     try:
         async with asyncio.timeout(900):
-            await _stream_audio(websocket, session_id)
+            workspace_id = await run_in_threadpool(authorize_socket, websocket, session_id, "audio")
+            if workspace_id is None:
+                await _close_browser_socket(websocket, 4403)
+                return
+            await _stream_audio(websocket, session_id, workspace_id)
+    except WebSocketDisconnect:
+        pass
     finally:
-        # A client disconnect cancels this handler. Release the lease and
-        # finalize synchronously so cancellation cannot skip them, then close
-        # through the guarded path.
-        _finalize_audio_session(websocket, session_id, engine)
-        try:
-            await _close_browser_socket(websocket)
-        except asyncio.CancelledError:
-            pass
+        with CancelScope(shield=True):
+            try:
+                if workspace_id is not None:
+                    await run_in_threadpool(
+                        _finalize_audio_session, engine, session_id, workspace_id
+                    )
+            except Exception:  # noqa: BLE001 - releasing the socket lease must still run
+                logger.exception("Audio session finalization failed for %s", session_id)
+            finally:
+                try:
+                    token = websocket.scope.get("oneone_socket_lease")
+                    if token:
+                        await run_in_threadpool(release_socket, session_id, token)
+                finally:
+                    await _close_browser_socket(websocket)
 
 
-async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
+async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str) -> None:
     """Bidirectional PCM16 audio for the live preview.
 
     Client -> server: raw little-endian PCM16, mono, 16 kHz binary frames, plus
@@ -436,83 +442,53 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
     """
     engine = websocket.app.state.engine
     settings = get_settings()
-    workspace_id = await run_in_threadpool(authorize_socket, websocket, session_id, "audio")
-    if workspace_id is None:
-        await _close_browser_socket(websocket, 4403)
-        return
     await websocket.accept(subprotocol=PROTOCOL)
 
     from app.deepgram_audio import (
         BrowserVoiceIO,
         finish_audio,
+        session_voice_readiness,
         speech_config,
-        speech_connection_available,
         stream_deepgram,
     )
 
-    if not settings.audio_enabled:
-        await websocket.send_json(
-            {"type": "error", "detail": "Audio is disabled by the administrator"}
+    try:
+        readiness = await run_in_threadpool(
+            session_voice_readiness, engine, session_id, workspace_id
         )
+    except LookupError:
+        await websocket.send_json({"type": "error", "detail": "Runtime session not found"})
+        await _close_browser_socket(websocket, 4404)
+        return
+    if not readiness.ready:
+        await websocket.send_json({"type": "error", "detail": readiness.detail})
         await _close_browser_socket(websocket, 4403)
         return
 
-    if settings.voice_worker_enabled:
-        try:
-            has_speech = await run_in_threadpool(
-                speech_connection_available, engine, session_id, workspace_id
-            )
-        except LookupError:
-            await websocket.send_json({"type": "error", "detail": "Runtime session not found"})
-            await _close_browser_socket(websocket, 4404)
-            return
-        except (ValueError, RuntimeError):
-            await websocket.send_json(
-                {"type": "error", "detail": "Assigned speech connection is unavailable"}
-            )
-            await _close_browser_socket(websocket, 4403)
-            return
-        if has_speech:
+    if readiness.speech_connection_id is not None:
+        if settings.voice_worker_enabled:
             from app.voice_gateway import relay_voice_session
 
             await relay_voice_session(websocket, engine, session_id, workspace_id)
             return
 
-    try:
-        config = await run_in_threadpool(speech_config, engine, session_id, workspace_id)
-    except (ValueError, RuntimeError):
-        await websocket.send_json(
-            {"type": "error", "detail": "Assigned speech connection is unavailable"}
-        )
-        await _close_browser_socket(websocket, 4403)
-        return
-    if config:
+        try:
+            config = await run_in_threadpool(speech_config, engine, session_id, workspace_id)
+        except (ValueError, RuntimeError):
+            config = None
+        if config is None:
+            await websocket.send_json(
+                {"type": "error", "detail": "The assigned speech connection is unavailable"}
+            )
+            await _close_browser_socket(websocket, 4403)
+            return
         close = await stream_deepgram(
-            BrowserVoiceIO(websocket),
-            engine,
-            session_id,
-            workspace_id,
-            config,
+            BrowserVoiceIO(websocket), engine, session_id, workspace_id, config
         )
         try:
             await run_in_threadpool(finish_audio, engine, session_id, workspace_id, close.outcome)
         except LookupError:
             pass
-        if close.reason == "ended":
-            await _close_browser_socket(websocket)
-        return
-
-    if not settings.allow_local_audio or not audio_available(settings):
-        await websocket.send_json(
-            {
-                "type": "error",
-                "detail": (
-                    "Assign a Deepgram speech connection in Settings > AI connections. "
-                    "Local audio requires explicit deployment opt-in."
-                ),
-            }
-        )
-        await _close_browser_socket(websocket, 4403)
         return
 
     try:
@@ -610,8 +586,10 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
             elif command_type == "ping":
                 await emit({"type": "pong"})
             elif command_type == "interrupt":
-                await pipeline.interrupt()
-                await emit({"type": "audio.interrupted"})
+                request_id = command.get("request_id")
+                await pipeline.interrupt(
+                    request_id if isinstance(request_id, str) and len(request_id) <= 64 else None
+                )
             elif command_type == "end":
                 ended = await run_in_threadpool(
                     _end_for_websocket, engine, session_id, workspace_id, command.get("outcome")
@@ -633,8 +611,5 @@ async def _stream_audio(websocket: WebSocket, session_id: str) -> None:
     except Exception:  # noqa: BLE001 - close cleanly and finalize the session
         pass
     finally:
-        await pipeline.stop()
-        try:
-            await run_in_threadpool(_end_for_websocket, engine, session_id, workspace_id)
-        except LookupError:
-            pass
+        with CancelScope(shield=True):
+            await pipeline.stop()

@@ -13,11 +13,13 @@ import logging
 import os
 import time
 from collections import deque
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol
 from urllib.parse import urlencode
 
+from anyio import CancelScope
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
@@ -30,6 +32,7 @@ from app.runtime import end_session, resolve_agent, resolve_runtime, session_pay
 from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
+from app.voice_readiness import preview_readiness
 
 logger = logging.getLogger("oneone.deepgram")
 _AURA_FLUSH_LIMIT = 20
@@ -111,7 +114,10 @@ def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
     with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         with execution_config(runtime.execution_snapshot):
-            if runtime_connection(session, runtime.agent_id, "llm") is None:
+            settings = get_settings()
+            if runtime_connection(session, runtime.agent_id, "llm") is None and not (
+                settings.allow_installation_llm and settings.llm_configured
+            ):
                 raise ValueError("Assign an LLM connection before starting a voice preview")
             record = runtime_connection(session, runtime.agent_id, "speech")
         if record is None:
@@ -123,15 +129,11 @@ def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
         }
 
 
-def speech_connection_available(engine, session_id: str, workspace_id: str) -> bool:
-    """Check the pinned speech reference without decrypting it in the gateway."""
+def session_voice_readiness(engine, session_id: str, workspace_id: str):
     with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         with execution_config(runtime.execution_snapshot):
-            return (
-                runtime_connection(session, runtime.agent_id, "llm") is not None
-                and runtime_connection(session, runtime.agent_id, "speech") is not None
-            )
+            return preview_readiness(session, runtime.agent_id)
 
 
 def finish_audio(engine, session_id, workspace_id, outcome: str | None = None):
@@ -172,6 +174,7 @@ async def stream_deepgram(
     turn_task: asyncio.Task | None = None
     tasks: list[asyncio.Task] = []
     suppress_audio = False
+    terminal_playback_stopped = False
     speaking = False
     playback_pending = False
     pending_flushes = 0
@@ -184,15 +187,11 @@ async def stream_deepgram(
     terminal_reply = asyncio.Event()
     terminal_flush_sent = asyncio.Event()
     audio_drained = asyncio.Event()
-    run_events = turn_runner or turn_events
+    run_events = turn_runner or partial(turn_events, cancellable_llm=True)
     # Replies are tagged with a generation so a client can drop packets from a
     # stopped reply; the counter advances on every interruption.
     reply_generation = 0
-    interim_barge_in = False
-    # A cancelled turn may still be unwinding its model read. Track it without
-    # blocking the next turn and surface any genuine failure from the loop.
-    background: set[asyncio.Task] = set()
-    background_errors: list[Exception] = []
+    speech_active = False
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
@@ -229,7 +228,7 @@ async def stream_deepgram(
     async def send_audio(data: bytes):
         nonlocal playback_pending
         async with lock:
-            if not suppress_audio:
+            if not suppress_audio and not terminal_playback_stopped:
                 playback_pending = True
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
 
@@ -263,14 +262,13 @@ async def stream_deepgram(
     completion_message = "Flushed" if aura else "SpeechMetadata"
     aura_flushes: deque[float] = deque()
     tts_url = (
-        ("wss://api.deepgram.com/v1/speak?" if aura else "wss://api.deepgram.com/v2/speak?")
-        + urlencode(
-            {
-                "model": voice,
-                "encoding": "linear16",
-                "sample_rate": 16000,
-            }
-        )
+        "wss://api.deepgram.com/v1/speak?" if aura else "wss://api.deepgram.com/v2/speak?"
+    ) + urlencode(
+        {
+            "model": voice,
+            "encoding": "linear16",
+            "sample_rate": 16000,
+        }
     )
     try:
         address = await asyncio.to_thread(public_address, "api.deepgram.com")
@@ -340,14 +338,29 @@ async def stream_deepgram(
                 if terminal:
                     terminal_flush_sent.set()
 
-            async def interrupt():
+            async def interrupt(request_id: str | None = None) -> bool:
                 nonlocal suppress_audio, speaking, playback_pending, reply_generation
-                if terminal_reply.is_set() or not interrupt_done.is_set():
-                    return
+                nonlocal terminal_playback_stopped
+                event = {"type": "audio.interrupted", "generation": reply_generation}
+                if request_id is not None:
+                    event["request_id"] = request_id
+                if terminal_reply.is_set():
+                    if request_id is not None:
+                        # The result has already ended the session. Drop its audio
+                        # and let the normal synthesis drain finish the transport.
+                        terminal_playback_stopped = True
+                        await emit(event)
+                    return False
+                if not interrupt_done.is_set():
+                    if request_id is not None:
+                        await emit(event)
+                    return False
                 synthesizing = speaking or pending_flushes > 0 or unflushed_tts
                 turn_running = turn_task is not None and not turn_task.done()
                 if not (synthesizing or playback_pending or turn_running):
-                    return
+                    if request_id is not None:
+                        await emit(event)
+                    return False
                 if synthesizing:
                     interrupt_done.clear()
                     suppress_audio = True
@@ -356,15 +369,21 @@ async def stream_deepgram(
                 # Advance the generation so packets from the stopped reply no
                 # longer belong to the active one.
                 reply_generation += 1
-                if turn_task and turn_running and turn_task is not asyncio.current_task():
+                if (
+                    turn_running
+                    and turn_task is not asyncio.current_task()
+                    and not turn_task.cancelling()
+                ):
                     turn_task.cancel()
                 # Playback can outlast synthesis on the browser and carrier.
-                await emit({"type": "audio.interrupted", "generation": reply_generation})
+                event["generation"] = reply_generation
+                await emit(event)
                 if synthesizing:
                     await send_provider(tts, json.dumps(interrupt_message))
+                return True
 
             async def receive_browser():
-                nonlocal close_reason, end_outcome
+                nonlocal close_reason, end_outcome, speech_active
                 audio_bytes = 0
                 while True:
                     message = await asyncio.wait_for(io.receive(), timeout=receive_timeout)
@@ -382,7 +401,9 @@ async def stream_deepgram(
                         await send_provider(stt, audio)
                         if gate is not None:
                             transition = await asyncio.to_thread(gate.push, audio)
-                            if transition == "end":
+                            if transition == "start":
+                                speech_active = True
+                            elif transition == "end":
                                 # Local Silero end-of-speech: force the final
                                 # transcript now instead of waiting for
                                 # Deepgram's slower fallback endpointing.
@@ -403,7 +424,12 @@ async def stream_deepgram(
                     if kind == "ping":
                         await emit({"type": "pong"})
                     elif kind == "interrupt":
-                        await interrupt()
+                        request_id = command.get("request_id")
+                        await interrupt(
+                            request_id
+                            if isinstance(request_id, str) and len(request_id) <= 64
+                            else None
+                        )
                     elif kind == "user_message":
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
@@ -414,44 +440,52 @@ async def stream_deepgram(
                         turns.put_nowait(text.strip())
 
             async def receive_stt():
-                nonlocal interim_barge_in
+                nonlocal speech_active
                 segments: list[str] = []
+                previous_words: list[str] = []
+                interim_barge_in = False
                 async for raw in stt:
                     event = json.loads(raw)
                     kind = event.get("type")
-                    if kind == "Results":
+                    if kind == "SpeechStarted":
+                        speech_active = True
+                    elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
                         text = alternatives[0].get("transcript") if alternatives else None
                         text = text.strip() if isinstance(text, str) else ""
                         if not event.get("is_final"):
-                            # Barge in on a stable, non-empty interim transcript
-                            # instead of waiting for the final segment. Fire at
-                            # most once per utterance and ignore short filler.
+                            words = text.lower().strip(".!?,").split()
                             if (
-                                text
+                                speech_active
                                 and not segments
                                 and not interim_barge_in
-                                and _is_deliberate_interim(text)
+                                and previous_words
+                                and words[: len(previous_words)] == previous_words
+                                and _is_deliberate_interim(" ".join(previous_words))
                             ):
-                                interim_barge_in = True
-                                await interrupt()
+                                interim_barge_in = await interrupt()
+                            previous_words = words
                             continue
+                        previous_words = []
                         if text:
-                            if not segments:
+                            if not segments and not interim_barge_in:
                                 await interrupt()
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
-                        if (event.get("speech_final") or event.get("from_finalize")) and segments:
-                            if turns.full():
-                                raise ValueError("Voice turn queue is full")
+                        if event.get("speech_final") or event.get("from_finalize"):
+                            if segments:
+                                turns.put_nowait(" ".join(segments))
+                                segments.clear()
+                            speech_active = False
+                            interim_barge_in = False
+                    elif kind == "UtteranceEnd":
+                        if segments:
                             turns.put_nowait(" ".join(segments))
                             segments.clear()
-                    elif kind == "UtteranceEnd" and segments:
-                        if turns.full():
-                            raise ValueError("Voice turn queue is full")
-                        turns.put_nowait(" ".join(segments))
-                        segments.clear()
+                        speech_active = False
+                        previous_words = []
+                        interim_barge_in = False
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")
@@ -460,7 +494,7 @@ async def stream_deepgram(
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
                 async for raw in tts:
                     if isinstance(raw, bytes):
-                        if not suppress_audio:
+                        if not suppress_audio and not terminal_playback_stopped:
                             if not speaking:
                                 speaking = True
                                 if turn_started_at is not None:
@@ -481,7 +515,12 @@ async def stream_deepgram(
                         continue
                     event = json.loads(raw)
                     kind = event.get("type")
-                    if kind == "SpeechStarted" and not speaking and not suppress_audio:
+                    if (
+                        kind == "SpeechStarted"
+                        and not speaking
+                        and not suppress_audio
+                        and not terminal_playback_stopped
+                    ):
                         speaking = True
                         await emit(
                             {
@@ -495,7 +534,8 @@ async def stream_deepgram(
                         if pending_flushes == 0 and not unflushed_tts:
                             await announce_audio_completed()
                     elif suppress_audio and (
-                        kind == interrupt_ack or (
+                        kind == interrupt_ack
+                        or (
                             not aura
                             and kind == "Warning"
                             and event.get("code") == "NO_AUDIO_GENERATED"
@@ -520,62 +560,51 @@ async def stream_deepgram(
                 first_delta_at: float | None = None
                 await emit({"type": "transcript.user", "text": text, "final": True})
                 await emit({"type": "assistant.started"})
-                async for event in run_events(
-                    engine,
-                    session_id,
-                    workspace_id,
-                    text,
-                    guard=guard,
-                ):
-                    if event["type"] == "assistant.delta" and not suppress_audio:
-                        await check_provider_access()
-                        piece = str(event.get("text", ""))
-                        if first_delta_at is None:
-                            first_delta_at = time.monotonic()
+                async with aclosing(
+                    run_events(
+                        engine,
+                        session_id,
+                        workspace_id,
+                        text,
+                        guard=guard,
+                    )
+                ) as events:
+                    async for event in events:
+                        if event["type"] == "assistant.delta" and not suppress_audio:
+                            await check_provider_access()
+                            piece = str(event.get("text", ""))
+                            if first_delta_at is None:
+                                first_delta_at = time.monotonic()
+                                logger.info(
+                                    "voice turn first delta ms=%.0f session=%s",
+                                    (first_delta_at - started_at) * 1000,
+                                    session_id,
+                                )
+                            if piece:
+                                unflushed_tts = True
+                                await send_provider(
+                                    tts, json.dumps({"type": "Speak", "text": piece})
+                                )
+                        terminal = (
+                            event["type"] == "assistant.completed"
+                            and event.get("session_status") == "ended"
+                        )
+                        if terminal:
+                            terminal_reply.set()
+                        await emit(event)
+                        if event["type"] == "assistant.completed":
                             logger.info(
-                                "voice turn first delta ms=%.0f session=%s",
-                                (first_delta_at - started_at) * 1000,
+                                "voice turn llm complete ms=%.0f session=%s",
+                                (time.monotonic() - started_at) * 1000,
                                 session_id,
                             )
-                        if piece:
-                            unflushed_tts = True
-                            await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
-                    terminal = (
-                        event["type"] == "assistant.completed"
-                        and event.get("session_status") == "ended"
-                    )
-                    if terminal:
-                        terminal_reply.set()
-                    await emit(event)
-                    if event["type"] == "assistant.completed":
-                        logger.info(
-                            "voice turn llm complete ms=%.0f session=%s",
-                            (time.monotonic() - started_at) * 1000,
-                            session_id,
-                        )
-                        await flush_tts(terminal=terminal)
-                    elif event["type"] == "error":
-                        await interrupt()
-
-            def _track_background(task: asyncio.Task) -> None:
-                """Watch a detached turn without blocking the next one."""
-
-                def _done(finished: asyncio.Task) -> None:
-                    background.discard(finished)
-                    if finished.cancelled():
-                        return
-                    error = finished.exception()
-                    if error is not None:
-                        background_errors.append(error)
-
-                background.add(task)
-                task.add_done_callback(_done)
+                            await flush_tts(terminal=terminal)
+                        elif event["type"] == "error":
+                            await interrupt()
 
             async def dispatch():
-                nonlocal turn_task, interim_barge_in
+                nonlocal turn_task
                 while True:
-                    if background_errors:
-                        raise background_errors.pop(0)
                     pending = asyncio.create_task(turns.get())
                     try:
                         if turn_task:
@@ -586,15 +615,15 @@ async def stream_deepgram(
                             if turn_task in done and not turn_task.cancelled():
                                 turn_task.result()
                         text = await pending
-                        if turn_task and not turn_task.done():
-                            # The interruption that queued this text already
-                            # cancelled the previous turn. Let it unwind without
-                            # blocking the new turn on its model read.
-                            _track_background(turn_task)
+                        if turn_task:
+                            # Cancellation closes the model request, then releases the
+                            # runtime lock before the follow-up tries to acquire it.
+                            await asyncio.wait({turn_task})
+                            if not turn_task.cancelled():
+                                turn_task.result()
                     finally:
                         if not pending.done():
                             pending.cancel()
-                    interim_barge_in = False
                     if not terminal_reply.is_set():
                         turn_task = asyncio.create_task(run_turn(text))
 
@@ -656,9 +685,12 @@ async def stream_deepgram(
         except Exception:
             pass
     finally:
-        for task in tasks:
-            task.cancel()
-        if turn_task:
-            turn_task.cancel()
-        await asyncio.gather(*tasks, *([turn_task] if turn_task else []), return_exceptions=True)
+        with CancelScope(shield=True):
+            for task in tasks:
+                task.cancel()
+            if turn_task and not turn_task.cancelling():
+                turn_task.cancel()
+            await asyncio.gather(
+                *tasks, *([turn_task] if turn_task else []), return_exceptions=True
+            )
     return VoiceClose(reason=close_reason, outcome=end_outcome)

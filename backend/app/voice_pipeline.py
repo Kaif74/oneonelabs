@@ -6,6 +6,7 @@ processors and shared application runtime, including cancellation and fencing.
 """
 
 import asyncio
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -39,12 +40,20 @@ class RuntimeTurnProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
             return
         try:
-            async for event in turn_events(
-                self.engine, self.session_id, self.workspace_id, frame.text, guard=self.guard
-            ):
-                output = RuntimeEventFrame(event=event)
-                await self.push_frame(output, direction)
-                await asyncio.wait_for(output.delivered.wait(), timeout=5)
+            async with aclosing(
+                turn_events(
+                    self.engine,
+                    self.session_id,
+                    self.workspace_id,
+                    frame.text,
+                    guard=self.guard,
+                    cancellable_llm=True,
+                )
+            ) as events:
+                async for event in events:
+                    output = RuntimeEventFrame(event=event)
+                    await self.push_frame(output, direction)
+                    await asyncio.wait_for(output.delivered.wait(), timeout=5)
         finally:
             await self.on_done()
 

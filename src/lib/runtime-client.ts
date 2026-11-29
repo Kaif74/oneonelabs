@@ -119,7 +119,7 @@ export type RuntimeEvent =
   | ({ type: "assistant.completed" } & RuntimeReply)
   | { type: "audio.started"; sample_rate?: number; generation?: number }
   | { type: "audio.completed"; generation?: number }
-  | { type: "audio.interrupted"; generation?: number }
+  | { type: "audio.interrupted"; generation?: number; request_id?: string }
   | {
       type: "session.ended";
       session: RuntimeSession | { id: string; status: RuntimeSessionStatus };

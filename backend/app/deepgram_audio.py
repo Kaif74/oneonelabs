@@ -35,50 +35,13 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
+from app.voice_barge_in import CallerSpeechPolicy, is_stop_request
 from app.voice_readiness import preview_readiness
 
 logger = logging.getLogger("oneone.deepgram")
 _PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
 _AURA_FLUSH_LIMIT = 20
 _AURA_FLUSH_WINDOW_SECONDS = 60
-
-# A barge-in fires on a stable, non-empty interim transcript so the caller does
-# not have to wait for the final segment. Very short fragments and backchannel
-# acknowledgments are ignored so the agent's own audio or a stray "mm-hm" does
-# not routinely cut the reply off.
-_MIN_BARGE_IN_CHARS = 3
-_BACKCHANNELS = frozenset(
-    {
-        "ok",
-        "okay",
-        "k",
-        "yeah",
-        "yep",
-        "yes",
-        "yup",
-        "no",
-        "nope",
-        "mm",
-        "mhm",
-        "hmm",
-        "uh",
-        "uhhuh",
-        "mmhm",
-        "right",
-        "sure",
-        "thanks",
-        "thank you",
-        "hi",
-        "hello",
-    }
-)
-
-
-def _is_deliberate_interim(text: str) -> bool:
-    """Whether an interim transcript is deliberate enough to stop the reply."""
-
-    cleaned = text.strip().strip(".!?,").lower()
-    return len(cleaned) >= _MIN_BARGE_IN_CHARS and cleaned not in _BACKCHANNELS
 
 
 class VoiceIO(Protocol):
@@ -204,6 +167,11 @@ async def stream_deepgram(
     turn_counter = 0
     current_turn_id: str | None = None
     speech_active = False
+    # One policy decides barge-in and turn admission for both Nova and Flux.
+    speech_policy = CallerSpeechPolicy()
+    assistant_spoken_text = ""
+    playback_started_at: float | None = None
+    playback_audio_seconds = 0.0
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
@@ -240,11 +208,27 @@ async def stream_deepgram(
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
     async def send_audio(data: bytes):
-        nonlocal playback_pending
+        nonlocal playback_pending, playback_audio_seconds
         async with lock:
             if not suppress_audio and not terminal_playback_stopped:
                 playback_pending = True
+                playback_audio_seconds += len(data) / 32_000  # 16 kHz mono PCM16
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
+
+    def playback_state(now: float) -> tuple[bool, float | None]:
+        """Whether a reply may still be audible, plus its estimated end."""
+
+        if playback.current is not None:
+            return True, None
+        last = playback.last
+        if last is None or playback.report(last) is not None:
+            return False, None
+        if playback_started_at is None:
+            return False, None
+        estimated_end = playback_started_at + playback_audio_seconds
+        if now < estimated_end:
+            return True, None
+        return False, estimated_end
 
     headers = {"Authorization": f"Token {config['key']}"}
     stt_parameters = {"model": stt_model, "encoding": "linear16", "sample_rate": 16000}
@@ -514,8 +498,21 @@ async def stream_deepgram(
             async def receive_stt():
                 nonlocal speech_active
                 segments: list[str] = []
-                previous_words: list[str] = []
                 interim_barge_in = False
+
+                def decide(text: str, *, final: bool, end: bool):
+                    now = time.monotonic()
+                    active, ended_at = playback_state(now)
+                    return speech_policy.observe(
+                        text,
+                        final=final,
+                        end_of_utterance=end,
+                        playback_active=active,
+                        playback_ended_at=ended_at,
+                        assistant_text=assistant_spoken_text,
+                        now=now,
+                    )
+
                 async for raw in stt:
                     event = json.loads(raw)
                     kind = event.get("type")
@@ -527,14 +524,21 @@ async def stream_deepgram(
                             text = text.strip() if isinstance(text, str) else ""
                             if len(text) > 4000:
                                 raise ValueError("Caller utterance too large")
-                            if text and event.get("event") == "StartOfTurn":
-                                interim_barge_in = await interrupt()
-                            elif event.get("event") == "EndOfTurn":
+                            turn_event = event.get("event")
+                            if turn_event == "StartOfTurn":
                                 if text:
-                                    if not interim_barge_in:
-                                        await interrupt()
-                                    turns.put_nowait(text)
+                                    decision = decide(text, final=False, end=False)
+                                    if decision.interrupt and not interim_barge_in:
+                                        interim_barge_in = await interrupt()
+                            elif turn_event == "EndOfTurn":
+                                if text:
+                                    decision = decide(text, final=True, end=True)
+                                    if decision.interrupt and not interim_barge_in:
+                                        interim_barge_in = await interrupt()
+                                    if decision.enqueue:
+                                        turns.put_nowait(text)
                                 interim_barge_in = False
+                                speech_policy.reset()
                         continue
                     if kind == "SpeechStarted":
                         speech_active = True
@@ -543,50 +547,57 @@ async def stream_deepgram(
                         text = alternatives[0].get("transcript") if alternatives else None
                         text = text.strip() if isinstance(text, str) else ""
                         if not event.get("is_final"):
-                            words = text.lower().strip(".!?,").split()
-                            if (
-                                speech_active
-                                and not segments
-                                and not interim_barge_in
-                                and previous_words
-                                and words[: len(previous_words)] == previous_words
-                                and _is_deliberate_interim(" ".join(previous_words))
-                            ):
-                                interim_barge_in = await interrupt()
-                            previous_words = words
+                            if text and (speech_active or is_stop_request(text)):
+                                decision = decide(text, final=False, end=False)
+                                if decision.interrupt and not interim_barge_in:
+                                    interim_barge_in = await interrupt()
                             continue
-                        previous_words = []
                         if text:
-                            if not segments and not interim_barge_in:
-                                await interrupt()
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
-                        if event.get("speech_final") or event.get("from_finalize"):
-                            if segments:
-                                turns.put_nowait(" ".join(segments))
-                                segments.clear()
+                        end = bool(
+                            event.get("speech_final") or event.get("from_finalize")
+                        )
+                        utterance = " ".join(segments)
+                        if utterance:
+                            decision = decide(utterance, final=True, end=end)
+                            if decision.interrupt and not interim_barge_in:
+                                interim_barge_in = await interrupt()
+                            if end and decision.enqueue:
+                                turns.put_nowait(utterance)
+                        if end:
+                            segments.clear()
                             speech_active = False
                             interim_barge_in = False
+                            speech_policy.reset()
                     elif kind == "UtteranceEnd":
-                        if segments:
-                            turns.put_nowait(" ".join(segments))
+                        utterance = " ".join(segments)
+                        if utterance:
+                            decision = decide(utterance, final=True, end=True)
+                            if decision.interrupt and not interim_barge_in:
+                                interim_barge_in = await interrupt()
+                            if decision.enqueue:
+                                turns.put_nowait(utterance)
                             segments.clear()
                         speech_active = False
-                        previous_words = []
                         interim_barge_in = False
+                        speech_policy.reset()
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
+                nonlocal playback_started_at, playback_audio_seconds
                 async for raw in tts:
                     if isinstance(raw, bytes):
                         if not suppress_audio and not terminal_playback_stopped:
                             if not speaking:
                                 speaking = True
                                 playback_id = playback.begin()
+                                playback_started_at = time.monotonic()
+                                playback_audio_seconds = 0.0
                                 if turn_started_at is not None:
                                     logger.info(
                                         "voice tts first audio ms=%.0f session=%s turn_playback=%s",
@@ -616,6 +627,8 @@ async def stream_deepgram(
                     ):
                         speaking = True
                         playback_id = playback.begin()
+                        playback_started_at = time.monotonic()
+                        playback_audio_seconds = 0.0
                         started_event: dict = {
                             "type": "audio.started",
                             "sample_rate": 16000,
@@ -650,19 +663,24 @@ async def stream_deepgram(
 
             async def run_turn(text):
                 nonlocal turn_started_at, turn_counter, current_turn_id
+                nonlocal assistant_spoken_text
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 turn_counter += 1
                 turn_id = f"t{turn_counter}"
                 current_turn_id = turn_id
+                assistant_spoken_text = ""
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
                 spoken_reply = StreamingSpeechText()
 
                 async def speak(piece: str) -> None:
-                    nonlocal unflushed_tts
+                    nonlocal unflushed_tts, assistant_spoken_text
                     if piece.strip() and not suppress_audio and not terminal_playback_stopped:
                         await check_provider_access()
+                        assistant_spoken_text = (
+                            f"{assistant_spoken_text} {piece}".strip()[-2000:]
+                        )
                         unflushed_tts = True
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
@@ -758,6 +776,7 @@ async def stream_deepgram(
             greeting = speech_text(greeting).strip()
             if greeting and payload["turn_count"] == 0:
                 current_turn_id = "greeting"
+                assistant_spoken_text = greeting
                 unflushed_tts = True
                 await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))
                 await flush_tts()

@@ -31,6 +31,11 @@ Interruption and final-reply playback:
 - The browser player exposes `drained()` and the preview waits for scheduled audio to finish before
   closing the socket, with a bounded fallback so a suspended `AudioContext` cannot strand the socket
   (`src/lib/audio-client.ts`, `src/components/agents/agent-preview.tsx`).
+- Nova interims/finals and Flux turn events now share one caller-speech policy. It treats
+  backchannels as acknowledgments (no interrupt, no new turn), rejects short reply echoes by
+  transcript overlap, holds unstable interims briefly, holds speech that falls in the reply's
+  acoustic tail, and always interrupts on "stop"/"wait". The same decision gates both cancellation
+  and turn admission (`backend/app/voice_barge_in.py`, `backend/app/deepgram_audio.py`).
 
 Playback identity and correlation:
 
@@ -51,6 +56,10 @@ Playback identity and correlation:
   repeated request. Echo coupling is calibrated per scenario; the speaker-only check keeps
   assistant-only playback below the caller VAD threshold, and the overlap check keeps caller speech
   above it (`backend/tests/voice_latency_fixture.py`).
+- The shared caller-speech policy is unit-tested for stop/wait commands, English and Hindi
+  backchannels, reply-echo overlap, stable and stale interims, acoustic-tail holds, and final turn
+  admission (`backend/tests/test_voice_barge_in_policy.py`). The existing Nova interim and Flux
+  terminal tests run through the same decision path.
 
 ## Evidence
 

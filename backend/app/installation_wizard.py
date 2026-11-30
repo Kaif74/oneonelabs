@@ -16,6 +16,7 @@ from re import fullmatch
 from urllib.parse import urlsplit
 
 import httpx
+from sqlalchemy import func
 from sqlalchemy.sql import ColumnElement
 from sqlmodel import Session, select
 
@@ -280,18 +281,55 @@ def routable_release(session: Session, agent: Agent) -> AgentRelease | None:
     )
 
 
-def route_readiness_guards(release: AgentRelease) -> list[ColumnElement[bool]]:
+def route_readiness_guards(
+    release: AgentRelease, registration: CarrierNumber
+) -> list[ColumnElement[bool]]:
     # PostgreSQL holds shared locks on these rows until the route commits.
+    # Fail on a conflicting writer so multi-row changes cannot deadlock the route.
     # SQLite evaluates the same predicates inside its serialized write statement.
     guards: list[ColumnElement[bool]] = [
+        select(Agent.id)
+        .where(
+            Agent.workspace_id == release.workspace_id,
+            Agent.id == release.agent_id,
+            Agent.status != "paused",
+        )
+        .with_for_update(read=True, nowait=True)
+        .exists(),
         select(AgentPublication.agent_id)
         .where(
             AgentPublication.workspace_id == release.workspace_id,
             AgentPublication.agent_id == release.agent_id,
             AgentPublication.release_id == release.id,
         )
-        .with_for_update(read=True)
-        .exists()
+        .with_for_update(read=True, nowait=True)
+        .exists(),
+        select(CarrierConnection.id)
+        .where(
+            CarrierConnection.workspace_id == release.workspace_id,
+            CarrierConnection.id == registration.carrier_connection_id,
+            CarrierConnection.provider == "Twilio",
+            CarrierConnection.status != "revoked",
+            CarrierConnection.credentials_encrypted != "",
+            func.lower(CarrierConnection.account_ref) == registration.account_sid.lower(),
+        )
+        .with_for_update(read=True, nowait=True)
+        .exists(),
+        select(CarrierNumber.id)
+        .where(
+            CarrierNumber.workspace_id == release.workspace_id,
+            CarrierNumber.id == registration.id,
+            CarrierNumber.phone_number_id == registration.phone_number_id,
+            CarrierNumber.carrier_connection_id == registration.carrier_connection_id,
+            CarrierNumber.provider == "Twilio",
+            CarrierNumber.account_sid == registration.account_sid,
+            CarrierNumber.normalized_number == registration.normalized_number,
+            CarrierNumber.status == "verified",
+            # Verification and revocation both update this, including voice capability edits.
+            CarrierNumber.updated_at == registration.updated_at,
+        )
+        .with_for_update(read=True, nowait=True)
+        .exists(),
     ]
     providers = release.snapshot.get("providers", {})
     for kind in ("llm", "speech"):
@@ -305,7 +343,7 @@ def route_readiness_guards(release: AgentRelease) -> list[ColumnElement[bool]]:
                     ProviderConnection.status == "connected",
                     ProviderConnection.credentials_encrypted != "",
                 )
-                .with_for_update(read=True)
+                .with_for_update(read=True, nowait=True)
                 .exists()
             )
     return guards

@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.api.deps import PrincipalDep, SessionDep, WorkspaceSessionDep
 from app.api.routes.license import license_administrator
@@ -241,7 +241,8 @@ def route_number(
     agent = session.get(Agent, payload.agent_id)
     if agent is None:
         raise InstallationSetupApiError(404, "agent_not_found", "That agent does not exist")
-    if verified_twilio_number(session, number) is None:
+    registration = verified_twilio_number(session, number)
+    if registration is None:
         raise InstallationSetupApiError(
             409,
             "number_unverified",
@@ -272,24 +273,32 @@ def route_number(
             "route_not_ready",
             "Select an active number and an agent with a call-ready release.",
         )
-    changed = session.execute(
+    assignment = (
         update(PhoneNumber)
         .where(
             PhoneNumber.id == number.id,
             PhoneNumber.workspace_id == principal.workspace.id,
             PhoneNumber.agent_id == previous_agent_id,
             PhoneNumber.status == number.status,
-            *route_readiness_guards(release),
+            PhoneNumber.provider == "Twilio",
+            PhoneNumber.number == number.number,
+            *route_readiness_guards(release, registration),
         )
         .values(agent_id=agent.id, status="active", updated_at=utcnow())
         .execution_options(synchronize_session=False)
     )
-    if changed.rowcount != 1:
+    try:
+        changed = session.execute(assignment)
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "55P03":  # PostgreSQL lock_not_available
+            raise
+        changed = None
+    if changed is None or changed.rowcount != 1:
         session.rollback()
         raise InstallationSetupApiError(
             409,
             "route_changed",
-            "The route or agent readiness changed. Refresh and review it before confirming.",
+            "The route or its eligibility changed. Refresh and review it before confirming.",
         )
     session.commit()
     session.refresh(number)

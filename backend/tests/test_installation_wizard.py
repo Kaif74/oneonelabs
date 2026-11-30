@@ -574,7 +574,22 @@ def test_live_route_replacement_requires_successful_pinned_provider_tests(
         assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
 
 
-def test_route_rechecks_provider_readiness_when_rotation_commits_first(client, engine, monkeypatch):
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("POST", "/provider-connections/pc_target_speech/rotate", {"api_key": "replacement-key"}),
+        ("PATCH", f"/agents/{OTHER_AGENT}", {"status": "paused"}),
+        ("POST", "/telephony/carriers/twilio/cc_wizard/numbers/cn_pn_wizard/revoke", None),
+        ("POST", "/telephony/carriers/twilio/cc_wizard/revoke", None),
+        ("PATCH", "/telephony/numbers/pn_wizard", {"provider": "Telnyx"}),
+    ],
+    ids=[
+        "rotate-provider", "pause-agent", "revoke-registration", "revoke-account", "change-carrier",
+    ],
+)
+def test_route_rechecks_eligibility_when_a_change_commits_first(
+    client, engine, monkeypatch, method, path, payload
+):
     from app import installation_wizard
 
     _bind_admin(engine)
@@ -592,7 +607,7 @@ def test_route_rechecks_provider_readiness_when_rotation_commits_first(client, e
         release = routable_release(session, agent)
         assert release is not None
         readiness_checked.set()
-        assert finish_route.wait(timeout=15), "Credential rotation did not finish"
+        assert finish_route.wait(timeout=15), "Concurrent eligibility change did not finish"
         return release
 
     monkeypatch.setattr(installation_wizard, "routable_release", pause_after_readiness)
@@ -606,12 +621,8 @@ def test_route_rechecks_provider_readiness_when_rotation_commits_first(client, e
         pending = pool.submit(client.post, "/api/v1/installation/wizard/route", json=route)
         try:
             assert readiness_checked.wait(timeout=15), "Rerouting did not reach its readiness check"
-            rotated = client.post(
-                "/api/v1/provider-connections/pc_target_speech/rotate",
-                json={"api_key": "untested-replacement-key"},
-            )
-            assert rotated.status_code == 200, rotated.text
-            assert rotated.json()["status"] == "untested"
+            changed = client.request(method, f"/api/v1{path}", json=payload)
+            assert changed.status_code == 200, changed.text
         finally:
             finish_route.set()
         rejected = pending.result(timeout=15)

@@ -15,12 +15,15 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from sqlmodel import select
 
-from app.api.deps import PrincipalDep, SessionDep
+from app.api.deps import PrincipalDep, SessionDep, WorkspaceSessionDep
+from app.api.routes.license import license_administrator
 from app.auth import Principal
+from app.core.config import get_settings
 from app.installation_setup import (
     SetupError,
     claim_setup_code,
@@ -28,6 +31,7 @@ from app.installation_setup import (
     get_pending_setup_code,
     owned_workspaces,
 )
+from app.models import Agent, CarrierNumber, PhoneNumber, utcnow
 
 router = APIRouter(prefix="/installation", tags=["installation"])
 
@@ -36,9 +40,8 @@ _NO_STORE = {"Cache-Control": "no-store"}
 NEXT_STEPS = [
     "Activate or renew the installation license with this account "
     "(POST /api/v1/license/activate) so new sessions and dials are admitted.",
-    "Finish installation hardening next: HTTPS and the public hostname, provider "
-    "credentials, number routing, and a diagnostic call. The guided setup wizard "
-    "is a separate follow-up.",
+    "Finish installation hardening below: verify the public HTTPS URLs, connect "
+    "providers, publish the agent, and route a verified Twilio number.",
     "Keep host recovery available: issue a replacement setup code if this "
     "administrator account is lost, and reissue one after restoring a backup.",
 ]
@@ -148,6 +151,123 @@ def claim_installation_setup(
                 "claimed_at": _iso(administrator.claimed_at),
             },
             "next_steps": NEXT_STEPS,
+        },
+        headers=_NO_STORE,
+    )
+
+
+class WizardRouteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    number_id: str = Field(min_length=1, max_length=64)
+    agent_id: str = Field(min_length=1, max_length=64)
+    confirm: bool = False
+
+
+def _require_deployment_administrator(
+    principal: Principal, session: SessionDep
+) -> None:
+    """Require both an interactive session and installation administration."""
+
+    _require_interactive_session(principal)
+    license_administrator(principal, session)
+
+
+@router.get("/wizard")
+def read_wizard(
+    principal: PrincipalDep,
+    session: WorkspaceSessionDep,
+    agent_id: str | None = Query(default=None, max_length=64),
+    number_id: str | None = Query(default=None, max_length=64),
+) -> JSONResponse:
+    """Derive guided-setup progress from current server state.
+
+    Optional ``agent_id``/``number_id`` select the operator's current choices;
+    otherwise the most recently published agent and its first verified number
+    are used. No secrets are returned.
+    """
+
+    _require_deployment_administrator(principal, session)
+    from app.installation_wizard import wizard_status
+
+    status = wizard_status(
+        session,
+        user_id=principal.user.id,
+        agent_id=agent_id,
+        number_id=number_id,
+    )
+    return JSONResponse(content=status, headers=_NO_STORE)
+
+
+@router.post("/wizard/https-check")
+def check_public_urls(
+    principal: PrincipalDep,
+    session: WorkspaceSessionDep,
+) -> JSONResponse:
+    """Probe the configured public URLs from this host (reachability, not config)."""
+
+    _require_deployment_administrator(principal, session)
+    from app.installation_wizard import probe_public_urls
+
+    return JSONResponse(content=probe_public_urls(get_settings()), headers=_NO_STORE)
+
+
+@router.post("/wizard/route")
+def route_number(
+    payload: WizardRouteRequest,
+    principal: PrincipalDep,
+    session: WorkspaceSessionDep,
+) -> JSONResponse:
+    """Route a verified carrier number to the selected agent.
+
+    Replacing an existing route requires ``confirm=true`` so the operator does
+    not silently move a live number.
+    """
+
+    _require_deployment_administrator(principal, session)
+    number = session.get(PhoneNumber, payload.number_id)
+    if number is None:
+        raise InstallationSetupApiError(404, "number_not_found", "That number does not exist")
+    if number.provider != "Twilio":
+        raise InstallationSetupApiError(
+            422, "unsupported_carrier", "The guided wizard routes Twilio numbers"
+        )
+    agent = session.get(Agent, payload.agent_id)
+    if agent is None:
+        raise InstallationSetupApiError(404, "agent_not_found", "That agent does not exist")
+    registration = session.exec(
+        select(CarrierNumber).where(CarrierNumber.phone_number_id == number.id)
+    ).first()
+    if registration is None or registration.status != "verified":
+        raise InstallationSetupApiError(
+            409,
+            "number_unverified",
+            "Verify this number with the carrier connection before routing it",
+        )
+    replacing = number.agent_id is not None and number.agent_id != agent.id
+    if replacing and not payload.confirm:
+        raise InstallationSetupApiError(
+            409,
+            "confirmation_required",
+            "This number is already routed to another agent; confirm the replacement",
+        )
+    number.agent_id = agent.id
+    if number.status == "provisioning":
+        number.status = "active"
+    number.updated_at = utcnow()
+    session.add(number)
+    session.commit()
+    session.refresh(number)
+    return JSONResponse(
+        content={
+            "ok": True,
+            "number": {
+                "id": number.id,
+                "number": number.number,
+                "status": number.status,
+                "agent_id": number.agent_id,
+                "replaced": replacing,
+            },
         },
         headers=_NO_STORE,
     )

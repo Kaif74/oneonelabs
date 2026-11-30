@@ -1,0 +1,502 @@
+"""Guided installation wizard: progress is derived from server state.
+
+These tests exercise the status endpoint and the route action with deterministic
+state: provider rows, a pinned release snapshot, verified carrier numbers, and a
+carrier-observed inbound call. No live provider or carrier calls are made.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlmodel import Session
+
+from app.auth import create_api_key
+from app.models import (
+    AgentConnection,
+    Call,
+    CarrierEvent,
+    CarrierNumber,
+    InstallationAdministrator,
+    PhoneNumber,
+    ProviderConnection,
+    RuntimeSession,
+    utcnow,
+)
+from app.publication import AgentPublication, AgentRelease
+from app.security import encrypt_secret
+from tests.conftest import DEMO_WORKSPACE_ID, VIEWER_USER_ID
+from tests.test_byok import AGENT
+
+OTHER_AGENT = "lead-qualification-agent"
+OWNER_ID = "usr_inni"
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _provider_dns(monkeypatch):
+    monkeypatch.setattr("app.provider_connections.public_address", lambda _: "93.184.216.34")
+
+
+def _bind_admin(engine, user_id: str = OWNER_ID) -> None:
+    with Session(engine) as session:
+        session.add(
+            InstallationAdministrator(
+                id="installation",
+                user_id=user_id,
+                claimed_at=utcnow(),
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+        )
+        session.commit()
+
+
+def _connection(engine, *, kind: str, connection_id: str) -> None:
+    endpoint = "https://api.deepgram.com" if kind == "speech" else "https://api.openai.com/v1"
+    with Session(engine) as session:
+        session.add(
+            ProviderConnection(
+                id=connection_id,
+                workspace_id=DEMO_WORKSPACE_ID,
+                name=f"wizard-{kind}",
+                kind=kind,
+                endpoint=endpoint,
+                model="nova-3" if kind == "speech" else "test-model",
+                voice="aura-2-thalia-en",
+                credentials_encrypted=encrypt_secret("test-provider-key"),
+                status="connected",
+            )
+        )
+        session.commit()
+
+
+def _publish(
+    engine,
+    *,
+    agent_id: str = AGENT,
+    llm_id: str = "pc_llm",
+    speech_id: str | None = "pc_speech",
+    created_at: datetime | None = None,
+) -> str:
+    def provider(connection_id: str | None, kind: str) -> dict | None:
+        if connection_id is None:
+            return None
+        endpoint = "https://api.deepgram.com" if kind == "speech" else "https://api.openai.com/v1"
+        return {
+            "id": connection_id,
+            "endpoint": endpoint,
+            "model": "nova-3" if kind == "speech" else "test-model",
+            "voice": "aura-2-thalia-en",
+            "kind": kind,
+        }
+
+    snapshot = {
+        "schema": 1,
+        "agent": {"id": agent_id, "name": "Wizard agent"},
+        "providers": {"llm": provider(llm_id, "llm"), "speech": provider(speech_id, "speech")},
+        "tools": [],
+        "guardrails": [],
+        "procedures": [],
+        "knowledge": [],
+    }
+    release_id = f"rel_{agent_id}"
+    with Session(engine) as session:
+        session.add(
+            AgentRelease(
+                id=release_id,
+                workspace_id=DEMO_WORKSPACE_ID,
+                agent_id=agent_id,
+                label="wizard",
+                digest="digest",
+                knowledge_index_version_id=None,
+                snapshot=snapshot,
+                created_by=OWNER_ID,
+                created_at=created_at or NOW,
+            )
+        )
+        existing = session.get(AgentPublication, agent_id)
+        if existing is None:
+            existing = AgentPublication(
+                agent_id=agent_id, workspace_id=DEMO_WORKSPACE_ID, release_id=release_id
+            )
+        existing.release_id = release_id
+        session.add(existing)
+        session.commit()
+    return release_id
+
+
+def _number(
+    engine,
+    *,
+    number_id: str = "pn_wizard",
+    number: str = "+14155550199",
+    agent_id: str | None = None,
+    status: str = "active",
+) -> None:
+    with Session(engine) as session:
+        session.add(
+            PhoneNumber(
+                id=number_id,
+                workspace_id=DEMO_WORKSPACE_ID,
+                number=number,
+                label="Wizard line",
+                provider="Twilio",
+                agent_id=agent_id,
+                status=status,
+            )
+        )
+        session.commit()
+
+
+def _verify(engine, *, number_id: str = "pn_wizard", status: str = "verified") -> None:
+    with Session(engine) as session:
+        session.add(
+            CarrierNumber(
+                id=f"cn_{number_id}",
+                workspace_id=DEMO_WORKSPACE_ID,
+                carrier_connection_id="cc_wizard",
+                phone_number_id=number_id,
+                provider="Twilio",
+                account_sid="AC_wizard",
+                number_sid="PN_wizard",
+                normalized_number="+14155550199",
+                status=status,
+            )
+        )
+        session.commit()
+
+
+def _observed_call(
+    engine,
+    *,
+    release_id: str = f"rel_{AGENT}",
+    number_id: str = "pn_wizard",
+    agent_id: str = AGENT,
+    carrier: bool = True,
+    status: str = "completed",
+    duration_sec: int = 12,
+    started_at: datetime | None = None,
+) -> None:
+    runtime_id = f"rt_wizard_{number_id}_{agent_id}_{status}"
+    call_id = f"call_wizard_{number_id}_{agent_id}_{status}"
+    with Session(engine) as session:
+        session.add(
+            RuntimeSession(
+                id=runtime_id,
+                workspace_id=DEMO_WORKSPACE_ID,
+                agent_id=agent_id,
+                conversation_id=f"conv_{runtime_id}",
+                channel="Phone",
+                status="ended",
+                preview=False,
+                release_id=release_id,
+                execution_snapshot={},
+            )
+        )
+        session.add(
+            Call(
+                id=call_id,
+                workspace_id=DEMO_WORKSPACE_ID,
+                phone_number_id=number_id,
+                agent_id=agent_id,
+                direction="inbound",
+                from_number="+14155550000",
+                to_number="+14155550199",
+                status=status,
+                outcome="Completed" if status == "completed" else "No agent assigned",
+                duration_sec=duration_sec,
+                provider_call_id=f"CA_{call_id}" if carrier else "",
+                carrier_account_sid="AC_wizard" if carrier else "",
+                runtime_session_id=runtime_id if carrier else None,
+                admission_checked_at=utcnow() if carrier else None,
+                started_at=started_at or (NOW + timedelta(seconds=5)),
+            )
+        )
+        if carrier:
+            session.add(
+                CarrierEvent(
+                    id=f"ce_{call_id}",
+                    workspace_id=DEMO_WORKSPACE_ID,
+                    carrier_connection_id="cc_wizard",
+                    provider="Twilio",
+                    account_sid="AC_wizard",
+                    event_type="inbound",
+                    event_key=f"inbound:AC_wizard:{call_id}",
+                    call_sid=f"CA_{call_id}",
+                    call_id=call_id,
+                    call_status="ringing",
+                    normalized={},
+                )
+            )
+        session.commit()
+
+
+def _read(client, **params):
+    query = "&".join(f"{key}={value}" for key, value in params.items() if value)
+    response = client.get(f"/api/v1/installation/wizard{('?' + query) if query else ''}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _step(status: dict, key: str) -> dict:
+    return next(step for step in status["steps"] if step["key"] == key)
+
+
+def test_wizard_requires_an_interactive_deployment_administrator(client, engine, anonymous_client):
+    assert anonymous_client.get("/api/v1/installation/wizard").status_code == 401
+
+    with Session(engine) as session:
+        secret, _ = create_api_key(session, DEMO_WORKSPACE_ID, "wizard-key", role="owner")
+    headers = {"Authorization": f"Bearer {secret}"}
+    assert (
+        client.get("/api/v1/installation/wizard", headers=headers).status_code == 403
+    )
+
+    _bind_admin(engine, VIEWER_USER_ID)
+    denied = client.get("/api/v1/installation/wizard")
+    assert denied.status_code == 403
+    assert denied.json()["code"] == "not_authorized"
+
+
+def test_wizard_derives_steps_from_current_state(client, engine):
+    _bind_admin(engine)
+    status = _read(client)
+    assert status["administrator_is_current_user"] is True
+    assert [step["key"] for step in status["steps"]] == [
+        "owner",
+        "https_license",
+        "providers_release",
+        "number_call",
+    ]
+    assert _step(status, "owner")["state"] == "complete"
+    assert _step(status, "https_license")["state"] == "action"
+    assert status["next_step"] == "https_license"
+    assert status["completed"] is False
+
+
+def test_https_configuration_is_distinct_from_reachability(client, engine, monkeypatch):
+    _bind_admin(engine)
+    monkeypatch.setenv("ONEONE_FRONTEND_URL", "https://app.example.test")
+    monkeypatch.setenv("ONEONE_COOKIE_SECURE", "true")
+    monkeypatch.setenv("ONEONE_ALLOWED_HOSTS", '["app.example.test"]')
+    monkeypatch.setenv("ONEONE_TELEPHONY_PUBLIC_BASE_URL", "https://app.example.test")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+
+    status = _read(client)
+    assert status["https"]["configured"] is True
+    assert status["https"]["issues"] == []
+    assert status["https"]["reachability"] == "unverified"
+    assert _step(status, "https_license")["state"] == "complete"
+
+    class FakeResponse:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, _url):
+            return FakeResponse()
+
+    monkeypatch.setattr("app.installation_wizard.httpx.Client", FakeClient)
+    checked = client.post("/api/v1/installation/wizard/https-check")
+    assert checked.status_code == 200
+    assert all(item["reachable"] for item in checked.json()["results"])
+
+    class UnreachableClient(FakeClient):
+        def get(self, _url):
+            raise OSError("no route to host")
+
+    monkeypatch.setattr("app.installation_wizard.httpx.Client", UnreachableClient)
+    failed = client.post("/api/v1/installation/wizard/https-check")
+    assert all(not item["reachable"] for item in failed.json()["results"])
+
+
+def test_invalid_https_configuration_lists_fixes(client, engine):
+    _bind_admin(engine)
+    status = _read(client)
+    assert status["https"]["configured"] is False
+    assert status["https"]["issues"]
+
+
+def test_expired_pass_blocks_the_license_step(client, engine, licensing):
+    _bind_admin(engine)
+    licensing.handler.base = datetime.now(UTC).replace(microsecond=0) - timedelta(days=8)
+    activated = client.post(
+        "/api/v1/license/activate", json={"token": "oneone_act_" + "W" * 43}
+    )
+    assert activated.status_code == 200, activated.text
+    assert activated.json()["status"] == "expired"
+
+    status = _read(client)
+    assert status["license"]["status"] == "expired"
+    assert status["license"]["admitted"] is False
+    assert _step(status, "https_license")["state"] != "complete"
+
+
+def test_published_release_readiness_uses_the_pinned_snapshot(client, engine):
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+
+    # Draft has no release yet.
+    assert _step(_read(client), "providers_release")["state"] == "action"
+
+    release_id = _publish(engine)
+    status = _read(client)
+    step = _step(status, "providers_release")
+    assert step["state"] == "complete", step
+    assert step["data"]["published_release_id"] == release_id
+    assert step["data"]["llm"]["id"] == "pc_llm"
+    assert step["data"]["speech"]["id"] == "pc_speech"
+
+    # Changing the draft binding must not change the published release result.
+    with Session(engine) as session:
+        binding = session.get(AgentConnection, AGENT)
+        if binding is None:
+            binding = AgentConnection(
+                agent_id=AGENT, workspace_id=DEMO_WORKSPACE_ID, llm_connection_id="pc_llm"
+            )
+        binding.speech_connection_id = None
+        session.add(binding)
+        session.commit()
+    assert _step(_read(client), "providers_release")["state"] == "complete"
+
+    # Revoking the pinned speech connection makes the published release unusable.
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, "pc_speech")
+        record.credentials_encrypted = ""
+        session.add(record)
+        session.commit()
+    blocked = _step(_read(client), "providers_release")
+    assert blocked["state"] == "blocked"
+    assert blocked["data"]["readiness"]["code"] == "speech_unavailable"
+
+
+def test_number_routing_requires_verification_and_confirmation(client, engine):
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _publish(engine)
+    _number(engine, status="provisioning")
+
+    # An unverified number cannot be routed.
+    unverified = client.post(
+        "/api/v1/installation/wizard/route",
+        json={"number_id": "pn_wizard", "agent_id": AGENT},
+    )
+    assert unverified.status_code == 409
+    assert unverified.json()["code"] == "number_unverified"
+
+    _verify(engine)
+    first = client.post(
+        "/api/v1/installation/wizard/route",
+        json={"number_id": "pn_wizard", "agent_id": AGENT},
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["number"]["agent_id"] == AGENT
+    assert first.json()["number"]["status"] == "active"
+
+    # Moving a live number to another agent requires explicit confirmation.
+    replacement = client.post(
+        "/api/v1/installation/wizard/route",
+        json={"number_id": "pn_wizard", "agent_id": OTHER_AGENT},
+    )
+    assert replacement.status_code == 409
+    assert replacement.json()["code"] == "confirmation_required"
+
+    confirmed = client.post(
+        "/api/v1/installation/wizard/route",
+        json={"number_id": "pn_wizard", "agent_id": OTHER_AGENT, "confirm": True},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["number"]["agent_id"] == OTHER_AGENT
+    assert confirmed.json()["number"]["replaced"] is True
+
+
+@pytest.mark.parametrize("carrier", [False, True])
+def test_only_carrier_observed_calls_complete_the_wizard(client, engine, carrier):
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _publish(engine)
+    _number(engine, agent_id=AGENT)
+    _verify(engine)
+
+    # A manual call-history row (the public /telephony/calls API) never counts.
+    manual = client.post(
+        "/api/v1/telephony/calls",
+        json={
+            "phone_number_id": "pn_wizard",
+            "direction": "inbound",
+            "status": "completed",
+            "duration_sec": 30,
+            "provider_call_id": "CA_manual",
+            "to_number": "+14155550199",
+        },
+    )
+    assert manual.status_code == 201, manual.text
+    assert _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
+
+    _observed_call(engine, carrier=carrier)
+    step = _step(_read(client, number_id="pn_wizard"), "number_call")
+    if carrier:
+        assert step["state"] == "complete", step
+        assert step["data"]["observed"]["release_id"] == f"rel_{AGENT}"
+        assert step["data"]["observed"]["duration_sec"] == 12
+    else:
+        assert step["state"] == "action"
+
+
+def test_unrelated_or_failed_calls_do_not_complete(client, engine):
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _publish(engine)
+    _number(engine, agent_id=AGENT)
+    _verify(engine)
+
+    # A call to a different number cannot satisfy this number's step.
+    _number(engine, number_id="pn_other", number="+14155550188", agent_id=AGENT)
+    _observed_call(engine, number_id="pn_other")
+    assert (
+        _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
+    )
+
+    # A call for a different agent is ignored.
+    _observed_call(engine, agent_id=OTHER_AGENT)
+    assert (
+        _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
+    )
+
+    # A carrier-observed but failed call is shown as an actionable failure.
+    _observed_call(engine, status="missed", duration_sec=0)
+    failed = _step(_read(client, number_id="pn_wizard"), "number_call")
+    assert failed["state"] == "blocked"
+    assert "did not complete" in failed["detail"]
+    assert failed["data"]["observed"]["status"] == "missed"
+
+
+def test_selected_agent_controls_the_published_check(client, engine):
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _publish(engine, agent_id=AGENT)
+
+    selected = _read(client, agent_id=AGENT)
+    assert selected["selected_agent_id"] == AGENT
+    assert _step(selected, "providers_release")["state"] == "complete"
+
+    other = _read(client, agent_id=OTHER_AGENT)
+    assert other["selected_agent_id"] == OTHER_AGENT
+    assert _step(other, "providers_release")["state"] == "action"

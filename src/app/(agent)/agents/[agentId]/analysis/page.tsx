@@ -1,3 +1,4 @@
+import { getServerAgent } from "@/lib/oneone-api-server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowDownRight, ArrowUpRight, ChevronRight, Clock3, Minus, ThumbsDown, ThumbsUp } from "lucide-react";
@@ -7,7 +8,7 @@ import { AreaChart, DonutChart } from "@/components/common/charts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getAgentAnalytics, getAgentFromApi } from "@/lib/oneone-api";
+import { getAgentAnalytics } from "@/lib/oneone-api";
 import { formatCurrency, formatDuration } from "@/lib/utils";
 
 export default async function AnalysisPage({
@@ -16,7 +17,7 @@ export default async function AnalysisPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getAgentFromApi(agentId);
+  const agent = await getServerAgent(agentId);
   if (!agent) notFound();
   const analytics = await getAgentAnalytics(agent.id);
   if (!analytics) notFound();

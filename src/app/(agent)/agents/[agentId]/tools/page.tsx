@@ -1,6 +1,7 @@
+import { getServerAgent } from "@/lib/oneone-api-server";
 import { notFound } from "next/navigation";
 import { ToolsView } from "@/components/tools/tools-view";
-import { getAgentFromApi, listTools } from "@/lib/oneone-api";
+import { listTools } from "@/lib/oneone-api";
 
 export default async function AgentToolsPage({
   params,
@@ -8,8 +9,7 @@ export default async function AgentToolsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getAgentFromApi(agentId);
+  const [agent, tools] = await Promise.all([getServerAgent(agentId), listTools(agentId)]);
   if (!agent) notFound();
-  const tools = await listTools(agent.id);
   return <ToolsView agentId={agent.id} items={tools} />;
 }

@@ -11,6 +11,29 @@ def test_list_conversations(client: TestClient) -> None:
     assert body["items"][0]["transcript"][0]["role"] == "agent"
 
 
+def test_recent_conversations_excludes_preview_before_limiting(client: TestClient) -> None:
+    agent_id = "hotel-reservation-agent"
+    for slug, tags, date in [
+        ("test-preview", ["preview"], "2099-12-03T00:00:00Z"),
+        ("test-real", ["customer preview"], "2099-12-02T00:00:00Z"),
+    ]:
+        response = client.post(
+            "/api/v1/conversations",
+            json={"id": slug, "agent_id": agent_id, "tags": tags, "started_at": date},
+        )
+        assert response.status_code == 201
+
+    response = client.get(
+        "/api/v1/conversations/recent/summaries", params={"agent_id": agent_id, "limit": 1}
+    )
+    assert response.status_code == 200
+    [recent] = response.json()
+    assert recent["id"] == "test-real"
+    assert recent["agent_id"] == agent_id
+    assert "transcript" not in recent
+    assert "evaluation" not in recent
+
+
 def test_filter_conversations(client: TestClient) -> None:
     hotel = client.get(
         "/api/v1/conversations",

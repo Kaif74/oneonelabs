@@ -2,6 +2,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import String, cast, func, or_
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
@@ -26,6 +27,7 @@ from app.models import (
 )
 from app.schemas import (
     AgentCreate,
+    AgentDirectoryEntry,
     AgentList,
     AgentRead,
     AgentStatus,
@@ -200,6 +202,20 @@ def list_agents(
     )
     agents = session.exec(statement).all()
     return AgentList(items=list(agents), total=total, limit=limit, offset=offset)
+
+
+@router.get("/directory/entries", response_model=list[AgentDirectoryEntry])
+def list_agent_directory(
+    session: WorkspaceSessionDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+) -> list[AgentDirectoryEntry]:
+    statement = (
+        select(Agent)
+        .options(load_only(Agent.id, Agent.name, Agent.initials, Agent.color, Agent.status))
+        .order_by(Agent.updated_at.desc(), Agent.name)
+        .limit(limit)
+    )
+    return [AgentDirectoryEntry.model_validate(item) for item in session.exec(statement)]
 
 
 @router.post("", response_model=AgentRead, status_code=status.HTTP_201_CREATED)

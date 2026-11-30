@@ -1,7 +1,7 @@
+import { getServerAgent } from "@/lib/oneone-api-server";
 import { notFound } from "next/navigation";
 import { TestsView } from "@/components/tests/tests-view";
 import {
-  getAgentFromApi,
   getTestStats,
   listAgents,
   listTests,
@@ -13,7 +13,7 @@ export default async function AgentTestsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getAgentFromApi(agentId);
+  const agent = await getServerAgent(agentId);
   if (!agent) notFound();
   const [tests, stats, agents] = await Promise.all([
     listTests(agent.id),

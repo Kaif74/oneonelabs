@@ -3,6 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
@@ -12,6 +13,7 @@ from app.schemas import (
     ConversationCreate,
     ConversationList,
     ConversationRead,
+    ConversationSummary,
     ConversationUpdate,
     Sentiment,
 )
@@ -67,6 +69,42 @@ def list_conversations(
     )
     conversations = session.exec(statement).all()
     return ConversationList(items=list(conversations), total=total, limit=limit, offset=offset)
+
+
+@router.get("/recent/summaries", response_model=list[ConversationSummary])
+def list_recent_conversations(
+    session: WorkspaceSessionDep,
+    agent_id: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=20)] = 5,
+) -> list[ConversationSummary]:
+    if session.get_bind().dialect.name == "postgresql":
+        tags = func.json_array_elements_text(Conversation.tags).table_valued("value")
+    else:
+        tags = func.json_each(Conversation.tags).table_valued("value")
+    has_preview_tag = select(tags.c.value).where(tags.c.value == "preview").exists()
+    statement = (
+        select(Conversation)
+        .options(
+            load_only(
+                Conversation.id,
+                Conversation.agent_id,
+                Conversation.agent_name,
+                Conversation.user_name,
+                Conversation.channel,
+                Conversation.outcome,
+                Conversation.duration_sec,
+                Conversation.cost,
+                Conversation.started_at,
+                Conversation.summary,
+            )
+        )
+        .where(~has_preview_tag)
+        .order_by(Conversation.started_at.desc(), Conversation.id.desc())
+        .limit(limit)
+    )
+    if agent_id is not None:
+        statement = statement.where(Conversation.agent_id == agent_id)
+    return [ConversationSummary.model_validate(item) for item in session.exec(statement)]
 
 
 @router.post("", response_model=ConversationRead, status_code=status.HTTP_201_CREATED)

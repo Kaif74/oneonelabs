@@ -26,7 +26,7 @@ import {
   CircleAlert,
   type LucideIcon,
 } from "lucide-react";
-import type { Agent } from "./types";
+import type { AgentDirectoryEntry } from "./types";
 
 export interface NavItem {
   label: string;
@@ -81,7 +81,7 @@ const workspaceBaseNav: NavSection[] = [
   },
 ];
 
-export function workspaceNavWithAgents(agents: Agent[]): NavSection[] {
+export function workspaceNavWithAgents(agents: AgentDirectoryEntry[]): NavSection[] {
   return workspaceBaseNav.map((section) => {
     if (section.action !== "add-agent") return section;
     return {

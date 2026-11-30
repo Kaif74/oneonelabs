@@ -143,24 +143,38 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
   );
   const [providerData, setProviderData] = React.useState<ProviderSettingsData | null>(null);
   const pendingProviderLoad = React.useRef<Promise<void> | null>(null);
-  const reloadProviders = React.useCallback((refresh = false) => {
-    if (!refresh && pendingProviderLoad.current) return pendingProviderLoad.current;
+  const [providerBusy, setProviderBusy] = React.useState(false);
+  const providerActionPending = React.useRef(false);
+  const reloadProviders = React.useCallback(() => {
+    if (pendingProviderLoad.current) return pendingProviderLoad.current;
     const load = Promise.all([listProviderConnections(), listAgentDirectory()])
-      .then(([connections, agents]) => {
-        if (pendingProviderLoad.current === load) setProviderData({ connections, agents });
-      })
-      .finally(() => {
-        if (pendingProviderLoad.current === load) pendingProviderLoad.current = null;
-      });
+      .then(([connections, agents]) => setProviderData({ connections, agents }))
+      .finally(() => { pendingProviderLoad.current = null; });
     pendingProviderLoad.current = load;
     return load;
   }, []);
 
   function updateProviderConnection(result: ProviderConnection) {
-    setProviderData((current) => current && {
-      ...current,
-      connections: current.connections.map((connection) => connection.id === result.id ? result : connection),
+    setProviderData((current) => {
+      if (!current) return current;
+      const exists = current.connections.some(({ id }) => id === result.id);
+      const connections = exists
+        ? current.connections.map((connection) => connection.id === result.id ? result : connection)
+        : [...current.connections, result];
+      return { ...current, connections };
     });
+  }
+
+  async function runProviderAction(action: () => Promise<void>) {
+    if (providerActionPending.current) return;
+    providerActionPending.current = true;
+    setProviderBusy(true);
+    try {
+      await action();
+    } finally {
+      providerActionPending.current = false;
+      setProviderBusy(false);
+    }
   }
 
   const groups = Array.from(new Set(sections.map((section) => section.group)));
@@ -206,7 +220,13 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
 
         <div className="min-w-0">
           {active === "providers" ? (
-            <ProviderSettings data={providerData} reload={reloadProviders} updateConnection={updateProviderConnection} />
+            <ProviderSettings
+              data={providerData}
+              reload={reloadProviders}
+              busy={providerBusy}
+              runAction={runProviderAction}
+              updateConnection={updateProviderConnection}
+            />
           ) : null}
           {active === "general" ? <GeneralSettings /> : null}
           {active === "members" ? <MembersSettings /> : null}

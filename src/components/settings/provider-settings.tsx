@@ -66,9 +66,10 @@ type ModelEdit = { id: string; model: string; voice: string; catalog: ProviderMo
 
 export type ProviderSettingsData = { connections: ProviderConnection[]; agents: AgentDirectoryEntry[] };
 
-export function ProviderSettings({ data, reload }: {
+export function ProviderSettings({ data, reload, updateConnection }: {
   data: ProviderSettingsData | null;
   reload: (refresh?: boolean) => Promise<void>;
+  updateConnection: (connection: ProviderConnection) => void;
 }) {
   const connections = data?.connections ?? [];
   const agents = data?.agents ?? [];
@@ -125,6 +126,24 @@ export function ProviderSettings({ data, reload }: {
     } finally { setBusy(false); }
   }
 
+  async function testConnection(id: string) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await testProviderConnection(id);
+      updateConnection(result);
+      if (result.status !== "connected") {
+        setError("Connection test failed. Check credentials, endpoint and account permissions.");
+        return;
+      }
+      toast.success("Connection authenticated. Voice and tool quality still require testing.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not test the connection");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function loadCatalog(record?: ProviderConnection) {
     setCatalogBusy(true);
     setError("");
@@ -174,10 +193,7 @@ export function ProviderSettings({ data, reload }: {
                 <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials}
                   onClick={() => void loadCatalog(record)}>Change models</Button>
               )}
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void perform(async () => {
-                const result = await testProviderConnection(record.id);
-                if (result.status !== "connected") throw new Error("Connection test failed. Check credentials, endpoint and account permissions.");
-              }, "Connection authenticated. Voice and tool quality still require testing.")}>Test</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void testConnection(record.id)}>Test</Button>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => { setRotating(record.id); setRotationKey(""); }}>Rotate key</Button>
             </div>
           </div>

@@ -108,7 +108,7 @@ import type {
   WebhookStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { listProviderConnections } from "@/lib/provider-client";
+import { listProviderConnections, type ProviderConnection } from "@/lib/provider-client";
 import { ProviderSettings, type ProviderSettingsData } from "./provider-settings";
 
 type SectionId =
@@ -156,6 +156,13 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
     return load;
   }, []);
 
+  function updateProviderConnection(result: ProviderConnection) {
+    setProviderData((current) => current && {
+      ...current,
+      connections: current.connections.map((connection) => connection.id === result.id ? result : connection),
+    });
+  }
+
   const groups = Array.from(new Set(sections.map((section) => section.group)));
 
   return (
@@ -198,7 +205,9 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
         </nav>
 
         <div className="min-w-0">
-          {active === "providers" ? <ProviderSettings data={providerData} reload={reloadProviders} /> : null}
+          {active === "providers" ? (
+            <ProviderSettings data={providerData} reload={reloadProviders} updateConnection={updateProviderConnection} />
+          ) : null}
           {active === "general" ? <GeneralSettings /> : null}
           {active === "members" ? <MembersSettings /> : null}
           {active === "billing" ? <BillingSettings /> : null}

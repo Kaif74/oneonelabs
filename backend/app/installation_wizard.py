@@ -16,6 +16,7 @@ from re import fullmatch
 from urllib.parse import urlsplit
 
 import httpx
+from sqlalchemy.sql import ColumnElement
 from sqlmodel import Session, select
 
 from app.carrier_media import MediaAuthorizationError, public_media_stream_url
@@ -277,6 +278,37 @@ def routable_release(session: Session, agent: Agent) -> AgentRelease | None:
     return (
         release if release and _phone_ready(agent, _release_readiness(session, release)) else None
     )
+
+
+def route_readiness_guards(release: AgentRelease) -> list[ColumnElement[bool]]:
+    # PostgreSQL holds shared locks on these rows until the route commits.
+    # SQLite evaluates the same predicates inside its serialized write statement.
+    guards: list[ColumnElement[bool]] = [
+        select(AgentPublication.agent_id)
+        .where(
+            AgentPublication.workspace_id == release.workspace_id,
+            AgentPublication.agent_id == release.agent_id,
+            AgentPublication.release_id == release.id,
+        )
+        .with_for_update(read=True)
+        .exists()
+    ]
+    providers = release.snapshot.get("providers", {})
+    for kind in ("llm", "speech"):
+        if pinned := providers.get(kind):
+            guards.append(
+                select(ProviderConnection.id)
+                .where(
+                    ProviderConnection.workspace_id == release.workspace_id,
+                    ProviderConnection.id == pinned["id"],
+                    ProviderConnection.kind == kind,
+                    ProviderConnection.status == "connected",
+                    ProviderConnection.credentials_encrypted != "",
+                )
+                .with_for_update(read=True)
+                .exists()
+            )
+    return guards
 
 
 def verified_twilio_number(session: Session, number: PhoneNumber) -> CarrierNumber | None:

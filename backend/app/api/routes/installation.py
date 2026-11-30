@@ -225,7 +225,11 @@ def route_number(
     """
 
     _require_deployment_administrator(principal, session)
-    from app.installation_wizard import routable_release, verified_twilio_number
+    from app.installation_wizard import (
+        routable_release,
+        route_readiness_guards,
+        verified_twilio_number,
+    )
 
     number = session.get(PhoneNumber, payload.number_id)
     if number is None:
@@ -259,7 +263,10 @@ def route_number(
             "route_changed",
             "The route changed. Refresh and review it before confirming.",
         )
-    if number.status not in {"active", "provisioning"} or routable_release(session, agent) is None:
+    release = (
+        routable_release(session, agent) if number.status in {"active", "provisioning"} else None
+    )
+    if release is None:
         raise InstallationSetupApiError(
             409,
             "route_not_ready",
@@ -272,6 +279,7 @@ def route_number(
             PhoneNumber.workspace_id == principal.workspace.id,
             PhoneNumber.agent_id == previous_agent_id,
             PhoneNumber.status == number.status,
+            *route_readiness_guards(release),
         )
         .values(agent_id=agent.id, status="active", updated_at=utcnow())
         .execution_options(synchronize_session=False)
@@ -281,7 +289,7 @@ def route_number(
         raise InstallationSetupApiError(
             409,
             "route_changed",
-            "The route changed. Refresh and review it before confirming.",
+            "The route or agent readiness changed. Refresh and review it before confirming.",
         )
     session.commit()
     session.refresh(number)

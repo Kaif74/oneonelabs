@@ -574,6 +574,54 @@ def test_live_route_replacement_requires_successful_pinned_provider_tests(
         assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
 
 
+def test_route_rechecks_provider_readiness_when_rotation_commits_first(client, engine, monkeypatch):
+    from app import installation_wizard
+
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _connection(engine, kind="speech", connection_id="pc_target_speech")
+    _publish(engine)
+    _publish(engine, agent_id=OTHER_AGENT, speech_id="pc_target_speech")
+    _number(engine, agent_id=AGENT)
+    _verify(engine)
+    readiness_checked, finish_route = Event(), Event()
+    routable_release = installation_wizard.routable_release
+
+    def pause_after_readiness(session, agent):
+        release = routable_release(session, agent)
+        assert release is not None
+        readiness_checked.set()
+        assert finish_route.wait(timeout=15), "Credential rotation did not finish"
+        return release
+
+    monkeypatch.setattr(installation_wizard, "routable_release", pause_after_readiness)
+    route = {
+        "agent_id": OTHER_AGENT,
+        "number_id": "pn_wizard",
+        "expected_agent_id": AGENT,
+        "confirm": True,
+    }
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, "/api/v1/installation/wizard/route", json=route)
+        try:
+            assert readiness_checked.wait(timeout=15), "Rerouting did not reach its readiness check"
+            rotated = client.post(
+                "/api/v1/provider-connections/pc_target_speech/rotate",
+                json={"api_key": "untested-replacement-key"},
+            )
+            assert rotated.status_code == 200, rotated.text
+            assert rotated.json()["status"] == "untested"
+        finally:
+            finish_route.set()
+        rejected = pending.result(timeout=15)
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "route_changed"
+    with Session(engine) as session:
+        assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
+
+
 def test_test_result_before_rotation_cannot_enable_live_rerouting(client, engine, monkeypatch):
     _bind_admin(engine)
     old_key, new_key = "old-test-speech-key", "replacement-test-speech-key"

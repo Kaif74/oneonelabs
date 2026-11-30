@@ -821,14 +821,17 @@ deployment administrator and derives progress from server state, so a refresh
 or restart resumes where the installation actually is:
 
 1. **HTTPS and pass** — verifies that `ONEONE_CORS_ORIGINS` includes the browser
-   origin, `ONEONE_ALLOWED_HOSTS` allows both the frontend and Twilio callback
-   hosts, and secure cookies are enabled. The reachability check makes a request
-   from the server. The diagnostic call verifies access from Twilio. Activate or
-   renew with the existing license endpoints.
+   origin, `ONEONE_ALLOWED_HOSTS` allows the frontend and Twilio callback and
+   media hosts, and secure cookies are enabled. A `ONEONE_TELEPHONY_MEDIA_URL`
+   override must be a `wss://` URL without credentials, a query, or a fragment.
+   The server checks reachability of the frontend and callback origins. The
+   diagnostic call verifies access from Twilio. Activate or renew with the
+   existing license endpoints.
 2. **Providers and release** — selects an agent, shows the connections and
-   models pinned in the currently published release, and reuses the voice
-   readiness rules against that release. A ready draft preview is not enough:
-   publish the release that will take the call.
+   models pinned in the published release, and checks its voice readiness.
+   Run **Test connection** in **Settings > AI connections** for each pinned
+   provider before routing a number. Test a connection again after rotating
+   its credentials. Publish the release that will take the call.
 3. **Number and call** — route a verified Twilio number to a call-ready published
    agent. Replacing a live route requires confirmation of its current assignment.
    Select **Start diagnostic**, dial the number, and enter the displayed keypad

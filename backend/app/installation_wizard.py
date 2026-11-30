@@ -10,7 +10,7 @@ entitlement, or carrier credential.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from re import fullmatch
 from urllib.parse import urlsplit
@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 from sqlmodel import Session, select
 
+from app.carrier_media import MediaAuthorizationError, public_media_stream_url
 from app.compliance import normalize_phone
 from app.core.config import Settings, get_settings
 from app.execution_config import execution_config
@@ -61,7 +62,7 @@ def _iso(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _public_origin(raw: str) -> tuple[str, str] | None:
+def _public_origin(raw: str, *, allow_path: bool = False) -> tuple[str, str] | None:
     raw = raw.strip()
     if any(character.isspace() or character in "?#\\" for character in raw):
         return None
@@ -76,7 +77,7 @@ def _public_origin(raw: str) -> tuple[str, str] | None:
         or not host
         or not fullmatch(_HOST_PATTERN, host)
         or parsed.username is not None
-        or parsed.path not in ("", "/")
+        or (not allow_path and parsed.path not in ("", "/"))
         or parsed.netloc.endswith(":")
         or port == 0
     ):
@@ -90,6 +91,16 @@ def _host_is_allowed(host: str, allowed_hosts: list[str]) -> bool:
         pattern == host or (pattern.startswith("*.") and host.endswith(pattern[1:]))
         for pattern in allowed_hosts
     )
+
+
+def _media_origin(settings: Settings) -> tuple[str, str] | None:
+    try:
+        url = public_media_stream_url(settings)
+    except MediaAuthorizationError:
+        return None
+    if not url.startswith("wss://"):
+        return None
+    return _public_origin("https://" + url.removeprefix("wss://"), allow_path=True)
 
 
 def https_configuration(settings: Settings) -> dict:
@@ -117,6 +128,22 @@ def https_configuration(settings: Settings) -> dict:
             issues.append(f"ONEONE_ALLOWED_HOSTS must allow the {label} hostname.")
     if telephony is None:
         issues.append("ONEONE_TELEPHONY_PUBLIC_BASE_URL must be an HTTPS origin with a hostname.")
+    if telephony is not None or settings.telephony_media_url.strip():
+        media = _media_origin(settings)
+        if media is None:
+            setting = (
+                "ONEONE_TELEPHONY_MEDIA_URL"
+                if settings.telephony_media_url.strip()
+                else "ONEONE_TELEPHONY_PUBLIC_BASE_URL"
+            )
+            issues.append(
+                f"{setting} must produce a secure Twilio media URL (wss://) "
+                "without credentials, a query, or a fragment."
+            )
+        elif (telephony is None or media[1] != telephony[1]) and not _host_is_allowed(
+            media[1], allowed_hosts
+        ):
+            issues.append("ONEONE_ALLOWED_HOSTS must allow the Twilio media hostname.")
 
     return {
         "configured": not issues,
@@ -217,7 +244,27 @@ def published_release(session: Session, agent_id: str) -> AgentRelease | None:
 
 def _release_readiness(session: Session, release: AgentRelease) -> VoiceReadiness:
     with execution_config(release.snapshot):
-        return preview_readiness(session, release.agent_id)
+        readiness = preview_readiness(session, release.agent_id)
+    if not readiness.ready:
+        return readiness
+    for kind, label, connection_id in (
+        ("llm", "LLM", readiness.llm_connection_id),
+        ("speech", "speech", readiness.speech_connection_id),
+    ):
+        if not connection_id:
+            continue
+        connection = session.get(ProviderConnection, connection_id)
+        if connection is None or connection.status != "connected":
+            return replace(
+                readiness,
+                ready=False,
+                code=f"{kind}_test_required",
+                detail=(
+                    f"Run a successful test for the published {label} connection "
+                    "in Settings > AI connections."
+                ),
+            )
+    return readiness
 
 
 def _phone_ready(agent: Agent, readiness: VoiceReadiness) -> bool:

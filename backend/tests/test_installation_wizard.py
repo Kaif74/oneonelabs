@@ -15,8 +15,9 @@ from sqlmodel import Session, select
 
 from app.auth import create_api_key
 from app.compliance import normalize_phone
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.installation_diagnostics import record_result
+from app.installation_wizard import https_configuration
 from app.models import (
     AgentConnection,
     Call,
@@ -368,6 +369,35 @@ def test_invalid_https_configuration_lists_fixes(client, engine):
     assert status["https"]["issues"]
 
 
+@pytest.mark.parametrize(
+    ("override", "issue"),
+    [
+        ("", None),
+        ("https://app.example.test/media", "ONEONE_TELEPHONY_MEDIA_URL"),
+        ("ws://app.example.test/media", "ONEONE_TELEPHONY_MEDIA_URL"),
+        ("wss:///media", "ONEONE_TELEPHONY_MEDIA_URL"),
+        ("wss://user:secret@app.example.test/media", "ONEONE_TELEPHONY_MEDIA_URL"),
+        ("wss://app.example.test/media?key=secret", "ONEONE_TELEPHONY_MEDIA_URL"),
+        ("wss://app.example.test/media#secret", "ONEONE_TELEPHONY_MEDIA_URL"),
+        ("wss://separate.example.test/media", "Twilio media hostname"),
+        ("wss://voice.example.test/custom/media", None),
+    ],
+)
+def test_https_checks_effective_twilio_media_url(override, issue):
+    settings = Settings(
+        frontend_url="https://app.example.test",
+        allowed_hosts=["app.example.test", "voice.example.test"],
+        cookie_secure=True,
+        telephony_public_base_url="https://app.example.test",
+        telephony_media_url=override,
+    )
+    state = https_configuration(settings)
+    assert state["configured"] is (issue is None), state
+    if issue is not None:
+        assert any(issue in message for message in state["issues"])
+    assert "secret" not in str(state)
+
+
 def test_https_configuration_checks_the_actual_hosts_and_origin(client, engine, monkeypatch):
     _bind_admin(engine)
     _configure_https(monkeypatch)
@@ -499,6 +529,47 @@ def test_number_routing_requires_verification_and_confirmation(client, engine):
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["number"]["agent_id"] == OTHER_AGENT
     assert confirmed.json()["number"]["replaced"] is True
+
+
+@pytest.mark.parametrize("kind", ["llm", "speech"])
+@pytest.mark.parametrize("provider_status", ["error", "untested"])
+def test_live_route_replacement_requires_successful_pinned_provider_tests(
+    client,
+    engine,
+    kind,
+    provider_status,
+):
+    _bind_admin(engine)
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _connection(engine, kind=kind, connection_id="pc_unready")
+    with Session(engine) as session:
+        connection = session.get(ProviderConnection, "pc_unready")
+        connection.status = provider_status
+        session.add(connection)
+        session.commit()
+    _publish(engine)
+    _publish(engine, agent_id=OTHER_AGENT, **{f"{kind}_id": "pc_unready"})
+    _number(engine, agent_id=AGENT)
+    _verify(engine)
+
+    status = _read(client, agent_id=OTHER_AGENT, number_id="pn_wizard")
+    assert _step(status, "providers_release")["state"] == "blocked"
+    assert status["providers_release"]["readiness"]["code"] == f"{kind}_test_required"
+    assert status["providers_release"][kind]["status"] == provider_status
+    response = client.post(
+        "/api/v1/installation/wizard/route",
+        json={
+            "number_id": "pn_wizard",
+            "agent_id": OTHER_AGENT,
+            "confirm": True,
+            "expected_agent_id": AGENT,
+        },
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "route_not_ready"
+    with Session(engine) as session:
+        assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
 
 
 def test_signed_carrier_callbacks_without_media_do_not_complete_the_wizard(

@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlmodel import Session
 
@@ -43,7 +44,12 @@ def _create_connection(client, *, kind: str) -> dict:
         },
     )
     assert response.status_code == 201, response.text
-    return response.json()
+    connection = response.json()
+    assert connection["status"] == "untested"
+    tested = client.post(f"/api/v1/provider-connections/{connection['id']}/test")
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["status"] == "connected"
+    return tested.json()
 
 
 def test_fresh_signup_to_observed_call(anonymous_client, engine, licensing, monkeypatch):
@@ -91,6 +97,14 @@ def test_fresh_signup_to_observed_call(anonymous_client, engine, licensing, monk
     assert created.status_code == 201, created.text
     agent_id = created.json()["id"]
 
+    def provider_test_response(request):
+        assert request.url.path in {"/v1/models", "/v1/projects"}
+        return httpx.Response(200)
+
+    monkeypatch.setattr(
+        "app.provider_connections.PublicProviderTransport",
+        lambda: httpx.MockTransport(provider_test_response),
+    )
     llm = _create_connection(anonymous_client, kind="llm")
     speech = _create_connection(anonymous_client, kind="speech")
     bound = anonymous_client.put(
@@ -125,6 +139,17 @@ def test_fresh_signup_to_observed_call(anonymous_client, engine, licensing, monk
         json={"number_id": number_id, "agent_id": agent_id},
     )
     assert routed.status_code == 200, routed.text
+
+    monkeypatch.setenv("ONEONE_TELEPHONY_MEDIA_URL", "https://app.example.test/media")
+    get_settings.cache_clear()
+    blocked = anonymous_client.post(
+        "/api/v1/installation/wizard/diagnostic",
+        json={"number_id": number_id, "agent_id": agent_id},
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["code"] == "https_not_configured"
+    monkeypatch.delenv("ONEONE_TELEPHONY_MEDIA_URL")
+    get_settings.cache_clear()
 
     keypad_code = _start_diagnostic(anonymous_client, number_id=number_id, agent_id=agent_id)
     # Reloading the wizard without selections can resume the active diagnostic.

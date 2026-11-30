@@ -98,6 +98,7 @@ interface WizardStatus {
     numbers: WizardNumber[];
     selected_number_id: string | null;
     observed?: ObservedCall | null;
+    attempt?: { id: string; expires_at: string; keypad_code?: string } | null;
   };
   agents: { id: string; name: string; status: string; published_release_id: string | null }[];
   selected_agent_id: string | null;
@@ -131,30 +132,54 @@ function errorDetail(error: unknown): string {
       : "Something went wrong.";
 }
 
+function saveSelection(agentId: string | null, numberId: string | null) {
+  const url = new URL(window.location.href);
+  if (agentId) url.searchParams.set("agent_id", agentId);
+  else url.searchParams.delete("agent_id");
+  if (numberId) url.searchParams.set("number_id", numberId);
+  else url.searchParams.delete("number_id");
+  if (url.href !== window.location.href) window.history.replaceState(null, "", url);
+}
+
 export function InstallationWizard({ user }: { user: WizardUser }) {
   const [status, setStatus] = React.useState<WizardStatus | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
-  const [agentId, setAgentId] = React.useState<string>("");
-  const [numberId, setNumberId] = React.useState<string>("");
   const [token, setToken] = React.useState("");
   const [busy, setBusy] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [reachability, setReachability] = React.useState<ReachabilityResult[] | null>(null);
-  const [confirmReplace, setConfirmReplace] = React.useState(false);
+  const [confirmedRoute, setConfirmedRoute] = React.useState<string | null>(null);
+  const latestRequest = React.useRef(0);
+
+  const agentId = status?.selected_agent_id ?? "";
+  const numberId = status?.number_call.selected_number_id ?? "";
+  const selectedNumber = status?.number_call.numbers.find((item) => item.id === numberId) ?? null;
+  const selectedAgent = status?.agents.find((item) => item.id === agentId) ?? null;
+  const replacePending = Boolean(selectedNumber?.agent_id && selectedNumber.agent_id !== agentId);
+  const confirmReplace = replacePending && selectedNumber?.agent_id === confirmedRoute;
+  const routed = selectedNumber?.status === "active" && selectedNumber.agent_id === agentId;
+  const routeReady = Boolean(
+    status?.providers_release.readiness?.ready && selectedNumber?.verified &&
+    (selectedNumber.status === "active" || selectedNumber.status === "provisioning")
+  );
+  const diagnosticReady = routeReady && routed && status?.https.configured && status.license.admitted;
+  const keypadCode = status?.number_call.attempt?.keypad_code;
 
   const load = React.useCallback(async () => {
+    const requestId = ++latestRequest.current;
+    const current = new URL(window.location.href).searchParams;
     const query = new URLSearchParams();
-    if (agentId) query.set("agent_id", agentId);
-    if (numberId) query.set("number_id", numberId);
+    for (const key of ["agent_id", "number_id"]) {
+      const value = current.get(key);
+      if (value && value.length <= 64) query.set(key, value);
+    }
     const suffix = query.toString() ? `?${query.toString()}` : "";
     const value = await request<WizardStatus>(`/installation/wizard${suffix}`);
+    if (requestId !== latestRequest.current) return;
     setStatus(value);
-    if (value.selected_agent_id && !agentId) setAgentId(value.selected_agent_id);
-    if (value.number_call.selected_number_id && !numberId) {
-      setNumberId(value.number_call.selected_number_id);
-    }
-  }, [agentId, numberId]);
+    saveSelection(value.selected_agent_id, value.number_call.selected_number_id);
+  }, []);
 
   React.useEffect(() => {
     let active = true;
@@ -173,8 +198,8 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
       });
     return () => {
       active = false;
+      latestRequest.current++;
     };
-    // Re-run when the operator changes the selected agent or number.
   }, [load]);
 
   async function run(action: string, task: () => Promise<void>) {
@@ -222,15 +247,40 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
   }
 
   async function routeNumber() {
-    if (!agentId || !numberId) return;
+    if (!agentId || !selectedNumber) return;
     await run("route", async () => {
       await request("/installation/wizard/route", {
         method: "POST",
-        body: { number_id: numberId, agent_id: agentId, confirm: confirmReplace },
+        body: {
+          number_id: selectedNumber.id, agent_id: agentId, confirm: confirmReplace,
+          expected_agent_id: selectedNumber.agent_id,
+        },
       });
-      setConfirmReplace(false);
+      setConfirmedRoute(null);
       await load();
-      setNotice("Number routed. Call it from your phone to finish.");
+      setNotice("Number routed. Start a diagnostic when you’re ready to call.");
+    });
+  }
+
+  async function selectTarget(nextAgentId: string, nextNumberId: string) {
+    setConfirmedRoute(null);
+    await run("selection", async () => {
+      saveSelection(nextAgentId, nextNumberId);
+      try {
+        await load();
+      } catch (cause) {
+        saveSelection(agentId, numberId);
+        throw cause;
+      }
+    });
+  }
+
+  async function startDiagnostic() {
+    await run("diagnostic", async () => {
+      await request("/installation/wizard/diagnostic", {
+        method: "POST", body: { number_id: numberId, agent_id: agentId },
+      });
+      await load();
     });
   }
 
@@ -253,13 +303,6 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
   }
 
   if (!status) return null;
-
-  const selectedNumber = status.number_call.numbers.find((item) => item.id === numberId) ?? null;
-  const selectedAgent = status.agents.find((item) => item.id === agentId) ?? null;
-  const replacePending =
-    selectedNumber?.agent_id != null &&
-    selectedNumber.agent_id !== agentId &&
-    !confirmReplace;
 
   return (
     <div className="space-y-4">
@@ -421,7 +464,8 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
               <Field label="Agent" description="The published release that will take the call.">
                 <select
                   value={agentId}
-                  onChange={(event) => setAgentId(event.target.value)}
+                  onChange={(event) => void selectTarget(event.target.value, numberId)}
+                  disabled={busy !== null}
                   className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-[13px] text-foreground outline-none transition focus:border-border-strong focus:ring-2 focus:ring-[#e9e8e3]"
                 >
                   {status.agents.map((agent) => (
@@ -501,10 +545,8 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
               >
                 <select
                   value={numberId}
-                  onChange={(event) => {
-                    setNumberId(event.target.value);
-                    setConfirmReplace(false);
-                  }}
+                  onChange={(event) => void selectTarget(agentId, event.target.value)}
+                  disabled={busy !== null}
                   className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-[13px] text-foreground outline-none transition focus:border-border-strong focus:ring-2 focus:ring-[#e9e8e3]"
                 >
                   {status.number_call.numbers.map((number) => (
@@ -542,7 +584,8 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
                   <input
                     type="checkbox"
                     checked={confirmReplace}
-                    onChange={(event) => setConfirmReplace(event.target.checked)}
+                    onChange={(event) => setConfirmedRoute(event.target.checked ? selectedNumber?.agent_id ?? null : null)}
+                    disabled={busy !== null}
                     className="mt-0.5"
                   />
                   This number is already routed to another agent. Confirm replacing the live
@@ -550,7 +593,7 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
                 </label>
               ) : null}
               <div className="flex flex-wrap items-center gap-2">
-                <Button
+                {!routed ? <Button
                   type="button"
                   variant="primary"
                   size="md"
@@ -559,13 +602,22 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
                     busy !== null ||
                     !agentId ||
                     !numberId ||
-                    !selectedNumber?.verified ||
+                    !routeReady ||
                     (replacePending && !confirmReplace)
                   }
                 >
                   {busy === "route" ? <Loader2 className="size-3.5 animate-spin" /> : null}
                   Route number to agent
-                </Button>
+                </Button> : null}
+                {routed && !keypadCode ? (
+                  <Button type="button" variant="primary" size="md"
+                    onClick={() => void startDiagnostic()}
+                    disabled={busy !== null || !diagnosticReady}
+                  >
+                    {busy === "diagnostic" ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                    {status.number_call.attempt ? "Start a new diagnostic" : "Start diagnostic"}
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
                   variant="secondary"
@@ -590,7 +642,7 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
                       variant={status.number_call.observed.succeeded ? "success" : "warning"}
                       dot
                     >
-                      {status.number_call.observed.succeeded ? "Answered" : "Failed"}
+                      {status.number_call.observed.succeeded ? "Audio verified" : "Failed"}
                     </Badge>
                   </div>
                   <div className="mt-2 grid gap-1 text-[11px] text-muted-foreground sm:grid-cols-2">
@@ -608,11 +660,11 @@ export function InstallationWizard({ user }: { user: WizardUser }) {
                     ) : null}
                   </div>
                 </div>
-              ) : selectedNumber ? (
+              ) : selectedNumber && keypadCode ? (
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
                   Call <span className="font-medium text-foreground">{selectedNumber.number}</span>{" "}
-                  from your phone. A manual call-history entry or a call to another number does
-                  not complete this step.
+                  from your phone. After the greeting, enter <code className="font-semibold text-foreground">{keypadCode}</code>,
+                  ask a question, listen to the reply, then hang up and check the result.
                 </p>
               ) : null}
             </CardContent>

@@ -37,6 +37,7 @@ from app.models import (
     Call,
     CarrierConnection,
     CarrierNumber,
+    InstallationDiagnosticAttempt,
     PhoneNumber,
     RuntimeSession,
 )
@@ -459,6 +460,58 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
 
         conversation = session.get(Conversation, result.call.conversation_id)
     assert any(item.get("role") == "dtmf" for item in conversation.transcript)
+
+
+@pytest.mark.parametrize("reply_played", [False, True])
+def test_diagnostic_requires_a_carrier_acknowledged_reply(
+    client: TestClient, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+    reply_played,
+):
+    from app.installation_diagnostics import start_attempt
+
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        attempt = start_attempt(
+            session, workspace_id=WORKSPACE_ID, number_id="pn_01", agent_id=AGENT_ID,
+            release_id="rel_media",
+        )
+        keypad_code = f"#{attempt.challenge}#"
+    call_sid = "CA_diagnostic_media"
+    result, token = _create_bound_call(engine, twilio_number, call_sid=call_sid)
+
+    async def fake_stream(io, _engine, session_id, workspace_id, _config):
+        assert (await io.receive())["bytes"]
+        with TenantSession(engine, workspace_id=workspace_id) as session:
+            runtime = session.get(RuntimeSession, session_id)
+            runtime.turn_count = 1
+            session.commit()
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 320)
+        if reply_played:
+            await io.send_json({"type": "transcript.user", "text": "Hello", "final": True})
+            await io.send_json({"type": "assistant.completed"})
+        await io.send_json({"type": "audio.completed"})
+        await io.receive()
+
+    monkeypatch.setattr(carrier_media, "speech_config", lambda *_: {"key": "k", "voice": "v"})
+    monkeypatch.setattr(carrier_media, "stream_deepgram", fake_stream)
+
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
+        ws.send_json(_start_message(token, call_sid=call_sid, call_id=result.call.id))
+        for digit in keypad_code:
+            ws.send_json({"event": "dtmf", "dtmf": {"digit": digit}})
+        inbound = base64.b64encode(b"\xaf" * 160).decode("ascii")
+        ws.send_json({"event": "media", "media": {"track": "inbound", "payload": inbound}})
+        assert ws.receive_json()["event"] == "media"
+        mark = ws.receive_json()
+        assert mark["event"] == "mark"
+        ws.send_json(mark)
+        ws.send_json({"event": "stop"})
+        assert ws.receive()["type"] == "websocket.close"
+
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        attempt = session.get(InstallationDiagnosticAttempt, WORKSPACE_ID)
+        assert attempt.call_id == result.call.id
+        assert attempt.result == ("passed" if reply_played else "media_incomplete")
 
 
 def test_carrier_stream_rejects_bad_authorization(

@@ -820,23 +820,28 @@ page becomes the guided wizard. It is available only to the interactive
 deployment administrator and derives progress from server state, so a refresh
 or restart resumes where the installation actually is:
 
-1. **HTTPS and pass** — validates the configured public URLs and secure-cookie
-   settings, reports server-side reachability separately from configuration
-   validity, and shows whether the active pass admits new calls. Activate or
+1. **HTTPS and pass** — verifies that `ONEONE_CORS_ORIGINS` includes the browser
+   origin, `ONEONE_ALLOWED_HOSTS` allows both the frontend and Twilio callback
+   hosts, and secure cookies are enabled. The reachability check makes a request
+   from the server. The diagnostic call verifies access from Twilio. Activate or
    renew with the existing license endpoints.
 2. **Providers and release** — selects an agent, shows the connections and
    models pinned in the currently published release, and reuses the voice
    readiness rules against that release. A ready draft preview is not enough:
    publish the release that will take the call.
-3. **Number and call** — lists carrier-verified Twilio numbers, routes one to
-   the selected agent (replacement requires explicit confirmation), shows the
-   number to call, and completes only on a carrier-observed inbound call matched
-   to that number and the published release. A manual call-history row or an
-   unrelated call does not count.
+3. **Number and call** — route a verified Twilio number to a call-ready published
+   agent. Replacing a live route requires confirmation of its current assignment.
+   Select **Start diagnostic**, dial the number, and enter the displayed keypad
+   code including both `#` keys. Ask the agent a question, listen to the reply,
+   hang up, and select **Check for the call**. The code expires after ten minutes.
+   Setup verifies a recognized caller turn and Twilio's acknowledgement of reply
+   playback on the selected number and release. Selections and the pending
+   diagnostic survive a refresh.
 
 Wizard status is `GET /api/v1/installation/wizard`, reachability is
-`POST /api/v1/installation/wizard/https-check`, and routing is
-`POST /api/v1/installation/wizard/route`. Provider credentials are entered in
+`POST /api/v1/installation/wizard/https-check`, routing is
+`POST /api/v1/installation/wizard/route`, and diagnostic initiation is
+`POST /api/v1/installation/wizard/diagnostic`. Provider credentials are entered in
 Settings > AI connections; activation tokens and provider secrets never appear
 in wizard status, URLs, or logs. See [LICENSING.md](LICENSING.md) for the full
 lifecycle and recovery, including clearing the binding with trusted host access.

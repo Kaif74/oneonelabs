@@ -7,7 +7,7 @@ carrier state. No live provider or Twilio calls are made.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -18,6 +18,7 @@ from app.installation_setup import issue_setup_code
 from tests.test_installation_wizard import (
     _number,
     _observed_call,
+    _start_diagnostic,
     _step,
     _verify,
 )
@@ -125,11 +126,13 @@ def test_fresh_signup_to_observed_call(anonymous_client, engine, licensing, monk
     )
     assert routed.status_code == 200, routed.text
 
-    # Refresh again after routing but before the call: still resumable.
-    resumed = anonymous_client.get(
-        f"/api/v1/installation/wizard?agent_id={agent_id}&number_id={number_id}"
-    ).json()
+    keypad_code = _start_diagnostic(anonymous_client, number_id=number_id, agent_id=agent_id)
+    # Reloading the wizard without selections can resume the active diagnostic.
+    resumed = anonymous_client.get("/api/v1/installation/wizard").json()
     assert _step(resumed, "number_call")["state"] == "action"
+    assert resumed["selected_agent_id"] == agent_id
+    assert resumed["number_call"]["selected_number_id"] == number_id
+    assert resumed["number_call"]["attempt"]["keypad_code"] == keypad_code
 
     _observed_call(
         engine,
@@ -137,7 +140,8 @@ def test_fresh_signup_to_observed_call(anonymous_client, engine, licensing, monk
         release_id=release_id,
         number_id=number_id,
         agent_id=agent_id,
-        started_at=datetime.now(UTC) + timedelta(seconds=5),
+        keypad_code=keypad_code,
+        audio_exchanged=True,
     )
 
     completed = anonymous_client.get(

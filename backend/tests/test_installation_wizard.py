@@ -9,13 +9,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.auth import create_api_key
+from app.compliance import normalize_phone
+from app.core.config import get_settings
+from app.installation_diagnostics import record_result
 from app.models import (
     AgentConnection,
     Call,
+    CarrierConnection,
     CarrierEvent,
     CarrierNumber,
     InstallationAdministrator,
@@ -159,6 +164,20 @@ def _verify(
     status: str = "verified",
 ) -> None:
     with Session(engine) as session:
+        number = session.get(PhoneNumber, number_id)
+        if session.get(CarrierConnection, "cc_wizard") is None:
+            session.add(
+                CarrierConnection(
+                    id="cc_wizard",
+                    workspace_id=workspace_id,
+                    provider="Twilio",
+                    name="Wizard carrier",
+                    account_ref="AC_wizard",
+                    credentials_encrypted=encrypt_secret("test-carrier-token"),
+                    status="connected",
+                )
+            )
+            session.flush()
         session.add(
             CarrierNumber(
                 id=f"cn_{number_id}",
@@ -168,7 +187,7 @@ def _verify(
                 provider="Twilio",
                 account_sid="AC_wizard",
                 number_sid="PN_wizard",
-                normalized_number="+14155550199",
+                normalized_number=normalize_phone(number.number),
                 status=status,
             )
         )
@@ -186,6 +205,8 @@ def _observed_call(
     status: str = "completed",
     duration_sec: int = 12,
     started_at: datetime | None = None,
+    keypad_code: str = "",
+    audio_exchanged: bool = False,
 ) -> None:
     runtime_id = f"rt_wizard_{number_id}_{agent_id}_{status}"
     call_id = f"call_wizard_{number_id}_{agent_id}_{status}"
@@ -200,6 +221,7 @@ def _observed_call(
                 status="ended",
                 preview=False,
                 release_id=release_id,
+                turn_count=1,
                 execution_snapshot={},
             )
         )
@@ -219,7 +241,7 @@ def _observed_call(
                 carrier_account_sid="AC_wizard" if carrier else "",
                 runtime_session_id=runtime_id if carrier else None,
                 admission_checked_at=utcnow() if carrier else None,
-                started_at=started_at or (NOW + timedelta(seconds=5)),
+                started_at=started_at or utcnow(),
             )
         )
         if carrier:
@@ -237,6 +259,16 @@ def _observed_call(
                     call_status="ringing",
                     normalized={},
                 )
+            )
+        session.flush()
+        if keypad_code:
+            record_result(
+                session,
+                call=session.get(Call, call_id),
+                runtime=session.get(RuntimeSession, runtime_id),
+                digits=keypad_code,
+                audio_exchanged=audio_exchanged,
+                outcome="Completed",
             )
         session.commit()
 
@@ -258,9 +290,7 @@ def test_wizard_requires_an_interactive_deployment_administrator(client, engine,
     with Session(engine) as session:
         secret, _ = create_api_key(session, DEMO_WORKSPACE_ID, "wizard-key", role="owner")
     headers = {"Authorization": f"Bearer {secret}"}
-    assert (
-        client.get("/api/v1/installation/wizard", headers=headers).status_code == 403
-    )
+    assert client.get("/api/v1/installation/wizard", headers=headers).status_code == 403
 
     _bind_admin(engine, VIEWER_USER_ID)
     denied = client.get("/api/v1/installation/wizard")
@@ -284,16 +314,17 @@ def test_wizard_derives_steps_from_current_state(client, engine):
     assert status["completed"] is False
 
 
-def test_https_configuration_is_distinct_from_reachability(client, engine, monkeypatch):
-    _bind_admin(engine)
+def _configure_https(monkeypatch):
     monkeypatch.setenv("ONEONE_FRONTEND_URL", "https://app.example.test")
     monkeypatch.setenv("ONEONE_COOKIE_SECURE", "true")
     monkeypatch.setenv("ONEONE_ALLOWED_HOSTS", '["app.example.test"]')
     monkeypatch.setenv("ONEONE_TELEPHONY_PUBLIC_BASE_URL", "https://app.example.test")
-    from app.core.config import get_settings
-
     get_settings.cache_clear()
 
+
+def test_https_configuration_is_distinct_from_reachability(client, engine, monkeypatch):
+    _bind_admin(engine)
+    _configure_https(monkeypatch)
     status = _read(client)
     assert status["https"]["configured"] is True
     assert status["https"]["issues"] == []
@@ -313,7 +344,7 @@ def test_https_configuration_is_distinct_from_reachability(client, engine, monke
         def __exit__(self, *args):
             return False
 
-        def get(self, _url):
+        def head(self, _url):
             return FakeResponse()
 
     monkeypatch.setattr("app.installation_wizard.httpx.Client", FakeClient)
@@ -322,8 +353,8 @@ def test_https_configuration_is_distinct_from_reachability(client, engine, monke
     assert all(item["reachable"] for item in checked.json()["results"])
 
     class UnreachableClient(FakeClient):
-        def get(self, _url):
-            raise OSError("no route to host")
+        def head(self, _url):
+            raise httpx.ConnectError("no route to host")
 
     monkeypatch.setattr("app.installation_wizard.httpx.Client", UnreachableClient)
     failed = client.post("/api/v1/installation/wizard/https-check")
@@ -337,12 +368,34 @@ def test_invalid_https_configuration_lists_fixes(client, engine):
     assert status["https"]["issues"]
 
 
+def test_https_configuration_checks_the_actual_hosts_and_origin(client, engine, monkeypatch):
+    _bind_admin(engine)
+    _configure_https(monkeypatch)
+    monkeypatch.setenv("ONEONE_CORS_ORIGINS", '["https://other.example.test"]')
+    monkeypatch.setenv("ONEONE_ALLOWED_HOSTS", '["other.example.test"]')
+    monkeypatch.setenv("ONEONE_TELEPHONY_PUBLIC_BASE_URL", "https://voice.example.test")
+    get_settings.cache_clear()
+    state = _read(client)["https"]
+    assert not state["configured"]
+    assert any("browser origin" in issue for issue in state["issues"])
+    assert any("Twilio callback hostname" in issue for issue in state["issues"])
+    assert any("frontend hostname" in issue for issue in state["issues"])
+
+    monkeypatch.setenv("ONEONE_FRONTEND_URL", "https://user:secret@app.example.test/path")
+    monkeypatch.setenv("ONEONE_TELEPHONY_PUBLIC_BASE_URL", "https://voice.example.test?secret")
+    monkeypatch.delenv("ONEONE_CORS_ORIGINS")
+    get_settings.cache_clear()
+    state = _read(client)["https"]
+    assert state["origin"] is None and state["telephony_base"] is None
+    assert "secret" not in str(state)
+    checked = client.post("/api/v1/installation/wizard/https-check").json()
+    assert all(not item["reachable"] and item["url"] is None for item in checked["results"])
+
+
 def test_expired_pass_blocks_the_license_step(client, engine, licensing):
     _bind_admin(engine)
     licensing.handler.base = datetime.now(UTC).replace(microsecond=0) - timedelta(days=8)
-    activated = client.post(
-        "/api/v1/license/activate", json={"token": "oneone_act_" + "W" * 43}
-    )
+    activated = client.post("/api/v1/license/activate", json={"token": "oneone_act_" + "W" * 43})
     assert activated.status_code == 200, activated.text
     assert activated.json()["status"] == "expired"
 
@@ -423,23 +476,54 @@ def test_number_routing_requires_verification_and_confirmation(client, engine):
     assert replacement.status_code == 409
     assert replacement.json()["code"] == "confirmation_required"
 
-    confirmed = client.post(
+    body = {
+        "number_id": "pn_wizard",
+        "agent_id": OTHER_AGENT,
+        "confirm": True,
+        "expected_agent_id": AGENT,
+    }
+    unpublished = client.post("/api/v1/installation/wizard/route", json=body)
+    assert unpublished.status_code == 409
+    assert unpublished.json()["code"] == "route_not_ready"
+    numbers = _read(client)["number_call"]["numbers"]
+    assert next(number for number in numbers if number["id"] == "pn_wizard")["agent_id"] == AGENT
+
+    _publish(engine, agent_id=OTHER_AGENT)
+    stale = client.post(
         "/api/v1/installation/wizard/route",
-        json={"number_id": "pn_wizard", "agent_id": OTHER_AGENT, "confirm": True},
+        json={**body, "expected_agent_id": "previous-agent"},
     )
+    assert stale.status_code == 409
+    assert stale.json()["code"] == "route_changed"
+    confirmed = client.post("/api/v1/installation/wizard/route", json=body)
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["number"]["agent_id"] == OTHER_AGENT
     assert confirmed.json()["number"]["replaced"] is True
 
 
-@pytest.mark.parametrize("carrier", [False, True])
-def test_only_carrier_observed_calls_complete_the_wizard(client, engine, carrier):
+def test_signed_carrier_callbacks_without_media_do_not_complete_the_wizard(
+    client, engine, monkeypatch
+):
+    from tests.test_twilio_call_control_routes import (
+        ACCOUNT_SID,
+        BASE_URL,
+        INBOUND_URL,
+        STATUS_URL,
+        _seed_verified_connection,
+        _sign,
+    )
+
     _bind_admin(engine)
+    _configure_https(monkeypatch)
+    monkeypatch.setenv("ONEONE_TELEPHONY_PUBLIC_BASE_URL", BASE_URL)
+    monkeypatch.setenv("ONEONE_ALLOWED_HOSTS", '["app.example.test", "gateway.example.com"]')
+    get_settings.cache_clear()
     _connection(engine, kind="llm", connection_id="pc_llm")
     _connection(engine, kind="speech", connection_id="pc_speech")
     _publish(engine)
     _number(engine, agent_id=AGENT)
-    _verify(engine)
+    _seed_verified_connection(engine, phone_number_id="pn_wizard")
+    keypad_code = _start_diagnostic(client)
 
     # A manual call-history row (the public /telephony/calls API) never counts.
     manual = client.post(
@@ -456,42 +540,72 @@ def test_only_carrier_observed_calls_complete_the_wizard(client, engine, carrier
     assert manual.status_code == 201, manual.text
     assert _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
 
-    _observed_call(engine, carrier=carrier)
+    params = {
+        "AccountSid": ACCOUNT_SID,
+        "CallSid": "CA" + "D" * 32,
+        "From": "+14155550100",
+        "To": "+14155550199",
+        "CallStatus": "ringing",
+    }
+    inbound = client.post(
+        "/api/v1/telephony/twilio/inbound",
+        data=params,
+        headers=_sign(INBOUND_URL, params),
+    )
+    assert inbound.status_code == 200 and "/twilio/voice?call_id=" in inbound.text, inbound.text
+    status_params = {**params, "CallStatus": "completed", "CallDuration": "12"}
+    completed = client.post(
+        "/api/v1/telephony/twilio/status",
+        data=status_params,
+        headers=_sign(STATUS_URL, status_params),
+    )
+    assert completed.status_code == 204, completed.text
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.provider_call_id == params["CallSid"])).one()
+        assert call.runtime_session_id and call.status == "completed" and call.duration_sec == 12
     step = _step(_read(client, number_id="pn_wizard"), "number_call")
-    if carrier:
-        assert step["state"] == "complete", step
-        assert step["data"]["observed"]["release_id"] == f"rel_{AGENT}"
-        assert step["data"]["observed"]["duration_sec"] == 12
-    else:
-        assert step["state"] == "action"
+    assert step["state"] == "action"
+    assert step["data"]["observed"] is None
+    assert step["data"]["attempt"]["keypad_code"] == keypad_code
 
 
-def test_unrelated_or_failed_calls_do_not_complete(client, engine):
+def _start_diagnostic(client, *, number_id="pn_wizard", agent_id=AGENT):
+    started = client.post(
+        "/api/v1/installation/wizard/diagnostic",
+        json={"number_id": number_id, "agent_id": agent_id},
+    )
+    assert started.status_code == 200, started.text
+    return _read(client, number_id=number_id, agent_id=agent_id)["number_call"]["attempt"][
+        "keypad_code"
+    ]
+
+
+def test_unrelated_or_failed_calls_do_not_complete(client, engine, monkeypatch):
     _bind_admin(engine)
+    _configure_https(monkeypatch)
     _connection(engine, kind="llm", connection_id="pc_llm")
     _connection(engine, kind="speech", connection_id="pc_speech")
     _publish(engine)
     _number(engine, agent_id=AGENT)
     _verify(engine)
+    keypad_code = _start_diagnostic(client)
+    _observed_call(engine, status="completed", audio_exchanged=True)
+    assert _read(client)["number_call"]["observed"] is None
 
     # A call to a different number cannot satisfy this number's step.
     _number(engine, number_id="pn_other", number="+14155550188", agent_id=AGENT)
-    _observed_call(engine, number_id="pn_other")
-    assert (
-        _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
-    )
+    _observed_call(engine, number_id="pn_other", keypad_code=keypad_code, audio_exchanged=True)
+    assert _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
 
     # A call for a different agent is ignored.
-    _observed_call(engine, agent_id=OTHER_AGENT)
-    assert (
-        _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
-    )
+    _observed_call(engine, agent_id=OTHER_AGENT, keypad_code=keypad_code, audio_exchanged=True)
+    assert _step(_read(client, number_id="pn_wizard"), "number_call")["state"] == "action"
 
     # A carrier-observed but failed call is shown as an actionable failure.
-    _observed_call(engine, status="missed", duration_sec=0)
+    _observed_call(engine, status="missed", duration_sec=0, keypad_code=keypad_code)
     failed = _step(_read(client, number_id="pn_wizard"), "number_call")
     assert failed["state"] == "blocked"
-    assert "did not complete" in failed["detail"]
+    assert "could not be verified" in failed["detail"]
     assert failed["data"]["observed"]["status"] == "missed"
 
 

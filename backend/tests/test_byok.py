@@ -1,7 +1,9 @@
 import asyncio
 import json
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
 
 import httpx
 import pytest
@@ -13,7 +15,7 @@ from app.deepgram_audio import speech_config, stream_deepgram
 from app.models import ConnectionTicket, ProviderConnection, ProviderEvent, utcnow
 from app.provider_connections import validate_endpoint
 from app.schemas import VoiceRead
-from app.security import decrypt_secret
+from app.security import decrypt_secret, encrypt_secret
 
 AGENT = "hotel-reservation-agent"
 BASE = "/api/v1/provider-connections"
@@ -145,6 +147,42 @@ def test_connections_are_encrypted_rotatable_audited_and_scoped(client, engine, 
         ).status_code
         == 404
     )
+
+
+def test_rotation_resets_status_when_a_provider_test_commits_first(
+    client,
+    engine,
+    monkeypatch,
+    provider_http,
+):
+    record = create_connection(client)
+    connection_url = f"{BASE}/{record['id']}"
+    rotation_started, finish_rotation = Event(), Event()
+
+    def pause_encryption(value):
+        rotation_started.set()
+        assert finish_rotation.wait(timeout=15), "The provider test did not finish"
+        return encrypt_secret(value)
+
+    monkeypatch.setattr("app.provider_connections.encrypt_secret", pause_encryption)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, f"{connection_url}/rotate", json={"api_key": "new-key"})
+        try:
+            assert rotation_started.wait(timeout=15), "The provider rotation did not start"
+            tested = client.post(f"{connection_url}/test")
+            assert tested.status_code == 200, tested.text
+            assert tested.json()["status"] == "connected"
+            assert provider_http[-1].headers["authorization"] == "Bearer customer-private-key"
+        finally:
+            finish_rotation.set()
+        rotated = pending.result(timeout=15)
+
+    assert rotated.status_code == 200, rotated.text
+    assert rotated.json()["status"] == "untested"
+    with Session(engine) as session:
+        stored = session.get(ProviderConnection, record["id"])
+        assert stored.status == "untested"
+        assert decrypt_secret(stored.credentials_encrypted) == "new-key"
 
 
 def test_voice_catalog_uses_active_replacement_connection(client, monkeypatch, provider_http):

@@ -7,7 +7,9 @@ carrier-observed inbound call. No live provider or carrier calls are made.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Event
 
 import httpx
 import pytest
@@ -33,7 +35,7 @@ from app.models import (
 from app.publication import AgentPublication, AgentRelease
 from app.security import encrypt_secret
 from tests.conftest import DEMO_WORKSPACE_ID, VIEWER_USER_ID
-from tests.test_byok import AGENT
+from tests.test_byok import AGENT, create_connection
 
 OTHER_AGENT = "lead-qualification-agent"
 OWNER_ID = "usr_inni"
@@ -570,6 +572,74 @@ def test_live_route_replacement_requires_successful_pinned_provider_tests(
     assert response.json()["code"] == "route_not_ready"
     with Session(engine) as session:
         assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
+
+
+def test_test_result_before_rotation_cannot_enable_live_rerouting(client, engine, monkeypatch):
+    _bind_admin(engine)
+    old_key, new_key = "old-test-speech-key", "replacement-test-speech-key"
+    provider = create_connection(client, kind="speech", key=old_key)
+    connection_url = f"/api/v1/provider-connections/{provider['id']}"
+    _connection(engine, kind="llm", connection_id="pc_llm")
+    _connection(engine, kind="speech", connection_id="pc_speech")
+    _publish(engine)
+    _publish(engine, agent_id=OTHER_AGENT, speech_id=provider["id"])
+    _number(engine, agent_id=AGENT)
+    _verify(engine)
+    test_started, finish_test = Event(), Event()
+    tested_keys = []
+
+    def test_response(request):
+        authorization = request.headers["authorization"]
+        tested_keys.append(authorization)
+        if authorization == f"Token {old_key}":
+            test_started.set()
+            assert finish_test.wait(timeout=15), "The key rotation did not finish"
+        return httpx.Response(200)
+
+    monkeypatch.setattr(
+        "app.provider_connections.PublicProviderTransport",
+        lambda: httpx.MockTransport(test_response),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, f"{connection_url}/test")
+        try:
+            assert test_started.wait(timeout=15), "The provider test did not start"
+            rotated = client.post(f"{connection_url}/rotate", json={"api_key": new_key})
+            assert rotated.status_code == 200, rotated.text
+            assert rotated.json()["status"] == "untested"
+        finally:
+            finish_test.set()
+        stale = pending.result(timeout=15)
+
+    assert stale.status_code == 409, stale.text
+    assert "credentials changed" in stale.json()["detail"]
+    status = _read(client, agent_id=OTHER_AGENT, number_id="pn_wizard")
+    assert status["providers_release"]["speech"]["status"] == "untested"
+    assert status["providers_release"]["readiness"]["code"] == "speech_test_required"
+    events = client.get("/api/v1/provider-connections/events").json()
+    assert {row["action"] for row in events if row["connection_id"] == provider["id"]} == {
+        "created",
+        "rotated",
+    }
+
+    route = {
+        "agent_id": OTHER_AGENT,
+        "number_id": "pn_wizard",
+        "expected_agent_id": AGENT,
+        "confirm": True,
+    }
+    blocked = client.post("/api/v1/installation/wizard/route", json=route)
+    assert blocked.status_code == 409, blocked.text
+    with Session(engine) as session:
+        assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
+
+    retested = client.post(f"{connection_url}/test")
+    assert retested.status_code == 200, retested.text
+    assert retested.json()["status"] == "connected"
+    assert tested_keys == [f"Token {old_key}", f"Token {new_key}"]
+    routed = client.post("/api/v1/installation/wizard/route", json=route)
+    assert routed.status_code == 200, routed.text
+    assert routed.json()["number"]["agent_id"] == OTHER_AGENT
 
 
 def test_signed_carrier_callbacks_without_media_do_not_complete_the_wizard(

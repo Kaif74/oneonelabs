@@ -8,6 +8,8 @@ from uuid import uuid4
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, SecretStr
+from sqlalchemy import update
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
@@ -230,6 +232,8 @@ def rotate_connection(
     record = connection_or_404(session, connection_id)
     record.credentials_encrypted = encrypt_secret(payload.api_key.get_secret_value())
     record.status = "untested"
+    # An overlapping test can change the stored status after this row was read.
+    flag_modified(record, "status")
     record.updated_at = utcnow()
     audit(session, record, "rotated", admin.user.id)
     session.add(record)
@@ -243,9 +247,10 @@ def test_connection(connection_id: str, session: WorkspaceSessionDep, admin: Adm
     record = connection_or_404(session, connection_id)
     if record.status == "revoked":
         raise HTTPException(409, "Rotate a new key before testing a revoked connection")
+    tested_credentials = record.credentials_encrypted
     try:
         validate_endpoint(record.endpoint, record.kind)
-        key = decrypt_secret(record.credentials_encrypted)
+        key = decrypt_secret(tested_credentials)
         path = "/models" if record.kind == "llm" else "/v1/projects"
         auth = "Bearer" if record.kind == "llm" else "Token"
         with httpx.Client(
@@ -254,12 +259,27 @@ def test_connection(connection_id: str, session: WorkspaceSessionDep, admin: Adm
             with client.stream(
                 "GET", record.endpoint + path, headers={"Authorization": f"{auth} {key}"}
             ) as response:
-                record.status = "connected" if response.is_success else "error"
+                status = "connected" if response.is_success else "error"
     except (httpx.HTTPError, ValueError, RuntimeError):
-        record.status = "error"
-    record.updated_at = utcnow()
-    audit(session, record, f"tested:{record.status}", admin.user.id)
-    session.add(record)
+        status = "error"
+
+    updated = session.execute(
+        update(ProviderConnection)
+        .where(
+            ProviderConnection.id == record.id,
+            ProviderConnection.workspace_id == record.workspace_id,
+            ProviderConnection.credentials_encrypted == tested_credentials,
+            ProviderConnection.status != "revoked",
+        )
+        .values(status=status, updated_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    if updated.rowcount != 1:
+        session.rollback()
+        raise HTTPException(
+            409, "Provider credentials changed during the test. Check the connection and try again."
+        )
+    audit(session, record, f"tested:{status}", admin.user.id)
     session.commit()
     session.refresh(record)
     return read_connection(record)

@@ -130,6 +130,7 @@ def _publish(
 def _number(
     engine,
     *,
+    workspace_id: str = DEMO_WORKSPACE_ID,
     number_id: str = "pn_wizard",
     number: str = "+14155550199",
     agent_id: str | None = None,
@@ -139,7 +140,7 @@ def _number(
         session.add(
             PhoneNumber(
                 id=number_id,
-                workspace_id=DEMO_WORKSPACE_ID,
+                workspace_id=workspace_id,
                 number=number,
                 label="Wizard line",
                 provider="Twilio",
@@ -150,12 +151,18 @@ def _number(
         session.commit()
 
 
-def _verify(engine, *, number_id: str = "pn_wizard", status: str = "verified") -> None:
+def _verify(
+    engine,
+    *,
+    workspace_id: str = DEMO_WORKSPACE_ID,
+    number_id: str = "pn_wizard",
+    status: str = "verified",
+) -> None:
     with Session(engine) as session:
         session.add(
             CarrierNumber(
                 id=f"cn_{number_id}",
-                workspace_id=DEMO_WORKSPACE_ID,
+                workspace_id=workspace_id,
                 carrier_connection_id="cc_wizard",
                 phone_number_id=number_id,
                 provider="Twilio",
@@ -171,6 +178,7 @@ def _verify(engine, *, number_id: str = "pn_wizard", status: str = "verified") -
 def _observed_call(
     engine,
     *,
+    workspace_id: str = DEMO_WORKSPACE_ID,
     release_id: str = f"rel_{AGENT}",
     number_id: str = "pn_wizard",
     agent_id: str = AGENT,
@@ -185,7 +193,7 @@ def _observed_call(
         session.add(
             RuntimeSession(
                 id=runtime_id,
-                workspace_id=DEMO_WORKSPACE_ID,
+                workspace_id=workspace_id,
                 agent_id=agent_id,
                 conversation_id=f"conv_{runtime_id}",
                 channel="Phone",
@@ -198,7 +206,7 @@ def _observed_call(
         session.add(
             Call(
                 id=call_id,
-                workspace_id=DEMO_WORKSPACE_ID,
+                workspace_id=workspace_id,
                 phone_number_id=number_id,
                 agent_id=agent_id,
                 direction="inbound",
@@ -218,7 +226,7 @@ def _observed_call(
             session.add(
                 CarrierEvent(
                     id=f"ce_{call_id}",
-                    workspace_id=DEMO_WORKSPACE_ID,
+                    workspace_id=workspace_id,
                     carrier_connection_id="cc_wizard",
                     provider="Twilio",
                     account_sid="AC_wizard",

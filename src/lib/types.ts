@@ -45,6 +45,8 @@ export interface Agent {
 
 export type TranscriptRole = "agent" | "user" | "tool" | "system";
 
+export type AgentDirectoryEntry = Pick<Agent, "id" | "name" | "initials" | "color" | "status">;
+
 export interface TranscriptItem {
   id: string;
   role: TranscriptRole;

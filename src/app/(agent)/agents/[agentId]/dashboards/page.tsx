@@ -1,3 +1,4 @@
+import { getServerAgent } from "@/lib/oneone-api-server";
 import { notFound } from "next/navigation";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -6,7 +7,6 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   getAgentAnalytics,
-  getAgentFromApi,
   listConversations,
 } from "@/lib/oneone-api";
 import {
@@ -22,7 +22,7 @@ export default async function DashboardsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getAgentFromApi(agentId);
+  const agent = await getServerAgent(agentId);
   if (!agent) notFound();
   const [analytics, agentConversations] = await Promise.all([
     getAgentAnalytics(agent.id),

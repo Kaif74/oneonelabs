@@ -5,14 +5,13 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { listAgents } from "@/lib/oneone-api";
 import {
   createProviderConnection, DEEPGRAM_ENDPOINT, getAgentConnections, GROQ_ENDPOINT,
   listConnectionModels, listProviderConnections, previewProviderModels, rotateProviderConnection,
   saveAgentConnections, saveConnectionModels, testProviderConnection,
   type AgentConnections, type ModelOption, type ProviderConnection, type ProviderModelCatalog,
 } from "@/lib/provider-client";
-import type { Agent } from "@/lib/types";
+import type { AgentDirectoryEntry } from "@/lib/types";
 
 const selectClass = "h-9 w-full rounded-lg border border-border bg-surface px-3 text-xs";
 const emptyBinding: AgentConnections = { llm_connection_id: null, speech_connection_id: null };
@@ -65,9 +64,17 @@ function ModelSelect({ label, value, options, onChange, disabled, allowCustom = 
 type ProviderType = "custom" | "deepgram" | "groq";
 type ModelEdit = { id: string; model: string; voice: string; catalog: ProviderModelCatalog };
 
-export function ProviderSettings() {
-  const [connections, setConnections] = React.useState<ProviderConnection[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
+export type ProviderSettingsData = { connections: ProviderConnection[]; agents: AgentDirectoryEntry[] };
+
+export function ProviderSettings({ data, reload, busy, runAction, updateConnection }: {
+  data: ProviderSettingsData | null;
+  reload: () => Promise<void>;
+  busy: boolean;
+  runAction: (action: () => Promise<void>) => Promise<void>;
+  updateConnection: (connection: ProviderConnection) => void;
+}) {
+  const connections = data?.connections ?? [];
+  const agents = data?.agents ?? [];
   const [agentId, setAgentId] = React.useState("");
   const [binding, setBinding] = React.useState<AgentConnections>(emptyBinding);
   const [provider, setProvider] = React.useState<ProviderType>("custom");
@@ -82,19 +89,21 @@ export function ProviderSettings() {
   const [secret, setSecret] = React.useState("");
   const [rotating, setRotating] = React.useState("");
   const [rotationKey, setRotationKey] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-  const [loading, setLoading] = React.useState(true);
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const loading = !data && !loadFailed;
   const [bindingLoading, setBindingLoading] = React.useState(false);
   const [error, setError] = React.useState("");
 
-  const reload = React.useCallback(async () => {
-    const [records, directory] = await Promise.all([listProviderConnections(), listAgents()]);
-    setConnections(records);
-    setAgents(directory);
-  }, []);
   React.useEffect(() => {
-    void reload().catch((e) => setError(e.message)).finally(() => setLoading(false));
-  }, [reload]);
+    if (data || loadFailed) return;
+    let active = true;
+    void reload().catch((e) => {
+      if (!active) return;
+      setError(e instanceof Error ? e.message : "Could not load connections");
+      setLoadFailed(true);
+    });
+    return () => { active = false; };
+  }, [data, loadFailed, reload]);
   React.useEffect(() => {
     let current = true;
     setBinding(emptyBinding);
@@ -106,16 +115,26 @@ export function ProviderSettings() {
     return () => { current = false; };
   }, [agentId]);
 
-  async function perform(action: () => Promise<unknown>, message: string) {
-    setBusy(true);
-    setError("");
-    try {
-      await action();
-      await reload();
-      toast.success(message);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save provider settings");
-    } finally { setBusy(false); }
+  function perform(action: () => Promise<unknown>, message: string) {
+    return runAction(async () => {
+      setError("");
+      try {
+        await action();
+        toast.success(message);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Could not save provider settings");
+      }
+    });
+  }
+
+  function testConnection(id: string) {
+    return perform(async () => {
+      const result = await testProviderConnection(id);
+      updateConnection(result);
+      if (result.status !== "connected") {
+        throw new Error("Connection test failed. Check credentials, endpoint and account permissions.");
+      }
+    }, "Connection authenticated. Voice and tool quality still require testing.");
   }
 
   async function loadCatalog(record?: ProviderConnection) {
@@ -159,7 +178,9 @@ export function ProviderSettings() {
         <CardDescription>Use your own LLM and Deepgram accounts. One Deepgram key covers speech recognition and synthesis. Workspace owners and admins manage credentials. Provider usage is billed directly to you.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {loading ? <p role="status">Loading connections…</p> : connections.length === 0 ? <p className="text-xs text-muted-foreground">Add your first connection below.</p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
+        {loading ? <p role="status">Loading connections…</p> : !data ? (
+          <Button size="sm" variant="outline" onClick={() => { setError(""); setLoadFailed(false); }}>Retry loading connections</Button>
+        ) : connections.length === 0 ? <p className="text-xs text-muted-foreground">Add your first connection below.</p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div><p className="text-sm font-medium">{record.name}</p><p className="text-xs text-muted-foreground">{record.model}{record.kind === "speech" && ` · ${record.voice}`} · {record.status}</p></div>
             <div className="flex gap-2">
@@ -167,10 +188,7 @@ export function ProviderSettings() {
                 <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials}
                   onClick={() => void loadCatalog(record)}>Change models</Button>
               )}
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void perform(async () => {
-                const result = await testProviderConnection(record.id);
-                if (result.status !== "connected") throw new Error("Connection test failed. Check credentials, endpoint and account permissions.");
-              }, "Connection authenticated. Voice and tool quality still require testing.")}>Test</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void testConnection(record.id)}>Test</Button>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => { setRotating(record.id); setRotationKey(""); }}>Rotate key</Button>
             </div>
           </div>
@@ -178,7 +196,8 @@ export function ProviderSettings() {
             <form className="grid gap-3 sm:grid-cols-2" onSubmit={(event) => {
               event.preventDefault();
               void perform(async () => {
-                await saveConnectionModels(record.id, editing.model, record.kind === "speech" ? editing.voice : undefined);
+                const result = await saveConnectionModels(record.id, editing.model, record.kind === "speech" ? editing.voice : undefined);
+                updateConnection(result);
                 setEditing(null);
               }, "Models saved for new preview sessions.");
             }}>
@@ -199,17 +218,27 @@ export function ProviderSettings() {
               </div>
             </form>
           )}
-          {rotating === record.id && <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void perform(async () => { const key = rotationKey; setRotationKey(""); await rotateProviderConnection(record.id, key); setRotating(""); }, "Key rotated. Test the connection again."); }}>
+          {rotating === record.id && <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void perform(async () => {
+            const key = rotationKey;
+            setRotationKey("");
+            updateConnection(await rotateProviderConnection(record.id, key));
+            setRotating("");
+          }, "Key rotated. Test the connection again."); }}>
             <Input aria-label={`New API key for ${record.name}`} type="password" autoComplete="new-password" required value={rotationKey} onChange={(e) => setRotationKey(e.target.value)} />
             <Button type="submit" disabled={busy || !rotationKey}>Save key</Button>
             <Button type="button" variant="outline" onClick={() => { setRotating(""); setRotationKey(""); }}>Cancel</Button>
           </form>}
         </div>)}
-        <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); void perform(async () => {
-          const api_key = secret; setSecret("");
-          await createProviderConnection({ name, kind, endpoint, model, voice: voice || "aura-2-asteria-en", api_key });
-          setName(""); setCatalog(null); setModel(""); setVoice("");
-        }, "Connection saved. Test it and assign it to an agent."); }}>
+        <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => {
+          e.preventDefault();
+          if (!data) return;
+          void perform(async () => {
+            const api_key = secret;
+            setSecret("");
+            updateConnection(await createProviderConnection({ name, kind, endpoint, model, voice: voice || "aura-2-asteria-en", api_key }));
+            setName(""); setCatalog(null); setModel(""); setVoice("");
+          }, "Connection saved. Test it and assign it to an agent.");
+        }}>
           <label className="space-y-1 text-xs">Connection name<Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
           <label className="space-y-1 text-xs">Provider type
             <select className={selectClass} value={provider} disabled={catalogBusy}
@@ -249,7 +278,7 @@ export function ProviderSettings() {
               onChange={setVoice} options={catalog?.tts ?? []} disabled={!catalog || catalogBusy} />}
           </>}
           <div className="sm:col-span-2">
-            <Button type="submit" disabled={busy || loading || catalogBusy || !model || (kind === "speech" && !voice)}>
+            <Button type="submit" disabled={busy || !data || catalogBusy || !model || (kind === "speech" && !voice)}>
               Save connection
             </Button>
           </div>
@@ -259,7 +288,7 @@ export function ProviderSettings() {
     </Card>
     <Card><CardHeader><CardTitle>Agent providers</CardTitle><CardDescription>Assign connections, then open the agent preview for a conversation.</CardDescription></CardHeader>
       <CardContent><form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); void perform(() => saveAgentConnections(agentId, binding), "Agent connections saved"); }}>
-        <label className="text-xs">Agent<select className={selectClass} value={agentId} onChange={(e) => setAgentId(e.target.value)}><option value="">Choose agent</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
+        <label className="text-xs">Agent<select className={selectClass} disabled={busy} value={agentId} onChange={(e) => setAgentId(e.target.value)}><option value="">Choose agent</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
         {(["llm", "speech"] as const).map((providerKind) => <label className="text-xs" key={providerKind}>{providerKind === "llm" ? "LLM connection" : "Speech connection"}<select className={selectClass} disabled={!agentId || bindingLoading || busy} value={binding[`${providerKind}_connection_id`] ?? ""} onChange={(e) => setBinding((prev) => ({ ...prev, [`${providerKind}_connection_id`]: e.target.value || null }))}><option value="">Unassigned</option>{connections.filter((record) => record.kind === providerKind).map((record) => <option key={record.id} value={record.id}>{record.name} ({record.status})</option>)}</select></label>)}
         <div><Button type="submit" disabled={!agentId || busy || bindingLoading}>Save agent providers</Button></div>
       </form></CardContent>

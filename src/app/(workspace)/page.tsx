@@ -18,12 +18,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
-import { getAuthSession } from "@/lib/oneone-auth";
+import { getServerAuthSession } from "@/lib/oneone-api-server";
 import {
   getIssueStats,
   getWorkspaceAnalytics,
   listAgents,
-  listConversations,
+  listRecentConversations,
   listIssues,
 } from "@/lib/oneone-api";
 import {
@@ -60,16 +60,15 @@ const outcomeVariant: Record<
 };
 
 export default async function HomePage() {
-  const [analytics, agents, conversations, issues, issueStats, session] = await Promise.all([
+  const [analytics, agents, recent, issues, issueStats, { session }] = await Promise.all([
     getWorkspaceAnalytics(),
     listAgents(),
-    listConversations(),
+    listRecentConversations(5),
     listIssues(),
     getIssueStats(),
-    getAuthSession(),
+    getServerAuthSession(),
   ]);
   const summary = analytics.summary;
-  const recent = conversations.slice(0, 5);
   const openIssues = issueStats.open + issueStats.investigating;
   const workspaceName = session?.workspace.name ?? "Workspace";
   const firstName = session?.user.name.trim().split(/\s+/)[0] ?? "there";

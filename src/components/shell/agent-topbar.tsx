@@ -33,7 +33,7 @@ import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
 import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 
-export function AgentTopbar({ agent, session, agents }: { agent: Agent; session: AuthSession; agents: Agent[] }) {
+export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
@@ -122,7 +122,6 @@ export function AgentTopbar({ agent, session, agents }: { agent: Agent; session:
               agentId={agent.id}
               onNavigate={() => setMobileOpen(false)}
               session={session}
-              agents={agents}
               agent={agent}
             />
           </SheetContent>

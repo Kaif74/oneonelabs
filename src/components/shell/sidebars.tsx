@@ -20,6 +20,8 @@ import {
 import { CommandMenuButton } from "./command-menu";
 import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
 import { WorkspaceSwitcher } from "./workspace-switcher";
+import { useAgentDirectory } from "./agent-directory";
+import { LinkPending } from "@/components/common/link-pending";
 
 function isActivePath(pathname: string, href: string, exact?: boolean) {
   if (exact || href === "/") return pathname === href;
@@ -29,13 +31,12 @@ function isActivePath(pathname: string, href: string, exact?: boolean) {
 export function GlobalSidebarContent({
   onNavigate,
   session,
-  agents,
 }: {
   onNavigate?: () => void;
   session: AuthSession;
-  agents: Agent[];
 }) {
   const pathname = usePathname();
+  const agents = useAgentDirectory();
 
   return (
     <div className="flex h-full flex-col">
@@ -78,6 +79,7 @@ export function GlobalSidebarContent({
                     key={`${item.label}-${item.href}`}
                     href={item.href}
                     onClick={onNavigate}
+                    aria-current={active ? "page" : undefined}
                     className={cn(
                       "group flex h-[30px] items-center gap-2 rounded-md px-2 text-xs transition-colors",
                       active
@@ -101,6 +103,7 @@ export function GlobalSidebarContent({
                       />
                     )}
                     <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                    <LinkPending />
                     {item.badge ? (
                       <Badge
                         variant="warning"
@@ -120,20 +123,23 @@ export function GlobalSidebarContent({
         <div className="space-y-0.5 pb-2">
           {workspaceFooterNav.map((item) => {
             const Icon = item.icon;
+            const active = isActivePath(pathname, item.href);
             return (
               <Link
                 key={item.href}
                 href={item.href}
                 onClick={onNavigate}
+                aria-current={active ? "page" : undefined}
                 className={cn(
                   "flex h-[30px] items-center gap-2 rounded-md px-2 text-xs transition-colors",
-                  isActivePath(pathname, item.href)
+                  active
                     ? "bg-[#eae9e5] font-medium text-foreground"
                     : "text-muted-foreground hover:bg-[#efeeeb] hover:text-foreground"
                 )}
               >
                 <Icon className="size-3.5" />
                 {item.label}
+                <LinkPending />
               </Link>
             );
           })}
@@ -144,10 +150,10 @@ export function GlobalSidebarContent({
   );
 }
 
-export function GlobalSidebar({ session, agents }: { session: AuthSession; agents: Agent[] }) {
+export function GlobalSidebar({ session }: { session: AuthSession }) {
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <GlobalSidebarContent session={session} agents={agents} />
+      <GlobalSidebarContent session={session} />
     </aside>
   );
 }
@@ -156,16 +162,15 @@ export function AgentSidebarContent({
   agentId,
   onNavigate,
   session,
-  agents,
   agent,
 }: {
   agentId: string;
   onNavigate?: () => void;
   session: AuthSession;
-  agents: Agent[];
   agent: Agent;
 }) {
   const pathname = usePathname();
+  const agents = useAgentDirectory();
   const sections = agentNav(agent.id);
 
   return (
@@ -253,6 +258,7 @@ export function AgentSidebarContent({
                     key={item.href}
                     href={item.href}
                     onClick={onNavigate}
+                    aria-current={active ? "page" : undefined}
                     className={cn(
                       "flex h-[30px] items-center gap-2 rounded-md px-2 text-xs transition-colors",
                       active
@@ -262,6 +268,7 @@ export function AgentSidebarContent({
                   >
                     <Icon className="size-3.5 shrink-0" />
                     <span className="flex-1 truncate">{item.label}</span>
+                    <LinkPending />
                     {item.badge ? (
                       <Badge
                         variant="warning"
@@ -287,17 +294,15 @@ export function AgentSidebarContent({
 export function AgentSidebar({
   agentId,
   session,
-  agents,
   agent,
 }: {
   agentId: string;
   session: AuthSession;
-  agents: Agent[];
   agent: Agent;
 }) {
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <AgentSidebarContent agentId={agentId} session={session} agents={agents} agent={agent} />
+      <AgentSidebarContent agentId={agentId} session={session} agent={agent} />
     </aside>
   );
 }

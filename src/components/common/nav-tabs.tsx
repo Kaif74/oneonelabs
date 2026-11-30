@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { cn } from "@/lib/utils";
+import { LinkPending } from "./link-pending";
 
 export interface NavTab {
   label: string;
@@ -29,6 +30,7 @@ export function LinkTabs({
           <Link
             key={tab.label}
             href={tab.href}
+            aria-current={isActive ? "page" : undefined}
             className={cn(
               "relative flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 text-xs font-medium transition-colors",
               isActive
@@ -42,6 +44,7 @@ export function LinkTabs({
                 {tab.badge}
               </span>
             ) : null}
+            <LinkPending />
           </Link>
         );
       })}

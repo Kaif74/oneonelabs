@@ -1,6 +1,7 @@
+import { getServerAgent } from "@/lib/oneone-api-server";
 import { notFound } from "next/navigation";
 import { KnowledgeBaseView } from "@/components/knowledge/knowledge-base-view";
-import { getAgentFromApi, listKnowledgeDocuments } from "@/lib/oneone-api";
+import { listKnowledgeDocuments } from "@/lib/oneone-api";
 
 export default async function AgentKnowledgeBasePage({
   params,
@@ -8,8 +9,7 @@ export default async function AgentKnowledgeBasePage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getAgentFromApi(agentId);
+  const [agent, documents] = await Promise.all([getServerAgent(agentId), listKnowledgeDocuments(agentId)]);
   if (!agent) notFound();
-  const documents = await listKnowledgeDocuments(agent.id);
   return <KnowledgeBaseView agentId={agent.id} items={documents} />;
 }

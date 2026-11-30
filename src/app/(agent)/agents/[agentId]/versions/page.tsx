@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { VersionsView } from "@/components/versions/versions-view";
-import { getAgentFromApi } from "@/lib/oneone-api";
+import { getServerAgent } from "@/lib/oneone-api-server";
 
 export default async function AgentVersionsPage({
   params,
@@ -8,7 +8,7 @@ export default async function AgentVersionsPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getAgentFromApi(agentId);
+  const agent = await getServerAgent(agentId);
   if (!agent) notFound();
   return <VersionsView agentId={agent.id} agentName={agent.name} />;
 }

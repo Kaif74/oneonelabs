@@ -5,7 +5,6 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowRight,
-  CheckCircle2,
   KeyRound,
   Loader2,
   ShieldCheck,
@@ -13,6 +12,7 @@ import {
 } from "lucide-react";
 
 import { BrandMark } from "@/components/common/agent-avatar";
+import { InstallationWizard } from "@/components/setup/installation-wizard";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -101,7 +101,6 @@ export function SetupView({
     claimed === null &&
     Boolean(status?.administrator_configured) &&
     !status?.administrator_is_current_user;
-  const nextSteps = claimed?.next_steps ?? status?.next_steps ?? [];
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -183,53 +182,7 @@ export function SetupView({
         ) : null}
 
         {isAdministrator ? (
-          <Card>
-            <CardHeader>
-              <div>
-                <CardTitle>Installation administrator configured</CardTitle>
-                <CardDescription>
-                  This installation now trusts your account for license activation,
-                  renewal, and installation-identity rotation.
-                </CardDescription>
-              </div>
-              <CheckCircle2 className="size-5 text-success" />
-            </CardHeader>
-            <CardContent className="space-y-5">
-              <div className="rounded-lg border border-success/25 bg-success-soft px-4 py-3">
-                <div className="text-[12px] font-medium text-success">
-                  Bound account
-                </div>
-                <div className="mt-1 text-[13px] text-foreground">{user.email}</div>
-                <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
-                  {user.id}
-                </div>
-              </div>
-              <div>
-                <div className="text-[12px] font-medium">Next steps</div>
-                <ol className="mt-2 space-y-2">
-                  {nextSteps.map((step, index) => (
-                    <li key={step} className="flex items-start gap-2.5 text-[12px] leading-relaxed text-muted-foreground">
-                      <span className="mt-0.5 grid size-5 shrink-0 place-items-center rounded-full bg-surface-strong text-[10px] font-semibold text-foreground">
-                        {index + 1}
-                      </span>
-                      <span>{step}</span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
-                <Button asChild variant="primary" size="md">
-                  <Link href="/">
-                    Open workspace
-                    <ArrowRight className="size-3.5" />
-                  </Link>
-                </Button>
-                <Button asChild variant="secondary" size="md">
-                  <Link href="/settings">Workspace settings</Link>
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
+          <InstallationWizard user={user} />
         ) : configuredForAnother ? (
           <Card>
             <CardHeader>

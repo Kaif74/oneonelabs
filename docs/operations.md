@@ -9,10 +9,11 @@ changes are a deployment-wide authority designated by either the first-owner
 `/setup` claim (a one-time, host-issued code bound to an immutable user id) or
 the `ONEONE_LICENSE_ADMIN_EMAILS` allowlist. Production fails closed with
 `503 admin_unconfigured` while neither path is configured. Bootstrap environment
-variables remain optional development provisioning, not the setup flow. The full
-guided setup wizard (HTTPS, providers, number routing, diagnostic call) is a
-later milestone; the claim page only records the administrator and lists next
-steps.
+variables remain optional development provisioning, not the setup flow. After the
+claim, `/setup` becomes a guided installation wizard that derives each step from
+server state: public HTTPS configuration and pass admission, the published
+release's provider readiness, verified number routing, and an observed inbound
+diagnostic call. See Installation administration below.
 
 The browser calls same-origin `/api/v1`. Only Caddy publishes ports in Compose; PostgreSQL,
 Redis, backend HTTP and management routes remain private. Set the public hostname/origin
@@ -814,9 +815,31 @@ account's immutable user id are stored. The code expires
 (`ONEONE_INSTALLATION_SETUP_CODE_TTL_MINUTES`, default 60) and reissuing a code
 invalidates the outstanding one for that account. Deliver it privately, open
 `/setup` while signed in as that account, select an owned workspace, and claim.
-Concurrent submissions produce exactly one winner. After the claim the page
-shows the next steps; see [LICENSING.md](LICENSING.md) for the full lifecycle
-and recovery, including clearing the binding with trusted host access.
+Concurrent submissions produce exactly one winner. After the claim the same
+page becomes the guided wizard. It is available only to the interactive
+deployment administrator and derives progress from server state, so a refresh
+or restart resumes where the installation actually is:
+
+1. **HTTPS and pass** — validates the configured public URLs and secure-cookie
+   settings, reports server-side reachability separately from configuration
+   validity, and shows whether the active pass admits new calls. Activate or
+   renew with the existing license endpoints.
+2. **Providers and release** — selects an agent, shows the connections and
+   models pinned in the currently published release, and reuses the voice
+   readiness rules against that release. A ready draft preview is not enough:
+   publish the release that will take the call.
+3. **Number and call** — lists carrier-verified Twilio numbers, routes one to
+   the selected agent (replacement requires explicit confirmation), shows the
+   number to call, and completes only on a carrier-observed inbound call matched
+   to that number and the published release. A manual call-history row or an
+   unrelated call does not count.
+
+Wizard status is `GET /api/v1/installation/wizard`, reachability is
+`POST /api/v1/installation/wizard/https-check`, and routing is
+`POST /api/v1/installation/wizard/route`. Provider credentials are entered in
+Settings > AI connections; activation tokens and provider secrets never appear
+in wizard status, URLs, or logs. See [LICENSING.md](LICENSING.md) for the full
+lifecycle and recovery, including clearing the binding with trusted host access.
 
 `ONEONE_LICENSE_ADMIN_EMAILS` remains supported as a JSON array of designated
 administrator addresses for existing installations and recovery:

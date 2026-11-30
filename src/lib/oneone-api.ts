@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AgentDirectoryEntry,
   AgentAnalytics,
   AgentColor,
   AgentStatus,
@@ -253,20 +254,23 @@ interface ApiTranscriptItem {
   latency_ms: number | null;
 }
 
-interface ApiConversation {
+interface ApiConversationSummary {
   id: string;
   agent_id: string;
   agent_name: string;
   user_name: string;
-  user_email: string;
   channel: string;
   outcome: string;
-  sentiment: string;
   duration_sec: number;
   cost: number;
-  llm_cost: number;
   started_at: string;
   summary: string;
+}
+
+interface ApiConversation extends ApiConversationSummary {
+  user_email: string;
+  sentiment: string;
+  llm_cost: number;
   tags: string[];
   score: number;
   transcript: ApiTranscriptItem[];
@@ -1852,21 +1856,27 @@ function mapTranscriptItem(item: ApiTranscriptItem): TranscriptItem {
   };
 }
 
-function mapConversation(conversation: ApiConversation): Conversation {
+function mapConversationSummary(conversation: ApiConversationSummary) {
   return {
     id: conversation.id,
     agentId: conversation.agent_id,
     agentName: conversation.agent_name,
     userName: conversation.user_name,
-    userEmail: conversation.user_email,
     channel: oneOf(CHANNELS, conversation.channel, "Web"),
     outcome: conversation.outcome,
-    sentiment: oneOf(SENTIMENTS, conversation.sentiment, "neutral"),
     durationSec: conversation.duration_sec,
     cost: conversation.cost,
-    llmCost: conversation.llm_cost,
     ...conversationStartedAt(conversation.started_at),
     summary: conversation.summary,
+  };
+}
+
+function mapConversation(conversation: ApiConversation): Conversation {
+  return {
+    ...mapConversationSummary(conversation),
+    userEmail: conversation.user_email,
+    sentiment: oneOf(SENTIMENTS, conversation.sentiment, "neutral"),
+    llmCost: conversation.llm_cost,
     tags: conversation.tags,
     score: conversation.score,
     transcript: conversation.transcript.map(mapTranscriptItem),
@@ -2082,6 +2092,17 @@ export async function listAgents(): Promise<Agent[]> {
   return data.items.map(mapAgent);
 }
 
+export async function listAgentDirectory(limit = 100): Promise<AgentDirectoryEntry[]> {
+  const entries = await apiGet<Pick<ApiAgent, "id" | "name" | "initials" | "color" | "status">[]>(
+    `/agents/directory/entries?limit=${limit}`,
+  );
+  return entries.map((entry) => ({
+    ...entry,
+    color: oneOf(AGENT_COLORS, entry.color, "stone"),
+    status: oneOf(AGENT_STATUSES, entry.status, "draft"),
+  }));
+}
+
 const AGENT_TEMPLATES: Record<
   string,
   { color: string; tags: string[]; first_message: string; system_prompt: string }
@@ -2146,6 +2167,13 @@ export async function listConversations(agentId?: string): Promise<Conversation[
   return data.items
     .filter((conversation) => !conversation.tags.includes("preview"))
     .map(mapConversation);
+}
+
+export async function listRecentConversations(limit: number, agentId?: string) {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (agentId) query.set("agent_id", agentId);
+  const items = await apiGet<ApiConversationSummary[]>(`/conversations/recent/summaries?${query}`);
+  return items.map(mapConversationSummary);
 }
 
 export async function getAgentFromApi(agentId: string): Promise<Agent | null> {

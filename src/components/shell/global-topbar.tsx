@@ -12,7 +12,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import type { AuthSession } from "@/lib/auth-types";
-import type { Agent } from "@/lib/types";
 import { GlobalSidebarContent } from "./sidebars";
 import { useCommandMenu } from "./command-menu";
 import { UserMenu } from "./user-menu";
@@ -34,7 +33,7 @@ const titles: Record<string, string> = {
   "/settings": "Settings",
 };
 
-export function GlobalTopbar({ session, agents }: { session: AuthSession; agents: Agent[] }) {
+export function GlobalTopbar({ session }: { session: AuthSession }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const { setOpen } = useCommandMenu();
@@ -57,7 +56,6 @@ export function GlobalTopbar({ session, agents }: { session: AuthSession; agents
             <GlobalSidebarContent
               onNavigate={() => setMobileOpen(false)}
               session={session}
-              agents={agents}
             />
           </SheetContent>
         </Sheet>

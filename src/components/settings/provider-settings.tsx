@@ -5,14 +5,13 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { listAgents } from "@/lib/oneone-api";
 import {
   createProviderConnection, DEEPGRAM_ENDPOINT, getAgentConnections, GROQ_ENDPOINT,
   listConnectionModels, listProviderConnections, previewProviderModels, rotateProviderConnection,
   saveAgentConnections, saveConnectionModels, testProviderConnection,
   type AgentConnections, type ModelOption, type ProviderConnection, type ProviderModelCatalog,
 } from "@/lib/provider-client";
-import type { Agent } from "@/lib/types";
+import type { AgentDirectoryEntry } from "@/lib/types";
 
 const selectClass = "h-9 w-full rounded-lg border border-border bg-surface px-3 text-xs";
 const emptyBinding: AgentConnections = { llm_connection_id: null, speech_connection_id: null };
@@ -65,9 +64,14 @@ function ModelSelect({ label, value, options, onChange, disabled, allowCustom = 
 type ProviderType = "custom" | "deepgram" | "groq";
 type ModelEdit = { id: string; model: string; voice: string; catalog: ProviderModelCatalog };
 
-export function ProviderSettings() {
-  const [connections, setConnections] = React.useState<ProviderConnection[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
+export type ProviderSettingsData = { connections: ProviderConnection[]; agents: AgentDirectoryEntry[] };
+
+export function ProviderSettings({ data, reload }: {
+  data: ProviderSettingsData | null;
+  reload: (refresh?: boolean) => Promise<void>;
+}) {
+  const connections = data?.connections ?? [];
+  const agents = data?.agents ?? [];
   const [agentId, setAgentId] = React.useState("");
   const [binding, setBinding] = React.useState<AgentConnections>(emptyBinding);
   const [provider, setProvider] = React.useState<ProviderType>("custom");
@@ -83,18 +87,21 @@ export function ProviderSettings() {
   const [rotating, setRotating] = React.useState("");
   const [rotationKey, setRotationKey] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const [loading, setLoading] = React.useState(true);
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const loading = !data && !loadFailed;
   const [bindingLoading, setBindingLoading] = React.useState(false);
   const [error, setError] = React.useState("");
 
-  const reload = React.useCallback(async () => {
-    const [records, directory] = await Promise.all([listProviderConnections(), listAgents()]);
-    setConnections(records);
-    setAgents(directory);
-  }, []);
   React.useEffect(() => {
-    void reload().catch((e) => setError(e.message)).finally(() => setLoading(false));
-  }, [reload]);
+    if (data) return;
+    let active = true;
+    void reload().catch((e) => {
+      if (!active) return;
+      setError(e.message);
+      setLoadFailed(true);
+    });
+    return () => { active = false; };
+  }, [data, reload]);
   React.useEffect(() => {
     let current = true;
     setBinding(emptyBinding);
@@ -111,7 +118,7 @@ export function ProviderSettings() {
     setError("");
     try {
       await action();
-      await reload();
+      await reload(true);
       toast.success(message);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save provider settings");

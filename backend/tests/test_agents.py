@@ -23,6 +23,15 @@ def test_list_agents(client: TestClient) -> None:
     assert body["items"][0]["metrics"]["conversations"] == 128
 
 
+def test_agent_directory_returns_only_switcher_fields(client: TestClient) -> None:
+    response = client.get("/api/v1/agents/directory/entries", params={"limit": 2})
+    assert response.status_code == 200
+    entries = response.json()
+    assert len(entries) == 2
+    assert entries[0]["id"] == "hotel-reservation-agent"
+    assert set(entries[0]) == {"id", "name", "initials", "color", "status"}
+
+
 def test_filter_and_search_agents(client: TestClient) -> None:
     drafts = client.get("/api/v1/agents", params={"status": "draft"}).json()
     assert drafts["total"] == 1

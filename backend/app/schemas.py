@@ -86,6 +86,16 @@ class AgentList(BaseModel):
     offset: int
 
 
+class AgentDirectoryEntry(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    initials: str
+    color: str
+    status: AgentStatus
+
+
 class DuplicateAgentRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
 
@@ -150,6 +160,21 @@ class ConversationList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class ConversationSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_id: str
+    agent_name: str
+    user_name: str
+    channel: Channel
+    outcome: str
+    duration_sec: int
+    cost: float
+    started_at: datetime
+    summary: str
 
 
 DocumentType = Literal["PDF", "URL", "CSV", "Markdown", "Text", "HTML"]

@@ -1,7 +1,8 @@
 import { cookies } from "next/headers";
+import { cache } from "react";
 
 import type { AuthSession } from "./auth-types";
-import { API_BASE, setApiContextProvider } from "./oneone-api";
+import { API_BASE, getAgentFromApi, listAgentDirectory, setApiContextProvider } from "./oneone-api";
 import { mapSession } from "./oneone-auth";
 
 const SESSION_COOKIE = "oneone_session";
@@ -23,7 +24,18 @@ export interface ServerAuthResult {
   unauthorized: boolean;
 }
 
-export async function getServerAuthSession(): Promise<ServerAuthResult> {
+export const getServerAgent = cache(getAgentFromApi);
+
+export async function getNavigationDirectory(limit: number) {
+  try {
+    return await listAgentDirectory(limit);
+  } catch (error) {
+    console.error("Could not load the agent navigation directory", error);
+    return [];
+  }
+}
+
+export const getServerAuthSession = cache(async (): Promise<ServerAuthResult> => {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
   const controller = new AbortController();
@@ -49,4 +61,4 @@ export async function getServerAuthSession(): Promise<ServerAuthResult> {
   } finally {
     clearTimeout(timeout);
   }
-}
+});

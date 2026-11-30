@@ -86,6 +86,8 @@ class LocalAudioBoundary(Frame):
 @dataclass
 class LocalPlayback:
     generation: int = 0
+    counter: int = 0
+    playback_id: str | None = None
 
 
 def pcm_level(audio: bytes) -> float:
@@ -358,6 +360,9 @@ class WebSocketAudioSink(FrameProcessor):
         self._playback.generation += 1
         async with self._send_lock:
             event = {"type": "audio.interrupted"}
+            if self._playback.playback_id is not None:
+                event["playback_id"] = self._playback.playback_id
+                self._playback.playback_id = None
             if request_id is not None:
                 event["request_id"] = request_id
             await self._emit(event)
@@ -371,9 +376,21 @@ class WebSocketAudioSink(FrameProcessor):
                 if isinstance(frame, LocalAudioFrame):
                     await self._send_audio(frame.audio)
                 elif frame.started:
-                    await self._emit({"type": "audio.started", "sample_rate": frame.sample_rate})
+                    self._playback.counter += 1
+                    self._playback.playback_id = f"pb{self._playback.counter}"
+                    await self._emit(
+                        {
+                            "type": "audio.started",
+                            "sample_rate": frame.sample_rate,
+                            "playback_id": self._playback.playback_id,
+                        }
+                    )
                 else:
-                    await self._emit({"type": "audio.completed"})
+                    event = {"type": "audio.completed"}
+                    if self._playback.playback_id is not None:
+                        event["playback_id"] = self._playback.playback_id
+                        self._playback.playback_id = None
+                    await self._emit(event)
             return
         if isinstance(frame, SessionEndedFrame):
             await self._emit(

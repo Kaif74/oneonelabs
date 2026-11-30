@@ -86,15 +86,24 @@ class TranscriptUser(VoiceMessage):
     type: Literal["transcript.user"] = "transcript.user"
     text: str = Field(min_length=1, max_length=4000)
     final: bool = True
+    turn_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class AssistantStarted(VoiceMessage):
     type: Literal["assistant.started"] = "assistant.started"
+    turn_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class AssistantDelta(VoiceMessage):
     type: Literal["assistant.delta"] = "assistant.delta"
     text: str
+    turn_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class AssistantCompleted(VoiceMessage):
@@ -105,10 +114,22 @@ class AssistantCompleted(VoiceMessage):
 class AudioStarted(VoiceMessage):
     type: Literal["audio.started"] = "audio.started"
     sample_rate: int | None = None
+    playback_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
+    turn_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class AudioCompleted(VoiceMessage):
     type: Literal["audio.completed"] = "audio.completed"
+    playback_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
+    turn_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
 
 
 class AudioInterrupted(VoiceMessage):
@@ -116,6 +137,26 @@ class AudioInterrupted(VoiceMessage):
     request_id: str | None = Field(
         default=None, max_length=64, exclude_if=lambda value: value is None
     )
+    playback_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
+    turn_id: str | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
+    )
+
+
+class PlaybackAck(VoiceMessage):
+    """Browser playback acknowledgment for one spoken reply.
+
+    ``finished`` means every scheduled source ended naturally; ``cleared``
+    means playback was stopped or interrupted before it finished.
+    """
+
+    type: Literal["playback"] = "playback"
+    playback_id: str = Field(min_length=1, max_length=64)
+    status: Literal["finished", "cleared"]
+    played_ms: int = Field(default=0, ge=0, le=86_400_000)
+    position_ms: int | None = Field(default=None, ge=0, le=86_400_000)
 
 
 class SessionEnded(VoiceMessage):
@@ -152,6 +193,7 @@ VoiceMessageUnion = Annotated[
         | AudioStarted
         | AudioCompleted
         | AudioInterrupted
+        | PlaybackAck
         | SessionEnded
         | VoiceError
         | Heartbeat
@@ -212,11 +254,16 @@ def event_to_message(event: dict[str, Any], *, generation: int) -> VoiceMessage:
             **base,
             text=str(event.get("text", "")),
             final=bool(event.get("final", True)),
+            turn_id=event.get("turn_id"),
         )
     if kind == "assistant.started":
-        return AssistantStarted(**base)
+        return AssistantStarted(**base, turn_id=event.get("turn_id"))
     if kind == "assistant.delta":
-        return AssistantDelta(**base, text=str(event.get("text", "")))
+        return AssistantDelta(
+            **base,
+            text=str(event.get("text", "")),
+            turn_id=event.get("turn_id"),
+        )
     if kind == "assistant.completed":
         return AssistantCompleted(
             **base,
@@ -227,11 +274,22 @@ def event_to_message(event: dict[str, Any], *, generation: int) -> VoiceMessage:
         return AudioStarted(
             **base,
             sample_rate=int(sample_rate) if sample_rate is not None else None,
+            playback_id=event.get("playback_id"),
+            turn_id=event.get("turn_id"),
         )
     if kind == "audio.completed":
-        return AudioCompleted(**base)
+        return AudioCompleted(
+            **base,
+            playback_id=event.get("playback_id"),
+            turn_id=event.get("turn_id"),
+        )
     if kind == "audio.interrupted":
-        return AudioInterrupted(**base, request_id=event.get("request_id"))
+        return AudioInterrupted(
+            **base,
+            request_id=event.get("request_id"),
+            playback_id=event.get("playback_id"),
+            turn_id=event.get("turn_id"),
+        )
     if kind == "session.ended":
         return SessionEnded(**base, session=event["session"])
     if kind == "error":
@@ -260,24 +318,46 @@ def message_to_event(message: VoiceMessage) -> dict[str, Any] | None:
             "worker_pid": message.worker_pid,
         }
     if isinstance(message, TranscriptUser):
-        return {"type": "transcript.user", "text": message.text, "final": message.final}
+        event = {"type": "transcript.user", "text": message.text, "final": message.final}
+        if message.turn_id is not None:
+            event["turn_id"] = message.turn_id
+        return event
     if isinstance(message, AssistantStarted):
-        return {"type": "assistant.started"}
+        event = {"type": "assistant.started"}
+        if message.turn_id is not None:
+            event["turn_id"] = message.turn_id
+        return event
     if isinstance(message, AssistantDelta):
-        return {"type": "assistant.delta", "text": message.text}
+        event = {"type": "assistant.delta", "text": message.text}
+        if message.turn_id is not None:
+            event["turn_id"] = message.turn_id
+        return event
     if isinstance(message, AssistantCompleted):
         return {"type": "assistant.completed", **message.reply}
     if isinstance(message, AudioStarted):
         event: dict[str, Any] = {"type": "audio.started"}
         if message.sample_rate is not None:
             event["sample_rate"] = message.sample_rate
+        if message.playback_id is not None:
+            event["playback_id"] = message.playback_id
+        if message.turn_id is not None:
+            event["turn_id"] = message.turn_id
         return event
     if isinstance(message, AudioCompleted):
-        return {"type": "audio.completed"}
+        event = {"type": "audio.completed"}
+        if message.playback_id is not None:
+            event["playback_id"] = message.playback_id
+        if message.turn_id is not None:
+            event["turn_id"] = message.turn_id
+        return event
     if isinstance(message, AudioInterrupted):
         event = {"type": "audio.interrupted"}
         if message.request_id is not None:
             event["request_id"] = message.request_id
+        if message.playback_id is not None:
+            event["playback_id"] = message.playback_id
+        if message.turn_id is not None:
+            event["turn_id"] = message.turn_id
         return event
     if isinstance(message, SessionEnded):
         return {"type": "session.ended", "session": message.session}
@@ -301,4 +381,14 @@ def command_payload(message: VoiceMessage) -> str:
         return json.dumps({"type": "end", "outcome": message.outcome})
     if isinstance(message, Ping):
         return json.dumps({"type": "ping"})
+    if isinstance(message, PlaybackAck):
+        command = {
+            "type": "playback",
+            "playback_id": message.playback_id,
+            "status": message.status,
+            "played_ms": message.played_ms,
+        }
+        if message.position_ms is not None:
+            command["position_ms"] = message.position_ms
+        return json.dumps(command)
     raise VoiceProtocolError("Message is not a browser control command")

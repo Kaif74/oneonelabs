@@ -97,6 +97,7 @@ export interface RuntimeReply {
   took_ms: number;
   session_status: RuntimeSessionStatus;
   workflow_state: RuntimeWorkflowState;
+  turn_id?: string;
 }
 
 export type RuntimeEvent =
@@ -113,13 +114,25 @@ export type RuntimeEvent =
       worker_id?: string;
       worker_pid?: number;
     }
-  | { type: "transcript.user"; text: string; final: boolean }
-  | { type: "assistant.started" }
-  | { type: "assistant.delta"; text: string }
+  | { type: "transcript.user"; text: string; final: boolean; turn_id?: string }
+  | { type: "assistant.started"; turn_id?: string }
+  | { type: "assistant.delta"; text: string; turn_id?: string }
   | ({ type: "assistant.completed" } & RuntimeReply)
-  | { type: "audio.started"; sample_rate?: number; generation?: number }
-  | { type: "audio.completed"; generation?: number }
-  | { type: "audio.interrupted"; generation?: number; request_id?: string }
+  | {
+      type: "audio.started";
+      sample_rate?: number;
+      generation?: number;
+      playback_id?: string;
+      turn_id?: string;
+    }
+  | { type: "audio.completed"; generation?: number; playback_id?: string; turn_id?: string }
+  | {
+      type: "audio.interrupted";
+      generation?: number;
+      request_id?: string;
+      playback_id?: string;
+      turn_id?: string;
+    }
   | {
       type: "session.ended";
       session: RuntimeSession | { id: string; status: RuntimeSessionStatus };

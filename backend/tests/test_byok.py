@@ -424,7 +424,10 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
         while True:
             greeting_event = ws.receive()
             if greeting_event.get("text"):
-                if json.loads(greeting_event["text"])["type"] == "audio.started":
+                greeting_payload = json.loads(greeting_event["text"])
+                if greeting_payload["type"] == "audio.started":
+                    assert greeting_payload["playback_id"] == "pb1"
+                    assert greeting_payload["turn_id"] == "greeting"
                     break
         ws.send_json({"type": "interrupt"})
         while True:
@@ -449,7 +452,12 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     assert "**The pool closes**" in event["message"]["text"]
                     assert "😊" in event["message"]["text"]
                     assistant_completed = True
+                if event["type"] == "audio.started":
+                    assert event["playback_id"] == "pb2"
+                    assert event["turn_id"] == "t1"
                 if event["type"] == "audio.completed" and assistant_completed:
+                    assert event["playback_id"] == "pb2"
+                    assert event["turn_id"] == "t1"
                     break
         assert heard_audio
         ws.send_json({"type": "user_message", "text": "Simulate a turn failure"})

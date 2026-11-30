@@ -39,6 +39,7 @@ from app.voice_protocol import (
     End,
     Interrupt,
     Ping,
+    PlaybackAck,
     SessionAccepted,
     SessionStart,
     UserMessage,
@@ -100,6 +101,9 @@ class OwnershipGuard:
 class InternalVoiceIO:
     """Adapter that frames browser-shaped events/audio for the private hop."""
 
+    # The browser behind the gateway reports terminal playback acknowledgments.
+    expects_playback_ack = True
+
     def __init__(
         self,
         websocket: WebSocket,
@@ -144,7 +148,7 @@ class InternalVoiceIO:
             parsed = parse_message(raw)
             if parsed.generation != self.generation:
                 raise VoiceProtocolError("Stale control generation")
-            if isinstance(parsed, (UserMessage, Interrupt, End, Ping)):
+            if isinstance(parsed, (UserMessage, Interrupt, End, Ping, PlaybackAck)):
                 return {"type": "websocket.receive", "text": command_payload(parsed)}
             raise VoiceProtocolError("Unexpected worker control message")
 

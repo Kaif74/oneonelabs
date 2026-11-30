@@ -130,45 +130,127 @@ export async function startMicrophone(
   };
 }
 
+export interface PcmPlayerStats {
+  /** Total audio scheduled for this reply, including chunks still queued. */
+  scheduledMs: number;
+  /** Estimated audio actually delivered to the output device. */
+  playedMs: number;
+  /** Wall-clock timestamp of the first scheduled chunk, or null. */
+  firstAudioAt: number | null;
+}
+
+interface ReplyPlayback {
+  scheduledSeconds: number;
+  firstAudioAt: number | null;
+  firstStartContextTime: number | null;
+  endedAtContextTime: number | null;
+  sources: Set<AudioBufferSourceNode>;
+}
+
 export interface PcmPlayer {
+  /** Start a new reply. Subsequent chunks belong to this playback id. */
+  beginReply: (playbackId: string) => void;
   play: (chunk: ArrayBuffer) => void;
   stop: () => void;
   close: () => void;
   resume: () => void;
-  /** Resolves when every scheduled chunk has played or been stopped. */
-  drained: () => Promise<void>;
+  /**
+   * Resolves when every scheduled chunk has played or been stopped. Pass a
+   * playback id to wait for one reply even when a later reply is queued.
+   */
+  drained: (playbackId?: string) => Promise<void>;
+  /** Per-reply playback instrumentation. */
+  stats: (playbackId?: string) => PcmPlayerStats;
 }
+
+const UNKNOWN_REPLY = "unknown";
 
 export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   const context = createOutputContext(sampleRate);
-  const sources = new Set<AudioBufferSourceNode>();
-  let drainWaiters: Array<() => void> = [];
+  const replies = new Map<string, ReplyPlayback>();
+  const replyOrder: string[] = [];
+  let currentReply = UNKNOWN_REPLY;
   let nextStart = context.currentTime;
+  let drainWaiters: Array<{ playbackId: string | null; resolve: () => void }> = [];
+
+  function replyFor(playbackId: string): ReplyPlayback {
+    let reply = replies.get(playbackId);
+    if (!reply) {
+      reply = {
+        scheduledSeconds: 0,
+        firstAudioAt: null,
+        firstStartContextTime: null,
+        endedAtContextTime: null,
+        sources: new Set(),
+      };
+      replies.set(playbackId, reply);
+      replyOrder.push(playbackId);
+    }
+    return reply;
+  }
+
+  function evictFinishedReplies() {
+    // Long calls must not retain one bucket per reply forever.
+    while (replyOrder.length >= 32) {
+      const index = replyOrder.findIndex(
+        (playbackId) =>
+          playbackId !== currentReply &&
+          (replies.get(playbackId)?.sources.size ?? 0) === 0
+      );
+      if (index < 0) return;
+      const [playbackId] = replyOrder.splice(index, 1);
+      replies.delete(playbackId);
+    }
+  }
+
+  function pendingSources(playbackId: string | null): number {
+    if (playbackId === null) {
+      let count = 0;
+      for (const reply of replies.values()) count += reply.sources.size;
+      return count;
+    }
+    return replies.get(playbackId)?.sources.size ?? 0;
+  }
 
   function settleDrain() {
-    if (sources.size > 0) return;
-    const waiters = drainWaiters;
-    drainWaiters = [];
-    for (const resolve of waiters) resolve();
+    const ready = drainWaiters.filter(
+      (waiter) => pendingSources(waiter.playbackId) === 0
+    );
+    if (ready.length === 0) return;
+    drainWaiters = drainWaiters.filter(
+      (waiter) => pendingSources(waiter.playbackId) !== 0
+    );
+    for (const waiter of ready) waiter.resolve();
   }
 
   function stop() {
-    for (const source of sources) {
-      try {
-        source.stop();
-      } catch {
-        // The source may have already finished.
+    const now = context.currentTime;
+    for (const reply of replies.values()) {
+      if (reply.sources.size === 0) continue;
+      for (const source of reply.sources) {
+        try {
+          source.stop();
+        } catch {
+          // The source may have already finished.
+        }
       }
+      reply.sources.clear();
+      reply.endedAtContextTime = now;
     }
-    sources.clear();
-    nextStart = context.currentTime;
+    nextStart = now;
     settleDrain();
   }
 
   return {
+    beginReply(playbackId) {
+      currentReply = playbackId;
+      evictFinishedReplies();
+      replyFor(playbackId);
+    },
     play(chunk) {
       if (chunk.byteLength < 2) return;
       if (context.state === "suspended") void context.resume();
+      const reply = replyFor(currentReply);
       const usable = chunk.byteLength - (chunk.byteLength % 2);
       const pcm = new Int16Array(chunk, 0, usable / 2);
       const buffer = context.createBuffer(1, pcm.length, sampleRate);
@@ -180,11 +262,17 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       source.buffer = buffer;
       source.connect(context.destination);
       const startAt = Math.max(context.currentTime + 0.02, nextStart);
+      if (reply.firstAudioAt === null) {
+        reply.firstAudioAt = performance.now();
+        reply.firstStartContextTime = startAt;
+      }
       source.start(startAt);
       nextStart = startAt + buffer.duration;
-      sources.add(source);
+      reply.scheduledSeconds += buffer.duration;
+      reply.sources.add(source);
       source.onended = () => {
-        sources.delete(source);
+        reply.sources.delete(source);
+        if (reply.sources.size === 0) reply.endedAtContextTime = context.currentTime;
         settleDrain();
       };
     },
@@ -196,9 +284,31 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     resume() {
       void context.resume();
     },
-    drained() {
-      if (sources.size === 0) return Promise.resolve();
-      return new Promise<void>((resolve) => drainWaiters.push(resolve));
+    drained(playbackId) {
+      const target = playbackId ?? null;
+      if (pendingSources(target) === 0) return Promise.resolve();
+      return new Promise<void>((resolve) =>
+        drainWaiters.push({ playbackId: target, resolve })
+      );
+    },
+    stats(playbackId) {
+      const reply = replies.get(playbackId ?? currentReply);
+      if (!reply) {
+        return { scheduledMs: 0, playedMs: 0, firstAudioAt: null };
+      }
+      let playedSeconds = 0;
+      if (reply.firstStartContextTime !== null) {
+        const end = reply.endedAtContextTime ?? context.currentTime;
+        playedSeconds = Math.max(
+          0,
+          Math.min(reply.scheduledSeconds, end - reply.firstStartContextTime)
+        );
+      }
+      return {
+        scheduledMs: Math.round(reply.scheduledSeconds * 1000),
+        playedMs: Math.round(playedSeconds * 1000),
+        firstAudioAt: reply.firstAudioAt,
+      };
     },
   };
 }

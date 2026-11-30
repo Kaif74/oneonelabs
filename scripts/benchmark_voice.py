@@ -42,20 +42,38 @@ def read_frames(path):
     return frames
 
 
-async def measure_turn(ws, frames):
+async def measure_turn(ws, frames, *, turn_index: int | None = None):
+    """Measure one ordinary turn and return correlated stage timings.
+
+    Timestamps are monotonic milliseconds relative to the end of caller speech.
+    ``turn_id`` comes from the final transcript and ``playback_id`` from the
+    first audible reply chunk, so the caller turn, LLM reply and TTS playback can
+    be joined across server, carrier and browser logs.
+    """
+
     clock = asyncio.get_running_loop().time
+    speech_start = None
     speech_end = None
+    first_frame_at = None
+    audio_bytes = 0
+    playback_id = None
+    turn_id = None
+    generation = None
 
     async def send_pcm():
-        nonlocal speech_end
+        nonlocal speech_start, speech_end, first_frame_at
         deadline = clock()
         index = 0
         while True:
             deadline += 0.020
             await asyncio.sleep(max(0, deadline - clock()))
+            if index == 0:
+                first_frame_at = clock()
             if index == len(frames) - 1:
                 speech_end = clock()
             await ws.send(frames[index] if index < len(frames) else SILENCE)
+            if index == 0:
+                speech_start = clock()
             index += 1
 
     timings = {}
@@ -69,26 +87,66 @@ async def measure_turn(ws, frames):
                 if sender.done():
                     sender.result()
                 if isinstance(raw, bytes):
+                    audio_bytes += len(raw)
                     if "first_audio" in timings or not audible(raw):
                         continue
                     stage = "first_audio"
                 else:
-                    kind = json.loads(raw)["type"]
+                    payload = json.loads(raw)
+                    kind = payload["type"]
+                    if payload.get("turn_id"):
+                        turn_id = payload["turn_id"]
+                    if kind == "audio.started":
+                        playback_id = payload.get("playback_id")
+                    elif payload.get("playback_id") and playback_id is None:
+                        # Completion/interruption may echo the id if the start
+                        # event was missed; never replace the current reply id
+                        # with a stale one from a pre-turn interrupt.
+                        playback_id = payload["playback_id"]
+                    if payload.get("generation") is not None:
+                        generation = payload["generation"]
                     if kind == "audio.interrupted" and not transcript:
                         # The server can clear the previous turn's queued playback
                         # before dispatching this turn's transcript.
                         continue
-                    if kind in {"error", "session.ended", "audio.interrupted"}:
+                    if kind in {"error", "session.ended"}:
                         raise RuntimeError(f"Turn ended unexpectedly ({kind})")
+                    if kind == "audio.interrupted":
+                        timings["interruption"] = round(
+                            (received - speech_end) * 1000, 2
+                        )
+                        return {
+                            **timings,
+                            "turn_index": turn_index,
+                            "turn_id": turn_id,
+                            "playback_id": playback_id,
+                            "generation": generation,
+                            "was_interrupted": True,
+                        }
                     if kind == "audio.completed":
                         if "first_audio" not in timings or not transcript:
                             raise RuntimeError(
                                 "Reply completed without a transcript or audible PCM"
                             )
-                        return timings
+                        timings["audio_completed"] = round(
+                            (received - speech_end) * 1000, 2
+                        )
+                        return {
+                            **timings,
+                            "turn_index": turn_index,
+                            "turn_id": turn_id,
+                            "playback_id": playback_id,
+                            "generation": generation,
+                            "utterance_ms": round((speech_end - first_frame_at) * 1000, 2),
+                            "audio_ms": round(
+                                audio_bytes / (16000 * 2) * 1000, 2
+                            ),
+                            "was_interrupted": False,
+                        }
                     stage = {
                         "transcript.user": "transcript",
                         "assistant.delta": "first_text",
+                        "assistant.completed": "llm_complete",
                     }.get(kind)
                     if not stage or stage in timings:
                         continue
@@ -105,7 +163,7 @@ async def benchmark(args, frames):
     origin = args.origin.rstrip("/")
     token = os.environ["ONEONE_BENCH_SESSION_TOKEN"]
     headers = {"Authorization": f"Bearer {token}"}
-    results, failures = [], []
+    results, failures, greetings = [], [], []
     async with httpx.AsyncClient(
         base_url=origin, headers=headers, timeout=20
     ) as client:
@@ -144,16 +202,37 @@ async def benchmark(args, frames):
                             m["role"] == "agent" and m["text"]
                             for m in state["transcript"]
                         ):
+                            clock = asyncio.get_running_loop().time
+                            ready_at = clock()
+                            greeting = None
                             while True:
                                 raw = await ws.recv()
-                                if isinstance(raw, str):
-                                    kind = json.loads(raw)["type"]
-                                    if kind == "audio.completed":
-                                        break
-                                    if kind in {"error", "session.ended"}:
-                                        raise RuntimeError("Greeting failed")
-                    for _ in range(args.turns):
-                        results.append(await measure_turn(ws, frames))
+                                received = clock()
+                                if isinstance(raw, bytes):
+                                    continue
+                                payload = json.loads(raw)
+                                kind = payload["type"]
+                                if kind == "audio.started":
+                                    greeting = {
+                                        "playback_id": payload.get("playback_id"),
+                                        "turn_id": payload.get("turn_id"),
+                                        "first_audio": round(
+                                            (received - ready_at) * 1000, 2
+                                        ),
+                                    }
+                                elif kind == "audio.completed":
+                                    if greeting is not None:
+                                        greeting["audio_completed"] = round(
+                                            (received - ready_at) * 1000, 2
+                                        )
+                                        greetings.append(greeting)
+                                    break
+                                elif kind in {"error", "session.ended"}:
+                                    raise RuntimeError("Greeting failed")
+                    for index in range(args.turns):
+                        results.append(
+                            await measure_turn(ws, frames, turn_index=index + 1)
+                        )
                     await ws.send(json.dumps({"type": "end"}))
             except Exception as exc:  # noqa: BLE001 - count failed calls in the SLO report
                 failures.append(
@@ -172,17 +251,33 @@ async def benchmark(args, frames):
         await asyncio.gather(*(session() for _ in range(args.calls)))
 
     percentiles = {}
-    for stage in ("transcript", "first_text", "first_audio"):
+    for stage in (
+        "transcript",
+        "first_text",
+        "llm_complete",
+        "first_audio",
+        "audio_completed",
+        "interruption",
+    ):
         values = sorted(turn[stage] for turn in results if stage in turn)
         if values:
             percentiles[stage] = {
                 f"p{p}": values[math.ceil(len(values) * p / 100) - 1]
                 for p in (50, 95, 99)
             }
+    playback_ids = [turn.get("playback_id") for turn in results]
+    correlation = {
+        "turns_with_turn_id": sum(1 for turn in results if turn.get("turn_id")),
+        "turns_with_playback_id": sum(1 for turn in results if turn.get("playback_id")),
+        "distinct_playback_ids": len({value for value in playback_ids if value}),
+        "turns_with_generation": sum(1 for turn in results if turn.get("generation")),
+    }
+    first_audio = percentiles.get("first_audio")
     passed = (
         len(results) == args.calls * args.turns
         and not failures
-        and percentiles["first_audio"]["p95"] < args.target_ms
+        and first_audio is not None
+        and first_audio["p95"] < args.target_ms
     )
     print(
         json.dumps(
@@ -191,6 +286,9 @@ async def benchmark(args, frames):
                 "completed": len(results),
                 "failures": failures,
                 "milliseconds": percentiles,
+                "correlation": correlation,
+                "greetings": greetings,
+                "turns": results if getattr(args, "details", False) else [],
                 "passed": passed,
             },
             indent=2,
@@ -216,6 +314,9 @@ if __name__ == "__main__":
         "--turns", type=int, default=1, help="Sequential turns per session"
     )
     parser.add_argument("--target-ms", type=float, default=1200)
+    parser.add_argument(
+        "--details", action="store_true", help="Include per-turn correlated timings"
+    )
     args = parser.parse_args()
     if min(args.calls, args.turns, args.target_ms) <= 0:
         parser.error("Calls, turns, and target must be positive")

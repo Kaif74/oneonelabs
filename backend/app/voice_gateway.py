@@ -20,6 +20,7 @@ from app.voice_protocol import (
     End,
     Interrupt,
     Ping,
+    PlaybackAck,
     SessionAccepted,
     SessionStart,
     UserMessage,
@@ -399,6 +400,14 @@ async def _relay_connected(
                         message_model = Interrupt(
                             generation=generation, request_id=command.get("request_id")
                         )
+                    elif kind == "playback":
+                        message_model = PlaybackAck(
+                            generation=generation,
+                            playback_id=command.get("playback_id"),
+                            status=command.get("status"),
+                            played_ms=int(command.get("played_ms") or 0),
+                            position_ms=command.get("position_ms"),
+                        )
                     elif kind == "end":
                         outcome = command.get("outcome")
                         browser_outcome = str(outcome)[:200] if outcome else None
@@ -412,7 +421,7 @@ async def _relay_connected(
                                 "type": "error",
                                 "detail": (
                                     "Unknown audio message type. Send PCM16 bytes, "
-                                    "'user_message', 'interrupt', 'end', or 'ping'."
+                                    "'user_message', 'interrupt', 'playback', 'end', or 'ping'."
                                 ),
                             },
                         )

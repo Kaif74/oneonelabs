@@ -26,6 +26,7 @@ from websockets.asyncio.client import connect
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
+from app.playback import PlaybackTracker
 from app.provider_connections import runtime_connection
 from app.provider_models import FLUX_STT_MODELS, NOVA_STT_LANGUAGES
 from app.provider_network import public_address
@@ -37,6 +38,7 @@ from app.speech_text import StreamingSpeechText, speech_text
 from app.voice_readiness import preview_readiness
 
 logger = logging.getLogger("oneone.deepgram")
+_PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
 _AURA_FLUSH_LIMIT = 20
 _AURA_FLUSH_WINDOW_SECONDS = 60
 
@@ -95,6 +97,9 @@ class VoiceClose:
 
 class BrowserVoiceIO:
     """Adapter for the public same-origin browser WebSocket."""
+
+    # The browser reports finished/cleared playback for the terminal reply.
+    expects_playback_ack = True
 
     def __init__(self, websocket: WebSocket):
         self.websocket = websocket
@@ -194,6 +199,10 @@ async def stream_deepgram(
     # Replies are tagged with a generation so a client can drop packets from a
     # stopped reply; the counter advances on every interruption.
     reply_generation = 0
+    # One unique playback id per spoken reply, plus bounded acknowledgment state.
+    playback = PlaybackTracker()
+    turn_counter = 0
+    current_turn_id: str | None = None
     speech_active = False
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
@@ -319,8 +328,19 @@ async def stream_deepgram(
             async def announce_audio_completed():
                 nonlocal speaking
                 speaking = False
-                await emit({"type": "audio.completed", "generation": reply_generation})
+                playback_id = playback.current
+                playback.finish_current()
+                event: dict = {
+                    "type": "audio.completed",
+                    "generation": reply_generation,
+                }
+                if playback_id is not None:
+                    event["playback_id"] = playback_id
+                if current_turn_id is not None:
+                    event["turn_id"] = current_turn_id
+                await emit(event)
                 if terminal_reply.is_set():
+                    playback.expect_terminal(playback_id)
                     audio_drained.set()
 
             async def flush_tts(*, terminal=False):
@@ -348,6 +368,10 @@ async def stream_deepgram(
                 nonlocal suppress_audio, speaking, playback_pending, reply_generation
                 nonlocal terminal_playback_stopped
                 event = {"type": "audio.interrupted", "generation": reply_generation}
+                if playback.last is not None:
+                    event["playback_id"] = playback.last
+                if current_turn_id is not None:
+                    event["turn_id"] = current_turn_id
                 if request_id is not None:
                     event["request_id"] = request_id
                 if terminal_reply.is_set():
@@ -355,6 +379,8 @@ async def stream_deepgram(
                         # The result has already ended the session. Drop its audio
                         # and let the normal synthesis drain finish the transport.
                         terminal_playback_stopped = True
+                        playback.expect_terminal(playback.last)
+                        audio_drained.set()
                         await emit(event)
                     return False
                 if not interrupt_done.is_set():
@@ -443,6 +469,39 @@ async def stream_deepgram(
                             if isinstance(request_id, str) and len(request_id) <= 64
                             else None
                         )
+                    elif kind == "playback":
+                        playback_id = command.get("playback_id")
+                        status = command.get("status")
+                        if (
+                            isinstance(playback_id, str)
+                            and 1 <= len(playback_id) <= 64
+                            and isinstance(status, str)
+                        ):
+                            played_ms = command.get("played_ms")
+                            position_ms = command.get("position_ms")
+                            playback.confirm(
+                                playback_id,
+                                status,
+                                played_ms=(
+                                    played_ms
+                                    if isinstance(played_ms, int)
+                                    and 0 <= played_ms <= 86_400_000
+                                    else 0
+                                ),
+                                position_ms=(
+                                    position_ms
+                                    if isinstance(position_ms, int)
+                                    and 0 <= position_ms <= 86_400_000
+                                    else None
+                                ),
+                            )
+                            logger.info(
+                                "voice playback ack session=%s playback=%s status=%s played_ms=%s",
+                                session_id,
+                                playback_id,
+                                status,
+                                played_ms if isinstance(played_ms, int) else 0,
+                            )
                     elif kind == "user_message":
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
@@ -527,19 +586,23 @@ async def stream_deepgram(
                         if not suppress_audio and not terminal_playback_stopped:
                             if not speaking:
                                 speaking = True
+                                playback_id = playback.begin()
                                 if turn_started_at is not None:
                                     logger.info(
-                                        "voice tts first audio ms=%.0f session=%s",
+                                        "voice tts first audio ms=%.0f session=%s turn_playback=%s",
                                         (time.monotonic() - turn_started_at) * 1000,
                                         session_id,
+                                        playback_id,
                                     )
-                                await emit(
-                                    {
-                                        "type": "audio.started",
-                                        "sample_rate": 16000,
-                                        "generation": reply_generation,
-                                    }
-                                )
+                                started_event: dict = {
+                                    "type": "audio.started",
+                                    "sample_rate": 16000,
+                                    "generation": reply_generation,
+                                    "playback_id": playback_id,
+                                }
+                                if current_turn_id is not None:
+                                    started_event["turn_id"] = current_turn_id
+                                await emit(started_event)
                             for offset in range(0, len(raw), 32_000):
                                 await send_audio(raw[offset : offset + 32_000])
                         continue
@@ -552,13 +615,16 @@ async def stream_deepgram(
                         and not terminal_playback_stopped
                     ):
                         speaking = True
-                        await emit(
-                            {
-                                "type": "audio.started",
-                                "sample_rate": 16000,
-                                "generation": reply_generation,
-                            }
-                        )
+                        playback_id = playback.begin()
+                        started_event: dict = {
+                            "type": "audio.started",
+                            "sample_rate": 16000,
+                            "generation": reply_generation,
+                            "playback_id": playback_id,
+                        }
+                        if current_turn_id is not None:
+                            started_event["turn_id"] = current_turn_id
+                        await emit(started_event)
                     elif kind == completion_message and pending_flushes and not suppress_audio:
                         pending_flushes -= 1
                         if pending_flushes == 0 and not unflushed_tts:
@@ -583,8 +649,11 @@ async def stream_deepgram(
                 raise RuntimeError("Speech synthesis disconnected")
 
             async def run_turn(text):
-                nonlocal turn_started_at
+                nonlocal turn_started_at, turn_counter, current_turn_id
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
+                turn_counter += 1
+                turn_id = f"t{turn_counter}"
+                current_turn_id = turn_id
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
@@ -597,8 +666,10 @@ async def stream_deepgram(
                         unflushed_tts = True
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
-                await emit({"type": "transcript.user", "text": text, "final": True})
-                await emit({"type": "assistant.started"})
+                await emit(
+                    {"type": "transcript.user", "text": text, "final": True, "turn_id": turn_id}
+                )
+                await emit({"type": "assistant.started", "turn_id": turn_id})
                 async with aclosing(
                     run_events(
                         engine,
@@ -609,14 +680,17 @@ async def stream_deepgram(
                     )
                 ) as events:
                     async for event in events:
+                        if event["type"] in {"assistant.delta", "assistant.completed"}:
+                            event = {**event, "turn_id": turn_id}
                         if event["type"] == "assistant.delta" and not suppress_audio:
                             piece = str(event.get("text", ""))
                             if first_delta_at is None:
                                 first_delta_at = time.monotonic()
                                 logger.info(
-                                    "voice turn first delta ms=%.0f session=%s",
+                                    "voice turn first delta ms=%.0f session=%s turn=%s",
                                     (first_delta_at - started_at) * 1000,
                                     session_id,
+                                    turn_id,
                                 )
                             await speak(spoken_reply.push(piece))
                         terminal = (
@@ -630,9 +704,10 @@ async def stream_deepgram(
                         await emit(event)
                         if event["type"] == "assistant.completed":
                             logger.info(
-                                "voice turn llm complete ms=%.0f session=%s",
+                                "voice turn llm complete ms=%.0f session=%s turn=%s",
                                 (time.monotonic() - started_at) * 1000,
                                 session_id,
+                                turn_id,
                             )
                             await flush_tts(terminal=terminal)
                         elif event["type"] == "error":
@@ -675,11 +750,14 @@ async def stream_deepgram(
                     await asyncio.wait_for(audio_drained.wait(), timeout=10)
                 except TimeoutError:
                     pass
+                if getattr(io, "expects_playback_ack", False):
+                    await playback.wait_terminal(_PLAYBACK_ACK_TIMEOUT_SECONDS)
                 close_reason = "ended"
 
             greeting = next((m["text"] for m in payload["transcript"] if m["role"] == "agent"), "")
             greeting = speech_text(greeting).strip()
             if greeting and payload["turn_count"] == 0:
+                current_turn_id = "greeting"
                 unflushed_tts = True
                 await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))
                 await flush_tts()

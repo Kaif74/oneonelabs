@@ -222,10 +222,16 @@ def delivery_note(
     played_ms: int,
     total_ms: int,
     uncertain: bool = False,
+    synthesis_complete: bool = True,
 ) -> str | None:
     """Describe the interrupted playback as conversation data."""
 
-    if total_ms > 0 and played_ms >= total_ms:
+    if not synthesis_complete and played_ms > 0:
+        return (
+            "The previous spoken reply was interrupted before synthesis finished. "
+            "The portion heard is unknown."
+        )
+    if synthesis_complete and total_ms > 0 and played_ms >= total_ms:
         return None
     prefix = heard_prefix(text, played_ms=played_ms, total_ms=total_ms)
     marker = "approximately " if uncertain else ""

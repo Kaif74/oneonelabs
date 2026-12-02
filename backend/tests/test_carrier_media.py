@@ -843,6 +843,34 @@ def test_carrier_clear_acknowledges_the_interrupted_reply():
     asyncio.run(run())
 
 
+def test_delayed_carrier_mark_preserves_newer_playback():
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "old"})
+        await io.send_bytes(b"\x00\x10" * 16000)
+        await io.send_json({"type": "audio.completed", "playback_id": "old"})
+        old_mark = socket.sent[-1]["mark"]
+
+        await io.send_json({"type": "audio.started", "playback_id": "new"})
+        io._playback_started_at -= 0.05
+        assert io._playback_position_ms() == 0
+        await io.send_bytes(b"\x00\x10" * 16000)
+        io._confirm_playback_mark(old_mark)
+        finished = json.loads((await asyncio.wait_for(io.receive(), timeout=2))["text"])
+        assert finished["playback_id"] == "old"
+        assert finished["status"] == "finished"
+        assert io.playing
+
+        await io.send_json({"type": "audio.interrupted", "playback_id": "new"})
+        cleared = json.loads((await asyncio.wait_for(io.receive(), timeout=2))["text"])
+        assert cleared["playback_id"] == "new"
+        assert cleared["status"] == "cleared"
+        assert 0 < cleared["position_ms"] <= 1000
+
+    asyncio.run(run())
+
+
 def test_carrier_clear_ack_wakes_a_blocked_receive():
     import asyncio
 

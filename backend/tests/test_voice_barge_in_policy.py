@@ -306,3 +306,15 @@ def test_delivery_note_handles_an_interruption_before_any_speech():
     note = delivery_note("Long reply.", played_ms=0, total_ms=900)
     assert note is not None
     assert "before any complete phrase played" in note
+
+
+def test_delivery_note_survives_when_only_the_sent_pcm_finished():
+    note = delivery_note(
+        "This reply has more text waiting for synthesis.",
+        played_ms=100,
+        total_ms=100,
+        synthesis_complete=False,
+    )
+    assert note is not None
+    assert "interrupted before synthesis finished" in note
+    assert "The portion heard is unknown" in note

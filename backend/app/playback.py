@@ -10,6 +10,7 @@ one reply therefore cannot affect a later reply.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from dataclasses import dataclass
 
@@ -25,6 +26,7 @@ class PlaybackReport:
     status: str
     played_ms: int = 0
     position_ms: int | None = None
+    confirmed_at: float = 0.0
 
 
 class PlaybackTracker:
@@ -94,6 +96,7 @@ class PlaybackTracker:
             status=status,
             played_ms=max(0, played_ms),
             position_ms=position_ms,
+            confirmed_at=time.monotonic(),
         )
         if self._terminal == playback_id:
             self._terminal_event.set()

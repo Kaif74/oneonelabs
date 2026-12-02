@@ -751,7 +751,12 @@ class TwilioMediaStreamIO:
         if self._playback_started_at is None:
             return 0
         elapsed = time.monotonic() - self._playback_started_at
-        total = self._queued_audio_seconds or self._pending_playback_seconds
+        pending = self._drain_mark
+        total = (
+            self._pending_playback_seconds
+            if pending is not None and pending[1] == self._current_playback_id
+            else self._queued_audio_seconds
+        )
         return round(min(max(0.0, elapsed), total) * 1000)
 
     def _confirm_playback_mark(self, mark: dict[str, Any]) -> None:
@@ -764,11 +769,12 @@ class TwilioMediaStreamIO:
         self._drain_mark = None
         played_ms = round(self._pending_playback_seconds * 1000)
         self._pending_playback_seconds = 0.0
-        self.playing = False
-        self.last_inbound_at = time.monotonic()
         self._queue_ack(pending[1], "finished", played_ms)
-        self._current_playback_id = None
-        self._playback_started_at = None
+        if pending[1] == self._current_playback_id:
+            self.playing = False
+            self.last_inbound_at = time.monotonic()
+            self._current_playback_id = None
+            self._playback_started_at = None
         pending[2].set()
 
     def _release_playback_mark(self) -> None:

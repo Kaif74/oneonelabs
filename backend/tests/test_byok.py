@@ -537,11 +537,14 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
 
 @pytest.mark.parametrize(
     "prior_reply",
-    ["none", "greeting", "generating", "pending_greeting", "delayed_ack", "duplicate"],
+    ["none", "greeting", "generating", "pending_greeting", "delayed_ack", "duplicate", "echo_ack"],
 )
 def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply):
     async def exercise():
-        interrupt_greeting = prior_reply in {"greeting", "pending_greeting", "delayed_ack"}
+        echo_ack = prior_reply == "echo_ack"
+        interrupt_greeting = echo_ack or prior_reply in {
+            "greeting", "pending_greeting", "delayed_ack"
+        }
         delayed_ack = prior_reply == "delayed_ack"
         duplicate = prior_reply == "duplicate"
         incoming = asyncio.Queue()
@@ -572,14 +575,19 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             }))
 
         class IO:
-            expects_playback_ack = delayed_ack
+            expects_playback_ack = delayed_ack or echo_ack
 
             async def send_json(self, event):
                 if event["type"] == "audio.completed":
                     played.append("completed")
                     if flushes == 1 and prior_reply in {"greeting", "delayed_ack", "duplicate"}:
                         final_transcript("Bye")
-                    elif delayed_ack and flushes == 2:
+                    elif echo_ack and flushes == 1:
+                        report(event, "finished", 1)
+                        incoming.put_nowait(
+                            {"type": "websocket.receive", "text": '{"type":"ping"}'}
+                        )
+                    elif self.expects_playback_ack and flushes == 2:
                         report(event, "finished", 1000)
                 elif event["type"] == "audio.interrupted":
                     played.append("interrupted")
@@ -590,6 +598,10 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                 elif event["type"] == "audio.started" and duplicate and flushes == 1:
                     final_transcript("First request")
                     await asyncio.sleep(0.01)  # Let recognition process the replay mid-synthesis.
+                elif event["type"] == "pong" and echo_ack:
+                    # The acknowledgment was processed before recognition delivers the echo.
+                    final_transcript("Second phrase")
+                    final_transcript("Bye")
 
             async def send_bytes(self, data):
                 played.append(data)
@@ -683,6 +695,9 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             assert flushes == 2
             assert played == ["interrupted", "completed", *expected]
             assert "before any complete phrase played" in note
+        elif echo_ack:
+            assert flushes == 2
+            assert played == [*expected, *expected]
         elif interrupt_greeting or duplicate:
             assert flushes == 2
             assert played == [*expected, "interrupted", *expected]

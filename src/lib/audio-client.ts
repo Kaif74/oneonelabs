@@ -156,11 +156,10 @@ export interface PcmPlayerStats {
 
 interface ReplyPlayback {
   scheduledSeconds: number;
+  playedSeconds: number;
   firstAudioAt: number | null;
-  firstStartContextTime: number | null;
-  endedAtContextTime: number | null;
   cleared: boolean;
-  sources: Set<AudioBufferSourceNode>;
+  sources: Map<AudioBufferSourceNode, { start: number; duration: number }>;
 }
 
 type PlaybackResult = "finished" | "cleared";
@@ -199,11 +198,10 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     if (!reply) {
       reply = {
         scheduledSeconds: 0,
+        playedSeconds: 0,
         firstAudioAt: null,
-        firstStartContextTime: null,
-        endedAtContextTime: null,
         cleared: false,
-        sources: new Set(),
+        sources: new Map(),
       };
       replies.set(playbackId, reply);
       replyOrder.push(playbackId);
@@ -249,20 +247,29 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     return replies.get(playbackId ?? currentReply)?.cleared ? "cleared" : "finished";
   }
 
+  function playedAt(reply: ReplyPlayback, now: number): number {
+    let played = reply.playedSeconds;
+    for (const { start, duration } of reply.sources.values()) {
+      played += Math.min(duration, Math.max(0, now - start));
+    }
+    return played;
+  }
+
   function stop() {
     const now = context.currentTime;
     for (const [playbackId, reply] of replies) {
       if (playbackId === currentReply || reply.sources.size > 0) reply.cleared = true;
       if (reply.sources.size === 0) continue;
-      for (const source of reply.sources) {
+      reply.playedSeconds = playedAt(reply, now);
+      const sources = [...reply.sources.keys()];
+      reply.sources.clear();
+      for (const source of sources) {
         try {
           source.stop();
         } catch {
           // The source may have already finished.
         }
       }
-      reply.sources.clear();
-      reply.endedAtContextTime = now;
     }
     nextStart = now;
     settleDrain();
@@ -291,15 +298,13 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       const startAt = Math.max(context.currentTime + 0.02, nextStart);
       if (reply.firstAudioAt === null) {
         reply.firstAudioAt = performance.now();
-        reply.firstStartContextTime = startAt;
       }
       source.start(startAt);
       nextStart = startAt + buffer.duration;
       reply.scheduledSeconds += buffer.duration;
-      reply.sources.add(source);
+      reply.sources.set(source, { start: startAt, duration: buffer.duration });
       source.onended = () => {
-        reply.sources.delete(source);
-        if (reply.sources.size === 0) reply.endedAtContextTime = context.currentTime;
+        if (reply.sources.delete(source)) reply.playedSeconds += buffer.duration;
         settleDrain();
       };
     },
@@ -323,17 +328,9 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       if (!reply) {
         return { scheduledMs: 0, playedMs: 0, firstAudioAt: null };
       }
-      let playedSeconds = 0;
-      if (reply.firstStartContextTime !== null) {
-        const end = reply.endedAtContextTime ?? context.currentTime;
-        playedSeconds = Math.max(
-          0,
-          Math.min(reply.scheduledSeconds, end - reply.firstStartContextTime)
-        );
-      }
       return {
         scheduledMs: Math.round(reply.scheduledSeconds * 1000),
-        playedMs: Math.round(playedSeconds * 1000),
+        playedMs: Math.round(playedAt(reply, context.currentTime) * 1000),
         firstAudioAt: reply.firstAudioAt,
       };
     },

@@ -26,7 +26,7 @@ from websockets.asyncio.client import connect
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
-from app.playback import PlaybackTracker
+from app.playback import FINISHED, PlaybackTracker
 from app.provider_connections import runtime_connection
 from app.provider_models import FLUX_STT_MODELS, NOVA_STT_LANGUAGES
 from app.provider_network import public_address
@@ -66,6 +66,7 @@ class InterruptedReply:
     total_ms: int
     estimated_ms: int
     playback_id: str | None
+    synthesis_complete: bool
 
 
 class BrowserVoiceIO:
@@ -241,8 +242,11 @@ async def stream_deepgram(
         ):
             return True, None
         last = playback.last
-        if last is None or playback.report(last) is not None:
+        if last is None:
             return False, None
+        report = playback.report(last)
+        if report is not None:
+            return False, report.confirmed_at if report.status == FINISHED else None
         if playback_started_at is None:
             return False, None
         estimated_end = playback_started_at + playback_audio_seconds
@@ -412,6 +416,7 @@ async def stream_deepgram(
                             total_ms=total_ms,
                             estimated_ms=min(max(0, elapsed_ms), total_ms),
                             playback_id=playback.last if playback_started_at is not None else None,
+                            synthesis_complete=not synthesizing,
                         )
                 if not (synthesizing or playback_pending or turn_running):
                     if request_id is not None:
@@ -765,6 +770,7 @@ async def stream_deepgram(
                         played_ms=min(heard_ms, clipped.total_ms),
                         total_ms=clipped.total_ms,
                         uncertain=report is None or report.position_ms is None,
+                        synthesis_complete=clipped.synthesis_complete,
                     )
                     interrupted_reply = None
                 turn_counter += 1

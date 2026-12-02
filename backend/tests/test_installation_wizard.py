@@ -581,16 +581,28 @@ def test_live_route_replacement_requires_successful_pinned_provider_tests(
         ("PATCH", f"/agents/{OTHER_AGENT}", {"status": "paused"}),
         ("POST", "/telephony/carriers/twilio/cc_wizard/numbers/cn_pn_wizard/revoke", None),
         ("POST", "/telephony/carriers/twilio/cc_wizard/revoke", None),
+        (
+            "POST",
+            "/telephony/carriers/twilio/cc_wizard/rotate",
+            {"auth_token": "rejected-carrier-token"},
+        ),
         ("PATCH", "/telephony/numbers/pn_wizard", {"provider": "Telnyx"}),
     ],
     ids=[
-        "rotate-provider", "pause-agent", "revoke-registration", "revoke-account", "change-carrier",
+        "rotate-provider", "pause-agent", "revoke-registration", "revoke-account",
+        "failed-carrier-rotation", "change-carrier",
     ],
 )
 def test_route_rechecks_eligibility_when_a_change_commits_first(
     client, engine, monkeypatch, method, path, payload
 ):
     from app import installation_wizard
+    from app.api.routes.carrier_accounts import CarrierAuthenticationError
+
+    def reject_carrier_token(_record):
+        raise CarrierAuthenticationError("Invalid Twilio credentials")
+
+    monkeypatch.setattr("app.api.routes.carrier_accounts._probe_account", reject_carrier_token)
 
     _bind_admin(engine)
     _connection(engine, kind="llm", connection_id="pc_llm")
@@ -623,6 +635,8 @@ def test_route_rechecks_eligibility_when_a_change_commits_first(
             assert readiness_checked.wait(timeout=15), "Rerouting did not reach its readiness check"
             changed = client.request(method, f"/api/v1{path}", json=payload)
             assert changed.status_code == 200, changed.text
+            if path.endswith("/cc_wizard/rotate"):
+                assert changed.json()["status"] == "error"
         finally:
             finish_route.set()
         rejected = pending.result(timeout=15)
@@ -631,6 +645,13 @@ def test_route_rechecks_eligibility_when_a_change_commits_first(
     assert rejected.json()["code"] == "route_changed"
     with Session(engine) as session:
         assert session.get(PhoneNumber, "pn_wizard").agent_id == AGENT
+    if path.endswith("/cc_wizard/rotate"):
+        status = _read(client, agent_id=AGENT, number_id="pn_wizard")
+        number_call = _step(status, "number_call")
+        assert number_call["state"] == "blocked"
+        number = next(row for row in number_call["data"]["numbers"] if row["id"] == "pn_wizard")
+        assert number["carrier_status"] == "verified"
+        assert number["verified"] is False
 
 
 def test_test_result_before_rotation_cannot_enable_live_rerouting(client, engine, monkeypatch):

@@ -309,7 +309,7 @@ def route_readiness_guards(
             CarrierConnection.workspace_id == release.workspace_id,
             CarrierConnection.id == registration.carrier_connection_id,
             CarrierConnection.provider == "Twilio",
-            CarrierConnection.status != "revoked",
+            CarrierConnection.status == "connected",
             CarrierConnection.credentials_encrypted != "",
             func.lower(CarrierConnection.account_ref) == registration.account_sid.lower(),
         )
@@ -366,7 +366,7 @@ def verified_twilio_number(session: Session, number: PhoneNumber) -> CarrierNumb
     if (
         connection is None
         or connection.provider != "Twilio"
-        or connection.status == "revoked"
+        or connection.status != "connected"
         or not connection.credentials_encrypted
         or connection.account_ref.casefold() != registration.account_sid.casefold()
     ):

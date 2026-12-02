@@ -181,6 +181,67 @@ def reply_is_question(assistant_text: str) -> bool:
     return any(phrase in tail for phrase in _QUESTION_PHRASES)
 
 
+_PHRASE_BOUNDARY = re.compile(r"(?<=[.!?।,;:])\s+")
+
+
+def split_phrases(text: str) -> list[str]:
+    """Split spoken text at sentence and clause boundaries."""
+
+    return [phrase for phrase in _PHRASE_BOUNDARY.split(text.strip()) if phrase]
+
+
+def heard_prefix(text: str, *, played_ms: int, total_ms: int) -> str:
+    """Approximate the part of a spoken reply the caller actually heard.
+
+    The cut lands on a phrase boundary at or before the played fraction so the
+    caller is never credited with a phrase only partly heard.
+    """
+
+    if total_ms <= 0 or played_ms <= 0:
+        return ""
+    if played_ms >= total_ms:
+        return text.strip()
+    phrases = split_phrases(text)
+    total_chars = sum(len(phrase) for phrase in phrases)
+    if total_chars <= 0:
+        return ""
+    budget = (played_ms / total_ms) * total_chars
+    kept: list[str] = []
+    used = 0
+    for phrase in phrases:
+        if kept and used + len(phrase) > budget:
+            break
+        kept.append(phrase)
+        used += len(phrase)
+    return " ".join(kept).strip()
+
+
+def delivery_note(
+    text: str,
+    *,
+    played_ms: int,
+    total_ms: int,
+    uncertain: bool = False,
+) -> str | None:
+    """Note for the next turn about a reply the caller only partly heard.
+
+    Returns ``None`` when the reply was fully delivered. The note tells the next
+    turn not to assume the caller heard the rest and not to repeat an action or
+    booking that already committed.
+    """
+
+    if total_ms <= 0 or played_ms >= total_ms:
+        return None
+    prefix = heard_prefix(text, played_ms=played_ms, total_ms=total_ms)
+    marker = "approximately " if uncertain else ""
+    heard = f'up to: "{prefix}"' if prefix else "nothing before you were interrupted"
+    return (
+        "Your previous spoken reply was interrupted. The caller heard "
+        f"{marker}{heard}. Do not assume the caller heard anything after that, "
+        "and do not repeat an action or booking you already completed."
+    )
+
+
 @dataclass(frozen=True)
 class SpeechDecision:
     """One policy result, used for both cancellation and turn admission."""
@@ -346,8 +407,11 @@ __all__ = [
     "INTERRUPT",
     "CallerSpeechPolicy",
     "SpeechDecision",
+    "delivery_note",
+    "heard_prefix",
     "is_deliberate_interim",
     "is_stop_request",
     "reply_is_question",
+    "split_phrases",
     "transcript_overlap",
 ]

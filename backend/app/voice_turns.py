@@ -33,9 +33,10 @@ class VoiceTurnQueue:
         self._maxsize = max(1, maxsize)
         self._dedupe_seconds = max(0.0, dedupe_seconds)
         self._max_chars = max(1, max_chars)
-        self._turns: deque[str] = deque()
+        self._turns: deque[tuple[str, float]] = deque()
         self._last: tuple[str, float] | None = None
         self._ready = asyncio.Event()
+        self.last_wait_seconds = 0.0
 
     def __len__(self) -> int:
         return len(self._turns)
@@ -60,7 +61,7 @@ class VoiceTurnQueue:
             return EMPTY
         now = time.monotonic() if now is None else now
         if not new_utterance and (
-            cleaned in self._turns
+            any(queued == cleaned for queued, _ in self._turns)
             or (
                 self._last is not None
                 and self._last[0] == cleaned
@@ -71,15 +72,16 @@ class VoiceTurnQueue:
             return DUPLICATE
         self._last = (cleaned, now)
         if len(self._turns) >= self._maxsize:
-            merged = f"{self._turns[-1]} {cleaned}"
+            queued, admitted_at = self._turns[-1]
+            merged = f"{queued} {cleaned}"
             if len(merged) <= self._max_chars:
-                self._turns[-1] = merged
+                self._turns[-1] = (merged, admitted_at)
                 return MERGED
             # The new speech is longer than the limit together with the stale
             # turn, so keep the newest words instead of failing the session.
-            self._turns[-1] = cleaned[-self._max_chars :]
+            self._turns[-1] = (cleaned[-self._max_chars :], now)
             return DROPPED
-        self._turns.append(cleaned)
+        self._turns.append((cleaned, now))
         self._ready.set()
         return QUEUED
 
@@ -89,7 +91,8 @@ class VoiceTurnQueue:
         while not self._turns:
             self._ready.clear()
             await self._ready.wait()
-        text = self._turns.popleft()
+        text, admitted_at = self._turns.popleft()
+        self.last_wait_seconds = max(0.0, time.monotonic() - admitted_at)
         if not self._turns:
             self._ready.clear()
         return text

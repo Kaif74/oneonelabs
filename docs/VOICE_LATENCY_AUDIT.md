@@ -36,6 +36,12 @@ Interruption and final-reply playback:
   transcript overlap, holds unstable interims briefly, holds speech that falls in the reply's
   acoustic tail, and always interrupts on "stop"/"wait". The same decision gates both cancellation
   and turn admission (`backend/app/voice_barge_in.py`, `backend/app/deepgram_audio.py`).
+- When a reply is interrupted, the server keeps what the caller actually heard - a phrase-boundary
+  prefix derived from the played position, or an elapsed estimate when the client does not
+  acknowledge - and passes it to the next turn as context. The next turn is told not to assume the
+  undelivered rest was heard and not to repeat an action or booking that already committed
+  (`backend/app/voice_barge_in.py`, `backend/app/deepgram_audio.py`, `backend/app/runtime.py`,
+  `backend/app/runtime_stream.py`).
 
 Turn admission and browser transport:
 
@@ -73,6 +79,14 @@ Playback identity and correlation:
   terminal tests run through the same decision path.
 - Turn admission is unit-tested for ordering, provider de-duplication, full-queue merging, text-limit
   replacement, blank input and waiting for the next turn (`backend/tests/test_voice_turns.py`).
+- The interrupted-reply context is unit-tested for phrase-boundary prefixes, empty prefixes and fully
+  delivered replies (`backend/tests/test_voice_barge_in_policy.py`); an integration test confirms the
+  note reaches the next turn's runner after a barge-in
+  (`backend/tests/test_voice_interim_barge_in.py`).
+- Ownership guard throttling and instrumentation are unit-tested for cached input checks,
+  always-verified outbound checks, expired leases, lost ownership and stale-generation counts
+  (`backend/tests/test_ownership_guard.py`). Queue age is covered in
+  `backend/tests/test_voice_turns.py`.
 
 ## Evidence
 
@@ -147,6 +161,15 @@ Known weak point:
 The loopback fixture is single-call. The worker smoke test exercises two workers at capacity 1 and
 verifies admission, ownership and drain behavior under contention. No live or staging concurrency
 run has been recorded.
+
+Ownership guard instrumentation and input throttling:
+
+- `OwnershipGuard` records call count, Redis lookup time, cached input checks and stale-generation
+  rejections, and logs `stats()` at session close (`backend/app/voice_worker.py`). Input frames use a
+  throttled ownership check - roughly one Redis lookup per second at a 32 ms frame cadence instead of
+  about 31 - while outbound sends and commits keep the full ownership path.
+- Turn dispatch logs queue age and depth, and the turn queue records the wait before a turn starts
+  (`backend/app/voice_turns.py`, `backend/app/deepgram_audio.py`).
 
 ## Blockers for a production claim
 

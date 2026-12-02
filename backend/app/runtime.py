@@ -878,6 +878,12 @@ def _process_message(
         instructions: list[str] = []
         if session.info.get("voice_output"):
             instructions.append(VOICE_REPLY_INSTRUCTION)
+        delivery_note = session.info.pop("voice_delivery_note", None)
+        if isinstance(delivery_note, str) and delivery_note:
+            # The previous spoken reply was interrupted; tell this turn what the
+            # caller actually heard so it does not assume the rest was delivered
+            # or repeat an action that already committed.
+            instructions.append(delivery_note)
         procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
         if procedures_prompt:
             instructions.append(procedures_prompt)

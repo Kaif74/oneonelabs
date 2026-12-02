@@ -110,3 +110,14 @@ def test_get_waits_for_the_next_admission():
         assert await asyncio.wait_for(pending, timeout=1) == "hello"
 
     asyncio.run(run())
+
+
+def test_queue_age_is_recorded_at_dispatch():
+    async def run():
+        queue = VoiceTurnQueue()
+        queue.admit("hello")
+        await asyncio.sleep(0.02)
+        assert await queue.get() == "hello"
+        assert queue.last_wait_seconds >= 0.01
+
+    asyncio.run(run())

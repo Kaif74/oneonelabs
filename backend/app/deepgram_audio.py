@@ -35,7 +35,7 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
-from app.voice_barge_in import CallerSpeechPolicy, is_stop_request
+from app.voice_barge_in import CallerSpeechPolicy, delivery_note, is_stop_request
 from app.voice_readiness import preview_readiness
 from app.voice_turns import DUPLICATE, EMPTY, VoiceTurnQueue
 
@@ -172,6 +172,10 @@ async def stream_deepgram(
     assistant_spoken_text = ""
     playback_started_at: float | None = None
     playback_audio_seconds = 0.0
+    # What the caller actually heard of an interrupted reply, forwarded to the
+    # next turn so it does not assume undelivered words were heard.
+    pending_delivery_note: str | None = None
+    interrupted_reply: dict | None = None
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
@@ -201,7 +205,11 @@ async def stream_deepgram(
 
     async def check_provider_access():
         if guard is not None:
-            await asyncio.to_thread(guard)
+            # Input frames arrive about 31 times a second; use the guard's
+            # throttled input check when it has one. Commits and outbound sends
+            # still take the full ownership path.
+            check = getattr(guard, "check_input", None)
+            await asyncio.to_thread(check or guard)
 
     # InternalVoiceIO fences each outgoing frame at the actual worker send.
     async def emit(event):
@@ -351,7 +359,7 @@ async def stream_deepgram(
 
             async def interrupt(request_id: str | None = None) -> bool:
                 nonlocal suppress_audio, speaking, playback_pending, reply_generation
-                nonlocal terminal_playback_stopped
+                nonlocal terminal_playback_stopped, pending_delivery_note, interrupted_reply
                 event = {"type": "audio.interrupted", "generation": reply_generation}
                 if playback.last is not None:
                     event["playback_id"] = playback.last
@@ -374,6 +382,30 @@ async def stream_deepgram(
                     return False
                 synthesizing = speaking or pending_flushes > 0 or unflushed_tts
                 turn_running = turn_task is not None and not turn_task.done()
+                if synthesizing or playback_pending:
+                    # Record what the caller had heard when the reply stopped.
+                    # The acknowledgment below refines the position if it
+                    # arrives; the elapsed estimate covers clients that never
+                    # acknowledge playback.
+                    interrupted_text = assistant_spoken_text.strip()
+                    total_ms = round(playback_audio_seconds * 1000)
+                    if interrupted_text and total_ms > 0:
+                        elapsed_ms = (
+                            round((time.monotonic() - playback_started_at) * 1000)
+                            if playback_started_at is not None
+                            else total_ms
+                        )
+                        interrupted_reply = {
+                            "text": interrupted_text,
+                            "total_ms": total_ms,
+                            "playback_id": playback.last,
+                        }
+                        pending_delivery_note = delivery_note(
+                            interrupted_text,
+                            played_ms=min(max(0, elapsed_ms), total_ms),
+                            total_ms=total_ms,
+                            uncertain=True,
+                        )
                 if not (synthesizing or playback_pending or turn_running):
                     if request_id is not None:
                         await emit(event)
@@ -401,6 +433,7 @@ async def stream_deepgram(
 
             async def receive_browser():
                 nonlocal close_reason, end_outcome, speech_active
+                nonlocal pending_delivery_note, interrupted_reply
                 audio_bytes = 0
                 flux_pcm = bytearray()
                 while True:
@@ -464,28 +497,52 @@ async def stream_deepgram(
                         ):
                             played_ms = command.get("played_ms")
                             position_ms = command.get("position_ms")
-                            playback.confirm(
+                            played = (
+                                played_ms
+                                if isinstance(played_ms, int)
+                                and 0 <= played_ms <= 86_400_000
+                                else 0
+                            )
+                            position = (
+                                position_ms
+                                if isinstance(position_ms, int)
+                                and 0 <= position_ms <= 86_400_000
+                                else None
+                            )
+                            accepted = playback.confirm(
                                 playback_id,
                                 status,
-                                played_ms=(
-                                    played_ms
-                                    if isinstance(played_ms, int)
-                                    and 0 <= played_ms <= 86_400_000
-                                    else 0
-                                ),
-                                position_ms=(
-                                    position_ms
-                                    if isinstance(position_ms, int)
-                                    and 0 <= position_ms <= 86_400_000
-                                    else None
-                                ),
+                                played_ms=played,
+                                position_ms=position,
                             )
+                            if (
+                                accepted
+                                and status == "cleared"
+                                and interrupted_reply is not None
+                                and playback_id == interrupted_reply.get("playback_id")
+                            ):
+                                heard = min(played, interrupted_reply["total_ms"])
+                                refined = delivery_note(
+                                    interrupted_reply["text"],
+                                    played_ms=heard,
+                                    total_ms=interrupted_reply["total_ms"],
+                                    uncertain=position is None,
+                                )
+                                if refined is not None:
+                                    pending_delivery_note = refined
+                                logger.info(
+                                    "voice interrupted reply heard_ms=%s total_ms=%s session=%s",
+                                    heard,
+                                    interrupted_reply["total_ms"],
+                                    session_id,
+                                )
+                                interrupted_reply = None
                             logger.info(
                                 "voice playback ack session=%s playback=%s status=%s played_ms=%s",
                                 session_id,
                                 playback_id,
                                 status,
-                                played_ms if isinstance(played_ms, int) else 0,
+                                played,
                             )
                     elif kind == "user_message":
                         text = command.get("text", "")
@@ -694,12 +751,18 @@ async def stream_deepgram(
 
             async def run_turn(text):
                 nonlocal turn_started_at, turn_counter, current_turn_id
-                nonlocal assistant_spoken_text
+                nonlocal assistant_spoken_text, pending_delivery_note
+                nonlocal interrupted_reply
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 turn_counter += 1
                 turn_id = f"t{turn_counter}"
                 current_turn_id = turn_id
                 assistant_spoken_text = ""
+                # What the caller heard of any reply this turn interrupted. It is
+                # consumed once so it never leaks into a later turn.
+                note = pending_delivery_note
+                pending_delivery_note = None
+                interrupted_reply = None
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
@@ -726,6 +789,7 @@ async def stream_deepgram(
                         workspace_id,
                         text,
                         guard=guard,
+                        delivery_note=note,
                     )
                 ) as events:
                     async for event in events:
@@ -785,6 +849,12 @@ async def stream_deepgram(
                         if not pending.done():
                             pending.cancel()
                     if not terminal_reply.is_set():
+                        logger.info(
+                            "voice turn start queue_age_ms=%.0f queued=%d session=%s",
+                            turns.last_wait_seconds * 1000,
+                            len(turns),
+                            session_id,
+                        )
                         turn_task = asyncio.create_task(run_turn(text))
 
             async def keepalive():
@@ -856,6 +926,9 @@ async def stream_deepgram(
                 task.cancel()
             if turn_task and not turn_task.cancelling():
                 turn_task.cancel()
+            guard_stats = getattr(guard, "stats", None)
+            if callable(guard_stats):
+                logger.info("voice guard stats %s session=%s", guard_stats(), session_id)
             await asyncio.gather(
                 *tasks, *([turn_task] if turn_task else []), return_exceptions=True
             )

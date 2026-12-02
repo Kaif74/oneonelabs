@@ -10,8 +10,11 @@ from app.voice_barge_in import (
     IGNORE,
     INTERRUPT,
     CallerSpeechPolicy,
+    delivery_note,
+    heard_prefix,
     is_deliberate_interim,
     is_stop_request,
+    split_phrases,
     transcript_overlap,
 )
 
@@ -256,3 +259,49 @@ def test_deliberate_interim_compatibility(text: str, expected: bool):
 def test_stop_helper_normalizes_punctuation():
     assert is_stop_request("  Stop! ") is True
     assert is_stop_request("stop the music") is False
+
+
+def test_split_phrases_keeps_sentence_and_clause_boundaries():
+    phrases = split_phrases("The pool closes at nine, and it opens at six. Thank you.")
+    assert phrases == ["The pool closes at nine,", "and it opens at six.", "Thank you."]
+
+
+def test_heard_prefix_cuts_at_a_phrase_boundary():
+    text = "The pool closes at nine, and it opens at six tomorrow."
+    # Just under two thirds of the audio: keep the first boundary only.
+    prefix = heard_prefix(text, played_ms=900, total_ms=1500)
+    assert prefix == "The pool closes at nine,"
+
+
+def test_heard_prefix_returns_everything_when_fully_played():
+    text = "Yes, that is booked."
+    assert heard_prefix(text, played_ms=2000, total_ms=2000) == text
+
+
+def test_heard_prefix_is_empty_before_any_audio():
+    assert heard_prefix("Hello there.", played_ms=0, total_ms=1200) == ""
+
+
+def test_delivery_note_names_the_heard_prefix_and_forbids_repeats():
+    note = delivery_note(
+        "The booking is confirmed for nine. Anything else?",
+        played_ms=700,
+        total_ms=2000,
+        uncertain=True,
+    )
+    assert note is not None
+    assert "approximately" in note
+    assert "The booking is confirmed for nine." in note
+    assert "do not repeat an action or booking" in note.lower()
+
+
+def test_delivery_note_is_none_when_fully_delivered():
+    assert (
+        delivery_note("All set.", played_ms=1500, total_ms=1500) is None
+    )
+
+
+def test_delivery_note_handles_an_interruption_before_any_speech():
+    note = delivery_note("Long reply.", played_ms=0, total_ms=900)
+    assert note is not None
+    assert "nothing before you were interrupted" in note

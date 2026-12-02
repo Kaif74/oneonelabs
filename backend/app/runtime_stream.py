@@ -25,6 +25,7 @@ async def turn_events(
     *,
     guard=None,
     cancellable_llm: bool = False,
+    delivery_note: str | None = None,
 ) -> AsyncIterator[dict]:
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
@@ -76,6 +77,8 @@ async def turn_events(
             with TenantSession(engine, workspace_id=workspace_id) as session:
                 if cancellable_llm:
                     session.info["voice_output"] = True
+                if delivery_note:
+                    session.info["voice_delivery_note"] = delivery_note
                 if guard is not None:
                     session.info["voice_fence"] = guard
                 runtime = resolve_runtime(session, session_id)

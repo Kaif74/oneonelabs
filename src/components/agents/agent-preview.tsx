@@ -28,7 +28,9 @@ import {
   type VoiceReadiness,
 } from "@/lib/runtime-client";
 import {
+  bufferedAudioMs,
   createPcmPlayer,
+  STALE_AUDIO_BUFFER_MS,
   startMicrophone,
   type MicrophoneCapture,
   type PcmPlayer,
@@ -89,6 +91,7 @@ export function AgentPreviewProvider({
   const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [seconds, setSeconds] = React.useState(0);
   const [muted, setMuted] = React.useState(false);
+  const [staleAudio, setStaleAudio] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [messages, setMessages] = React.useState<PreviewMessage[]>([]);
   const [pendingReply, setPendingReply] = React.useState(false);
@@ -447,6 +450,7 @@ export function AgentPreviewProvider({
     setSpeaking(false);
     setCallState("connecting");
     audioReadyRef.current = false;
+    setStaleAudio(false);
 
     if (audioMode) {
       setReadinessIssue(null);
@@ -479,6 +483,17 @@ export function AgentPreviewProvider({
           if (!audioReadyRef.current) return;
           const socket = socketRef.current;
           if (socket?.readyState !== WebSocket.OPEN) return;
+          // Backpressure: queued send bytes are audio the server has not
+          // received yet. Past the budget, capture stops rather than delivering
+          // stale speech. Muted silence shares the same budget because it uses
+          // this same path.
+          const bufferedMs = bufferedAudioMs(socket);
+          if (bufferedMs > STALE_AUDIO_BUFFER_MS) {
+            recordVoiceEvent("audio.stale", { detail: { bufferedMs } });
+            setStaleAudio(true);
+            stopMicrophone();
+            return;
+          }
           if (mutedRef.current) {
             // Keep the audio cadence while muted by sending silence in place of
             // the microphone samples, so the speech detector can still observe
@@ -581,6 +596,15 @@ export function AgentPreviewProvider({
     } else {
       void endRuntimeSession(sessionId).catch(() => undefined);
     }
+  }
+
+  function reconnectAudio() {
+    // A backlogged transport cannot be flushed, so replace the socket instead
+    // of replaying delayed caller audio.
+    recordVoiceEvent("audio.reconnect");
+    setStaleAudio(false);
+    reset();
+    void startCall();
   }
 
   async function sendMessage() {
@@ -775,6 +799,19 @@ export function AgentPreviewProvider({
                         />
                       ))}
                     </div>
+                    {staleAudio && callState === "live" ? (
+                      <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-left text-[11px] text-amber-700 dark:text-amber-300">
+                        Audio fell behind, so capture stopped. Reconnect for a fresh transport.
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="mt-1.5"
+                          onClick={reconnectAudio}
+                        >
+                          <RotateCcw className="size-3.5" /> Reconnect audio
+                        </Button>
+                      </div>
+                    ) : null}
                     {callState === "ended" ? (
                       <Button variant="secondary" size="sm" className="mt-2" onClick={reset}>
                         <RotateCcw className="size-3.5" /> Start over

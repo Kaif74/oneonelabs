@@ -37,6 +37,17 @@ Interruption and final-reply playback:
   acoustic tail, and always interrupts on "stop"/"wait". The same decision gates both cancellation
   and turn admission (`backend/app/voice_barge_in.py`, `backend/app/deepgram_audio.py`).
 
+Turn admission and browser transport:
+
+- Caller turns pass through one bounded, ordered queue instead of `put_nowait`. Provider finals are
+  de-duplicated, a full queue merges the newest speech into the queued turn so no words are lost, and
+  admission never blocks the recognition loop (`backend/app/voice_turns.py`,
+  `backend/app/deepgram_audio.py`). The queue size is `ONEONE_VOICE_TURN_QUEUE_SIZE`.
+- The browser converts queued send bytes to playback time and stops capture once the socket is more
+  than 1.5 s behind, offering a fresh connection instead of delivering stale audio. Muted silence
+  uses the same send path and the same budget (`src/lib/audio-client.ts`,
+  `src/components/agents/agent-preview.tsx`).
+
 Playback identity and correlation:
 
 - Every spoken reply, including the greeting, gets a distinct `playback_id`. The id is attached to
@@ -60,6 +71,8 @@ Playback identity and correlation:
   backchannels, reply-echo overlap, stable and stale interims, acoustic-tail holds, and final turn
   admission (`backend/tests/test_voice_barge_in_policy.py`). The existing Nova interim and Flux
   terminal tests run through the same decision path.
+- Turn admission is unit-tested for ordering, provider de-duplication, full-queue merging, text-limit
+  replacement, blank input and waiting for the next turn (`backend/tests/test_voice_turns.py`).
 
 ## Evidence
 

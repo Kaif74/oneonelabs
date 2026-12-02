@@ -37,6 +37,7 @@ from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
 from app.voice_barge_in import CallerSpeechPolicy, is_stop_request
 from app.voice_readiness import preview_readiness
+from app.voice_turns import VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
 _PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
@@ -141,7 +142,6 @@ async def stream_deepgram(
     or ``cancelled``. The caller owns database finalization and WebSocket close.
     """
     lock = asyncio.Lock()
-    turns: asyncio.Queue[str] = asyncio.Queue(maxsize=2)
     turn_task: asyncio.Task | None = None
     tasks: list[asyncio.Task] = []
     suppress_audio = False
@@ -175,6 +175,7 @@ async def stream_deepgram(
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
+    turns = VoiceTurnQueue(maxsize=settings.voice_turn_queue_size)
     stt_model = config.get("model", "nova-3")
     flux_stt = stt_model in FLUX_STT_MODELS
     gate = None if flux_stt else await asyncio.to_thread(build_silero_gate)
@@ -491,9 +492,14 @@ async def stream_deepgram(
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                             raise ValueError("Invalid caller text")
                         await interrupt()
-                        if turns.full():
-                            raise ValueError("Voice turn queue is full")
-                        turns.put_nowait(text.strip())
+                        outcome = turns.admit(text)
+                        logger.info(
+                            "voice turn admitted source=user_message outcome=%s queued=%d "
+                            "session=%s",
+                            outcome,
+                            len(turns),
+                            session_id,
+                        )
 
             async def receive_stt():
                 nonlocal speech_active
@@ -511,6 +517,16 @@ async def stream_deepgram(
                         playback_ended_at=ended_at,
                         assistant_text=assistant_spoken_text,
                         now=now,
+                    )
+
+                def admit(text: str, source: str) -> None:
+                    outcome = turns.admit(text)
+                    logger.info(
+                        "voice turn admitted source=%s outcome=%s queued=%d session=%s",
+                        source,
+                        outcome,
+                        len(turns),
+                        session_id,
                     )
 
                 async for raw in stt:
@@ -536,7 +552,7 @@ async def stream_deepgram(
                                     if decision.interrupt and not interim_barge_in:
                                         interim_barge_in = await interrupt()
                                     if decision.enqueue:
-                                        turns.put_nowait(text)
+                                        admit(text, "flux")
                                 interim_barge_in = False
                                 speech_policy.reset()
                         continue
@@ -565,7 +581,7 @@ async def stream_deepgram(
                             if decision.interrupt and not interim_barge_in:
                                 interim_barge_in = await interrupt()
                             if end and decision.enqueue:
-                                turns.put_nowait(utterance)
+                                admit(utterance, "nova_final")
                         if end:
                             segments.clear()
                             speech_active = False
@@ -578,7 +594,7 @@ async def stream_deepgram(
                             if decision.interrupt and not interim_barge_in:
                                 interim_barge_in = await interrupt()
                             if decision.enqueue:
-                                turns.put_nowait(utterance)
+                                admit(utterance, "nova_utterance_end")
                             segments.clear()
                         speech_active = False
                         interim_barge_in = False

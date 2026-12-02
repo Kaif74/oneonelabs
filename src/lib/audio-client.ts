@@ -9,6 +9,21 @@ export interface MicrophoneCapture {
   stop: () => void;
 }
 
+/** Caller capture is mono PCM16 at 16 kHz, so one millisecond is 32 bytes. */
+export const AUDIO_BYTES_PER_MS = 32;
+
+/**
+ * Stop capture and offer a fresh connection once the socket is this far behind.
+ * A stalled transport cannot deliver stale audio usefully, so the caller is
+ * asked to reconnect rather than hearing a delayed reply.
+ */
+export const STALE_AUDIO_BUFFER_MS = 1500;
+
+/** Convert queued outgoing audio bytes into playback time. */
+export function bufferedAudioMs(socket: WebSocket): number {
+  return socket.bufferedAmount / AUDIO_BYTES_PER_MS;
+}
+
 function floatToPcm16(samples: Float32Array): Int16Array {
   const pcm = new Int16Array(samples.length);
   for (let index = 0; index < samples.length; index += 1) {

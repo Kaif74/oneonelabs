@@ -143,13 +143,15 @@ Browser playout:
 
 Build and static checks:
 
-- The full backend suite completed at 100% with no failures or errors; 729 tests collect on this
-  branch, including the new playback tracker, carrier acknowledgment and two-track fixture suites.
+- The full backend suite completed at 100% with no failures or errors; 787 tests collect on this
+  branch, including the new playback tracker, carrier acknowledgment, caller-speech policy, turn
+  admission, interrupted-reply context and ownership-guard suites.
 - The focused carrier and worker suites pass, with no slow drain hangs (slowest carrier test 3.71 s).
 - `npm run typecheck` passed.
 - The webpack production build passed (exit 0).
 - The Turbopack production build now also passed on this Windows host; the earlier CSS-worker startup
-  failure no longer reproduces.
+  failure no longer reproduces. The latest run compiles, typechecks and prerenders all 25 routes in
+  about 45 seconds.
 
 Known weak point:
 

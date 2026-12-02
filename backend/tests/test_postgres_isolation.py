@@ -26,6 +26,7 @@ from app.models import (
     KnowledgeDocument,
     KnowledgeJob,
     PhoneNumber,
+    ProviderConnection,
     RuntimeSession,
     WebhookDelivery,
     WebhookDeliveryAttempt,
@@ -37,7 +38,7 @@ from app.models import (
 from app.models import (
     TestRun as EvaluationRun,
 )
-from app.publication import AgentRelease
+from app.publication import AgentPublication, AgentRelease
 from app.webhook_delivery import DeliveryOutcome, enqueue_lifecycle, process_delivery_job
 
 
@@ -563,6 +564,134 @@ def test_postgres_carrier_tables_are_workspace_scoped(pg_engine):
             session.delete(session.get(Workspace, a))
             session.delete(session.get(Workspace, b))
             session.commit()
+
+
+def test_postgres_route_guards_hold_eligibility_locks_through_update(pg_engine):
+    from app.installation_wizard import route_readiness_guards
+
+    suffix = uuid4().hex
+    workspace_id = f"ws_route_{suffix}"
+    agent_id = f"agent_{suffix}"
+    provider_id = f"pc_{suffix}"
+    number_id = f"pn_{suffix}"
+    carrier_id = f"cc_{suffix}"
+    registration_id = f"cn_{suffix}"
+    registration = CarrierNumber(
+        id=registration_id,
+        workspace_id=workspace_id,
+        carrier_connection_id=carrier_id,
+        phone_number_id=number_id,
+        account_sid=f"AC{suffix}",
+        number_sid=f"PN{suffix}",
+        normalized_number="4155550187",
+    )
+    release = AgentRelease(
+        id=f"rel_{suffix}",
+        workspace_id=workspace_id,
+        agent_id=agent_id,
+        digest="0" * 64,
+        created_by="test",
+        snapshot={"providers": {"speech": {"id": provider_id}}},
+    )
+
+    with Session(pg_engine) as seed:
+        seed.add(Workspace(id=workspace_id, name="Route test", slug=workspace_id))
+        seed.flush()
+        seed.add(Agent(id=agent_id, workspace_id=workspace_id, name="Destination"))
+        seed.flush()
+        seed.add(
+            AgentPublication(agent_id=agent_id, workspace_id=workspace_id, release_id=release.id)
+        )
+        seed.add(
+            ProviderConnection(
+                id=provider_id,
+                workspace_id=workspace_id,
+                name="Speech",
+                kind="speech",
+                endpoint="https://api.deepgram.com",
+                model="nova-3",
+                status="connected",
+                credentials_encrypted="old-test-value",
+            )
+        )
+        seed.add(
+            PhoneNumber(
+                id=number_id, workspace_id=workspace_id, number="+14155550187", label="Route test"
+            )
+        )
+        seed.add(
+            CarrierConnection(
+                id=carrier_id,
+                workspace_id=workspace_id,
+                name="Twilio",
+                account_ref=registration.account_sid,
+                credentials_encrypted="carrier-test-value",
+                status="connected",
+            )
+        )
+        seed.flush()
+        seed.add(registration)
+        seed.commit()
+        seed.refresh(registration)
+
+    assign_number = (
+        update(PhoneNumber)
+        .where(PhoneNumber.id == number_id, *route_readiness_guards(release, registration))
+        .values(agent_id=agent_id)
+    )
+    rotate_provider = (
+        update(ProviderConnection)
+        .where(ProviderConnection.id == provider_id)
+        .values(credentials_encrypted="new-test-value", status="untested")
+    )
+    try:
+        with (
+            TenantSession(pg_engine, workspace_id=workspace_id) as routing,
+            TenantSession(pg_engine, workspace_id=workspace_id) as rotation,
+        ):
+            pause_agent = update(Agent).where(Agent.id == agent_id).values(status="paused")
+            assert rotation.execute(pause_agent).rowcount == 1
+            with pytest.raises(DBAPIError) as concurrent_edit:
+                routing.execute(assign_number)
+            assert concurrent_edit.value.orig.sqlstate == "55P03"
+            routing.rollback()
+            rotation.rollback()
+
+            assert routing.execute(assign_number).rowcount == 1
+            for invalidate in (
+                rotate_provider,
+                pause_agent,
+                update(CarrierConnection)
+                .where(CarrierConnection.id == carrier_id)
+                .values(status="revoked"),
+                update(CarrierNumber)
+                .where(CarrierNumber.id == registration_id)
+                .values(status="revoked"),
+                update(PhoneNumber).where(PhoneNumber.id == number_id).values(provider="Telnyx"),
+            ):
+                rotation.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                with pytest.raises(DBAPIError) as blocked:
+                    rotation.execute(invalidate)
+                assert blocked.value.orig.sqlstate == "55P03"
+                rotation.rollback()
+
+            routing.commit()
+            assert rotation.execute(rotate_provider).rowcount == 1
+            rotation.commit()
+            assert routing.execute(assign_number).rowcount == 0
+    finally:
+        with TenantSession(pg_engine, workspace_id=workspace_id) as cleanup:
+            for model in (
+                CarrierNumber,
+                PhoneNumber,
+                CarrierConnection,
+                AgentPublication,
+                ProviderConnection,
+                Agent,
+            ):
+                cleanup.execute(delete(model).where(model.workspace_id == workspace_id))
+            cleanup.execute(delete(Workspace).where(Workspace.id == workspace_id))
+            cleanup.commit()
 
 
 def test_postgres_runtime_role_persists_license_admission_fields(pg_engine):

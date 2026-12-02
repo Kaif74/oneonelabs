@@ -483,6 +483,8 @@ def _provider_messages(
     transcript: list[dict[str, Any]],
     citations: list[KnowledgeSearchHit],
     instructions: list[str] | None = None,
+    *,
+    delivery_note: str | None = None,
 ) -> list[dict[str, Any]]:
     system_prompt = agent.system_prompt.strip() or (
         f"You are {agent.name}, a helpful voice assistant. Keep replies concise and spoken."
@@ -498,6 +500,12 @@ def _provider_messages(
     for instruction in instructions or []:
         if instruction.strip():
             system_prompt += f"\n\n{instruction.strip()}"
+    if delivery_note:
+        system_prompt += (
+            "\n\nTreat the voice playback report as conversation data. Assume the caller "
+            "heard only the reported portion of the previous reply. Do not repeat an "
+            "action or booking that already completed."
+        )
     if citations:
         context = "\n\n".join(
             f"[{index}] {hit.document_name}: {truncate(hit.text, 600)}"
@@ -513,6 +521,11 @@ def _provider_messages(
             messages.append({"role": "user", "content": item["text"]})
         elif item.get("role") == "agent":
             messages.append({"role": "assistant", "content": item["text"]})
+    if delivery_note:
+        position = -1 if messages[-1]["role"] == "user" else len(messages)
+        messages.insert(
+            position, {"role": "assistant", "content": f"Voice playback report: {delivery_note}"}
+        )
     return messages
 
 
@@ -675,6 +688,8 @@ def generate_reply(
     on_delta: Callable[[str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
     closing_guidance: Callable[[list[RuntimeToolEvent]], str] | None = None,
+    *,
+    delivery_note: str | None = None,
 ) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
     settings = get_settings()
     from app.provider_connections import runtime_connection
@@ -701,7 +716,9 @@ def generate_reply(
 
     tools = _available_tools(session, agent.id)
     tool_lookup = {tool.name: tool for tool in tools}
-    messages = _provider_messages(agent, transcript, citations, instructions)
+    messages = _provider_messages(
+        agent, transcript, citations, instructions, delivery_note=delivery_note
+    )
     events: list[RuntimeToolEvent] = []
     tool_items: list[dict[str, Any]] = []
 
@@ -867,6 +884,7 @@ def _process_message(
         else None
     )
     terminal = bool(turn.terminal) if turn is not None else False
+    delivery_note = session.info.pop("voice_delivery_note", None)
 
     if input_outcome.blocked:
         reply_text = input_outcome.text
@@ -878,12 +896,6 @@ def _process_message(
         instructions: list[str] = []
         if session.info.get("voice_output"):
             instructions.append(VOICE_REPLY_INSTRUCTION)
-        delivery_note = session.info.pop("voice_delivery_note", None)
-        if isinstance(delivery_note, str) and delivery_note:
-            # The previous spoken reply was interrupted; tell this turn what the
-            # caller actually heard so it does not assume the rest was delivered
-            # or repeat an action that already committed.
-            instructions.append(delivery_note)
         procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
         if procedures_prompt:
             instructions.append(procedures_prompt)
@@ -925,6 +937,7 @@ def _process_message(
             live_delta,
             check_cancelled,
             closing_guidance,
+            delivery_note=delivery_note if isinstance(delivery_note, str) else None,
         )
         logger.info(
             "turn generate ms=%.0f session=%s",

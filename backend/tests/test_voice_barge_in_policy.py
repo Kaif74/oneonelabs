@@ -280,19 +280,20 @@ def test_heard_prefix_returns_everything_when_fully_played():
 
 def test_heard_prefix_is_empty_before_any_audio():
     assert heard_prefix("Hello there.", played_ms=0, total_ms=1200) == ""
+    assert heard_prefix("Hello there.", played_ms=1, total_ms=1200) == ""
 
 
-def test_delivery_note_names_the_heard_prefix_and_forbids_repeats():
+def test_delivery_note_names_only_fully_heard_phrases():
     note = delivery_note(
         "The booking is confirmed for nine. Anything else?",
-        played_ms=700,
+        played_ms=1500,
         total_ms=2000,
         uncertain=True,
     )
     assert note is not None
     assert "approximately" in note
     assert "The booking is confirmed for nine." in note
-    assert "do not repeat an action or booking" in note.lower()
+    assert "Anything else?" not in note
 
 
 def test_delivery_note_is_none_when_fully_delivered():
@@ -304,4 +305,4 @@ def test_delivery_note_is_none_when_fully_delivered():
 def test_delivery_note_handles_an_interruption_before_any_speech():
     note = delivery_note("Long reply.", played_ms=0, total_ms=900)
     assert note is not None
-    assert "nothing before you were interrupted" in note
+    assert "before any complete phrase played" in note

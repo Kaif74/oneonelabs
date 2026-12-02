@@ -45,6 +45,20 @@ class VoiceTurnQueue:
     def ready(self) -> bool:
         return bool(self._turns)
 
+    def is_duplicate(
+        self, text: str, *, new_utterance: bool = False, now: float | None = None
+    ) -> bool:
+        """Check for a provider replay without changing the queue."""
+        if new_utterance:
+            return False
+        cleaned = " ".join(text.split())
+        current = time.monotonic() if now is None else now
+        return any(queued == cleaned for queued, _ in self._turns) or (
+            self._last is not None
+            and self._last[0] == cleaned
+            and current - self._last[1] <= self._dedupe_seconds
+        )
+
     def admit(
         self, text: str, *, new_utterance: bool = False, now: float | None = None
     ) -> str:
@@ -60,14 +74,7 @@ class VoiceTurnQueue:
         if not cleaned:
             return EMPTY
         now = time.monotonic() if now is None else now
-        if not new_utterance and (
-            any(queued == cleaned for queued, _ in self._turns)
-            or (
-                self._last is not None
-                and self._last[0] == cleaned
-                and now - self._last[1] <= self._dedupe_seconds
-            )
-        ):
+        if self.is_duplicate(cleaned, new_utterance=new_utterance, now=now):
             # Providers can repeat a final segment without a fresh speech onset.
             return DUPLICATE
         self._last = (cleaned, now)

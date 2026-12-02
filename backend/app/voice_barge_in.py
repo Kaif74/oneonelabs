@@ -209,7 +209,7 @@ def heard_prefix(text: str, *, played_ms: int, total_ms: int) -> str:
     kept: list[str] = []
     used = 0
     for phrase in phrases:
-        if kept and used + len(phrase) > budget:
+        if used + len(phrase) > budget:
             break
         kept.append(phrase)
         used += len(phrase)
@@ -223,23 +223,15 @@ def delivery_note(
     total_ms: int,
     uncertain: bool = False,
 ) -> str | None:
-    """Note for the next turn about a reply the caller only partly heard.
+    """Describe the interrupted playback as conversation data."""
 
-    Returns ``None`` when the reply was fully delivered. The note tells the next
-    turn not to assume the caller heard the rest and not to repeat an action or
-    booking that already committed.
-    """
-
-    if total_ms <= 0 or played_ms >= total_ms:
+    if total_ms > 0 and played_ms >= total_ms:
         return None
     prefix = heard_prefix(text, played_ms=played_ms, total_ms=total_ms)
     marker = "approximately " if uncertain else ""
-    heard = f'up to: "{prefix}"' if prefix else "nothing before you were interrupted"
-    return (
-        "Your previous spoken reply was interrupted. The caller heard "
-        f"{marker}{heard}. Do not assume the caller heard anything after that, "
-        "and do not repeat an action or booking you already completed."
-    )
+    if not prefix:
+        return "The previous spoken reply was interrupted before any complete phrase played."
+    return f'The previous spoken reply was interrupted. The caller heard {marker}up to: "{prefix}"'
 
 
 @dataclass(frozen=True)

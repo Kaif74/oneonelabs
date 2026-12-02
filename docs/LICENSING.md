@@ -341,9 +341,14 @@ submits the code. The claim:
 
 The code is submitted in the request body. It is never reflected in a response,
 logged, or placed in a URL. The page reports only whether a code is pending and
-when it expires. After the claim, the page shows the next steps: activate or
-renew the license, then finish HTTPS, provider credentials, number routing, and
-a diagnostic call. The full guided wizard is a later milestone.
+when it expires. After the claim, the same page becomes the guided installation
+wizard. It derives every step from current server state: verify the public
+HTTPS URLs and pass admission, connect providers and publish the release that
+will take calls, then route a carrier-verified number and start an inbound voice
+diagnostic. The diagnostic uses an expiring keypad code and verifies that the
+agent hears the caller and Twilio plays back the reply. The wizard opens only for
+the interactive deployment administrator. Follow the call steps in the
+[operations guide](operations.md#installation-administration).
 
 ### Replacement and recovery
 

@@ -179,7 +179,8 @@ async def benchmark(args, frames):
                     },
                 )
                 response.raise_for_status()
-                path = "/api/v1/runtime/sessions/" + response.json()["id"]
+                session_id = response.json()["id"]
+                path = "/api/v1/runtime/sessions/" + session_id
                 response = await client.post(
                     path + "/connection-ticket?transport=audio"
                 )
@@ -214,6 +215,7 @@ async def benchmark(args, frames):
                                 kind = payload["type"]
                                 if kind == "audio.started":
                                     greeting = {
+                                        "session_id": session_id,
                                         "playback_id": payload.get("playback_id"),
                                         "turn_id": payload.get("turn_id"),
                                         "first_audio": round(
@@ -230,9 +232,8 @@ async def benchmark(args, frames):
                                 elif kind in {"error", "session.ended"}:
                                     raise RuntimeError("Greeting failed")
                     for index in range(args.turns):
-                        results.append(
-                            await measure_turn(ws, frames, turn_index=index + 1)
-                        )
+                        turn = await measure_turn(ws, frames, turn_index=index + 1)
+                        results.append({**turn, "session_id": session_id})
                     await ws.send(json.dumps({"type": "end"}))
             except Exception as exc:  # noqa: BLE001 - count failed calls in the SLO report
                 failures.append(
@@ -267,12 +268,14 @@ async def benchmark(args, frames):
                 f"p{p}": values[math.ceil(len(values) * p / 100) - 1]
                 for p in (50, 95, 99)
             }
-    playback_ids = [turn.get("playback_id") for turn in results]
+    playback_ids = {
+        (turn["session_id"], turn["playback_id"]) for turn in results if turn.get("playback_id")
+    }
     correlation = {
         "turns_with_turn_id": sum(1 for turn in results if turn.get("turn_id")),
         "turns_with_playback_id": sum(1 for turn in results if turn.get("playback_id")),
-        "distinct_playback_ids": len({value for value in playback_ids if value}),
-        "turns_with_generation": sum(1 for turn in results if turn.get("generation")),
+        "distinct_playback_ids": len(playback_ids),
+        "turns_with_generation": sum(1 for turn in results if turn.get("generation") is not None),
     }
     first_audio = percentiles.get("first_audio")
     passed = (

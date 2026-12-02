@@ -44,7 +44,9 @@ class VoiceTurnQueue:
     def ready(self) -> bool:
         return bool(self._turns)
 
-    def admit(self, text: str, *, now: float | None = None) -> str:
+    def admit(
+        self, text: str, *, new_utterance: bool = False, now: float | None = None
+    ) -> str:
         """Queue a caller turn, de-duplicate a provider repeat, or merge.
 
         Returns one of ``queued``, ``merged``, ``duplicate``, ``empty`` or
@@ -57,15 +59,15 @@ class VoiceTurnQueue:
         if not cleaned:
             return EMPTY
         now = time.monotonic() if now is None else now
-        if cleaned in self._turns:
-            return DUPLICATE
-        if (
-            self._last is not None
-            and self._last[0] == cleaned
-            and now - self._last[1] <= self._dedupe_seconds
+        if not new_utterance and (
+            cleaned in self._turns
+            or (
+                self._last is not None
+                and self._last[0] == cleaned
+                and now - self._last[1] <= self._dedupe_seconds
+            )
         ):
-            # Deepgram can repeat a final segment; the same words within the
-            # de-duplication window are the same turn.
+            # Providers can repeat a final segment without a fresh speech onset.
             return DUPLICATE
         self._last = (cleaned, now)
         if len(self._turns) >= self._maxsize:

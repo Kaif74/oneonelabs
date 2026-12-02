@@ -61,6 +61,19 @@ def test_full_queue_merges_the_newest_speech():
     asyncio.run(run())
 
 
+def test_fresh_speech_can_repeat_the_previous_words():
+    async def run():
+        queue = VoiceTurnQueue(maxsize=2, dedupe_seconds=1.0)
+        assert queue.admit("yes", now=100.0) == QUEUED
+        assert queue.admit("yes", now=100.1) == DUPLICATE
+        assert queue.admit("yes", new_utterance=True, now=100.2) == QUEUED
+        assert await queue.get() == "yes"
+        assert await queue.get() == "yes"
+        assert queue.admit("yes", now=100.3) == DUPLICATE
+
+    asyncio.run(run())
+
+
 def test_merge_over_the_text_limit_keeps_the_newest_words():
     async def run():
         queue = VoiceTurnQueue(maxsize=1, max_chars=12)

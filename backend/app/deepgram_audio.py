@@ -492,7 +492,7 @@ async def stream_deepgram(
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                             raise ValueError("Invalid caller text")
                         await interrupt()
-                        outcome = turns.admit(text)
+                        outcome = turns.admit(text, new_utterance=True)
                         logger.info(
                             "voice turn admitted source=user_message outcome=%s queued=%d "
                             "session=%s",
@@ -505,6 +505,7 @@ async def stream_deepgram(
                 nonlocal speech_active
                 segments: list[str] = []
                 interim_barge_in = False
+                new_utterance = False
 
                 def decide(text: str, *, final: bool, end: bool):
                     now = time.monotonic()
@@ -522,7 +523,7 @@ async def stream_deepgram(
                 async def admit(text: str, source: str) -> None:
                     # Recognition can finish while the previous turn is still
                     # generating text or running a tool, before any playout.
-                    outcome = turns.admit(text)
+                    outcome = turns.admit(text, new_utterance=new_utterance)
                     if (
                         outcome not in {DUPLICATE, EMPTY}
                         and not interim_barge_in
@@ -551,6 +552,7 @@ async def stream_deepgram(
                                 raise ValueError("Caller utterance too large")
                             turn_event = event.get("event")
                             if turn_event == "StartOfTurn":
+                                new_utterance = True
                                 if text:
                                     decision = decide(text, final=False, end=False)
                                     if decision.interrupt and not interim_barge_in:
@@ -563,10 +565,12 @@ async def stream_deepgram(
                                     if decision.enqueue:
                                         await admit(text, "flux")
                                 interim_barge_in = False
+                                new_utterance = False
                                 speech_policy.reset()
                         continue
                     if kind == "SpeechStarted":
                         speech_active = True
+                        new_utterance = True
                     elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
                         text = alternatives[0].get("transcript") if alternatives else None
@@ -595,6 +599,7 @@ async def stream_deepgram(
                             segments.clear()
                             speech_active = False
                             interim_barge_in = False
+                            new_utterance = False
                             speech_policy.reset()
                     elif kind == "UtteranceEnd":
                         utterance = " ".join(segments)
@@ -607,6 +612,7 @@ async def stream_deepgram(
                             segments.clear()
                         speech_active = False
                         interim_barge_in = False
+                        new_utterance = False
                         speech_policy.reset()
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")

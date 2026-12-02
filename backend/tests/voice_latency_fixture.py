@@ -284,6 +284,8 @@ def test_latency_probe(client, monkeypatch):
         async def send(self, data):
             if isinstance(data, bytes):
                 if any(data):
+                    if not self.speech:
+                        await self.events.put(json.dumps({"type": "SpeechStarted"}))
                     self.speech = True
                     self.quiet = 0
                 elif self.speech:

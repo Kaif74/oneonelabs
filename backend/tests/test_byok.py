@@ -497,25 +497,29 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
     assert "speech-private-key" not in json.dumps(detail)
 
 
-@pytest.mark.parametrize("interrupt_greeting", [False, True])
-def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_greeting):
+@pytest.mark.parametrize("prior_reply", ["none", "greeting", "generating"])
+def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply):
     async def exercise():
+        interrupt_greeting = prior_reply == "greeting"
         incoming = asyncio.Queue()
         played = []
         flushes = 0
         stt = asyncio.Queue()
+
+        def final_transcript(text):
+            stt.put_nowait(json.dumps({
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "channel": {"alternatives": [{"transcript": text}]},
+            }))
 
         class IO:
             async def send_json(self, event):
                 if event["type"] == "audio.completed":
                     played.append("completed")
                     if interrupt_greeting and flushes == 1:
-                        stt.put_nowait(json.dumps({
-                            "type": "Results",
-                            "is_final": True,
-                            "speech_final": True,
-                            "channel": {"alternatives": [{"transcript": "Bye"}]},
-                        }))
+                        final_transcript("Bye")
                 elif event["type"] == "audio.interrupted":
                     played.append("interrupted")
 
@@ -532,7 +536,10 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
                     incoming.put_nowait(
                         {
                             "type": "websocket.receive",
-                            "text": '{"type":"user_message","text":"Bye"}',
+                            "text": json.dumps({
+                                "type": "user_message",
+                                "text": "First request" if prior_reply == "generating" else "Bye",
+                            }),
                         }
                     )
 
@@ -562,7 +569,12 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
                     self.queue.put_nowait(b"\x01\x02")
                     self.queue.put_nowait('{"type":"SpeechMetadata"}')
 
-        async def events(*_args, **_kwargs):
+        async def events(_engine, _session_id, _workspace_id, text, **_kwargs):
+            if text == "First request":
+                final_transcript("Bye")
+                await asyncio.Future()  # Simulate generation that has produced no audio yet.
+                pytest.fail("The caller's correction must cancel this turn")
+            assert text == "Bye"
             yield {"type": "assistant.delta", "text": "Thanks. "}
             yield {"type": "assistant.delta", "text": "Goodbye."}
             yield {"type": "assistant.completed", "session_status": "ended"}
@@ -587,6 +599,9 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
         if interrupt_greeting:
             assert flushes == 2
             assert played == [*expected, "interrupted", *expected]
+        elif prior_reply == "generating":
+            assert flushes == 1
+            assert played == ["interrupted", *expected]
         else:
             assert flushes == 1
             assert played == expected

@@ -250,6 +250,7 @@ async def benchmark(args, frames):
 
         await asyncio.gather(*(session() for _ in range(args.calls)))
 
+    completed = [turn for turn in results if not turn["was_interrupted"]]
     percentiles = {}
     for stage in (
         "transcript",
@@ -259,7 +260,8 @@ async def benchmark(args, frames):
         "audio_completed",
         "interruption",
     ):
-        values = sorted(turn[stage] for turn in results if stage in turn)
+        sample = results if stage == "interruption" else completed
+        values = sorted(turn[stage] for turn in sample if stage in turn)
         if values:
             percentiles[stage] = {
                 f"p{p}": values[math.ceil(len(values) * p / 100) - 1]
@@ -274,7 +276,7 @@ async def benchmark(args, frames):
     }
     first_audio = percentiles.get("first_audio")
     passed = (
-        len(results) == args.calls * args.turns
+        len(completed) == args.calls * args.turns
         and not failures
         and first_audio is not None
         and first_audio["p95"] < args.target_ms
@@ -283,7 +285,8 @@ async def benchmark(args, frames):
         json.dumps(
             {
                 "planned": args.calls * args.turns,
-                "completed": len(results),
+                "completed": len(completed),
+                "interrupted": len(results) - len(completed),
                 "failures": failures,
                 "milliseconds": percentiles,
                 "correlation": correlation,

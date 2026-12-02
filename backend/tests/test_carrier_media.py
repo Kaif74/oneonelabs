@@ -764,10 +764,18 @@ def test_carrier_clear_acknowledges_the_interrupted_reply():
     import asyncio
 
     async def run():
-        socket = _MarkSocket()
+        class ClearEchoSocket(_MarkSocket):
+            async def send_text(self, data):
+                await super().send_text(data)
+                if self.sent[-1]["event"] == "clear":
+                    mark = next(event["mark"] for event in self.sent if event["event"] == "mark")
+                    io._confirm_playback_mark(mark)
+
+        socket = ClearEchoSocket()
         io = _media_io(socket)
         await io.send_json({"type": "audio.started", "playback_id": "pb5"})
         await io.send_bytes(b"\x00\x10" * 16000)  # One second queued.
+        await io.send_json({"type": "audio.completed", "playback_id": "pb5"})
         await io.send_json({"type": "audio.interrupted", "playback_id": "pb5"})
 
         message = await asyncio.wait_for(io.receive(), timeout=2)

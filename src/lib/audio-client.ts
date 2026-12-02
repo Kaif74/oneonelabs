@@ -159,8 +159,11 @@ interface ReplyPlayback {
   firstAudioAt: number | null;
   firstStartContextTime: number | null;
   endedAtContextTime: number | null;
+  cleared: boolean;
   sources: Set<AudioBufferSourceNode>;
 }
+
+type PlaybackResult = "finished" | "cleared";
 
 export interface PcmPlayer {
   /** Start a new reply. Subsequent chunks belong to this playback id. */
@@ -173,7 +176,7 @@ export interface PcmPlayer {
    * Resolves when every scheduled chunk has played or been stopped. Pass a
    * playback id to wait for one reply even when a later reply is queued.
    */
-  drained: (playbackId?: string) => Promise<void>;
+  drained: (playbackId?: string) => Promise<PlaybackResult>;
   /** Per-reply playback instrumentation. */
   stats: (playbackId?: string) => PcmPlayerStats;
 }
@@ -186,7 +189,10 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   const replyOrder: string[] = [];
   let currentReply = UNKNOWN_REPLY;
   let nextStart = context.currentTime;
-  let drainWaiters: Array<{ playbackId: string | null; resolve: () => void }> = [];
+  let drainWaiters: Array<{
+    playbackId: string | null;
+    resolve: (result: PlaybackResult) => void;
+  }> = [];
 
   function replyFor(playbackId: string): ReplyPlayback {
     let reply = replies.get(playbackId);
@@ -196,6 +202,7 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
         firstAudioAt: null,
         firstStartContextTime: null,
         endedAtContextTime: null,
+        cleared: false,
         sources: new Set(),
       };
       replies.set(playbackId, reply);
@@ -235,12 +242,17 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     drainWaiters = drainWaiters.filter(
       (waiter) => pendingSources(waiter.playbackId) !== 0
     );
-    for (const waiter of ready) waiter.resolve();
+    for (const waiter of ready) waiter.resolve(resultFor(waiter.playbackId));
+  }
+
+  function resultFor(playbackId: string | null): PlaybackResult {
+    return replies.get(playbackId ?? currentReply)?.cleared ? "cleared" : "finished";
   }
 
   function stop() {
     const now = context.currentTime;
-    for (const reply of replies.values()) {
+    for (const [playbackId, reply] of replies) {
+      if (playbackId === currentReply || reply.sources.size > 0) reply.cleared = true;
       if (reply.sources.size === 0) continue;
       for (const source of reply.sources) {
         try {
@@ -301,8 +313,8 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     },
     drained(playbackId) {
       const target = playbackId ?? null;
-      if (pendingSources(target) === 0) return Promise.resolve();
-      return new Promise<void>((resolve) =>
+      if (pendingSources(target) === 0) return Promise.resolve(resultFor(target));
+      return new Promise<PlaybackResult>((resolve) =>
         drainWaiters.push({ playbackId: target, resolve })
       );
     },

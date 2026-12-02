@@ -665,8 +665,8 @@ class TwilioMediaStreamIO:
             self.playing = False
             self._queued_audio_seconds = 0.0
             self._pending_playback_seconds = 0.0
-            await self._send({"event": "clear", "streamSid": self.stream_sid})
             self._release_playback_mark()
+            await self._send({"event": "clear", "streamSid": self.stream_sid})
             self._queue_ack(playback_id, "cleared", played_ms)
             self._current_playback_id = None
             self._playback_started_at = None

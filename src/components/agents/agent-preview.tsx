@@ -233,7 +233,7 @@ export function AgentPreviewProvider({
     socketRef.current = socket;
 
     function sendPlaybackAck(playbackId: string, status: "finished" | "cleared") {
-      if (!voice || socket.readyState !== WebSocket.OPEN) return;
+      if (!voice || socketRef.current !== socket || socket.readyState !== WebSocket.OPEN) return;
       const stats = playerRef.current?.stats(playbackId);
       const playedMs = Math.max(0, Math.round(stats?.playedMs ?? 0));
       const ack: Record<string, unknown> = {
@@ -382,14 +382,16 @@ export function AgentPreviewProvider({
           turnId: payload.turn_id ?? active?.turnId,
         });
         if (active && active.id === playbackId) {
-          activePlaybackRef.current = null;
           if (player && playbackId) {
-            // ``finished`` is reported only once the last scheduled source ends.
-            void player.drained(playbackId).then(() => {
-              setSpeaking(false);
-              sendPlaybackAck(playbackId, "finished");
+            void player.drained(playbackId).then((result) => {
+              if (activePlaybackRef.current === active) {
+                activePlaybackRef.current = null;
+                setSpeaking(false);
+              }
+              sendPlaybackAck(playbackId, result);
             });
           } else {
+            activePlaybackRef.current = null;
             setSpeaking(false);
           }
         } else {
@@ -402,9 +404,6 @@ export function AgentPreviewProvider({
           closeAfterPlayback();
         }
       } else if (payload.type === "session.ended") {
-        const active = activePlaybackRef.current;
-        if (active?.ackable) sendPlaybackAck(active.id, "cleared");
-        activePlaybackRef.current = null;
         setCallState("ended");
         if (voice) {
           stopMicrophone();

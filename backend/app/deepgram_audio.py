@@ -37,7 +37,7 @@ from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
 from app.voice_barge_in import CallerSpeechPolicy, is_stop_request
 from app.voice_readiness import preview_readiness
-from app.voice_turns import VoiceTurnQueue
+from app.voice_turns import DUPLICATE, EMPTY, VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
 _PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
@@ -519,8 +519,17 @@ async def stream_deepgram(
                         now=now,
                     )
 
-                def admit(text: str, source: str) -> None:
+                async def admit(text: str, source: str) -> None:
+                    # Recognition can finish while the previous turn is still
+                    # generating text or running a tool, before any playout.
                     outcome = turns.admit(text)
+                    if (
+                        outcome not in {DUPLICATE, EMPTY}
+                        and not interim_barge_in
+                        and turn_task is not None
+                        and not turn_task.done()
+                    ):
+                        await interrupt()
                     logger.info(
                         "voice turn admitted source=%s outcome=%s queued=%d session=%s",
                         source,
@@ -552,7 +561,7 @@ async def stream_deepgram(
                                     if decision.interrupt and not interim_barge_in:
                                         interim_barge_in = await interrupt()
                                     if decision.enqueue:
-                                        admit(text, "flux")
+                                        await admit(text, "flux")
                                 interim_barge_in = False
                                 speech_policy.reset()
                         continue
@@ -581,7 +590,7 @@ async def stream_deepgram(
                             if decision.interrupt and not interim_barge_in:
                                 interim_barge_in = await interrupt()
                             if end and decision.enqueue:
-                                admit(utterance, "nova_final")
+                                await admit(utterance, "nova_final")
                         if end:
                             segments.clear()
                             speech_active = False
@@ -594,7 +603,7 @@ async def stream_deepgram(
                             if decision.interrupt and not interim_barge_in:
                                 interim_barge_in = await interrupt()
                             if decision.enqueue:
-                                admit(utterance, "nova_utterance_end")
+                                await admit(utterance, "nova_utterance_end")
                             segments.clear()
                         speech_active = False
                         interim_barge_in = False

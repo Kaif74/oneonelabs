@@ -581,6 +581,75 @@ class KnowledgeIndexChunk(SQLModel, table=True):
     )
 
 
+class WorkspacePurgeMarker(SQLModel, table=True):
+    """Workspace-scoped boundary recorded when a destructive purge commits.
+
+    The row is created or advanced inside the purge transaction so the boundary
+    takes effect at commit. ``webhook_cutoff_at`` discards delivery work that
+    predates the purge (an old queue message cannot recreate it), while
+    ``knowledge_revoked_at`` revokes knowledge captured before the purge across
+    draft search, pinned versions and legacy embedded releases.
+    """
+
+    __tablename__ = "workspace_purge_markers"
+
+    workspace_id: str = Field(primary_key=True, foreign_key="workspaces.id", max_length=64)
+    webhook_cutoff_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    knowledge_revoked_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
+class KnowledgeSourceCleanup(SQLModel, table=True):
+    """Durable record of a source object that must be physically removed.
+
+    File deletion cannot be synchronous inside the database transaction: a
+    rollback must preserve the bytes, and a worker may die after unlinking the
+    file but before acknowledging it. Each row is committed together with the
+    removal of every source reference, so the background worker can retry until
+    the object is gone. A missing object is success.
+    """
+
+    __tablename__ = "knowledge_source_cleanups"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "storage_key",
+            name="uq_knowledge_source_cleanups_workspace_key",
+        ),
+        Index(
+            "ix_knowledge_source_cleanups_status_available",
+            "status",
+            "available_at",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
+    storage_key: str = Field(max_length=500)
+    document_id: str | None = Field(default=None, max_length=64, index=True)
+    job_id: str | None = Field(default=None, max_length=64)
+    status: str = Field(default="pending", max_length=16, index=True)
+    attempts: int = Field(default=0, ge=0)
+    last_error: str = Field(default="", max_length=500)
+    available_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
+    )
+
+
 class Tool(SQLModel, table=True):
     __tablename__ = "tools"
     __table_args__ = (UniqueConstraint("workspace_id", "name", name="uq_tools_workspace_name"),)

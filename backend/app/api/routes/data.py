@@ -26,7 +26,9 @@ from app.models import (
     AgentWorkflow,
     AnalyticsDaily,
     Call,
+    CampaignAttempt,
     CampaignContact,
+    CampaignDispatchJob,
     ChannelDeployment,
     Conversation,
     EndUser,
@@ -78,6 +80,7 @@ class PurgeResponse(BaseModel):
     scope: str
     deleted: dict[str, int]
     unlinked: dict[str, int]
+    dispositions: dict[str, int] = Field(default_factory=dict)
     deleted_total: int
     purged_at: datetime
 
@@ -446,16 +449,109 @@ def _purge_end_users(
 def _purge_campaigns(
     session: TenantSession,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    contacts = session.exec(select(CampaignContact)).all()
-    for contact in contacts:
-        session.delete(contact)
+    """Cancel dispatch for every campaign, then delete dispatch history.
+
+    Reuses :func:`app.campaign_dispatch.cancel_campaign_dispatch` so a queued
+    contact cannot be dialed after its rows are gone: pending jobs are cancelled
+    and the job row is removed inside the caller's transaction, which makes the
+    worker's final request fence reject the stale claim. Call history is
+    preserved and unlinked from the campaign/attempt rows that disappear, so no
+    row points at deleted history.
+    """
+
+    from app.call_control import is_terminal, mark_call_failed
+    from app.campaign_dispatch import (
+        IN_FLIGHT_JOB_STATUSES,
+        PENDING_JOB_STATUSES,
+        cancel_campaign_dispatch,
+    )
+
     campaigns = session.exec(select(OutboundCampaign)).all()
+    deleted: dict[str, int] = {
+        "campaigns": 0,
+        "campaign_contacts": 0,
+        "campaign_attempts": 0,
+        "campaign_jobs": 0,
+        "campaign_runs": 0,
+        "campaign_jobs_cancelled": 0,
+        "campaign_in_flight": 0,
+    }
+    unlinked: dict[str, int] = {}
+
     for campaign in campaigns:
+        # Snapshot the queues before pause_campaign rewrites pending job statuses.
+        # A request already past the dialing boundary is reported as in flight,
+        # never as cancelled.
+        in_flight = session.exec(
+            select(CampaignDispatchJob).where(
+                CampaignDispatchJob.campaign_id == campaign.id,
+                CampaignDispatchJob.status.in_(IN_FLIGHT_JOB_STATUSES),
+            )
+        ).all()
+        pending = session.exec(
+            select(CampaignDispatchJob).where(
+                CampaignDispatchJob.campaign_id == campaign.id,
+                CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
+            )
+        ).all()
+        attempt_ids = list(
+            session.exec(
+                select(CampaignAttempt.id).where(
+                    CampaignAttempt.campaign_id == campaign.id
+                )
+            ).all()
+        )
+
+        # An in-flight attempt whose request may not have left the worker is
+        # owned by nobody once the job row is gone. Record the failed dispatch on
+        # the surviving call instead of leaving it looking dialable.
+        in_flight_attempts = session.exec(
+            select(CampaignAttempt).where(
+                CampaignAttempt.campaign_id == campaign.id,
+                CampaignAttempt.status.in_(IN_FLIGHT_JOB_STATUSES),
+            )
+        ).all()
+        for attempt in in_flight_attempts:
+            call = session.get(Call, attempt.call_id) if attempt.call_id else None
+            if call is None or is_terminal(call.status):
+                continue
+            if (
+                call.carrier_request_state in {"accepted", "ambiguous"}
+                or call.provider_call_id
+            ):
+                continue
+            mark_call_failed(session, call, "Campaign purged before dispatch")
+
+        counts = cancel_campaign_dispatch(session, campaign)
+        deleted["campaign_attempts"] += counts["attempts"]
+        deleted["campaign_jobs"] += counts["jobs"]
+        deleted["campaign_runs"] += counts["runs"]
+        deleted["campaign_contacts"] += counts["contacts"]
+        deleted["campaign_jobs_cancelled"] += len(pending)
+        deleted["campaign_in_flight"] += len(in_flight)
+
+        # Preserve call history but remove every pointer into the campaign and
+        # attempt rows that are about to disappear.
+        calls = session.exec(select(Call).where(Call.campaign_id == campaign.id)).all()
+        seen = {call.id for call in calls}
+        if attempt_ids:
+            linked = session.exec(
+                select(Call).where(Call.campaign_attempt_id.in_(attempt_ids))
+            ).all()
+            for call in linked:
+                if call.id not in seen:
+                    seen.add(call.id)
+                    calls.append(call)
+        for call in calls:
+            call.campaign_id = None
+            call.campaign_attempt_id = None
+            session.add(call)
+        unlinked["calls"] = unlinked.get("calls", 0) + len(calls)
+
         session.delete(campaign)
-    return {
-        "campaign_contacts": len(contacts),
-        "campaigns": len(campaigns),
-    }, {}
+        deleted["campaigns"] += 1
+
+    return deleted, unlinked
 
 
 def _purge_knowledge(
@@ -567,10 +663,16 @@ def purge_workspace_data(
     session.commit()
     if index_job is not None and index_job.status == "queued":
         publish_index_job(index_job.id, session.workspace_id)
+    dispositions = {
+        key: deleted.pop(key)
+        for key in ("campaign_jobs_cancelled", "campaign_in_flight")
+        if key in deleted
+    }
     return PurgeResponse(
         scope=scope,
         deleted=deleted,
         unlinked=unlinked,
+        dispositions=dispositions,
         deleted_total=sum(deleted.values()),
         purged_at=utcnow(),
     )

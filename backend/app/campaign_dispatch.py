@@ -103,6 +103,9 @@ logger = logging.getLogger("oneone.campaign.dispatch")
 
 ACTIVE_JOB_STATUSES = ("queued", "claimed", "dialing", "accepted", "ambiguous")
 PENDING_JOB_STATUSES = ("queued", "claimed")
+# Past the documented cancellation boundary: a carrier request may already have
+# left the worker, so these are reported as in flight rather than cancelled.
+IN_FLIGHT_JOB_STATUSES = ("dialing", "accepted", "ambiguous")
 TERMINAL_JOB_STATUSES = ("terminal", "cancelled", "blocked")
 ACTIVE_ATTEMPT_STATUSES = ("claimed", "dialing", "accepted", "ambiguous")
 TERMINAL_ATTEMPT_STATUSES = ("terminal", "cancelled")

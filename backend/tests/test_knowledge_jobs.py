@@ -14,11 +14,22 @@ from app.knowledge import IndexBuild, NoIndexableTextError, build_index
 from app.knowledge_jobs import (
     claim_job,
     cleanup_jobs,
+    create_job,
+    delete_document_records,
     process_job,
     recover_jobs,
     retry_job,
+    retry_source_cleanup,
+    run_source_cleanups,
+    source_cleanup_progress,
 )
-from app.models import KnowledgeChunk, KnowledgeDocument, KnowledgeJob, utcnow
+from app.models import (
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeJob,
+    KnowledgeSourceCleanup,
+    utcnow,
+)
 from app.storage import StorageError, get_storage
 
 DEMO_WORKSPACE_ID = "ws_demo"
@@ -60,6 +71,29 @@ def chunk_count(engine, document_id: str) -> int:
                 select(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id)
             ).all()
         )
+
+
+def read_cleanup(engine, storage_key: str) -> KnowledgeSourceCleanup | None:
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        return session.exec(
+            select(KnowledgeSourceCleanup).where(
+                KnowledgeSourceCleanup.storage_key == storage_key
+            )
+        ).first()
+
+
+def cleanup_rows(engine) -> list[KnowledgeSourceCleanup]:
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        return session.exec(select(KnowledgeSourceCleanup)).all()
+
+
+def upload_document(client: TestClient, name: str, data: bytes) -> dict:
+    response = client.post(
+        "/api/v1/knowledge/documents/upload",
+        files={"file": (name, data, "text/plain")},
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
 
 
 def simple_build(text: str) -> IndexBuild:
@@ -412,6 +446,11 @@ def test_failed_upload_retains_source_for_retry(client: TestClient, engine) -> N
 
     deleted = client.delete(f"/api/v1/knowledge/documents/{document_id}")
     assert deleted.status_code == 204
+    # Deletion is durable: the bytes are removed only after the worker runs.
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    cleanup = read_cleanup(engine, source_path)
+    assert cleanup is not None and cleanup.status == "pending"
+    assert run_source_cleanups(engine)["completed"] == 1
     assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
 
 
@@ -441,6 +480,9 @@ def test_cleanup_removes_terminal_jobs_and_sources(client: TestClient, engine) -
     assert counts["jobs"] == 1
     assert counts["sources"] == 1
     assert read_job(engine, job_id) is None
+    # The retention transaction schedules the deletion; the worker removes bytes.
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    assert run_source_cleanups(engine)["completed"] == 1
     assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
 
 
@@ -481,7 +523,9 @@ def test_retention_does_not_delete_an_active_retrys_source(client, engine):
     assert read_job(engine, retry_id).source_path == original.source_path
 
 
-def test_cleanup_failure_keeps_source_reference_for_retry(client, engine, monkeypatch):
+def test_cleanup_storage_failure_is_retried_by_the_worker(client, engine, monkeypatch):
+    """A transient storage failure never blocks the durable purge; it retries."""
+
     response = client.post(
         "/api/v1/knowledge/documents/upload",
         files={"file": ("broken.pdf", b"%PDF broken", "application/pdf")},
@@ -489,21 +533,38 @@ def test_cleanup_failure_keeps_source_reference_for_retry(client, engine, monkey
     job_id = response.json()["job"]["id"]
     process_job(job_id, DEMO_WORKSPACE_ID, engine=engine)
     storage = get_storage()
+    source_path = read_job(engine, job_id).source_path
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         job = session.get(KnowledgeJob, job_id)
         job.updated_at = utcnow() - timedelta(days=40)
         session.add(job)
         session.commit()
 
-    def fail_delete(*_):
-        raise StorageError("simulated disk failure")
+    real_delete = storage.delete
+    calls = {"count": 0}
 
-    monkeypatch.setattr(storage, "delete", fail_delete)
-    assert cleanup_jobs(engine, storage=storage)["jobs"] == 0
-    assert read_job(engine, job_id).source_path
-    document_id = response.json()["document"]["id"]
-    assert client.delete(f"/api/v1/knowledge/documents/{document_id}").status_code == 503
-    assert read_document(engine, document_id) is not None
+    def flaky_delete(workspace_id, key):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise StorageError("simulated disk failure")
+        return real_delete(workspace_id, key)
+
+    monkeypatch.setattr(storage, "delete", flaky_delete)
+    # Retention still removes the job row and schedules the source cleanup.
+    assert cleanup_jobs(engine, storage=storage)["jobs"] == 1
+    assert read_job(engine, job_id) is None
+
+    first = run_source_cleanups(engine, storage=storage)
+    assert first["retried"] == 1
+    assert first["completed"] == 0
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    assert read_cleanup(engine, source_path).status == "pending"
+
+    later = run_source_cleanups(
+        engine, storage=storage, now=utcnow() + timedelta(minutes=5)
+    )
+    assert later["completed"] == 1
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
 
 
 def test_stale_failure_cannot_mark_new_revision_failed(client, engine):
@@ -522,14 +583,213 @@ def test_stale_failure_cannot_mark_new_revision_failed(client, engine):
 
 
 def test_knowledge_purge_cleans_jobs_and_uploads(client, engine):
-    response = client.post(
-        "/api/v1/knowledge/documents/upload",
-        files={"file": ("source.txt", b"Private source", "text/plain")},
-    )
-    job = read_job(engine, response.json()["job"]["id"])
+    body = upload_document(client, "source.txt", b"Private source")
+    job = read_job(engine, body["job"]["id"])
+    source_path = job.source_path
     result = client.post(
         "/api/v1/data/purge", json={"scope": "knowledge", "confirmation": "Inni's workspace"}
     )
     assert result.status_code == 200, result.text
+    # Rows are gone immediately; the bytes wait for the durable worker.
     assert read_job(engine, job.id) is None
-    assert not get_storage().exists(DEMO_WORKSPACE_ID, job.source_path)
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    first = run_source_cleanups(engine)
+    assert first["completed"] == 1
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    # The operation is idempotent and safe to run twice.
+    assert run_source_cleanups(engine)["completed"] == 0
+
+
+class FaultyDeleteStorage:
+    """Storage wrapper whose delete fails for one key, like a partial outage."""
+
+    def __init__(self, inner, fail_key: str) -> None:
+        self._inner = inner
+        self._fail_key = fail_key
+
+    def save(self, workspace_id: str, data: bytes, *, suffix: str = "") -> str:
+        return self._inner.save(workspace_id, data, suffix=suffix)
+
+    def read(self, workspace_id: str, key: str) -> bytes:
+        return self._inner.read(workspace_id, key)
+
+    def delete(self, workspace_id: str, key: str) -> None:
+        if key == self._fail_key:
+            raise StorageError("simulated storage failure")
+        self._inner.delete(workspace_id, key)
+
+    def exists(self, workspace_id: str, key: str) -> bool:
+        return self._inner.exists(workspace_id, key)
+
+
+def test_delete_schedules_cleanup_and_survives_storage_failure(client, engine):
+    first = upload_document(client, "first.txt", b"first source")
+    second = upload_document(client, "second.txt", b"second source")
+    first_path = read_job(engine, first["job"]["id"]).source_path
+    second_path = read_job(engine, second["job"]["id"]).source_path
+
+    # Row deletion never unlinks inside the transaction; both intents commit.
+    first_document_id = first["document"]["id"]
+    second_document_id = second["document"]["id"]
+    assert client.delete(f"/api/v1/knowledge/documents/{first_document_id}").status_code == 204
+    assert client.delete(f"/api/v1/knowledge/documents/{second_document_id}").status_code == 204
+    assert len(cleanup_rows(engine)) == 2
+    assert get_storage().exists(DEMO_WORKSPACE_ID, first_path)
+    assert get_storage().exists(DEMO_WORKSPACE_ID, second_path)
+
+    result = run_source_cleanups(engine, storage=FaultyDeleteStorage(get_storage(), second_path))
+    assert result["completed"] == 1
+    assert result["retried"] == 1
+
+    # The first object is gone; the failing one is retained and retryable.
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, first_path)
+    assert get_storage().exists(DEMO_WORKSPACE_ID, second_path)
+    assert read_cleanup(engine, second_path).status == "pending"
+
+    later = run_source_cleanups(
+        engine, storage=get_storage(), now=utcnow() + timedelta(minutes=5)
+    )
+    assert later["completed"] == 1
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, second_path)
+    assert read_cleanup(engine, second_path).status == "completed"
+
+
+def test_cleanup_schedule_rolls_back_with_the_transaction(client, engine):
+    body = upload_document(client, "rollback.txt", b"rollback source")
+    document_id = body["document"]["id"]
+    job_id = body["job"]["id"]
+    source_path = read_job(engine, job_id).source_path
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        delete_document_records(session, session.get(KnowledgeDocument, document_id))
+        session.rollback()
+
+    # A rolled-back deletion preserves both the rows and the bytes.
+    assert read_document(engine, document_id) is not None
+    assert read_job(engine, job_id) is not None
+    assert cleanup_rows(engine) == []
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+
+
+def test_worker_restart_removes_a_committed_cleanup(client, engine):
+    body = upload_document(client, "restart.txt", b"restart source")
+    document_id = body["document"]["id"]
+    source_path = read_job(engine, body["job"]["id"]).source_path
+
+    # Commit the intent, then simulate a crash before any bytes are removed.
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        delete_document_records(session, session.get(KnowledgeDocument, document_id))
+        session.commit()
+
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    # A fresh worker process (another call) drains the committed row.
+    assert run_source_cleanups(engine)["completed"] == 1
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    assert read_cleanup(engine, source_path).status == "completed"
+
+
+def test_worker_completes_after_unlink_before_acknowledgement(client, engine):
+    body = upload_document(client, "crash.txt", b"crash source")
+    document_id = body["document"]["id"]
+    source_path = read_job(engine, body["job"]["id"]).source_path
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        delete_document_records(session, session.get(KnowledgeDocument, document_id))
+        session.commit()
+
+    # The worker unlinked the bytes but died before acknowledging the row.
+    get_storage().delete(DEMO_WORKSPACE_ID, source_path)
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    assert read_cleanup(engine, source_path).status == "pending"
+
+    result = run_source_cleanups(engine)
+    assert result["completed"] == 1
+    assert result["failed"] == 0
+    assert read_cleanup(engine, source_path).status == "completed"
+
+
+def test_shared_upload_reference_defers_cleanup(client, engine):
+    body = upload_document(client, "shared.txt", b"shared source")
+    source_path = read_job(engine, body["job"]["id"]).source_path
+
+    # A second document owns a re-dispatched job that still needs the upload.
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        shared = KnowledgeDocument(
+            id="doc_shared_upload",
+            name="Shared retry",
+            type="Text",
+            content="",
+            status="processing",
+            revision=1,
+        )
+        session.add(shared)
+        session.flush()
+        create_job(
+            session,
+            workspace_id=DEMO_WORKSPACE_ID,
+            document_id=shared.id,
+            operation="create",
+            document_revision=shared.revision,
+            source_kind="upload",
+            source_path=source_path,
+            source_name="shared.txt",
+        )
+        session.commit()
+
+    # Deleting the first document must not remove a file another job may read.
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        delete_document_records(session, session.get(KnowledgeDocument, body["document"]["id"]))
+        session.commit()
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+    assert read_cleanup(engine, source_path) is None
+
+    # Once the last reference is gone the cleanup is scheduled and runs.
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        delete_document_records(session, session.get(KnowledgeDocument, "doc_shared_upload"))
+        session.commit()
+    assert read_cleanup(engine, source_path).status == "pending"
+    assert run_source_cleanups(engine)["completed"] == 1
+    assert not get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+
+
+def test_cleanup_exhausts_retries_then_operator_retry(client, engine, monkeypatch):
+    body = upload_document(client, "poison.txt", b"poison source")
+    source_path = read_job(engine, body["job"]["id"]).source_path
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        delete_document_records(session, session.get(KnowledgeDocument, body["document"]["id"]))
+        session.commit()
+
+    storage = get_storage()
+
+    def always_fail(workspace_id, key):
+        raise StorageError("disk offline")
+
+    monkeypatch.setattr(storage, "delete", always_fail)
+    now = utcnow()
+    first = run_source_cleanups(engine, storage=storage, now=now)
+    assert first["retried"] == 1
+    assert first["failed"] == 0
+    last = first
+    for _ in range(2):
+        now = now + timedelta(minutes=30)
+        last = run_source_cleanups(engine, storage=storage, now=now)
+    assert last["failed"] == 1
+    assert get_storage().exists(DEMO_WORKSPACE_ID, source_path)
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        progress = source_cleanup_progress(session)
+        assert progress["pending"] == 0
+        assert progress["failed"] == 1
+        cleanup = session.exec(select(KnowledgeSourceCleanup)).first()
+        retry_source_cleanup(session, cleanup.id, now=now)
+        session.commit()
+        cleanup_id = cleanup.id
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        refreshed = session.get(KnowledgeSourceCleanup, cleanup_id)
+        assert refreshed.status == "pending"
+        assert refreshed.attempts == 0
+        progress = source_cleanup_progress(session)
+        assert progress["pending"] == 1
+        assert progress["failed"] == 0
+        assert progress["oldest_pending_seconds"] >= 0

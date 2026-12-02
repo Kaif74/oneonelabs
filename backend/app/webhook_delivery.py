@@ -51,6 +51,7 @@ from app.models import (
     WebhookDeliveryAttempt,
     WebhookDeliveryJob,
     WebhookEndpoint,
+    WorkspacePurgeMarker,
     utcnow,
 )
 from app.webhooks import EVENT_IDS, delivery_transport, ensure_allowed_url, sign_payload
@@ -88,6 +89,7 @@ CATEGORY_ENDPOINT_PAUSED = "endpoint_paused"
 CATEGORY_ENDPOINT_MISMATCH = "endpoint_workspace_mismatch"
 CATEGORY_MAX_ATTEMPTS = "max_attempts"
 CATEGORY_LEASE_EXPIRED = "lease_expired"
+CATEGORY_PURGED = "purged"
 
 
 class WebhookDeliveryError(Exception):
@@ -157,6 +159,23 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _webhook_cutoff(session: Session, workspace_id: str) -> datetime | None:
+    """Return the workspace purge cutoff, if a purge has ever committed."""
+
+    marker = session.get(WorkspacePurgeMarker, workspace_id)
+    if marker is None:
+        return None
+    return marker.webhook_cutoff_at
+
+
+def _at_or_before(when: datetime, cutoff: datetime | None) -> bool:
+    """True when ``when`` falls at or before a purge boundary."""
+
+    if cutoff is None:
+        return False
+    return _as_utc(when) <= _as_utc(cutoff)
 
 
 def _new_job_id() -> str:
@@ -299,8 +318,16 @@ def enqueue_event(
         .with_for_update()
     ).all()
     result = EnqueueResult()
+    cutoffs: dict[str, datetime | None] = {}
     for endpoint in endpoints:
         if event not in endpoint.events and "*" not in endpoint.events:
+            continue
+        # A full purge establishes a boundary at the purge instant. An event whose
+        # time is at or before that boundary belongs to data the workspace asked to
+        # destroy, so its delivery intent must never be (re)created.
+        if endpoint.workspace_id not in cutoffs:
+            cutoffs[endpoint.workspace_id] = _webhook_cutoff(session, endpoint.workspace_id)
+        if _at_or_before(current, cutoffs[endpoint.workspace_id]):
             continue
         existing = _find_job(session, event_id=event_id, endpoint_id=endpoint.id)
         if existing is not None:
@@ -637,6 +664,28 @@ def _elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 2)
 
 
+def _discard_purged_job(
+    session: Session, job: WebhookDeliveryJob, *, now: datetime
+) -> None:
+    """Terminally discard work that predates a committed workspace purge.
+
+    The row is parked as ``cancelled`` with its stored payload cleared so a
+    retry or a late finalize can neither send it nor revive it. The caller owns
+    the commit.
+    """
+
+    _abandon_attempt(session, job_id=job.id, attempt_number=job.attempts, now=now)
+    job.status = JOB_CANCELLED
+    job.claim_token = None
+    job.claimed_by = None
+    job.lease_expires_at = None
+    job.available_at = now
+    job.last_error = CATEGORY_PURGED
+    job.payload = {}
+    job.updated_at = now
+    session.add(job)
+
+
 def process_delivery_job(
     job_id: str,
     workspace_id: str,
@@ -665,6 +714,14 @@ def process_delivery_job(
         job = session.get(WebhookDeliveryJob, job_id)
         if job is None or job.workspace_id != workspace_id:
             return {"status": "rejected", "job_id": job_id}
+        # A producer transaction that committed after a purge can still carry a
+        # pre-cutoff creation time. Discard such work before any send happens so
+        # it can never leave the building.
+        cutoff = _webhook_cutoff(session, workspace_id)
+        if _at_or_before(job.created_at, cutoff):
+            _discard_purged_job(session, job, now=current)
+            session.commit()
+            return {"status": JOB_CANCELLED, "job_id": job_id, "purged": True}
         endpoint = session.get(WebhookEndpoint, job.endpoint_id)
         problem = _endpoint_problem(endpoint, workspace_id)
         if problem is not None:
@@ -753,9 +810,33 @@ def recover_deliveries(
     active_engine = engine or get_engine()
     current = now or utcnow()
     settings = get_settings()
-    counts = {"requeued": 0, "failed": 0, "published": 0, "publish_failed": 0}
+    counts = {"requeued": 0, "failed": 0, "published": 0, "publish_failed": 0, "purged": 0}
     abandoned_ids: list[str] = []
     with Session(active_engine) as session:
+        # A committed purge is a hard boundary: discard any active work created
+        # at or before it, even if a producer transaction committed the row
+        # afterwards. Discarded rows are never republished.
+        markers = session.exec(select(WorkspacePurgeMarker)).all()
+        cutoffs = {
+            marker.workspace_id: marker.webhook_cutoff_at
+            for marker in markers
+            if marker.webhook_cutoff_at is not None
+        }
+        if cutoffs:
+            purged = session.exec(
+                select(WebhookDeliveryJob)
+                .where(
+                    WebhookDeliveryJob.workspace_id.in_(list(cutoffs)),
+                    WebhookDeliveryJob.status.in_(ACTIVE_STATUSES),
+                )
+                .limit(limit)
+            ).all()
+            for job in purged:
+                if not _at_or_before(job.created_at, cutoffs.get(job.workspace_id)):
+                    continue
+                _discard_purged_job(session, job, now=current)
+                counts["purged"] += 1
+            session.commit()
         expired = session.exec(
             select(WebhookDeliveryJob)
             .where(

@@ -9,62 +9,48 @@ from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, status
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import update
 from sqlmodel import select
+from starlette.background import BackgroundTask
 
 from app.api.deps import AdminDep, PrincipalDep, WorkspaceSessionDep
 from app.core.db import TenantSession
-from app.knowledge_indexes import request_index_build, touch_index
+from app.export import ExportError, build_export_artifact
+from app.knowledge_indexes import touch_index
 from app.knowledge_jobs import delete_document_records
-from app.knowledge_queue import publish_index_job
 from app.models import (
-    Agent,
-    AgentTest,
-    AgentVersion,
-    AgentWorkflow,
     AnalyticsDaily,
     Call,
-    CampaignContact,
-    ChannelDeployment,
+    CampaignAttempt,
+    CampaignDispatchJob,
     Conversation,
     EndUser,
-    Guardrail,
-    Integration,
     Issue,
     KnowledgeDocument,
+    KnowledgeIndex,
+    KnowledgeIndexChunk,
+    KnowledgeIndexDocument,
+    KnowledgeIndexJob,
+    KnowledgeIndexVersion,
     OutboundCampaign,
-    PhoneNumber,
-    Procedure,
     RuntimeSession,
-    TestRun,
-    Tool,
     ToolCall,
     WebhookDelivery,
-    WebhookEndpoint,
+    WebhookDeliveryAttempt,
+    WebhookDeliveryJob,
+    WorkspacePurgeMarker,
     utcnow,
 )
 from app.storage import StorageError
+from app.webhook_delivery import JOB_RUNNING
 
 router = APIRouter(tags=["data"], prefix="/data")
 
-EXPORT_SCHEMA_VERSION = "1.0"
 RETENTION_STORAGE = "workspaces.retention_days"
 
 PURGE_SCOPES = ("conversations", "end_users", "campaigns", "knowledge", "all")
-
-# Keys whose values must never leave the workspace in an export.
-SENSITIVE_KEY_MARKERS = (
-    "secret",
-    "token",
-    "password",
-    "api_key",
-    "apikey",
-    "credential",
-    "private_key",
-    "authorization",
-)
 
 
 class PurgeRequest(BaseModel):
@@ -78,6 +64,7 @@ class PurgeResponse(BaseModel):
     scope: str
     deleted: dict[str, int]
     unlinked: dict[str, int]
+    dispositions: dict[str, int] = Field(default_factory=dict)
     deleted_total: int
     purged_at: datetime
 
@@ -114,244 +101,30 @@ class RetentionUpdate(BaseModel):
         return normalized
 
 
-def _redact(value: Any) -> Any:
-    if isinstance(value, dict):
-        redacted: dict[str, Any] = {}
-        for key, item in value.items():
-            lowered = str(key).lower()
-            if item and any(marker in lowered for marker in SENSITIVE_KEY_MARKERS):
-                redacted[key] = "••••"
-            else:
-                redacted[key] = _redact(item)
-        return redacted
-    if isinstance(value, list):
-        return [_redact(item) for item in value]
-    return value
-
-
-def _dump(model: Any, *, exclude: set[str] | None = None) -> dict[str, Any]:
-    return model.model_dump(mode="json", exclude=exclude)
-
-
-def _workspace_metadata(workspace: Any) -> dict[str, Any]:
-    return {
-        "id": workspace.id,
-        "name": workspace.name,
-        "slug": workspace.slug,
-        "plan": workspace.plan,
-        "region": workspace.region,
-        "timezone": workspace.timezone,
-        "retention_days": workspace.retention_days,
-        "logo_url": workspace.logo_url,
-        "billing_email": workspace.billing_email,
-        "created_at": workspace.created_at,
-        "updated_at": workspace.updated_at,
-    }
-
-
-def _knowledge_metadata(document: KnowledgeDocument) -> dict[str, Any]:
-    return {
-        "id": document.id,
-        "name": document.name,
-        "type": document.type,
-        "size_bytes": document.size_bytes,
-        "chunks_count": document.chunks_count,
-        "tokens_count": document.tokens_count,
-        "status": document.status,
-        "agent_ids": document.agent_ids,
-        "created_at": document.created_at,
-        "updated_at": document.updated_at,
-    }
-
-
-def _channel_metadata(channel: ChannelDeployment) -> dict[str, Any]:
-    return {
-        "id": channel.id,
-        "kind": channel.kind,
-        "name": channel.name,
-        "description": channel.description,
-        "status": channel.status,
-        "agent_id": channel.agent_id,
-        "conversations_24h": channel.conversations_24h,
-        "first_response_ms": channel.first_response_ms,
-        "live_since": channel.live_since,
-        "uptime": channel.uptime,
-        "error_rate": channel.error_rate,
-        "greeting": channel.greeting,
-        "allowed_domains": channel.allowed_domains,
-        "config": _redact(channel.config),
-        "last_event_at": channel.last_event_at,
-        "created_at": channel.created_at,
-        "updated_at": channel.updated_at,
-    }
-
-
-def _integration_metadata(integration: Integration) -> dict[str, Any]:
-    return {
-        "id": integration.id,
-        "provider": integration.provider,
-        "name": integration.name,
-        "status": integration.status,
-        "config": _redact(integration.config),
-        "has_credentials": bool(integration.credentials_encrypted),
-        "last_synced_at": integration.last_synced_at,
-        "created_at": integration.created_at,
-        "updated_at": integration.updated_at,
-    }
-
-
-def _tool_metadata(tool: Tool) -> dict[str, Any]:
-    return {
-        "id": tool.id,
-        "name": tool.name,
-        "kind": tool.kind,
-        "method": tool.method,
-        "endpoint": tool.endpoint,
-        "description": tool.description,
-        "parameters": _redact(tool.parameters),
-        "headers": _redact(tool.headers),
-        "auth_type": tool.auth_type,
-        "auth_header_name": tool.auth_header_name,
-        "auth_username": tool.auth_username,
-        "timeout_seconds": tool.timeout_seconds,
-        "max_retries": tool.max_retries,
-        "status": tool.status,
-        "agent_ids": tool.agent_ids,
-        "usage_count": tool.usage_count,
-        "error_count": tool.error_count,
-        "last_called_at": tool.last_called_at,
-        "created_at": tool.created_at,
-        "updated_at": tool.updated_at,
-    }
-
-
-def _phone_number_metadata(number: PhoneNumber) -> dict[str, Any]:
-    return {
-        "id": number.id,
-        "number": number.number,
-        "label": number.label,
-        "provider": number.provider,
-        "region": number.region,
-        "agent_id": number.agent_id,
-        "status": number.status,
-        "inbound": number.inbound,
-        "monthly_cost": number.monthly_cost,
-        "sip_uri": number.sip_uri,
-        "sip_username": number.sip_username,
-        "has_sip_secret": bool(number.sip_secret),
-        "recording_enabled": number.recording_enabled,
-        "consent_message": number.consent_message,
-        "carrier_config": _redact(number.carrier_config),
-        "created_at": number.created_at,
-        "updated_at": number.updated_at,
-    }
-
-
-def _webhook_endpoint_metadata(endpoint: WebhookEndpoint) -> dict[str, Any]:
-    return {
-        "id": endpoint.id,
-        "url": endpoint.url,
-        "description": endpoint.description,
-        "events": endpoint.events,
-        "status": endpoint.status,
-        "has_secret": bool(endpoint.secret),
-        "max_retries": endpoint.max_retries,
-        "failure_count": endpoint.failure_count,
-        "last_delivery_at": endpoint.last_delivery_at,
-        "last_error": endpoint.last_error,
-        "created_at": endpoint.created_at,
-        "updated_at": endpoint.updated_at,
-    }
-
-
 @router.get("/export")
 def export_workspace_data(
     principal: AdminDep,
     session: WorkspaceSessionDep,
-) -> JSONResponse:
-    """Return a tenant-scoped JSON archive with secrets removed."""
+) -> FileResponse:
+    """Stream a tenant-scoped JSON archive with secrets removed.
 
-    workspace = principal.workspace
+    The payload is written incrementally to a temporary artifact from a single
+    consistent database snapshot (see :mod:`app.export`), so peak memory stays
+    bounded and the file is served from disk. The artifact is removed once the
+    response finishes, fails, or is disconnected.
+    """
 
-    agents = session.exec(select(Agent).order_by(Agent.created_at)).all()
-    conversations = session.exec(select(Conversation).order_by(Conversation.started_at)).all()
-    end_users = session.exec(select(EndUser).order_by(EndUser.created_at)).all()
-    campaigns = session.exec(select(OutboundCampaign).order_by(OutboundCampaign.created_at)).all()
-    campaign_contacts = session.exec(
-        select(CampaignContact).order_by(CampaignContact.campaign_id, CampaignContact.phone)
-    ).all()
-    calls = session.exec(select(Call).order_by(Call.started_at)).all()
-    knowledge_documents = session.exec(
-        select(KnowledgeDocument).order_by(KnowledgeDocument.created_at)
-    ).all()
-    channels = session.exec(select(ChannelDeployment).order_by(ChannelDeployment.created_at)).all()
-    integrations = session.exec(select(Integration).order_by(Integration.created_at)).all()
-    guardrails = session.exec(select(Guardrail).order_by(Guardrail.created_at)).all()
-    procedures = session.exec(select(Procedure).order_by(Procedure.created_at)).all()
-    workflows = session.exec(select(AgentWorkflow).order_by(AgentWorkflow.created_at)).all()
-    tools = session.exec(select(Tool).order_by(Tool.created_at)).all()
-    tests = session.exec(select(AgentTest).order_by(AgentTest.created_at)).all()
-    test_runs = session.exec(select(TestRun).order_by(TestRun.created_at)).all()
-    versions = session.exec(select(AgentVersion).order_by(AgentVersion.created_at)).all()
-    issues = session.exec(select(Issue).order_by(Issue.created_at)).all()
-    phone_numbers = session.exec(select(PhoneNumber).order_by(PhoneNumber.created_at)).all()
-    webhook_endpoints = session.exec(
-        select(WebhookEndpoint).order_by(WebhookEndpoint.created_at)
-    ).all()
-
-    payload = {
-        "schema_version": EXPORT_SCHEMA_VERSION,
-        "generated_at": utcnow(),
-        "workspace_id": workspace.id,
-        "workspace": _workspace_metadata(workspace),
-        "agents": [_dump(agent) for agent in agents],
-        "conversations": [_dump(conversation) for conversation in conversations],
-        "end_users": [_dump(end_user) for end_user in end_users],
-        "campaigns": [_dump(campaign) for campaign in campaigns],
-        "campaign_contacts": [_dump(contact) for contact in campaign_contacts],
-        "calls": [_dump(call) for call in calls],
-        "knowledge_documents": [_knowledge_metadata(document) for document in knowledge_documents],
-        "channels": [_channel_metadata(channel) for channel in channels],
-        "integrations": [_integration_metadata(integration) for integration in integrations],
-        "guardrails": [_dump(guardrail) for guardrail in guardrails],
-        "procedures": [_dump(procedure) for procedure in procedures],
-        "workflow": [_dump(workflow) for workflow in workflows],
-        "tools": [_tool_metadata(tool) for tool in tools],
-        "tests": [_dump(test) for test in tests],
-        "test_runs": [_dump(run) for run in test_runs],
-        "versions": [_dump(version) for version in versions],
-        "issues": [_dump(issue) for issue in issues],
-        "phone_numbers": [_phone_number_metadata(number) for number in phone_numbers],
-        "webhook_endpoints": [
-            _webhook_endpoint_metadata(endpoint) for endpoint in webhook_endpoints
-        ],
-        "counts": {
-            "agents": len(agents),
-            "conversations": len(conversations),
-            "end_users": len(end_users),
-            "campaigns": len(campaigns),
-            "campaign_contacts": len(campaign_contacts),
-            "calls": len(calls),
-            "knowledge_documents": len(knowledge_documents),
-            "channels": len(channels),
-            "integrations": len(integrations),
-            "guardrails": len(guardrails),
-            "procedures": len(procedures),
-            "workflow": len(workflows),
-            "tools": len(tools),
-            "tests": len(tests),
-            "test_runs": len(test_runs),
-            "versions": len(versions),
-            "issues": len(issues),
-            "phone_numbers": len(phone_numbers),
-            "webhook_endpoints": len(webhook_endpoints),
-        },
-    }
-
-    filename = f"{workspace.slug}-data-export.json"
-    return JSONResponse(
-        content=jsonable_encoder(payload),
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    try:
+        artifact = build_export_artifact(
+            workspace=principal.workspace, session=session
+        )
+    except ExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return FileResponse(
+        artifact.path,
+        media_type="application/json",
+        filename=artifact.filename,
+        background=BackgroundTask(artifact.cleanup),
     )
 
 
@@ -446,21 +219,185 @@ def _purge_end_users(
 def _purge_campaigns(
     session: TenantSession,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    contacts = session.exec(select(CampaignContact)).all()
-    for contact in contacts:
-        session.delete(contact)
+    """Cancel dispatch for every campaign, then delete dispatch history.
+
+    Reuses :func:`app.campaign_dispatch.cancel_campaign_dispatch` so a queued
+    contact cannot be dialed after its rows are gone: pending jobs are cancelled
+    and the job row is removed inside the caller's transaction, which makes the
+    worker's final request fence reject the stale claim. Call history is
+    preserved and unlinked from the campaign/attempt rows that disappear, so no
+    row points at deleted history.
+    """
+
+    from app.call_control import is_terminal, mark_call_failed
+    from app.campaign_dispatch import (
+        IN_FLIGHT_JOB_STATUSES,
+        PENDING_JOB_STATUSES,
+        cancel_campaign_dispatch,
+    )
+
     campaigns = session.exec(select(OutboundCampaign)).all()
+    deleted: dict[str, int] = {
+        "campaigns": 0,
+        "campaign_contacts": 0,
+        "campaign_attempts": 0,
+        "campaign_jobs": 0,
+        "campaign_runs": 0,
+        "campaign_jobs_cancelled": 0,
+        "campaign_in_flight": 0,
+    }
+    unlinked: dict[str, int] = {}
+
     for campaign in campaigns:
+        # Snapshot the queues before pause_campaign rewrites pending job statuses.
+        # A request already past the dialing boundary is reported as in flight,
+        # never as cancelled.
+        in_flight = session.exec(
+            select(CampaignDispatchJob).where(
+                CampaignDispatchJob.campaign_id == campaign.id,
+                CampaignDispatchJob.status.in_(IN_FLIGHT_JOB_STATUSES),
+            )
+        ).all()
+        pending = session.exec(
+            select(CampaignDispatchJob).where(
+                CampaignDispatchJob.campaign_id == campaign.id,
+                CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
+            )
+        ).all()
+        attempt_ids = list(
+            session.exec(
+                select(CampaignAttempt.id).where(
+                    CampaignAttempt.campaign_id == campaign.id
+                )
+            ).all()
+        )
+
+        # An in-flight attempt whose request may not have left the worker is
+        # owned by nobody once the job row is gone. Record the failed dispatch on
+        # the surviving call instead of leaving it looking dialable.
+        in_flight_attempts = session.exec(
+            select(CampaignAttempt).where(
+                CampaignAttempt.campaign_id == campaign.id,
+                CampaignAttempt.status.in_(IN_FLIGHT_JOB_STATUSES),
+            )
+        ).all()
+        for attempt in in_flight_attempts:
+            call = session.get(Call, attempt.call_id) if attempt.call_id else None
+            if call is None or is_terminal(call.status):
+                continue
+            if (
+                call.carrier_request_state in {"accepted", "ambiguous"}
+                or call.provider_call_id
+            ):
+                continue
+            mark_call_failed(session, call, "Campaign purged before dispatch")
+
+        counts = cancel_campaign_dispatch(session, campaign)
+        deleted["campaign_attempts"] += counts["attempts"]
+        deleted["campaign_jobs"] += counts["jobs"]
+        deleted["campaign_runs"] += counts["runs"]
+        deleted["campaign_contacts"] += counts["contacts"]
+        deleted["campaign_jobs_cancelled"] += len(pending)
+        deleted["campaign_in_flight"] += len(in_flight)
+
+        # Preserve call history but remove every pointer into the campaign and
+        # attempt rows that are about to disappear.
+        calls = session.exec(select(Call).where(Call.campaign_id == campaign.id)).all()
+        seen = {call.id for call in calls}
+        if attempt_ids:
+            linked = session.exec(
+                select(Call).where(Call.campaign_attempt_id.in_(attempt_ids))
+            ).all()
+            for call in linked:
+                if call.id not in seen:
+                    seen.add(call.id)
+                    calls.append(call)
+        for call in calls:
+            call.campaign_id = None
+            call.campaign_attempt_id = None
+            session.add(call)
+        unlinked["calls"] = unlinked.get("calls", 0) + len(calls)
+
         session.delete(campaign)
-    return {
-        "campaign_contacts": len(contacts),
-        "campaigns": len(campaigns),
-    }, {}
+        deleted["campaigns"] += 1
+
+    return deleted, unlinked
+
+
+def _sanitize_release_snapshots(session: TenantSession, revoked_at) -> int:
+    """Strip embedded knowledge from every release in the workspace.
+
+    ``AgentRelease`` rows are immutable through the ORM (a ``before_update``
+    listener raises), so the sanitizing update is issued as a Core statement,
+    which bypasses the mapper listener. The digest is recomputed with the same
+    algorithm as publication so the frozen release stays internally consistent,
+    and every non-knowledge field is preserved.
+    """
+
+    from app.publication import AgentRelease, snapshot_digest, strip_embedded_knowledge
+
+    releases = session.exec(select(AgentRelease)).all()
+    for release in releases:
+        cleaned = strip_embedded_knowledge(release.snapshot)
+        session.execute(
+            update(AgentRelease)
+            .where(
+                AgentRelease.id == release.id,
+                AgentRelease.workspace_id == release.workspace_id,
+            )
+            .values(
+                snapshot=cleaned,
+                knowledge_index_version_id=None,
+                digest=snapshot_digest(cleaned),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        session.expire(release)
+    return len(releases)
+
+
+def _sanitize_session_snapshots(session: TenantSession) -> int:
+    """Strip embedded knowledge from every runtime session's pinned snapshot."""
+
+    from app.publication import strip_embedded_knowledge
+
+    runtimes = session.exec(select(RuntimeSession)).all()
+    for runtime in runtimes:
+        cleaned = strip_embedded_knowledge(runtime.execution_snapshot)
+        session.execute(
+            update(RuntimeSession)
+            .where(
+                RuntimeSession.id == runtime.id,
+                RuntimeSession.workspace_id == runtime.workspace_id,
+            )
+            .values(execution_snapshot=cleaned, knowledge_index_version_id=None)
+            .execution_options(synchronize_session=False)
+        )
+        session.expire(runtime)
+    return len(runtimes)
 
 
 def _purge_knowledge(
     session: TenantSession,
 ) -> tuple[dict[str, int], dict[str, int]]:
+    """Revoke and remove all customer knowledge for the workspace.
+
+    The revocation boundary is written inside this transaction, so it takes
+    effect at commit and is never cleared by a later non-knowledge purge. Live
+    documents/chunks/jobs are deleted (their uploaded bytes are scheduled for
+    durable cleanup), and every stored index row (copied chunk text, embeddings,
+    document manifests and immutable versions) is removed. Frozen releases and
+    running sessions are sanitized so no snapshot keeps retrievable material.
+    """
+
+    purge_now = utcnow()
+    marker = session.get(WorkspacePurgeMarker, session.workspace_id)
+    if marker is None:
+        marker = WorkspacePurgeMarker(workspace_id=session.workspace_id)
+    marker.knowledge_revoked_at = purge_now
+    marker.updated_at = purge_now
+    session.add(marker)
+
     documents = session.exec(
         select(KnowledgeDocument)
         .order_by(KnowledgeDocument.id)
@@ -468,6 +405,7 @@ def _purge_knowledge(
         .execution_options(populate_existing=True)
     ).all()
     deleted = {"knowledge_jobs": 0, "knowledge_chunks": 0, "knowledge_documents": 0}
+    unlinked: dict[str, int] = {}
     try:
         for document in documents:
             _merge(deleted, delete_document_records(session, document))
@@ -475,7 +413,44 @@ def _purge_knowledge(
         raise HTTPException(
             status_code=503, detail="Source cleanup failed; retry purging knowledge"
         ) from exc
-    return deleted, {}
+
+    # Stored index material: copied chunk text/embeddings, document manifests,
+    # build jobs and immutable versions. Delete children before the rows they
+    # reference so PostgreSQL's immediate foreign keys stay satisfied.
+    index_chunks = session.exec(select(KnowledgeIndexChunk)).all()
+    for row in index_chunks:
+        session.delete(row)
+    deleted["knowledge_index_chunks"] = len(index_chunks)
+
+    index_documents = session.exec(select(KnowledgeIndexDocument)).all()
+    for row in index_documents:
+        session.delete(row)
+    deleted["knowledge_index_documents"] = len(index_documents)
+
+    index_jobs = session.exec(select(KnowledgeIndexJob)).all()
+    for row in index_jobs:
+        session.delete(row)
+    deleted["knowledge_index_jobs"] = len(index_jobs)
+
+    versions = session.exec(select(KnowledgeIndexVersion)).all()
+    for row in versions:
+        session.delete(row)
+    deleted["knowledge_index_versions"] = len(versions)
+    session.flush()
+
+    index = session.get(KnowledgeIndex, session.workspace_id)
+    if index is not None:
+        index.active_version_id = None
+        index.building_job_id = None
+        index.active_version_stale = True
+        index.rebuild_requested = False
+        index.updated_at = purge_now
+        session.add(index)
+
+    # Remove knowledge that outlives the rows it was captured into.
+    unlinked["agent_release_snapshots"] = _sanitize_release_snapshots(session, purge_now)
+    unlinked["runtime_session_snapshots"] = _sanitize_session_snapshots(session)
+    return deleted, unlinked
 
 
 def _purge_all(
@@ -485,6 +460,19 @@ def _purge_all(
 
     deleted: dict[str, int] = {}
     unlinked: dict[str, int] = {}
+
+    # Record the per-workspace webhook boundary inside this transaction so it
+    # takes effect at commit. Delivery intent created at or before the purge
+    # instant is discarded by producers, workers and recovery even when a stale
+    # queue message arrives later. The marker is upserted so repeated purges keep
+    # only the newest boundary and never clear knowledge revocation.
+    purge_now = utcnow()
+    marker = session.get(WorkspacePurgeMarker, session.workspace_id)
+    if marker is None:
+        marker = WorkspacePurgeMarker(workspace_id=session.workspace_id)
+    marker.webhook_cutoff_at = purge_now
+    marker.updated_at = purge_now
+    session.add(marker)
 
     # Request private recording cleanup before call rows are removed. The
     # recording rows keep their workspace and account identity, so deletion can
@@ -504,6 +492,19 @@ def _purge_all(
         scope_deleted, scope_unlinked = purge(session)
         _merge(deleted, scope_deleted)
         _merge(unlinked, scope_unlinked)
+
+    # Durable webhook state. A send whose request may already have left the
+    # worker is reported as in flight, never as cancelled; the caller moves that
+    # key into dispositions so it is not counted as a deleted row. Attempt
+    # history is removed before the jobs it points at, and endpoint
+    # configuration is deliberately preserved.
+    deleted["webhook_in_flight"] = len(
+        session.exec(
+            select(WebhookDeliveryJob).where(WebhookDeliveryJob.status == JOB_RUNNING)
+        ).all()
+    )
+    deleted["webhook_delivery_attempts"] = _delete_rows(session, WebhookDeliveryAttempt)
+    deleted["webhook_delivery_jobs"] = _delete_rows(session, WebhookDeliveryJob)
 
     # Customer activity that is not part of the narrower scopes.
     for key, model in (
@@ -553,24 +554,28 @@ def purge_workspace_data(
     else:
         deleted, unlinked = _purge_all(session)
 
-    index_job = None
     if scope in {"knowledge", "all"}:
-        now = utcnow()
-        touch_index(session, session.workspace_id, now=now)
-        index_job, _created = request_index_build(
-            session,
-            workspace_id=session.workspace_id,
-            requested_by=principal.user.id,
-            reason="workspace_purge",
-            now=now,
-        )
+        # The purge already reset the workspace index pointer and revoked all
+        # prior material. Do not queue a rebuild here: there are no live
+        # sources left to snapshot, and a build that predates the boundary
+        # must never republish revoked material. A document uploaded later
+        # re-arms a fresh build through the normal indexing path.
+        touch_index(session, session.workspace_id, now=utcnow())
     session.commit()
-    if index_job is not None and index_job.status == "queued":
-        publish_index_job(index_job.id, session.workspace_id)
+    dispositions = {
+        key: deleted.pop(key)
+        for key in (
+            "campaign_jobs_cancelled",
+            "campaign_in_flight",
+            "webhook_in_flight",
+        )
+        if key in deleted
+    }
     return PurgeResponse(
         scope=scope,
         deleted=deleted,
         unlinked=unlinked,
+        dispositions=dispositions,
         deleted_total=sum(deleted.values()),
         purged_at=utcnow(),
     )

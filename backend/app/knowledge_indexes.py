@@ -34,7 +34,12 @@ from app.embeddings import (
     current_embedding_identity,
     embed_texts,
 )
-from app.knowledge import CHUNK_OVERLAP_CHARS, CHUNK_TARGET_CHARS
+from app.knowledge import (
+    CHUNK_OVERLAP_CHARS,
+    CHUNK_TARGET_CHARS,
+    knowledge_revoked_at,
+    revoked,
+)
 from app.knowledge_queue import publish_index_job
 from app.models import (
     EMBEDDING_DIMENSIONS,
@@ -639,6 +644,32 @@ def _finalize(
         if version is None:
             return "missing", None
 
+        boundary = knowledge_revoked_at(session)
+        if revoked(version.created_at, boundary) or revoked(job.created_at, boundary):
+            # A purge committed while this build was queued or running. The
+            # snapshotted sources are revoked, so neither mark it ready nor move
+            # the active pointer, and do not queue a replacement that would
+            # snapshot the same revoked sources.
+            _clear_version_rows(session, version.id)
+            version.status = "failed"
+            version.failure_reason = "Knowledge was revoked by a workspace purge"
+            version.failed_at = now
+            version.updated_at = now
+            job.status = "failed"
+            job.error = version.failure_reason
+            job.finished_at = now
+            job.claim_token = None
+            job.locked_by = None
+            job.lease_expires_at = None
+            job.updated_at = now
+            index.building_job_id = None
+            index.updated_at = now
+            session.add(version)
+            session.add(job)
+            session.add(index)
+            session.commit()
+            return "revoked", None
+
         stale = index.source_generation != job.source_generation or not source_still_matches(
             session, manifest
         )
@@ -936,6 +967,12 @@ def activate_version(
 
     if version.status != "ready":
         raise ValueError("Only a ready index version can be activated")
+    boundary = knowledge_revoked_at(session)
+    if revoked(version.created_at, boundary):
+        raise ValueError(
+            "Knowledge was revoked by a workspace purge; this index version "
+            "cannot be activated"
+        )
     index = _locked_index(session, version.workspace_id)
     if index is None:
         index = _get_or_create_index(session, version.workspace_id)

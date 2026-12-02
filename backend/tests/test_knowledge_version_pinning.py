@@ -1,5 +1,8 @@
 """Version pinning, legacy snapshots and embedding-identity enforcement."""
 
+import copy
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import select
@@ -17,17 +20,22 @@ from app.knowledge_indexes import process_index_job, version_references
 from app.knowledge_jobs import process_job
 from app.models import (
     Agent,
+    KnowledgeDocument,
     KnowledgeIndex,
     KnowledgeIndexChunk,
+    KnowledgeIndexDocument,
     KnowledgeIndexJob,
     KnowledgeIndexVersion,
     KnowledgeJob,
     RuntimeSession,
+    WorkspacePurgeMarker,
     utcnow,
 )
-from app.publication import AgentRelease
+from app.publication import AgentRelease, snapshot_digest
 from app.seed import DEMO_WORKSPACE_ID
 from app.services import agent_snapshot
+
+ACME_WORKSPACE_ID = "ws_acme"
 
 AGENT = "hotel-reservation-agent"
 LEGACY_DOCUMENT_ID = "doc_legacy_inline"
@@ -480,3 +488,261 @@ def test_endpoint_model_revision_mismatch_is_explicit_and_never_calls_http(
     assert "model-a" in message
     assert "model-b" in message
     assert len(calls) == 1
+
+
+PHRASE = "Quokka8472zebra"
+PHRASE_TEXT = (
+    f"Revocation canary {PHRASE}. The {PHRASE} refund policy is private to this "
+    "workspace and must disappear from every retrieval path after a knowledge purge."
+)
+ACME_TEXT = "AcmeSecret9753lynx must survive another workspace's purge."
+
+
+def _purge_knowledge_scope(client: TestClient) -> dict:
+    response = client.post(
+        "/api/v1/data/purge",
+        json={"scope": "knowledge", "confirmation": "Inni's workspace"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _hits_text(response) -> str:
+    return " ".join(hit.text for hit in response.results)
+
+
+def _seed_acme_knowledge(engine) -> None:
+    """Create an untouched second-workspace document, version, release and session."""
+
+    with TenantSession(engine, workspace_id=ACME_WORKSPACE_ID) as session:
+        session.add(
+            Agent(id="agent_acme_keep", workspace_id=ACME_WORKSPACE_ID, name="Acme Keep")
+        )
+        session.add(
+            KnowledgeDocument(
+                id="doc_acme_keep",
+                workspace_id=ACME_WORKSPACE_ID,
+                name="Acme Keep",
+                content=ACME_TEXT,
+                size_bytes=len(ACME_TEXT.encode("utf-8")),
+                chunks_count=1,
+                tokens_count=6,
+                status="indexed",
+            )
+        )
+        session.add(
+            KnowledgeIndexVersion(
+                id="kiv_acme_keep",
+                workspace_id=ACME_WORKSPACE_ID,
+                status="ready",
+                provider="lexical",
+                model="lexical",
+                dimensions=768,
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+        )
+        session.add(
+            KnowledgeIndexDocument(
+                id="kid_acme_keep",
+                workspace_id=ACME_WORKSPACE_ID,
+                version_id="kiv_acme_keep",
+                source_document_id="doc_acme_keep",
+                name="Acme Keep",
+                chunks_count=1,
+            )
+        )
+        session.add(
+            KnowledgeIndexChunk(
+                workspace_id=ACME_WORKSPACE_ID,
+                version_id="kiv_acme_keep",
+                index_document_id="kid_acme_keep",
+                source_document_id="doc_acme_keep",
+                ordinal=0,
+                text=ACME_TEXT,
+                tokens=6,
+            )
+        )
+        session.add(
+            AgentRelease(
+                id="rel_acme_keep",
+                workspace_id=ACME_WORKSPACE_ID,
+                agent_id="agent_acme_keep",
+                label="Acme keep",
+                digest="0" * 64,
+                knowledge_index_version_id="kiv_acme_keep",
+                snapshot={
+                    "schema": 2,
+                    "knowledge_index_version_id": "kiv_acme_keep",
+                    "documents": [{"name": "Acme Keep"}],
+                    "chunks": [{"text": ACME_TEXT}],
+                    "agent": {"name": "Acme Keep"},
+                    "providers": {"llm": None, "speech": None},
+                    "tools": [],
+                },
+                created_by="usr_inni",
+                created_at=utcnow(),
+            )
+        )
+        session.commit()
+
+
+def test_purge_revokes_knowledge_across_draft_releases_and_sessions(
+    client: TestClient, engine
+) -> None:
+    _attach_llm_connection(client)
+    _create_document(client, PHRASE_TEXT)
+    assert _run_document_jobs(engine)[0]["status"] == "completed"
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    version1 = _active_version(engine)
+
+    # Older release pinned to version1; a session opened before the purge.
+    release1 = client.post(f"/api/v1/agents/{AGENT}/publish", json={"label": "older"})
+    assert release1.status_code == 201, release1.text
+    release1_id = release1.json()["id"]
+    assert release1.json()["knowledge_index_version_id"] == version1.id
+
+    started_before = client.post(
+        "/api/v1/runtime/sessions", json={"agent_id": AGENT, "preview": True}
+    )
+    assert started_before.status_code == 201, started_before.text
+    session1_id = started_before.json()["id"]
+
+    # Newer, current release pinned to version2.
+    assert client.post("/api/v1/knowledge/indexes/build", json={}).status_code == 202
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    version2 = _active_version(engine)
+    assert version2.id != version1.id
+    release2 = client.post(f"/api/v1/agents/{AGENT}/publish", json={"label": "current"})
+    assert release2.status_code == 201, release2.text
+    release2_id = release2.json()["id"]
+    assert release2.json()["knowledge_index_version_id"] == version2.id
+
+    _seed_acme_knowledge(engine)
+
+    # Baseline: the phrase is retrievable through every path before the purge.
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        release1_row = session.get(AgentRelease, release1_id)
+        session1_row = session.get(RuntimeSession, session1_id)
+        assert release1_row is not None and session1_row is not None
+        pre_release1 = copy.deepcopy(release1_row.snapshot)
+        pre_session1 = copy.deepcopy(session1_row.execution_snapshot)
+        assert session1_row.knowledge_index_version_id == version1.id
+
+        assert PHRASE in _hits_text(search_knowledge(session, PHRASE))
+        with execution_config(pre_release1):
+            assert PHRASE in _hits_text(search_knowledge(session, PHRASE))
+        with execution_config(pre_session1):
+            assert PHRASE in _hits_text(search_knowledge(session, PHRASE))
+
+    body = _purge_knowledge_scope(client)
+    assert body["deleted"]["knowledge_index_versions"] >= 2
+    assert body["deleted"]["knowledge_index_chunks"] >= 1
+    assert body["deleted"]["knowledge_index_documents"] >= 1
+    assert body["deleted"]["knowledge_documents"] >= 1
+
+    # Start sessions from the sanitized current and older releases after purge.
+    current_started = client.post(
+        "/api/v1/runtime/sessions",
+        json={"agent_id": AGENT, "release_id": release2_id, "preview": True},
+    )
+    assert current_started.status_code == 201, current_started.text
+    older_started = client.post(
+        "/api/v1/runtime/sessions",
+        json={"agent_id": AGENT, "release_id": release1_id, "preview": True},
+    )
+    assert older_started.status_code == 201, older_started.text
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        # No stored index material remains.
+        assert session.exec(select(KnowledgeIndexChunk)).all() == []
+        assert session.exec(select(KnowledgeIndexDocument)).all() == []
+        assert session.exec(select(KnowledgeIndexVersion)).all() == []
+        index = session.get(KnowledgeIndex, DEMO_WORKSPACE_ID)
+        assert index is not None
+        assert index.active_version_id is None
+        assert index.building_job_id is None
+        assert index.active_version_stale is True
+        assert index.rebuild_requested is False
+
+        # Frozen releases are sanitized, digest-consistent, config preserved.
+        for release in session.exec(select(AgentRelease)).all():
+            frozen = json.dumps(release.snapshot)
+            assert PHRASE not in frozen
+            assert "chunks" not in release.snapshot
+            assert "documents" not in release.snapshot
+            assert "knowledge_index" not in release.snapshot
+            assert "knowledge_index_version_id" not in release.snapshot
+            assert release.knowledge_index_version_id is None
+            assert release.digest == snapshot_digest(release.snapshot)
+            assert release.snapshot.get("agent")
+            assert release.snapshot.get("providers") is not None
+            assert "tools" in release.snapshot
+
+        # Existing session snapshots are sanitized and retrieve nothing.
+        session1_row = session.get(RuntimeSession, session1_id)
+        assert session1_row is not None
+        assert PHRASE not in json.dumps(session1_row.execution_snapshot)
+        assert "chunks" not in session1_row.execution_snapshot
+        assert session1_row.knowledge_index_version_id is None
+
+        # (a) draft search
+        assert search_knowledge(session, PHRASE).results == []
+        # (d) the pre-purge session snapshot (still unsanitized) is revoked too
+        with execution_config(pre_session1):
+            assert search_knowledge(session, PHRASE).results == []
+        # legacy schema-1 inline knowledge is not served once a boundary exists
+        agent = session.get(Agent, AGENT)
+        assert agent is not None
+        with execution_config(_legacy_schema1_snapshot(agent)):
+            legacy = search_knowledge(session, "legacy zephyr refunds", agent_id=AGENT)
+            assert legacy.results == []
+
+        # (b)/(c) sessions started from the sanitized current/older releases
+        for started in (current_started, older_started):
+            runtime = session.get(RuntimeSession, started.json()["id"])
+            assert runtime is not None
+            assert runtime.knowledge_index_version_id is None
+            assert PHRASE not in json.dumps(runtime.execution_snapshot)
+            with execution_config(runtime.execution_snapshot):
+                assert search_knowledge(session, PHRASE, agent_id=AGENT).results == []
+
+    # Cross-workspace isolation: the second workspace is untouched.
+    with TenantSession(engine, workspace_id=ACME_WORKSPACE_ID) as session:
+        assert session.get(KnowledgeDocument, "doc_acme_keep") is not None
+        assert session.get(KnowledgeIndexVersion, "kiv_acme_keep") is not None
+        assert len(session.exec(select(KnowledgeIndexChunk)).all()) == 1
+        acme_release = session.get(AgentRelease, "rel_acme_keep")
+        assert acme_release is not None
+        assert acme_release.knowledge_index_version_id == "kiv_acme_keep"
+        assert ACME_TEXT in json.dumps(acme_release.snapshot)
+        assert session.get(WorkspacePurgeMarker, ACME_WORKSPACE_ID) is None
+
+
+def test_purge_marks_revocation_boundary_and_allows_new_knowledge(
+    client: TestClient, engine
+) -> None:
+    _create_document(client, PHRASE_TEXT)
+    _run_document_jobs(engine)
+    _run_index_jobs(engine)
+
+    _purge_knowledge_scope(client)
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        marker = session.get(WorkspacePurgeMarker, DEMO_WORKSPACE_ID)
+        assert marker is not None
+        assert marker.knowledge_revoked_at is not None
+
+    new_document_id = _create_document(
+        client,
+        "NarwhalPIN3141zebra is the new post-purge knowledge that must be found.",
+    )
+    assert new_document_id
+    assert _run_document_jobs(engine)[0]["status"] == "completed"
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        results = search_knowledge(session, "NarwhalPIN3141zebra")
+        assert results.results
+        assert "NarwhalPIN3141zebra" in _hits_text(results)
+        # The revoked pre-purge phrase stays gone.
+        assert search_knowledge(session, PHRASE).results == []

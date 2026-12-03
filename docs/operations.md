@@ -9,10 +9,11 @@ changes are a deployment-wide authority designated by either the first-owner
 `/setup` claim (a one-time, host-issued code bound to an immutable user id) or
 the `ONEONE_LICENSE_ADMIN_EMAILS` allowlist. Production fails closed with
 `503 admin_unconfigured` while neither path is configured. Bootstrap environment
-variables remain optional development provisioning, not the setup flow. The full
-guided setup wizard (HTTPS, providers, number routing, diagnostic call) is a
-later milestone; the claim page only records the administrator and lists next
-steps.
+variables remain optional development provisioning, not the setup flow. After the
+claim, `/setup` becomes a guided installation wizard that derives each step from
+server state: public HTTPS configuration and pass admission, the published
+release's provider readiness, verified number routing, and an observed inbound
+diagnostic call. See Installation administration below.
 
 The browser calls same-origin `/api/v1`. Only Caddy publishes ports in Compose; PostgreSQL,
 Redis, backend HTTP and management routes remain private. Set the public hostname/origin
@@ -814,9 +815,39 @@ account's immutable user id are stored. The code expires
 (`ONEONE_INSTALLATION_SETUP_CODE_TTL_MINUTES`, default 60) and reissuing a code
 invalidates the outstanding one for that account. Deliver it privately, open
 `/setup` while signed in as that account, select an owned workspace, and claim.
-Concurrent submissions produce exactly one winner. After the claim the page
-shows the next steps; see [LICENSING.md](LICENSING.md) for the full lifecycle
-and recovery, including clearing the binding with trusted host access.
+Concurrent submissions produce exactly one winner. After the claim the same
+page becomes the guided wizard. It is available only to the interactive
+deployment administrator and derives progress from server state, so a refresh
+or restart resumes where the installation actually is:
+
+1. **HTTPS and pass** — verifies that `ONEONE_CORS_ORIGINS` includes the browser
+   origin, `ONEONE_ALLOWED_HOSTS` allows the frontend and Twilio callback and
+   media hosts, and secure cookies are enabled. A `ONEONE_TELEPHONY_MEDIA_URL`
+   override must be a `wss://` URL without credentials, a query, or a fragment.
+   The server checks reachability of the frontend and callback origins. The
+   diagnostic call verifies access from Twilio. Activate or renew with the
+   existing license endpoints.
+2. **Providers and release** — selects an agent, shows the connections and
+   models pinned in the published release, and checks its voice readiness.
+   Run **Test connection** in **Settings > AI connections** for each pinned
+   provider before routing a number. Test a connection again after rotating
+   its credentials. Publish the release that will take the call.
+3. **Number and call** — route a verified Twilio number to a call-ready published
+   agent. Replacing a live route requires confirmation of its current assignment.
+   Select **Start diagnostic**, dial the number, and enter the displayed keypad
+   code including both `#` keys. Ask the agent a question, listen to the reply,
+   hang up, and select **Check for the call**. The code expires after ten minutes.
+   Setup verifies a recognized caller turn and Twilio's acknowledgement of reply
+   playback on the selected number and release. Selections and the pending
+   diagnostic survive a refresh.
+
+Wizard status is `GET /api/v1/installation/wizard`, reachability is
+`POST /api/v1/installation/wizard/https-check`, routing is
+`POST /api/v1/installation/wizard/route`, and diagnostic initiation is
+`POST /api/v1/installation/wizard/diagnostic`. Provider credentials are entered in
+Settings > AI connections; activation tokens and provider secrets never appear
+in wizard status, URLs, or logs. See [LICENSING.md](LICENSING.md) for the full
+lifecycle and recovery, including clearing the binding with trusted host access.
 
 `ONEONE_LICENSE_ADMIN_EMAILS` remains supported as a JSON array of designated
 administrator addresses for existing installations and recovery:

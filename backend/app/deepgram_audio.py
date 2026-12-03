@@ -179,8 +179,9 @@ async def stream_deepgram(
     speech_active = False
     # One policy decides barge-in and turn admission for both Nova and Flux.
     speech_policy = CallerSpeechPolicy()
-    assistant_spoken_text = ""
-    playback_started_at: float | None = None
+    assistant_echo_text = ""
+    assistant_spoken_parts: list[str] = []
+    estimated_playback_end: float | None = None
     playback_completed_at: float | None = None
     playback_audio_seconds = 0.0
     expects_playback_ack = getattr(io, "expects_playback_ack", False)
@@ -229,11 +230,15 @@ async def stream_deepgram(
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
     async def send_audio(data: bytes):
-        nonlocal playback_pending, playback_audio_seconds
+        nonlocal playback_pending, playback_audio_seconds, estimated_playback_end
         async with lock:
             if not suppress_audio and not terminal_playback_stopped:
                 playback_pending = True
-                playback_audio_seconds += len(data) / 32_000  # 16 kHz mono PCM16
+                duration = len(data) / 32_000  # 16 kHz mono PCM16
+                playback_audio_seconds += duration
+                now = time.monotonic()
+                # A new chunk extends the queue or starts after a synthesis gap.
+                estimated_playback_end = max(now, estimated_playback_end or now) + duration
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
 
     def playback_state(now: float) -> tuple[bool, float | None]:
@@ -249,17 +254,17 @@ async def stream_deepgram(
         report = playback.report(last)
         if report is not None:
             return False, report.confirmed_at if report.status == FINISHED else None
-        if playback_started_at is None or not playback_pending:
+        if estimated_playback_end is None or not playback_pending:
             return False, None
-        estimated_end = playback_started_at + playback_audio_seconds
-        if now < estimated_end:
+        if now < estimated_playback_end:
             return True, None
         if expects_playback_ack and playback_completed_at is not None:
-            # Streaming gaps can push playback past the PCM duration estimate.
-            ack_deadline = max(estimated_end, playback_completed_at) + _PLAYBACK_ACK_TIMEOUT_SECONDS
+            ack_deadline = (
+                max(estimated_playback_end, playback_completed_at) + _PLAYBACK_ACK_TIMEOUT_SECONDS
+            )
             if now < ack_deadline:
                 return True, None
-        return False, estimated_end
+        return False, estimated_playback_end
 
     headers = {"Authorization": f"Token {config['key']}"}
     stt_parameters = {"model": stt_model, "encoding": "linear16", "sample_rate": 16000}
@@ -408,22 +413,25 @@ async def stream_deepgram(
                 if synthesizing or playback_pending:
                     # Record what the caller had heard when the reply stopped.
                     # The acknowledgment below refines the position if it
-                    # arrives; the elapsed estimate covers clients that never
+                    # arrives. The queue estimate covers clients that never
                     # acknowledge playback.
-                    interrupted_text = assistant_spoken_text.strip()
                     total_ms = round(playback_audio_seconds * 1000)
-                    if interrupted_text:
-                        elapsed_ms = (
-                            round((time.monotonic() - playback_started_at) * 1000)
-                            if playback_started_at is not None
-                            else total_ms
+                    if assistant_spoken_parts:
+                        remaining_seconds = (
+                            max(0.0, estimated_playback_end - time.monotonic())
+                            if estimated_playback_end is not None
+                            else 0.0
                         )
                         interruption_ack.clear()
                         interrupted_reply = InterruptedReply(
-                            text=interrupted_text,
+                            text=" ".join(assistant_spoken_parts),
                             total_ms=total_ms,
-                            estimated_ms=min(max(0, elapsed_ms), total_ms),
-                            playback_id=playback.last if playback_started_at is not None else None,
+                            estimated_ms=round(
+                                max(0.0, playback_audio_seconds - remaining_seconds) * 1000
+                            ),
+                            playback_id=(
+                                playback.last if estimated_playback_end is not None else None
+                            ),
                             synthesis_complete=not synthesizing,
                         )
                 if not (synthesizing or playback_pending or turn_running):
@@ -578,7 +586,7 @@ async def stream_deepgram(
                         end_of_utterance=end,
                         playback_active=active,
                         playback_ended_at=ended_at,
-                        assistant_text=assistant_spoken_text,
+                        assistant_text=assistant_echo_text,
                         now=now,
                     )
 
@@ -675,14 +683,14 @@ async def stream_deepgram(
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
-                nonlocal playback_started_at, playback_audio_seconds
+                nonlocal estimated_playback_end, playback_audio_seconds
                 async for raw in tts:
                     if isinstance(raw, bytes):
                         if not suppress_audio and not terminal_playback_stopped:
                             if not speaking:
                                 speaking = True
                                 playback_id = playback.begin()
-                                playback_started_at = time.monotonic()
+                                estimated_playback_end = time.monotonic()
                                 playback_audio_seconds = 0.0
                                 if turn_started_at is not None:
                                     logger.info(
@@ -713,7 +721,7 @@ async def stream_deepgram(
                     ):
                         speaking = True
                         playback_id = playback.begin()
-                        playback_started_at = time.monotonic()
+                        estimated_playback_end = time.monotonic()
                         playback_audio_seconds = 0.0
                         started_event: dict = {
                             "type": "audio.started",
@@ -749,7 +757,7 @@ async def stream_deepgram(
 
             async def run_turn(text):
                 nonlocal turn_started_at, turn_counter, current_turn_id
-                nonlocal assistant_spoken_text, playback_started_at, playback_completed_at
+                nonlocal assistant_echo_text, estimated_playback_end, playback_completed_at
                 nonlocal playback_audio_seconds
                 nonlocal interrupted_reply
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
@@ -787,8 +795,9 @@ async def stream_deepgram(
                 turn_counter += 1
                 turn_id = f"t{turn_counter}"
                 current_turn_id = turn_id
-                assistant_spoken_text = ""
-                playback_started_at = None
+                assistant_echo_text = ""
+                assistant_spoken_parts.clear()
+                estimated_playback_end = None
                 playback_completed_at = None
                 playback_audio_seconds = 0.0
                 started_at = time.monotonic()
@@ -797,12 +806,12 @@ async def stream_deepgram(
                 spoken_reply = StreamingSpeechText()
 
                 async def speak(piece: str) -> None:
-                    nonlocal unflushed_tts, assistant_spoken_text
-                    if piece.strip() and not suppress_audio and not terminal_playback_stopped:
+                    nonlocal unflushed_tts, assistant_echo_text
+                    spoken_piece = piece.strip()
+                    if spoken_piece and not suppress_audio and not terminal_playback_stopped:
                         await check_provider_access()
-                        assistant_spoken_text = (
-                            f"{assistant_spoken_text} {piece}".strip()[-2000:]
-                        )
+                        assistant_spoken_parts.append(spoken_piece)
+                        assistant_echo_text = f"{assistant_echo_text} {spoken_piece}"[-2000:]
                         unflushed_tts = True
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
@@ -905,7 +914,8 @@ async def stream_deepgram(
             greeting = speech_text(greeting).strip()
             if greeting and payload["turn_count"] == 0:
                 current_turn_id = "greeting"
-                assistant_spoken_text = greeting
+                assistant_spoken_parts.append(greeting)
+                assistant_echo_text = greeting[-2000:]
                 unflushed_tts = True
                 await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))
                 await flush_tts()

@@ -245,6 +245,7 @@ def test_latency_probe(client, monkeypatch):
     from benchmark_voice import FRAME_BYTES, benchmark
 
     from app.deepgram_audio import stream_deepgram
+    from app.playback import PlaybackTracker
     from app.voice_pipeline import pipecat_turn_events
 
     # Exercise the worker's turn runner through the public audio route while
@@ -260,8 +261,20 @@ def test_latency_probe(client, monkeypatch):
         json={"llm_connection_id": llm["id"], "speech_connection_id": speech["id"]},
     ).raise_for_status()
     client.patch(
-        f"/api/v1/agents/{AGENT}", json={"voice_id": "flux-haley-en"}
+        f"/api/v1/agents/{AGENT}",
+        json={"voice_id": "flux-haley-en", "greeting": "Welcome. How can I help?"},
     ).raise_for_status()
+
+    acknowledgments = []
+    confirm = PlaybackTracker.confirm
+
+    def record_ack(tracker, playback_id, status, **kwargs):
+        accepted = confirm(tracker, playback_id, status, **kwargs)
+        if accepted:
+            acknowledgments.append((playback_id, status, kwargs["played_ms"]))
+        return accepted
+
+    monkeypatch.setattr(PlaybackTracker, "confirm", record_ack)
 
     class Socket:
         def __init__(self, *args, **kwargs):
@@ -333,6 +346,11 @@ def test_latency_probe(client, monkeypatch):
                 origin=origin, agent=AGENT, published=False, turns=20, calls=1, target_ms=1200
             )
             assert asyncio.run(benchmark(args, [b"\x00\x02" * (FRAME_BYTES // 2)] * 6))
+            assert len({reply_id for reply_id, _, _ in acknowledgments}) == args.turns + 1
+            assert all(
+                status == "finished" and played_ms > 0
+                for _, status, played_ms in acknowledgments
+            )
         finally:
             server.should_exit = True
             worker.join(10)

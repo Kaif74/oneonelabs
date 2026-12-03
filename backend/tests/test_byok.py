@@ -540,7 +540,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
     "prior_reply",
     [
         "none", "greeting", "generating", "pending_greeting", "delayed_ack",
-        "overdue_ack", "expired_ack", "duplicate", "echo_ack",
+        "overdue_ack", "expired_ack", "duplicate", "echo_ack", "long_gap_long_reply",
     ],
 )
 def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply):
@@ -553,12 +553,15 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
         }
         delayed_ack = prior_reply == "delayed_ack"
         duplicate = prior_reply == "duplicate"
+        long_gap = prior_reply == "long_gap_long_reply"
         incoming = asyncio.Queue()
         played = []
         flushes = 0
         stt = asyncio.Queue()
         note = None
-        audio = b"\x01\x02" * (16000 if delayed_ack or overdue_ack else 1)
+        audio = b"\x01\x02" * (16000 if delayed_ack or overdue_ack or long_gap else 1)
+        first_sentence = "The first sentence marks the start."
+        last_sentence = "The final sentence must stay unheard."
         now = 100.0
 
         def report(event, status, played_ms, *, exact=True):
@@ -584,7 +587,7 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             }))
 
         class IO:
-            expects_playback_ack = delayed_ack or echo_ack or overdue_ack or expired_ack
+            expects_playback_ack = delayed_ack or echo_ack or overdue_ack or expired_ack or long_gap
 
             async def send_json(self, event):
                 nonlocal now
@@ -594,6 +597,11 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                         final_transcript("Bye")
                     elif flushes == 1 and (overdue_ack or expired_ack):
                         now += 10 if expired_ack else 2
+                        final_transcript("Bye")
+                    elif flushes == 1 and long_gap:
+                        # The first second played at t=100 and the remaining eight
+                        # start at t=108. The old deadline was t=114.
+                        now += 7
                         final_transcript("Bye")
                     elif echo_ack and flushes == 1:
                         report(event, "finished", 1)
@@ -610,6 +618,8 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                         )
                     elif overdue_ack:
                         report(event, "cleared", 1000, exact=False)
+                    elif long_gap:
+                        report(event, "cleared", 8000)
                 elif event["type"] == "audio.started" and duplicate and flushes == 1:
                     final_transcript("First request")
                     await asyncio.sleep(0.01)  # Let recognition process the replay mid-synthesis.
@@ -619,6 +629,9 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                     final_transcript("Bye")
 
             async def send_bytes(self, data):
+                nonlocal now
+                if long_gap and not played:
+                    now += 8
                 played.append(data)
 
             async def receive(self):
@@ -634,7 +647,7 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                             "text": json.dumps({
                                 "type": "user_message",
                                 "text": "First request"
-                                if prior_reply in {"generating", "duplicate"}
+                                if prior_reply in {"generating", "duplicate", "long_gap_long_reply"}
                                 else "Bye",
                             }),
                         }
@@ -669,11 +682,18 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                     # Give the receive task a chance to process Flushed before audio arrives.
                     await asyncio.sleep(0.01)
                     self.queue.put_nowait(audio)
+                    if long_gap and flushes == 1:
+                        self.queue.put_nowait(audio * 8)
                     self.queue.put_nowait('{"type":"SpeechMetadata"}')
 
         async def events(_engine, _session_id, _workspace_id, text, **kwargs):
             nonlocal note
             if text == "First request":
+                if long_gap:
+                    for piece in [first_sentence, "A middle sentence. " * 130, last_sentence]:
+                        yield {"type": "assistant.delta", "text": piece + " "}
+                    yield {"type": "assistant.completed", "session_status": "active"}
+                    return
                 if duplicate:
                     yield {"type": "assistant.delta", "text": "The first answer."}
                     yield {"type": "assistant.completed", "session_status": "active"}
@@ -690,7 +710,7 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
         monkeypatch.setattr("app.deepgram_audio.connect", Socket)
         monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
         monkeypatch.setattr("app.deepgram_audio.build_silero_gate", lambda: None)
-        if overdue_ack or expired_ack:
+        if overdue_ack or expired_ack or long_gap:
             monkeypatch.setattr("app.deepgram_audio.time", SimpleNamespace(monotonic=lambda: now))
         transcript = (
             [{"role": "agent", "text": "Hello. Second phrase."}] if interrupt_greeting else []
@@ -712,6 +732,11 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             assert flushes == 2
             assert played == ["interrupted", "completed", *expected]
             assert "before any complete phrase played" in note
+        elif long_gap:
+            assert flushes == 2
+            assert played == [*([audio] * 9), "completed", "interrupted", *expected]
+            assert f'heard up to: "{first_sentence}' in note
+            assert last_sentence not in note
         elif echo_ack or expired_ack:
             assert flushes == 2
             assert played == [*expected, *expected]

@@ -42,6 +42,17 @@ def read_frames(path):
     return frames
 
 
+async def acknowledge_playback(ws, playback_id, audio_bytes):
+    """Report completed PCM consumption by the headless client."""
+    if playback_id:
+        await ws.send(json.dumps({
+            "type": "playback",
+            "playback_id": playback_id,
+            "status": "finished",
+            "played_ms": round(audio_bytes / (16000 * 2) * 1000),
+        }))
+
+
 async def measure_turn(ws, frames, *, turn_index: int | None = None):
     """Measure one ordinary turn and return correlated stage timings.
 
@@ -94,21 +105,18 @@ async def measure_turn(ws, frames, *, turn_index: int | None = None):
                 else:
                     payload = json.loads(raw)
                     kind = payload["type"]
+                    if kind == "audio.interrupted" and not transcript:
+                        # This interruption belongs to the previous turn.
+                        continue
                     if payload.get("turn_id"):
                         turn_id = payload["turn_id"]
                     if kind == "audio.started":
                         playback_id = payload.get("playback_id")
                     elif payload.get("playback_id") and playback_id is None:
-                        # Completion/interruption may echo the id if the start
-                        # event was missed; never replace the current reply id
-                        # with a stale one from a pre-turn interrupt.
+                        # Completion/interruption may echo the id if the start event was missed.
                         playback_id = payload["playback_id"]
                     if payload.get("generation") is not None:
                         generation = payload["generation"]
-                    if kind == "audio.interrupted" and not transcript:
-                        # The server can clear the previous turn's queued playback
-                        # before dispatching this turn's transcript.
-                        continue
                     if kind in {"error", "session.ended"}:
                         raise RuntimeError(f"Turn ended unexpectedly ({kind})")
                     if kind == "audio.interrupted":
@@ -130,6 +138,9 @@ async def measure_turn(ws, frames, *, turn_index: int | None = None):
                             )
                         timings["audio_completed"] = round(
                             (received - speech_end) * 1000, 2
+                        )
+                        await acknowledge_playback(
+                            ws, payload.get("playback_id") or playback_id, audio_bytes
                         )
                         return {
                             **timings,
@@ -206,10 +217,12 @@ async def benchmark(args, frames):
                             clock = asyncio.get_running_loop().time
                             ready_at = clock()
                             greeting = None
+                            audio_bytes = 0
                             while True:
                                 raw = await ws.recv()
                                 received = clock()
                                 if isinstance(raw, bytes):
+                                    audio_bytes += len(raw)
                                     continue
                                 payload = json.loads(raw)
                                 kind = payload["type"]
@@ -223,11 +236,14 @@ async def benchmark(args, frames):
                                         ),
                                     }
                                 elif kind == "audio.completed":
+                                    playback_id = payload.get("playback_id")
                                     if greeting is not None:
+                                        playback_id = playback_id or greeting["playback_id"]
                                         greeting["audio_completed"] = round(
                                             (received - ready_at) * 1000, 2
                                         )
                                         greetings.append(greeting)
+                                    await acknowledge_playback(ws, playback_id, audio_bytes)
                                     break
                                 elif kind in {"error", "session.ended"}:
                                     raise RuntimeError("Greeting failed")

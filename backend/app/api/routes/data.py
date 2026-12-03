@@ -23,6 +23,7 @@ from app.knowledge_jobs import delete_document_records
 from app.models import (
     AnalyticsDaily,
     Call,
+    CallRecordingPolicy,
     CampaignAttempt,
     CampaignDispatchJob,
     Conversation,
@@ -35,6 +36,7 @@ from app.models import (
     KnowledgeIndexJob,
     KnowledgeIndexVersion,
     OutboundCampaign,
+    RecordingConsentEvent,
     RuntimeSession,
     ToolCall,
     WebhookDelivery,
@@ -515,6 +517,28 @@ def _purge_all(
         ("tool_calls", ToolCall),
     ):
         deleted[key] = deleted.get(key, 0) + _delete_rows(session, model)
+
+    # Recording policies and consent evidence are anchored to their call row.
+    # Once the calls are gone no row may keep pointing at deleted history: the
+    # policy carries disclosure/consent material and the evidence rows carry
+    # consent facts, so both are removed for the calls this purge deleted. The
+    # recorded media itself keeps its own asynchronous deletion workflow.
+    session.flush()
+    live_call_ids = set(session.exec(select(Call.id)).all())
+    purged_policies = 0
+    for policy in session.exec(select(CallRecordingPolicy)).all():
+        if policy.call_id not in live_call_ids:
+            session.delete(policy)
+            purged_policies += 1
+    if purged_policies:
+        deleted["call_recording_policies"] = purged_policies
+    purged_events = 0
+    for consent_event in session.exec(select(RecordingConsentEvent)).all():
+        if consent_event.call_id not in live_call_ids:
+            session.delete(consent_event)
+            purged_events += 1
+    if purged_events:
+        deleted["recording_consent_events"] = purged_events
 
     return deleted, unlinked
 

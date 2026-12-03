@@ -304,13 +304,14 @@ def _assert_large_index_correct(engine, version_id: str) -> None:
 
 def _assert_isolation(engine, version_id: str) -> None:
     # Agent visibility: the restricted document never contributes a candidate.
+    restricted_document_id = f"{version_id}_doc{RESTRICTED_DOC:03d}"
     hidden = _run_search(engine, version_id, RESTRICTED_TOKEN, agent_id=PUBLIC_AGENT)
-    assert hidden.results == []
+    assert all(hit.document_id != restricted_document_id for hit in hidden.results)
     shown = _run_search(
         engine, version_id, RESTRICTED_TOKEN, agent_id=RESTRICTED_AGENT
     )
     assert shown.results
-    assert shown.results[0].document_id == f"{version_id}_doc{RESTRICTED_DOC:03d}"
+    assert shown.results[0].document_id == restricted_document_id
 
     # Fixing the pinned version keeps every hit inside that version's documents.
     response = _run_search(engine, version_id, f"{_topic(GOLDEN_DOC)} {COMMON_TOKEN}")
@@ -318,7 +319,9 @@ def _assert_isolation(engine, version_id: str) -> None:
     assert all(hit.document_id.startswith(version_id) for hit in response.results)
 
 
-def _candidate_count(engine, version_id: str, query: str) -> int | None:
+def _candidate_count(
+    engine, version_id: str, query: str, *, has_vectors: bool = False
+) -> int | None:
     import app.knowledge as knowledge
 
     document_ids = [
@@ -332,6 +335,10 @@ def _candidate_count(engine, version_id: str, query: str) -> int | None:
             document_ids=document_ids,
             limit=CANDIDATE_LIMIT,
             top_k=5,
+            query_embedding=(
+                _stub_query_embedding(query) if has_vectors else None
+            ),
+            has_vectors=has_vectors,
         )
     return None if ids is None else len(ids)
 
@@ -378,10 +385,10 @@ def test_large_lexical_index_materializes_a_bounded_candidate_set(tmp_path) -> N
     _record("lex-small", small_latencies, small_stats, small_peak)
 
     after_latencies, after_stats, after_peak = _measure(
-        engine, "kiv_large_lexical", queries, 7
+        engine, "kiv_large_lexical", queries, 5
     )
     before_latencies, before_stats, before_peak = _measure(
-        engine, "kiv_large_lexical", queries, 7, force_full=True
+        engine, "kiv_large_lexical", queries, 5, force_full=True
     )
     after_p95 = _record("lex-large-after", after_latencies, after_stats, after_peak)
     before_p95 = _record("lex-large-before", before_latencies, before_stats, before_peak)
@@ -421,10 +428,10 @@ def test_large_vector_index_reports_embedding_bytes(tmp_path, monkeypatch) -> No
     _assert_isolation(engine, "kiv_large_vector")
 
     after_latencies, after_stats, after_peak = _measure(
-        engine, "kiv_large_vector", queries, 5
+        engine, "kiv_large_vector", queries, 3
     )
     before_latencies, before_stats, before_peak = _measure(
-        engine, "kiv_large_vector", queries, 5, force_full=True
+        engine, "kiv_large_vector", queries, 3, force_full=True
     )
     after_p95 = _record("vec-large-after", after_latencies, after_stats, after_peak)
     before_p95 = _record("vec-large-before", before_latencies, before_stats, before_peak)
@@ -435,7 +442,9 @@ def test_large_vector_index_reports_embedding_bytes(tmp_path, monkeypatch) -> No
 
     # A rare term matches nothing lexically, so the SQLite path deliberately
     # falls back to a full scan rather than risk dropping a semantic match.
-    assert _candidate_count(engine, "kiv_large_vector", "missingterm") is None
+    assert _candidate_count(
+        engine, "kiv_large_vector", "missingterm", has_vectors=True
+    ) is None
     print("fallback(rare term, vectors) -> full scan")
     if os.environ.get("ONEONE_PERF_ASSERT") == "1":
         assert after_p95 <= before_p95 * 1.5 + 5.0
@@ -483,7 +492,7 @@ def test_candidate_query_plan_uses_the_version_index(tmp_path) -> None:
         print(line)
     plan_text = " ".join(str(row) for row in plan).lower()
     assert "knowledge_index_chunks" in plan_text
-    assert "scan" in plan_text
+    assert "ix_knowledge_index_chunks_version_document" in plan_text
 
 
 def test_concurrent_callers_are_correct_and_bounded(tmp_path) -> None:

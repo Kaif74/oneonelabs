@@ -6,12 +6,14 @@ from app.core.db import TenantSession
 from app.models import (
     Agent,
     Call,
+    CallRecordingPolicy,
     CampaignAttempt,
     CampaignContact,
     CampaignDispatchJob,
     CampaignDispatchRun,
     Conversation,
     OutboundCampaign,
+    RecordingConsentEvent,
     User,
     Workspace,
     WorkspacePurgeMarker,
@@ -686,4 +688,55 @@ def test_knowledge_purge_records_revocation_without_clearing_webhook_cutoff(
         assert marker is not None
         assert marker.knowledge_revoked_at is not None
         assert marker.webhook_cutoff_at is not None
+
+
+def test_full_purge_removes_call_anchored_recording_rows(
+    client: TestClient, engine: Engine
+) -> None:
+    """A full purge must not leave policies/consent evidence pointing at calls."""
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        session.add(
+            Call(
+                id="call_purge_recording",
+                workspace_id=DEMO_WORKSPACE_ID,
+                phone_number_id="pn_01",
+                to_number="4155557777",
+                status="completed",
+            )
+        )
+        session.add(
+            CallRecordingPolicy(
+                id="crp_purge_recording",
+                workspace_id=DEMO_WORKSPACE_ID,
+                call_id="call_purge_recording",
+                phone_number_id="pn_01",
+                status="withdrawn",
+            )
+        )
+        session.add(
+            RecordingConsentEvent(
+                id="rce_purge_recording",
+                workspace_id=DEMO_WORKSPACE_ID,
+                policy_id="crp_purge_recording",
+                call_id="call_purge_recording",
+                event_type="disclosure",
+                method="voice",
+                event_key="rce_purge_recording_key",
+            )
+        )
+        session.commit()
+
+    response = client.post(
+        "/api/v1/data/purge",
+        json={"confirmation": "PURGE Inni's workspace", "scope": "all"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"]["call_recording_policies"] >= 1
+    assert response.json()["deleted"]["recording_consent_events"] >= 1
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(Call, "call_purge_recording") is None
+        assert session.get(CallRecordingPolicy, "crp_purge_recording") is None
+        assert session.get(RecordingConsentEvent, "rce_purge_recording") is None
 

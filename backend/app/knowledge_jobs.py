@@ -1011,6 +1011,12 @@ def run_source_cleanups(
     before acknowledging still completes the row. Transient storage failures
     retry with exponential backoff; exhausting the budget marks the row
     ``failed`` for an operator to retry explicitly.
+
+    Physical deletion runs outside any database transaction: the candidate row
+    is read (not locked) first, the bytes are removed with no open transaction,
+    and only then is the outcome recorded under a short row lock. A slow or hung
+    storage backend therefore cannot hold a database lock, and concurrent
+    workers remain safe because a missing object is success.
     """
 
     active_engine = engine or get_engine()
@@ -1021,7 +1027,11 @@ def run_source_cleanups(
 
     with Session(active_engine) as meta:
         due = meta.exec(
-            select(KnowledgeSourceCleanup)
+            select(
+                KnowledgeSourceCleanup.id,
+                KnowledgeSourceCleanup.workspace_id,
+                KnowledgeSourceCleanup.storage_key,
+            )
             .where(
                 KnowledgeSourceCleanup.status == "pending",
                 KnowledgeSourceCleanup.available_at <= current,
@@ -1029,9 +1039,14 @@ def run_source_cleanups(
             .order_by(KnowledgeSourceCleanup.available_at)
             .limit(limit)
         ).all()
-        candidates = [(row.id, row.workspace_id) for row in due]
+        candidates = [
+            (row_id, workspace_id, storage_key)
+            for row_id, workspace_id, storage_key in due
+        ]
 
-    for cleanup_id, workspace_id in candidates:
+    for cleanup_id, workspace_id, storage_key in candidates:
+        # No transaction is open while the bytes are unlinked.
+        failure = _delete_source_object(active_storage, workspace_id, storage_key)
         with TenantSession(active_engine, workspace_id=workspace_id) as session:
             cleanup = session.exec(
                 select(KnowledgeSourceCleanup)
@@ -1039,19 +1054,17 @@ def run_source_cleanups(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             ).first()
-            if cleanup is None or cleanup.status != "pending":
+            if cleanup is None:
                 continue
-            if _utc(cleanup.available_at) > _utc(current):
-                continue
-            failure = _delete_source_object(
-                active_storage, workspace_id, cleanup.storage_key
-            )
             cleanup.updated_at = current
             if failure is None:
-                cleanup.status = "completed"
-                cleanup.last_error = ""
-                counts["completed"] += 1
-            else:
+                # The object is gone. A concurrent worker may already have
+                # completed the row; only count a real transition.
+                if cleanup.status != "completed":
+                    cleanup.status = "completed"
+                    cleanup.last_error = ""
+                    counts["completed"] += 1
+            elif cleanup.status == "pending":
                 cleanup.attempts += 1
                 cleanup.last_error = _cleanup_error_message(failure)
                 if cleanup.attempts >= max_attempts:
@@ -1063,6 +1076,9 @@ def run_source_cleanups(
                         seconds=_backoff_seconds(cleanup.attempts)
                     )
                     counts["retried"] += 1
+            else:
+                # Another worker already parked or completed the row; leave it.
+                continue
             session.add(cleanup)
             session.commit()
 
@@ -1165,6 +1181,7 @@ def _main(argv: list[str] | None = None) -> int:
                     "index_versions": cleanup_versions(
                         retention_days=args.retention_days
                     ),
+                    "source_cleanups": run_source_cleanups(),
                 },
                 sort_keys=True,
             ),

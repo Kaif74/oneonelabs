@@ -259,6 +259,7 @@ class Settings(BaseSettings):
     voice_worker_idle_timeout_seconds: int = Field(default=900, ge=30, le=3600)
     voice_worker_frame_bytes: int = Field(default=32_000, ge=320, le=32_000)
     voice_worker_queue_size: int = Field(default=32, ge=2, le=256)
+    voice_turn_queue_size: int = Field(default=2, ge=1, le=16)
     voice_worker_retries: int = Field(default=2, ge=0, le=5)
     voice_reaper_interval_seconds: int = Field(default=30, ge=5, le=300)
 

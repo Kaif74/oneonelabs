@@ -39,6 +39,7 @@ from app.voice_protocol import (
     End,
     Interrupt,
     Ping,
+    PlaybackAck,
     SessionAccepted,
     SessionStart,
     UserMessage,
@@ -64,25 +65,69 @@ logger = logging.getLogger("oneone.voice_worker")
 
 
 class OwnershipGuard:
-    """Cheap local lease check used before every event, audio chunk and commit."""
+    """Local lease + Redis ownership check used before events, audio and commits.
 
-    def __init__(self, lease_until: float, session_id: str, worker_id: str, generation: int):
+    Input frames arrive about 31 times a second, so the input path uses a short
+    ownership cache; commits and outbound sends always re-verify.
+    """
+
+    def __init__(
+        self,
+        lease_until: float,
+        session_id: str,
+        worker_id: str,
+        generation: int,
+        *,
+        input_cache_seconds: float = 1.0,
+    ):
         self.lease_until = lease_until
         self.session_id = session_id
         self.worker_id = worker_id
         self.generation = generation
         self.lost = False
+        self._input_cache_seconds = max(0.0, input_cache_seconds)
+        self._last_verified = 0.0
+        self._calls = 0
+        self._input_cached = 0
+        self._lookup_seconds = 0.0
+        self._stale_generation_rejections = 0
 
     def __call__(self) -> None:
+        started = time.perf_counter()
         try:
             owned = not self.lost and verify_voice_session(
                 self.session_id, self.worker_id, self.generation
             )
         except VoiceRegistryUnavailable:
             owned = False
+        self._calls += 1
+        self._lookup_seconds += time.perf_counter() - started
         if not owned or time.time() >= self.lease_until:
             self.lost = True
             raise TurnCancelled("Voice ownership lost")
+        self._last_verified = time.monotonic()
+
+    def check_input(self) -> None:
+        """Throttled ownership check for high-rate input frames."""
+
+        if time.time() >= self.lease_until:
+            self.lost = True
+            raise TurnCancelled("Voice ownership lost")
+        if not self.lost and time.monotonic() - self._last_verified <= self._input_cache_seconds:
+            self._input_cached += 1
+            return
+        self()
+
+    def note_stale_generation(self) -> None:
+        self._stale_generation_rejections += 1
+
+    def stats(self) -> dict[str, float | int]:
+        return {
+            "calls": self._calls,
+            "input_cached": self._input_cached,
+            "lookup_ms": round(self._lookup_seconds * 1000, 2),
+            "stale_generation_rejections": self._stale_generation_rejections,
+        }
 
     def check_commit(self, session, runtime):
         if runtime.id != self.session_id:
@@ -99,6 +144,9 @@ class OwnershipGuard:
 
 class InternalVoiceIO:
     """Adapter that frames browser-shaped events/audio for the private hop."""
+
+    # The browser behind the gateway reports terminal playback acknowledgments.
+    expects_playback_ack = True
 
     def __init__(
         self,
@@ -138,13 +186,15 @@ class InternalVoiceIO:
             if message.get("bytes") is not None:
                 generation, pcm = decode_audio(message["bytes"])
                 if generation != self.generation:
+                    self.guard.note_stale_generation()
                     raise VoiceProtocolError("Stale audio generation")
                 return {"type": "websocket.receive", "bytes": pcm}
             raw = message.get("text") or ""
             parsed = parse_message(raw)
             if parsed.generation != self.generation:
+                self.guard.note_stale_generation()
                 raise VoiceProtocolError("Stale control generation")
-            if isinstance(parsed, (UserMessage, Interrupt, End, Ping)):
+            if isinstance(parsed, (UserMessage, Interrupt, End, Ping, PlaybackAck)):
                 return {"type": "websocket.receive", "text": command_payload(parsed)}
             raise VoiceProtocolError("Unexpected worker control message")
 

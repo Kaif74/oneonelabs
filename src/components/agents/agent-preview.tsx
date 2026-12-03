@@ -28,11 +28,14 @@ import {
   type VoiceReadiness,
 } from "@/lib/runtime-client";
 import {
+  bufferedAudioMs,
   createPcmPlayer,
+  STALE_AUDIO_BUFFER_MS,
   startMicrophone,
   type MicrophoneCapture,
   type PcmPlayer,
 } from "@/lib/audio-client";
+import { clearVoiceTimeline, recordVoiceEvent } from "@/lib/voice-timeline";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -88,6 +91,7 @@ export function AgentPreviewProvider({
   const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [seconds, setSeconds] = React.useState(0);
   const [muted, setMuted] = React.useState(false);
+  const [staleAudio, setStaleAudio] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [messages, setMessages] = React.useState<PreviewMessage[]>([]);
   const [pendingReply, setPendingReply] = React.useState(false);
@@ -116,6 +120,14 @@ export function AgentPreviewProvider({
   const liveAudioRef = React.useRef(false);
   const stopSequenceRef = React.useRef(0);
   const pendingStopRef = React.useRef<string | null>(null);
+  // The reply whose audio window is open, so playback acknowledgments carry the
+  // exact playback id even if the interrupt/completion payload omits it.
+  const activePlaybackRef = React.useRef<{
+    id: string;
+    turnId?: string;
+    ackable: boolean;
+  } | null>(null);
+  const heardPlaybackRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -151,6 +163,7 @@ export function AgentPreviewProvider({
   }
 
   function stopMicrophone() {
+    if (micRef.current) recordVoiceEvent("microphone.stopped");
     micRef.current?.stop();
     micRef.current = null;
   }
@@ -162,6 +175,7 @@ export function AgentPreviewProvider({
     mutedRef.current = false;
     hangupAfterAudioRef.current = false;
     liveAudioRef.current = false;
+    activePlaybackRef.current = null;
     pendingStopRef.current = null;
     setSpeaking(false);
   }
@@ -177,6 +191,7 @@ export function AgentPreviewProvider({
   function stopPlayback() {
     // Stop the scheduled reply and tell the server to stop producing it, so a
     // packet already in flight cannot start playing again.
+    recordVoiceEvent("stop.requested");
     liveAudioRef.current = false;
     playerRef.current?.stop();
     setSpeaking(false);
@@ -217,6 +232,26 @@ export function AgentPreviewProvider({
     socket.binaryType = "arraybuffer";
     socketRef.current = socket;
 
+    function sendPlaybackAck(playbackId: string, status: "finished" | "cleared") {
+      if (!voice || socketRef.current !== socket || socket.readyState !== WebSocket.OPEN) return;
+      const stats = playerRef.current?.stats(playbackId);
+      const playedMs = Math.max(0, Math.round(stats?.playedMs ?? 0));
+      const ack: Record<string, unknown> = {
+        type: "playback",
+        playback_id: playbackId,
+        status,
+        played_ms: playedMs,
+      };
+      if (status === "cleared") ack.position_ms = playedMs;
+      socket.send(JSON.stringify(ack));
+      recordVoiceEvent("playback.ack", {
+        playbackId,
+        detail: { status, playedMs },
+      });
+    }
+
+    socket.onopen = () => recordVoiceEvent("socket.opened", { detail: { voice } });
+
     function closeAfterPlayback() {
       const player = playerRef.current;
       const drained = player ? player.drained() : Promise.resolve();
@@ -234,7 +269,17 @@ export function AgentPreviewProvider({
     socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
       if (socketRef.current !== socket) return;
       if (typeof event.data !== "string") {
-        if (voice && liveAudioRef.current) playerRef.current?.play(event.data);
+        if (voice && liveAudioRef.current) {
+          const active = activePlaybackRef.current;
+          if (active && heardPlaybackRef.current !== active.id) {
+            heardPlaybackRef.current = active.id;
+            recordVoiceEvent("audio.first_binary", {
+              playbackId: active.id,
+              turnId: active.turnId,
+            });
+          }
+          playerRef.current?.play(event.data);
+        }
         return;
       }
 
@@ -248,6 +293,10 @@ export function AgentPreviewProvider({
       if (payload.type === "audio.ready") {
         audioReadyRef.current = true;
         liveAudioRef.current = false;
+        activePlaybackRef.current = null;
+        recordVoiceEvent("audio.ready", {
+          detail: { sampleRate: payload.sample_rate },
+        });
         setVoiceEngine({
           stt: payload.stt_provider,
           tts: payload.tts_provider,
@@ -292,11 +341,33 @@ export function AgentPreviewProvider({
         // An old start can already be on the wire when the user presses Stop.
         if (pendingStopRef.current !== null) return;
         liveAudioRef.current = true;
+        const playbackId = payload.playback_id ?? "unknown";
+        playerRef.current?.beginReply(playbackId);
+        heardPlaybackRef.current = null;
+        activePlaybackRef.current = {
+          id: playbackId,
+          turnId: payload.turn_id,
+          ackable: typeof payload.playback_id === "string",
+        };
+        recordVoiceEvent("audio.started", {
+          playbackId,
+          turnId: payload.turn_id,
+        });
         setSpeaking(true);
       } else if (payload.type === "audio.interrupted") {
         liveAudioRef.current = false;
         if (payload.request_id === pendingStopRef.current) pendingStopRef.current = null;
+        const active = activePlaybackRef.current;
+        const playbackId =
+          payload.playback_id ?? (active?.ackable ? active.id : null);
         playerRef.current?.stop();
+        recordVoiceEvent("audio.interrupted", {
+          playbackId: playbackId ?? undefined,
+          turnId: payload.turn_id ?? active?.turnId,
+          detail: { requestId: payload.request_id },
+        });
+        if (playbackId) sendPlaybackAck(playbackId, "cleared");
+        activePlaybackRef.current = null;
         setSpeaking(false);
         setPendingReply(false);
         setStreamingText("");
@@ -304,8 +375,30 @@ export function AgentPreviewProvider({
       } else if (payload.type === "audio.completed") {
         liveAudioRef.current = false;
         const player = playerRef.current;
-        const drained = player ? player.drained() : Promise.resolve();
-        void drained.then(() => setSpeaking(false));
+        const active = activePlaybackRef.current;
+        const playbackId = payload.playback_id ?? (active?.ackable ? active.id : null);
+        recordVoiceEvent("audio.completed", {
+          playbackId: playbackId ?? undefined,
+          turnId: payload.turn_id ?? active?.turnId,
+        });
+        if (active && active.id === playbackId) {
+          if (player && playbackId) {
+            void player.drained(playbackId).then((result) => {
+              if (activePlaybackRef.current === active) {
+                activePlaybackRef.current = null;
+                setSpeaking(false);
+              }
+              sendPlaybackAck(playbackId, result);
+            });
+          } else {
+            activePlaybackRef.current = null;
+            setSpeaking(false);
+          }
+        } else {
+          void (player ? player.drained() : Promise.resolve()).then(() =>
+            setSpeaking(false)
+          );
+        }
         if (hangupAfterAudioRef.current) {
           hangupAfterAudioRef.current = false;
           closeAfterPlayback();
@@ -344,6 +437,8 @@ export function AgentPreviewProvider({
   async function startCall() {
     const token = ++callTokenRef.current;
     let createdSession: string | null = null;
+    clearVoiceTimeline();
+    recordVoiceEvent("call.start", { detail: { audioMode } });
     setSeconds(0);
     setMessages([]);
     setPendingReply(false);
@@ -354,6 +449,7 @@ export function AgentPreviewProvider({
     setSpeaking(false);
     setCallState("connecting");
     audioReadyRef.current = false;
+    setStaleAudio(false);
 
     if (audioMode) {
       setReadinessIssue(null);
@@ -386,6 +482,17 @@ export function AgentPreviewProvider({
           if (!audioReadyRef.current) return;
           const socket = socketRef.current;
           if (socket?.readyState !== WebSocket.OPEN) return;
+          // Backpressure: queued send bytes are audio the server has not
+          // received yet. Past the budget, capture stops rather than delivering
+          // stale speech. Muted silence shares the same budget because it uses
+          // this same path.
+          const bufferedMs = bufferedAudioMs(socket);
+          if (bufferedMs > STALE_AUDIO_BUFFER_MS) {
+            recordVoiceEvent("audio.stale", { detail: { bufferedMs } });
+            setStaleAudio(true);
+            stopMicrophone();
+            return;
+          }
           if (mutedRef.current) {
             // Keep the audio cadence while muted by sending silence in place of
             // the microphone samples, so the speech detector can still observe
@@ -402,6 +509,7 @@ export function AgentPreviewProvider({
         micRef.current = microphone;
         mutedRef.current = false;
         setMuted(false);
+        recordVoiceEvent("microphone.started");
       } catch (error) {
         player.close();
         playerRef.current = null;
@@ -455,6 +563,30 @@ export function AgentPreviewProvider({
     hangupAfterAudioRef.current = false;
     liveAudioRef.current = false;
     if (audioMode) playerRef.current?.stop();
+    const active = activePlaybackRef.current;
+    activePlaybackRef.current = null;
+    const activeSocket = socketRef.current;
+    if (
+      active?.ackable &&
+      audioMode &&
+      activeSocket?.readyState === WebSocket.OPEN
+    ) {
+      const stats = playerRef.current?.stats(active.id);
+      const playedMs = Math.max(0, Math.round(stats?.playedMs ?? 0));
+      activeSocket.send(
+        JSON.stringify({
+          type: "playback",
+          playback_id: active.id,
+          status: "cleared",
+          played_ms: playedMs,
+          position_ms: playedMs,
+        })
+      );
+      recordVoiceEvent("playback.ack", {
+        playbackId: active.id,
+        detail: { status: "cleared", playedMs },
+      });
+    }
 
     if (transport !== "backend" || !sessionId) return;
     const socket = socketRef.current;
@@ -463,6 +595,15 @@ export function AgentPreviewProvider({
     } else {
       void endRuntimeSession(sessionId).catch(() => undefined);
     }
+  }
+
+  function reconnectAudio() {
+    // A backlogged transport cannot be flushed, so replace the socket instead
+    // of replaying delayed caller audio.
+    recordVoiceEvent("audio.reconnect");
+    setStaleAudio(false);
+    reset();
+    void startCall();
   }
 
   async function sendMessage() {
@@ -657,6 +798,19 @@ export function AgentPreviewProvider({
                         />
                       ))}
                     </div>
+                    {staleAudio && callState === "live" ? (
+                      <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-left text-[11px] text-amber-700 dark:text-amber-300">
+                        Audio fell behind, so capture stopped. Reconnect for a fresh transport.
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="mt-1.5"
+                          onClick={reconnectAudio}
+                        >
+                          <RotateCcw className="size-3.5" /> Reconnect audio
+                        </Button>
+                      </div>
+                    ) : null}
                     {callState === "ended" ? (
                       <Button variant="secondary" size="sm" className="mt-2" onClick={reset}>
                         <RotateCcw className="size-3.5" /> Start over

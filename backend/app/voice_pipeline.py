@@ -26,13 +26,16 @@ class RuntimeEventFrame(Frame):
 
 
 class RuntimeTurnProcessor(FrameProcessor):
-    def __init__(self, engine, session_id, workspace_id, guard, on_done):
+    def __init__(
+        self, engine, session_id, workspace_id, guard, on_done, delivery_note=None
+    ):
         super().__init__()
         self.engine = engine
         self.session_id = session_id
         self.workspace_id = workspace_id
         self.guard = guard
         self.on_done = on_done
+        self.delivery_note = delivery_note
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -48,6 +51,7 @@ class RuntimeTurnProcessor(FrameProcessor):
                     frame.text,
                     guard=self.guard,
                     cancellable_llm=True,
+                    delivery_note=self.delivery_note,
                 )
             ) as events:
                 async for event in events:
@@ -72,13 +76,20 @@ class RuntimeEventSink(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
-async def pipecat_turn_events(engine, session_id, workspace_id, text, *, guard):
+async def pipecat_turn_events(
+    engine, session_id, workspace_id, text, *, guard, delivery_note=None
+):
     queue = asyncio.Queue(maxsize=32)
     worker = PipelineWorker(
         Pipeline(
             [
                 RuntimeTurnProcessor(
-                    engine, session_id, workspace_id, guard, lambda: worker.stop_when_done()
+                    engine,
+                    session_id,
+                    workspace_id,
+                    guard,
+                    lambda: worker.stop_when_done(),
+                    delivery_note=delivery_note,
                 ),
                 RuntimeEventSink(queue),
             ]

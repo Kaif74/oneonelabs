@@ -4,6 +4,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -537,13 +538,18 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
 
 @pytest.mark.parametrize(
     "prior_reply",
-    ["none", "greeting", "generating", "pending_greeting", "delayed_ack", "duplicate", "echo_ack"],
+    [
+        "none", "greeting", "generating", "pending_greeting", "delayed_ack",
+        "overdue_ack", "expired_ack", "duplicate", "echo_ack",
+    ],
 )
 def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply):
     async def exercise():
         echo_ack = prior_reply == "echo_ack"
+        overdue_ack = prior_reply == "overdue_ack"
+        expired_ack = prior_reply == "expired_ack"
         interrupt_greeting = echo_ack or prior_reply in {
-            "greeting", "pending_greeting", "delayed_ack"
+            "greeting", "pending_greeting", "delayed_ack", "overdue_ack", "expired_ack",
         }
         delayed_ack = prior_reply == "delayed_ack"
         duplicate = prior_reply == "duplicate"
@@ -552,18 +558,21 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
         flushes = 0
         stt = asyncio.Queue()
         note = None
-        audio = b"\x01\x02" * (16000 if delayed_ack else 1)
+        audio = b"\x01\x02" * (16000 if delayed_ack or overdue_ack else 1)
+        now = 100.0
 
-        def report(event, status, position):
+        def report(event, status, played_ms, *, exact=True):
+            ack = {
+                "type": "playback",
+                "playback_id": event["playback_id"],
+                "status": status,
+                "played_ms": played_ms,
+            }
+            if exact:
+                ack["position_ms"] = played_ms
             incoming.put_nowait({
                 "type": "websocket.receive",
-                "text": json.dumps({
-                    "type": "playback",
-                    "playback_id": event["playback_id"],
-                    "status": status,
-                    "played_ms": position,
-                    "position_ms": position,
-                }),
+                "text": json.dumps(ack),
             })
 
         def final_transcript(text):
@@ -575,12 +584,16 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             }))
 
         class IO:
-            expects_playback_ack = delayed_ack or echo_ack
+            expects_playback_ack = delayed_ack or echo_ack or overdue_ack or expired_ack
 
             async def send_json(self, event):
+                nonlocal now
                 if event["type"] == "audio.completed":
                     played.append("completed")
                     if flushes == 1 and prior_reply in {"greeting", "delayed_ack", "duplicate"}:
+                        final_transcript("Bye")
+                    elif flushes == 1 and (overdue_ack or expired_ack):
+                        now += 10 if expired_ack else 2
                         final_transcript("Bye")
                     elif echo_ack and flushes == 1:
                         report(event, "finished", 1)
@@ -595,6 +608,8 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
                         asyncio.get_running_loop().call_later(
                             0.02, report, event, "cleared", 400
                         )
+                    elif overdue_ack:
+                        report(event, "cleared", 1000, exact=False)
                 elif event["type"] == "audio.started" and duplicate and flushes == 1:
                     final_transcript("First request")
                     await asyncio.sleep(0.01)  # Let recognition process the replay mid-synthesis.
@@ -675,6 +690,8 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
         monkeypatch.setattr("app.deepgram_audio.connect", Socket)
         monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
         monkeypatch.setattr("app.deepgram_audio.build_silero_gate", lambda: None)
+        if overdue_ack or expired_ack:
+            monkeypatch.setattr("app.deepgram_audio.time", SimpleNamespace(monotonic=lambda: now))
         transcript = (
             [{"role": "agent", "text": "Hello. Second phrase."}] if interrupt_greeting else []
         )
@@ -695,7 +712,7 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             assert flushes == 2
             assert played == ["interrupted", "completed", *expected]
             assert "before any complete phrase played" in note
-        elif echo_ack:
+        elif echo_ack or expired_ack:
             assert flushes == 2
             assert played == [*expected, *expected]
         elif interrupt_greeting or duplicate:
@@ -704,6 +721,8 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply)
             if delayed_ack:
                 assert 'heard up to: "Hello."' in note
                 assert "Second phrase" not in note
+            elif overdue_ack:
+                assert "The portion heard is unknown" in note
         elif prior_reply == "generating":
             assert flushes == 1
             assert played == ["interrupted", *expected]

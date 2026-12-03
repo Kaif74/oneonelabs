@@ -15,6 +15,7 @@ import hmac
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -751,6 +752,40 @@ def test_terminal_hangup_waits_for_the_final_playback_mark():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("worker_enabled", [False, True])
+def test_terminal_hangup_preserves_the_tail_after_a_confirmed_mark(monkeypatch, worker_enabled):
+    async def run():
+        now = 100.0
+        sleeps = []
+        socket = _MarkSocket()
+        io = _media_io(socket)
+
+        async def sleep(delay):
+            nonlocal now
+            assert not socket.closed
+            sleeps.append(delay)
+            now += delay
+
+        monkeypatch.setattr(carrier_media, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(carrier_media.asyncio, "sleep", sleep)
+        await io.send_json({"type": "audio.started", "playback_id": "pb1"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb1"})
+        io._confirm_playback_mark(socket.sent[-1]["mark"])
+        assert io._drain_mark is None
+        now += 0.05  # Time already spent relaying the playback acknowledgment.
+
+        if worker_enabled:
+            await io.send_json({"type": "session.ended"})
+        await io.finish_playback(pump_receive=True)
+        if not worker_enabled:
+            await io.close()
+        assert sleeps == pytest.approx([0.1])
+        assert socket.closed
+
+    asyncio.run(run())
+
+
 def test_barge_in_clear_releases_the_terminal_playback_drain():
     import asyncio
     import time
@@ -813,10 +848,13 @@ def test_carrier_mark_acknowledges_the_reply_id_that_finished():
     asyncio.run(run())
 
 
-def test_carrier_clear_acknowledges_the_interrupted_reply():
+def test_carrier_clear_acknowledges_the_interrupted_reply(monkeypatch):
     import asyncio
 
     async def run():
+        now = 100.0
+        monkeypatch.setattr(carrier_media, "time", SimpleNamespace(monotonic=lambda: now))
+
         class ClearEchoSocket(_MarkSocket):
             async def send_text(self, data):
                 await super().send_text(data)
@@ -827,8 +865,11 @@ def test_carrier_clear_acknowledges_the_interrupted_reply():
         socket = ClearEchoSocket()
         io = _media_io(socket)
         await io.send_json({"type": "audio.started", "playback_id": "pb5"})
-        await io.send_bytes(b"\x00\x10" * 16000)  # One second queued.
+        await io.send_bytes(b"\x00\x10" * 1600)
+        now += 0.4  # A synthesis gap leaves the carrier's queue empty.
+        await io.send_bytes(b"\x00\x10" * 1600)
         await io.send_json({"type": "audio.completed", "playback_id": "pb5"})
+        now += 0.01
         await io.send_json({"type": "audio.interrupted", "playback_id": "pb5"})
 
         message = await asyncio.wait_for(io.receive(), timeout=2)
@@ -836,15 +877,17 @@ def test_carrier_clear_acknowledges_the_interrupted_reply():
         assert ack["type"] == "playback"
         assert ack["playback_id"] == "pb5"
         assert ack["status"] == "cleared"
-        assert 0 <= ack["played_ms"] <= 1000
-        assert ack["position_ms"] == ack["played_ms"]
+        assert ack["played_ms"] == 110
+        assert "position_ms" not in ack
         assert "clear" in [event["event"] for event in socket.sent]
 
     asyncio.run(run())
 
 
-def test_delayed_carrier_mark_preserves_newer_playback():
+def test_delayed_carrier_mark_preserves_newer_playback(monkeypatch):
     async def run():
+        now = 100.0
+        monkeypatch.setattr(carrier_media, "time", SimpleNamespace(monotonic=lambda: now))
         socket = _MarkSocket()
         io = _media_io(socket)
         await io.send_json({"type": "audio.started", "playback_id": "old"})
@@ -853,9 +896,9 @@ def test_delayed_carrier_mark_preserves_newer_playback():
         old_mark = socket.sent[-1]["mark"]
 
         await io.send_json({"type": "audio.started", "playback_id": "new"})
-        io._playback_started_at -= 0.05
-        assert io._playback_position_ms() == 0
+        assert io._estimated_played_ms() == 0
         await io.send_bytes(b"\x00\x10" * 16000)
+        now += 0.05
         io._confirm_playback_mark(old_mark)
         finished = json.loads((await asyncio.wait_for(io.receive(), timeout=2))["text"])
         assert finished["playback_id"] == "old"
@@ -866,7 +909,8 @@ def test_delayed_carrier_mark_preserves_newer_playback():
         cleared = json.loads((await asyncio.wait_for(io.receive(), timeout=2))["text"])
         assert cleared["playback_id"] == "new"
         assert cleared["status"] == "cleared"
-        assert 0 < cleared["position_ms"] <= 1000
+        assert cleared["played_ms"] == 50
+        assert "position_ms" not in cleared
 
     asyncio.run(run())
 

@@ -181,7 +181,9 @@ async def stream_deepgram(
     speech_policy = CallerSpeechPolicy()
     assistant_spoken_text = ""
     playback_started_at: float | None = None
+    playback_completed_at: float | None = None
     playback_audio_seconds = 0.0
+    expects_playback_ack = getattr(io, "expects_playback_ack", False)
     # What the caller actually heard of an interrupted reply, forwarded to the
     # next turn so it does not assume undelivered words were heard.
     interrupted_reply: InterruptedReply | None = None
@@ -247,11 +249,16 @@ async def stream_deepgram(
         report = playback.report(last)
         if report is not None:
             return False, report.confirmed_at if report.status == FINISHED else None
-        if playback_started_at is None:
+        if playback_started_at is None or not playback_pending:
             return False, None
         estimated_end = playback_started_at + playback_audio_seconds
         if now < estimated_end:
             return True, None
+        if expects_playback_ack and playback_completed_at is not None:
+            # Streaming gaps can push playback past the PCM duration estimate.
+            ack_deadline = max(estimated_end, playback_completed_at) + _PLAYBACK_ACK_TIMEOUT_SECONDS
+            if now < ack_deadline:
+                return True, None
         return False, estimated_end
 
     headers = {"Authorization": f"Token {config['key']}"}
@@ -334,7 +341,7 @@ async def stream_deepgram(
             await emit(ready_event)
 
             async def announce_audio_completed():
-                nonlocal speaking
+                nonlocal speaking, playback_completed_at
                 speaking = False
                 playback_id = playback.current
                 playback.finish_current()
@@ -343,6 +350,7 @@ async def stream_deepgram(
                     "generation": reply_generation,
                 }
                 if playback_id is not None:
+                    playback_completed_at = time.monotonic()
                     event["playback_id"] = playback_id
                 if current_turn_id is not None:
                     event["turn_id"] = current_turn_id
@@ -741,7 +749,8 @@ async def stream_deepgram(
 
             async def run_turn(text):
                 nonlocal turn_started_at, turn_counter, current_turn_id
-                nonlocal assistant_spoken_text, playback_started_at, playback_audio_seconds
+                nonlocal assistant_spoken_text, playback_started_at, playback_completed_at
+                nonlocal playback_audio_seconds
                 nonlocal interrupted_reply
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 note = None
@@ -750,7 +759,7 @@ async def stream_deepgram(
                     report = None
                     if clipped.playback_id is not None:
                         report = playback.report(clipped.playback_id)
-                        if report is None and getattr(io, "expects_playback_ack", False):
+                        if report is None and expects_playback_ack:
                             try:
                                 await asyncio.wait_for(
                                     interruption_ack.wait(), _INTERRUPTION_ACK_TIMEOUT_SECONDS
@@ -769,7 +778,9 @@ async def stream_deepgram(
                         clipped.text,
                         played_ms=min(heard_ms, clipped.total_ms),
                         total_ms=clipped.total_ms,
-                        uncertain=report is None or report.position_ms is None,
+                        uncertain=report is None or (
+                            report.status != FINISHED and report.position_ms is None
+                        ),
                         synthesis_complete=clipped.synthesis_complete,
                     )
                     interrupted_reply = None
@@ -778,6 +789,7 @@ async def stream_deepgram(
                 current_turn_id = turn_id
                 assistant_spoken_text = ""
                 playback_started_at = None
+                playback_completed_at = None
                 playback_audio_seconds = 0.0
                 started_at = time.monotonic()
                 turn_started_at = started_at
@@ -885,7 +897,7 @@ async def stream_deepgram(
                     await asyncio.wait_for(audio_drained.wait(), timeout=10)
                 except TimeoutError:
                     pass
-                if getattr(io, "expects_playback_ack", False):
+                if expects_playback_ack:
                     await playback.wait_terminal(_PLAYBACK_ACK_TIMEOUT_SECONDS)
                 close_reason = "ended"
 

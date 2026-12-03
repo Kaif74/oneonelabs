@@ -232,6 +232,8 @@ def delivery_note(
             "The portion heard is unknown."
         )
     if synthesis_complete and total_ms > 0 and played_ms >= total_ms:
+        if uncertain:
+            return "The previous spoken reply was interrupted. The portion heard is unknown."
         return None
     prefix = heard_prefix(text, played_ms=played_ms, total_ms=total_ms)
     marker = "approximately " if uncertain else ""

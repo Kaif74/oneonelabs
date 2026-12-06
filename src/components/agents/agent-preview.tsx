@@ -98,6 +98,8 @@ export function AgentPreviewProvider({
     stt: string;
     tts: string;
     sampleRate?: number;
+    player?: "worklet" | "buffer" | "pending";
+    deviceRate?: number;
   } | null>(null);
   const [effectiveModel, setEffectiveModel] = React.useState(agent.llmModel);
   const [readinessIssue, setReadinessIssue] = React.useState<VoiceReadiness | null>(null);
@@ -116,6 +118,9 @@ export function AgentPreviewProvider({
   const liveAudioRef = React.useRef(false);
   const stopSequenceRef = React.useRef(0);
   const pendingStopRef = React.useRef<string | null>(null);
+  // Browser feedback is opt-in: only send after the server advertises support.
+  const playbackFeedbackRef = React.useRef(false);
+  const playbackIdRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -163,6 +168,7 @@ export function AgentPreviewProvider({
     hangupAfterAudioRef.current = false;
     liveAudioRef.current = false;
     pendingStopRef.current = null;
+    playbackIdRef.current = null;
     setSpeaking(false);
   }
 
@@ -248,6 +254,8 @@ export function AgentPreviewProvider({
       if (payload.type === "audio.ready") {
         audioReadyRef.current = true;
         liveAudioRef.current = false;
+        playbackFeedbackRef.current = payload.playback_feedback === true;
+        playbackIdRef.current = null;
         setVoiceEngine({
           stt: payload.stt_provider,
           tts: payload.tts_provider,
@@ -291,8 +299,21 @@ export function AgentPreviewProvider({
         // An old start can already be on the wire when the user presses Stop.
         if (pendingStopRef.current !== null) return;
         const rate = payload.sample_rate ?? 16000;
+        const id = payload.playback_id ?? null;
         playerRef.current?.setSampleRate(rate);
-        setVoiceEngine((engine) => engine && { ...engine, sampleRate: rate });
+        playbackIdRef.current = id;
+        playerRef.current?.beginReply(id);
+        const diag = playerRef.current?.diagnostics();
+        setVoiceEngine((engine) =>
+          engine
+            ? {
+                ...engine,
+                sampleRate: rate,
+                player: diag?.player ?? engine.player,
+                deviceRate: diag?.deviceRate ?? engine.deviceRate,
+              }
+            : engine
+        );
         liveAudioRef.current = true;
         setSpeaking(true);
       } else if (payload.type === "audio.interrupted") {
@@ -339,6 +360,8 @@ export function AgentPreviewProvider({
       socketRef.current = null;
       pendingStopRef.current = null;
       audioReadyRef.current = false;
+      playbackFeedbackRef.current = false;
+      playbackIdRef.current = null;
       if (voice) stopMicrophone();
       setSpeaking(false);
       setCallState((current) => current === "connecting" || current === "live" ? "ended" : current);
@@ -385,6 +408,30 @@ export function AgentPreviewProvider({
       playerRef.current?.close();
       const player = createPcmPlayer();
       player.resume();
+      // Start the worklet during the user gesture; report each reply's render
+      // progress only when the server advertised support and the id is current.
+      player.onProgress = (progress) => {
+        if (progress.first) {
+          const diag = playerRef.current?.diagnostics();
+          if (diag) {
+            setVoiceEngine((engine) =>
+              engine ? { ...engine, player: diag.player, deviceRate: diag.deviceRate } : engine
+            );
+          }
+        }
+        if (!playbackFeedbackRef.current) return;
+        const socket = socketRef.current;
+        if (socket?.readyState !== WebSocket.OPEN) return;
+        if (!progress.playbackId || progress.playbackId !== playbackIdRef.current) return;
+        socket.send(
+          JSON.stringify({
+            type: "playback.progress",
+            playback_id: progress.playbackId,
+            state: progress.state,
+            played_samples: progress.playedSamples,
+          })
+        );
+      };
       playerRef.current = player;
       try {
         const microphone = await startMicrophone((chunk) => {
@@ -832,7 +879,15 @@ export function AgentPreviewProvider({
                   ? voiceEngine
                     ? `Voice preview — ${engineLabel(voiceEngine.stt)} listening, ${engineLabel(
                         voiceEngine.tts
-                      )} speaking${voiceEngine.sampleRate ? ` at ${voiceEngine.sampleRate / 1000} kHz` : ""}.`
+                      )} speaking${voiceEngine.sampleRate ? ` at ${voiceEngine.sampleRate / 1000} kHz` : ""}${
+                        voiceEngine.player && voiceEngine.player !== "pending"
+                          ? ` · ${voiceEngine.player}`
+                          : ""
+                      }${
+                        voiceEngine.deviceRate
+                          ? ` ${(voiceEngine.deviceRate / 1000).toFixed(1)} kHz device`
+                          : ""
+                      }.`
                     : "Voice preview — connecting to the speech engine."
                   : "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Switch to Voice for the audio pipeline."
                 : "Start a preview to connect to OneOne. Assign LLM and speech providers in Settings → AI connections."}

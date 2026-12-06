@@ -130,6 +130,30 @@ export async function startMicrophone(
   };
 }
 
+export type PlaybackState = "playing" | "drained" | "stopped";
+
+/** One `playback.progress` report for a single spoken reply. */
+export interface PlaybackProgress {
+  state: PlaybackState;
+  playbackId: string | null;
+  playedSamples: number;
+  first: boolean;
+}
+
+/** A bounded-queue drop; the player skips forward to recover. */
+export interface PlaybackOverrun {
+  playbackId: string | null;
+  droppedSamples: number;
+  queuedSeconds: number;
+}
+
+export interface PlaybackDiagnostics {
+  player: "worklet" | "buffer" | "pending";
+  deviceRate: number;
+  sourceRate: number;
+  overruns: number;
+}
+
 export interface PcmPlayer {
   setSampleRate: (rate: number) => void;
   play: (chunk: ArrayBuffer) => void;
@@ -139,26 +163,225 @@ export interface PcmPlayer {
   resume: () => void;
   /** Resolves when every scheduled chunk has played or been stopped. */
   drained: () => Promise<void>;
+  /** Open a new spoken reply so progress is reported against its playback id. */
+  beginReply: (playbackId: string | null) => void;
+  diagnostics: () => PlaybackDiagnostics;
+  onProgress?: (progress: PlaybackProgress) => void;
+  onOverrun?: (overrun: PlaybackOverrun) => void;
 }
 
-const INITIAL_PLAYBACK_LEAD = 0.06;
-const MAX_PLAYBACK_LEAD = 0.12;
-const PLAYBACK_LEAD_INCREASE = 0.02;
-const PLAYBACK_LEAD_DECREASE = 0.01;
+/** F's resampler contract from public/voice-resampler.js. */
+export interface VoiceResamplerInstance {
+  process(
+    input: Int16Array,
+    output: Float32Array,
+    final: boolean
+  ): { consumed: number; written: number; drained: number };
+  reset(): void;
+}
 
-export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
+export type VoiceResamplerCtor = new (
+  sourceRate: number,
+  deviceRate: number
+) => VoiceResamplerInstance;
+
+export interface PcmPlayerOptions {
+  /** Test seam: overrides the dynamic /voice-resampler.js loader. */
+  loadResampler?: () => Promise<VoiceResamplerCtor | null>;
+  /** How long the first frames wait for the worklet to load. */
+  workletLoadBoundMs?: number;
+}
+
+const INITIAL_PLAYBACK_LEAD = 0.07;
+const MAX_PLAYBACK_LEAD = 0.12;
+const PLAYBACK_LEAD_DECREASE = 0.01;
+const WORKLET_LOAD_BOUND_MS = 250;
+const MAX_PENDING_SECONDS = 2;
+
+interface QueuedChunk {
+  chunk: ArrayBuffer;
+  rate: number;
+}
+
+interface WorkletMessage {
+  type: "progress" | "overrun";
+  state?: PlaybackState;
+  playbackId?: string | null;
+  playedSamples?: number;
+  first?: boolean;
+  revision?: number;
+  droppedSamples?: number;
+  queuedSeconds?: number;
+}
+
+let resamplerModule: Promise<VoiceResamplerCtor | null> | null = null;
+
+function loadResamplerModule(): Promise<VoiceResamplerCtor | null> {
+  if (!resamplerModule) {
+    resamplerModule = Promise.resolve().then(async () => {
+      try {
+        // Indirect runtime import keeps the bundler from resolving a public
+        // asset that only exists on the combined branch.
+        const runtimeImport = new Function("u", "return import(u)") as (
+          url: string
+        ) => Promise<Record<string, unknown>>;
+        const mod = await runtimeImport("/voice-resampler.js");
+        const candidate =
+          (mod.VoiceResampler as VoiceResamplerCtor | undefined) ??
+          (mod.default as VoiceResamplerCtor | undefined) ??
+          ((mod.default as { VoiceResampler?: VoiceResamplerCtor } | undefined)
+            ?.VoiceResampler);
+        return typeof candidate === "function" ? candidate : null;
+      } catch {
+        return null;
+      }
+    });
+  }
+  return resamplerModule;
+}
+
+function concatenateI16(first: Int16Array, second: Int16Array): Int16Array {
+  if (first.length === 0) return second;
+  if (second.length === 0) return first;
+  const output = new Int16Array(first.length + second.length);
+  output.set(first, 0);
+  output.set(second, first.length);
+  return output;
+}
+
+function concatenateF32(parts: Float32Array[]): Float32Array | undefined {
+  if (parts.length === 0) return undefined;
+  let length = 0;
+  for (const part of parts) length += part.length;
+  const output = new Float32Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    output.set(part, offset);
+    offset += part.length;
+  }
+  return output;
+}
+
+/**
+ * Drives F's VoiceResampler over streamed Int16 input, retaining whatever the
+ * module does not consume so callers can flush it with empty input later.
+ * @internal
+ */
+export class ResamplerBridge {
+  private readonly ctor: VoiceResamplerCtor;
+  private readonly deviceRate: number;
+  private sourceRate: number;
+  private resampler: VoiceResamplerInstance;
+  private tail = new Int16Array(0);
+
+  constructor(ctor: VoiceResamplerCtor, sourceRate: number, deviceRate: number) {
+    this.ctor = ctor;
+    this.sourceRate = sourceRate;
+    this.deviceRate = deviceRate;
+    this.resampler = new ctor(sourceRate, deviceRate);
+  }
+
+  get rate(): number {
+    return this.sourceRate;
+  }
+
+  setSourceRate(rate: number): void {
+    if (rate === this.sourceRate) return;
+    this.sourceRate = rate;
+    this.resampler = new this.ctor(rate, this.deviceRate);
+    this.tail = new Int16Array(0);
+  }
+
+  push(input: Int16Array): Float32Array | undefined {
+    return this.run(input, false);
+  }
+
+  flush(): Float32Array | undefined {
+    const tail = this.tail;
+    this.tail = new Int16Array(0);
+    return this.run(tail, true);
+  }
+
+  reset(): void {
+    this.resampler.reset();
+    this.tail = new Int16Array(0);
+  }
+
+  private run(input: Int16Array, final: boolean): Float32Array | undefined {
+    const source =
+      !final && this.tail.length > 0 ? concatenateI16(this.tail, input) : input;
+    this.tail = new Int16Array(0);
+    const parts: Float32Array[] = [];
+    let position = 0;
+    for (let guard = 0; guard < 1024; guard += 1) {
+      const remaining = source.subarray(position);
+      const capacity =
+        Math.ceil(Math.max(remaining.length, 1) * (this.deviceRate / this.sourceRate)) + 64;
+      const output = new Float32Array(capacity);
+      const result = this.resampler.process(remaining, output, final);
+      if (result.written > 0) parts.push(output.subarray(0, result.written));
+      position += result.consumed;
+      if (position >= source.length && (!final || result.drained)) break;
+      if (result.consumed === 0 && result.written === 0) break;
+    }
+    if (position < source.length) this.tail = source.slice(position);
+    return concatenateF32(parts);
+  }
+}
+
+export function createPcmPlayer(
+  sampleRate = 16000,
+  options: PcmPlayerOptions = {}
+): PcmPlayer {
   const context = createOutputContext(sampleRate);
+  const deviceRate = context.sampleRate || sampleRate;
+  const loadBound = options.workletLoadBoundMs ?? WORKLET_LOAD_BOUND_MS;
   const sources = new Set<AudioBufferSourceNode>();
+  const pending: QueuedChunk[] = [];
   let drainWaiters: Array<() => void> = [];
   let nextStart = context.currentTime;
   let playbackLead = INITIAL_PLAYBACK_LEAD;
   let receiving = false;
   let underrun = false;
   let worklet: AudioWorkletNode | undefined;
-  let playbackStarted = false;
+  let mode: "pending" | "worklet" | "buffer" = context.audioWorklet ? "pending" : "buffer";
   let closed = false;
   let revision = 0;
+  let pendingRevision = 0;
   let workletPending = false;
+  let playbackId: string | null = null;
+  let overruns = 0;
+  let pendingSamples = 0;
+  let loadTimer: number | undefined;
+  let finished = false;
+  let replyActive = false;
+  let replyReportedPlaying = false;
+  let replyScheduledSamples = 0;
+  let resamplerCtor: VoiceResamplerCtor | null = null;
+  let bridge: ResamplerBridge | null = null;
+
+  const player: PcmPlayer = {
+    onProgress: undefined,
+    onOverrun: undefined,
+    setSampleRate(rate) {
+      sampleRate = rate;
+    },
+    play,
+    finish,
+    stop,
+    close,
+    resume() {
+      void context.resume();
+    },
+    drained() {
+      if (sources.size === 0 && !workletPending) return Promise.resolve();
+      return new Promise<void>((resolve) => drainWaiters.push(resolve));
+    },
+    beginReply,
+    diagnostics() {
+      return { player: mode, deviceRate, sourceRate: sampleRate, overruns };
+    },
+  };
 
   function settleDrain() {
     if (sources.size > 0 || workletPending) return;
@@ -167,8 +390,212 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     for (const resolve of waiters) resolve();
   }
 
+  function clearLoadTimer() {
+    if (loadTimer !== undefined) {
+      window.clearTimeout(loadTimer);
+      loadTimer = undefined;
+    }
+  }
+
+  function emitOverrun(droppedSamples: number, queuedSeconds: number) {
+    overruns += 1;
+    player.onOverrun?.({ playbackId, droppedSamples, queuedSeconds });
+  }
+
+  function beginReply(id: string | null) {
+    playbackId = id;
+    finished = false;
+    replyActive = true;
+    replyReportedPlaying = false;
+    replyScheduledSamples = 0;
+    bridge?.reset();
+    pending.length = 0;
+    pendingSamples = 0;
+    if (mode === "worklet" && worklet) {
+      worklet.port.postMessage({ type: "begin", playbackId: id, sourceRate: sampleRate });
+    }
+  }
+
+  function play(chunk: ArrayBuffer) {
+    if (chunk.byteLength < 2) return;
+    if (context.state === "suspended") void context.resume();
+    if (mode === "worklet") {
+      routeToWorklet(chunk, sampleRate);
+    } else if (mode === "buffer") {
+      scheduleBuffer(chunk);
+    } else {
+      preservePending(chunk);
+    }
+  }
+
+  // Preserve the opening frames while the worklet initializes so the first
+  // syllable is not lost; fall back if the module never loads.
+  function preservePending(chunk: ArrayBuffer) {
+    pending.push({ chunk, rate: sampleRate });
+    pendingSamples += chunk.byteLength / 2;
+    const cap = MAX_PENDING_SECONDS * sampleRate;
+    while (pendingSamples > cap && pending.length > 1) {
+      const dropped = pending.shift();
+      if (!dropped) break;
+      const samples = dropped.chunk.byteLength / 2;
+      pendingSamples -= samples;
+      emitOverrun(samples, pendingSamples / sampleRate);
+    }
+    if (loadTimer === undefined) {
+      loadTimer = window.setTimeout(() => {
+        loadTimer = undefined;
+        useFallback();
+      }, loadBound);
+    }
+  }
+
+  function flushPending() {
+    const queued = pending.splice(0, pending.length);
+    pendingSamples = 0;
+    for (const item of queued) {
+      if (mode === "worklet") routeToWorklet(item.chunk, item.rate);
+      else scheduleBuffer(item.chunk);
+    }
+  }
+
+  function routeToWorklet(chunk: ArrayBuffer, rate: number) {
+    if (!worklet) return;
+    const usable = chunk.byteLength - (chunk.byteLength % 2);
+    if (resamplerCtor && usable >= 2 && rate !== deviceRate) {
+      if (!bridge || bridge.rate !== rate) {
+        bridge = new ResamplerBridge(resamplerCtor, rate, deviceRate);
+      }
+      const output = bridge.push(new Int16Array(chunk, 0, usable / 2));
+      if (output && output.length) postFloat(output);
+      return;
+    }
+    workletPending = true;
+    revision += 1;
+    pendingRevision = revision;
+    worklet.port.postMessage(
+      { type: "pcm", chunk, rate, revision, playbackId },
+      [chunk]
+    );
+  }
+
+  function postFloat(output: Float32Array) {
+    if (!worklet) return;
+    workletPending = true;
+    revision += 1;
+    pendingRevision = revision;
+    worklet.port.postMessage(
+      { type: "pcm", chunk: output.buffer, rate: deviceRate, format: "f32", revision, playbackId },
+      [output.buffer]
+    );
+  }
+
+  function scheduleBuffer(chunk: ArrayBuffer) {
+    const usable = chunk.byteLength - (chunk.byteLength % 2);
+    const pcm = new Int16Array(chunk, 0, usable / 2);
+    const buffer = context.createBuffer(1, pcm.length, sampleRate);
+    const channel = buffer.getChannelData(0);
+    for (let index = 0; index < pcm.length; index += 1) {
+      channel[index] = pcm[index] / 0x8000;
+    }
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(context.destination);
+    const now = context.currentTime;
+    if (nextStart <= now && receiving) {
+      underrun = true;
+      playbackLead = Math.min(MAX_PLAYBACK_LEAD, playbackLead + 0.02);
+    }
+    // Keep scheduled audio contiguous. Add headroom only when starting from
+    // silence, including recovery when a delayed chunk missed its deadline.
+    const startAt = nextStart > now ? nextStart : now + playbackLead;
+    source.start(startAt);
+    nextStart = startAt + buffer.duration;
+    receiving = true;
+    sources.add(source);
+    replyScheduledSamples += pcm.length;
+    if (!replyReportedPlaying) {
+      replyReportedPlaying = true;
+      player.onProgress?.({ state: "playing", playbackId, playedSamples: 0, first: true });
+    }
+    source.onended = () => {
+      sources.delete(source);
+      settleDrain();
+      if (finished && sources.size === 0 && replyActive && replyReportedPlaying) {
+        replyActive = false;
+        player.onProgress?.({
+          state: "drained",
+          playbackId,
+          playedSamples: replyScheduledSamples,
+          first: false,
+        });
+      }
+    };
+  }
+
+  function handleWorkletMessage(message: WorkletMessage) {
+    if (message.type === "progress") {
+      if (message.state === "drained") {
+        // Ignore a drain acknowledgment that does not match the latest post.
+        if (message.revision === undefined || message.revision === pendingRevision) {
+          workletPending = false;
+          replyActive = false;
+          settleDrain();
+        }
+      }
+      if (message.state) {
+        player.onProgress?.({
+          state: message.state,
+          playbackId: message.playbackId ?? null,
+          playedSamples: message.playedSamples ?? 0,
+          first: message.first === true,
+        });
+      }
+    } else if (message.type === "overrun") {
+      overruns += 1;
+      player.onOverrun?.({
+        playbackId: message.playbackId ?? null,
+        droppedSamples: message.droppedSamples ?? 0,
+        queuedSeconds: message.queuedSeconds ?? 0,
+      });
+    }
+  }
+
+  function installWorklet() {
+    if (closed || mode !== "pending" || !context.audioWorklet) return;
+    const node = new AudioWorkletNode(context, "voice-playback", {
+      numberOfInputs: 0,
+      outputChannelCount: [1],
+    });
+    node.port.onmessage = (event: MessageEvent<WorkletMessage>) =>
+      handleWorkletMessage(event.data);
+    node.onprocessorerror = () => {
+      node.disconnect();
+      node.port.close();
+      if (worklet === node) worklet = undefined;
+      workletPending = false;
+      if (mode === "worklet") mode = "buffer";
+      settleDrain();
+    };
+    node.connect(context.destination);
+    worklet = node;
+    mode = "worklet";
+    clearLoadTimer();
+    // Frames were held before the module loaded, so open the reply first.
+    if (replyActive) {
+      worklet.port.postMessage({ type: "begin", playbackId, sourceRate: sampleRate });
+    }
+    flushPending();
+  }
+
+  function useFallback() {
+    if (mode !== "pending") return;
+    mode = "buffer";
+    clearLoadTimer();
+    flushPending();
+  }
+
   function stop() {
-    worklet?.port.postMessage({ type: "stop" });
+    if (worklet) worklet.port.postMessage({ type: "stop" });
     revision += 1;
     workletPending = false;
     for (const source of sources) {
@@ -182,97 +609,70 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     nextStart = context.currentTime;
     receiving = false;
     underrun = false;
+    finished = false;
+    // The worklet reports its own accurate count; the buffer path reports here.
+    if (mode !== "worklet" && replyActive && replyReportedPlaying) {
+      player.onProgress?.({
+        state: "stopped",
+        playbackId,
+        playedSamples: replyScheduledSamples,
+        first: false,
+      });
+    }
+    replyActive = false;
+    bridge?.reset();
     settleDrain();
   }
 
-  // Keep the scheduled-buffer player available if the browser cannot load a
-  // worklet, or the first reply arrives before loading finishes.
-  if (context.audioWorklet) {
-    void context.audioWorklet.addModule("/voice-playback.js").then(() => {
-      if (closed || playbackStarted) return;
-      const node = new AudioWorkletNode(context, "voice-playback", {
-        numberOfInputs: 0,
-        outputChannelCount: [1],
+  function finish() {
+    finished = true;
+    if (mode === "worklet" && worklet) {
+      if (bridge) {
+        const tail = bridge.flush();
+        if (tail && tail.length) postFloat(tail);
+      }
+      worklet.port.postMessage({ type: "finish" });
+    } else if (mode === "pending") {
+      // The reply ended before the module loaded: keep the frames via fallback.
+      useFallback();
+    }
+    if (receiving && !underrun) {
+      playbackLead = Math.max(INITIAL_PLAYBACK_LEAD, playbackLead - PLAYBACK_LEAD_DECREASE);
+    }
+    receiving = false;
+    underrun = false;
+    if (mode === "buffer" && sources.size === 0 && replyActive && replyReportedPlaying) {
+      replyActive = false;
+      player.onProgress?.({
+        state: "drained",
+        playbackId,
+        playedSamples: replyScheduledSamples,
+        first: false,
       });
-      node.port.onmessage = (event: MessageEvent<number>) => {
-        if (event.data !== revision) return;
-        workletPending = false;
-        settleDrain();
-      };
-      node.onprocessorerror = () => {
-        node.disconnect();
-        node.port.close();
-        worklet = undefined;
-        workletPending = false;
-        settleDrain();
-      };
-      node.connect(context.destination);
-      worklet = node;
-    }).catch(() => undefined);
+    }
   }
 
-  return {
-    setSampleRate(rate) {
-      sampleRate = rate;
-    },
-    play(chunk) {
-      if (chunk.byteLength < 2) return;
-      if (context.state === "suspended") void context.resume();
-      playbackStarted = true;
-      if (worklet) {
-        workletPending = true;
-        worklet.port.postMessage({ type: "pcm", chunk, rate: sampleRate, revision: ++revision }, [chunk]);
-        return;
-      }
-      const usable = chunk.byteLength - (chunk.byteLength % 2);
-      const pcm = new Int16Array(chunk, 0, usable / 2);
-      const buffer = context.createBuffer(1, pcm.length, sampleRate);
-      const channel = buffer.getChannelData(0);
-      for (let index = 0; index < pcm.length; index += 1) {
-        channel[index] = pcm[index] / 0x8000;
-      }
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(context.destination);
-      const now = context.currentTime;
-      if (nextStart <= now && receiving) {
-        underrun = true;
-        playbackLead = Math.min(MAX_PLAYBACK_LEAD, playbackLead + PLAYBACK_LEAD_INCREASE);
-      }
-      // Keep scheduled audio contiguous. Add headroom only when starting from
-      // silence, including recovery when a delayed chunk missed its deadline.
-      const startAt = nextStart > now ? nextStart : now + playbackLead;
-      source.start(startAt);
-      nextStart = startAt + buffer.duration;
-      receiving = true;
-      sources.add(source);
-      source.onended = () => {
-        sources.delete(source);
-        settleDrain();
-      };
-    },
-    finish() {
-      worklet?.port.postMessage({ type: "finish" });
-      if (receiving && !underrun) {
-        playbackLead = Math.max(INITIAL_PLAYBACK_LEAD, playbackLead - PLAYBACK_LEAD_DECREASE);
-      }
-      receiving = false;
-      underrun = false;
-    },
-    stop,
-    close() {
-      closed = true;
-      stop();
-      worklet?.disconnect();
-      worklet?.port.close();
-      void context.close();
-    },
-    resume() {
-      void context.resume();
-    },
-    drained() {
-      if (sources.size === 0) return Promise.resolve();
-      return new Promise<void>((resolve) => drainWaiters.push(resolve));
-    },
-  };
+  function close() {
+    closed = true;
+    clearLoadTimer();
+    stop();
+    worklet?.disconnect();
+    worklet?.port.close();
+    worklet = undefined;
+    void context.close();
+  }
+
+  if (context.audioWorklet) {
+    context.audioWorklet
+      .addModule("/voice-playback.js")
+      .then(() => installWorklet())
+      .catch(() => useFallback());
+  }
+
+  const loadResampler = options.loadResampler ?? loadResamplerModule;
+  void loadResampler().then((ctor) => {
+    resamplerCtor = ctor;
+  });
+
+  return player;
 }

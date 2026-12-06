@@ -112,14 +112,26 @@ export type RuntimeEvent =
       tts_provider: string;
       worker_id?: string;
       worker_pid?: number;
+      /** Present and true when the server accepts `playback.progress`. */
+      playback_feedback?: boolean;
     }
   | { type: "transcript.user"; text: string; final: boolean }
   | { type: "assistant.started" }
   | { type: "assistant.delta"; text: string }
   | ({ type: "assistant.completed" } & RuntimeReply)
-  | { type: "audio.started"; sample_rate?: number; generation?: number }
-  | { type: "audio.completed"; generation?: number }
-  | { type: "audio.interrupted"; generation?: number; request_id?: string }
+  | {
+      type: "audio.started";
+      sample_rate?: number;
+      generation?: number;
+      playback_id?: string;
+    }
+  | { type: "audio.completed"; generation?: number; playback_id?: string }
+  | {
+      type: "audio.interrupted";
+      generation?: number;
+      request_id?: string;
+      playback_id?: string;
+    }
   | {
       type: "session.ended";
       session: RuntimeSession | { id: string; status: RuntimeSessionStatus };

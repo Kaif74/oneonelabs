@@ -530,6 +530,8 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
         )
         from app.voice_pipeline import pipecat_turn_events
 
+        requested_rate = websocket.headers.get("x-oneone-output-rate")
+        config["output_rate"] = {"24000": 24000, "48000": 48000}.get(requested_rate or "", 16000)
         close = await stream_deepgram(
             io,
             state.engine,

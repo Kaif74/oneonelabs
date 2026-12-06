@@ -80,6 +80,8 @@ async def relay_voice_session(
     engine,
     session_id: str,
     workspace_id: str,
+    *,
+    output_rate: int = 16000,
 ) -> None:
     """Admit, connect and relay one browser audio session.
 
@@ -164,6 +166,7 @@ async def relay_voice_session(
                 additional_headers={
                     "Authorization": f"Bearer {settings.voice_worker_secret}",
                     "X-OneOne-Voice-Proof": proof,
+                    "X-OneOne-Output-Rate": str(output_rate),
                 },
                 subprotocols=[VOICE_PROTOCOL],
                 open_timeout=settings.voice_worker_connect_timeout_seconds,

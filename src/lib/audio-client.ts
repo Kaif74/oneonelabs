@@ -131,7 +131,9 @@ export async function startMicrophone(
 }
 
 export interface PcmPlayer {
+  setSampleRate: (rate: number) => void;
   play: (chunk: ArrayBuffer) => void;
+  finish: () => void;
   stop: () => void;
   close: () => void;
   resume: () => void;
@@ -139,20 +141,36 @@ export interface PcmPlayer {
   drained: () => Promise<void>;
 }
 
+const INITIAL_PLAYBACK_LEAD = 0.06;
+const MAX_PLAYBACK_LEAD = 0.12;
+const PLAYBACK_LEAD_INCREASE = 0.02;
+const PLAYBACK_LEAD_DECREASE = 0.01;
+
 export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   const context = createOutputContext(sampleRate);
   const sources = new Set<AudioBufferSourceNode>();
   let drainWaiters: Array<() => void> = [];
   let nextStart = context.currentTime;
+  let playbackLead = INITIAL_PLAYBACK_LEAD;
+  let receiving = false;
+  let underrun = false;
+  let worklet: AudioWorkletNode | undefined;
+  let playbackStarted = false;
+  let closed = false;
+  let revision = 0;
+  let workletPending = false;
 
   function settleDrain() {
-    if (sources.size > 0) return;
+    if (sources.size > 0 || workletPending) return;
     const waiters = drainWaiters;
     drainWaiters = [];
     for (const resolve of waiters) resolve();
   }
 
   function stop() {
+    worklet?.port.postMessage({ type: "stop" });
+    revision += 1;
+    workletPending = false;
     for (const source of sources) {
       try {
         source.stop();
@@ -162,13 +180,50 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     }
     sources.clear();
     nextStart = context.currentTime;
+    receiving = false;
+    underrun = false;
     settleDrain();
   }
 
+  // Keep the scheduled-buffer player available if the browser cannot load a
+  // worklet, or the first reply arrives before loading finishes.
+  if (context.audioWorklet) {
+    void context.audioWorklet.addModule("/voice-playback.js").then(() => {
+      if (closed || playbackStarted) return;
+      const node = new AudioWorkletNode(context, "voice-playback", {
+        numberOfInputs: 0,
+        outputChannelCount: [1],
+      });
+      node.port.onmessage = (event: MessageEvent<number>) => {
+        if (event.data !== revision) return;
+        workletPending = false;
+        settleDrain();
+      };
+      node.onprocessorerror = () => {
+        node.disconnect();
+        node.port.close();
+        worklet = undefined;
+        workletPending = false;
+        settleDrain();
+      };
+      node.connect(context.destination);
+      worklet = node;
+    }).catch(() => undefined);
+  }
+
   return {
+    setSampleRate(rate) {
+      sampleRate = rate;
+    },
     play(chunk) {
       if (chunk.byteLength < 2) return;
       if (context.state === "suspended") void context.resume();
+      playbackStarted = true;
+      if (worklet) {
+        workletPending = true;
+        worklet.port.postMessage({ type: "pcm", chunk, rate: sampleRate, revision: ++revision }, [chunk]);
+        return;
+      }
       const usable = chunk.byteLength - (chunk.byteLength % 2);
       const pcm = new Int16Array(chunk, 0, usable / 2);
       const buffer = context.createBuffer(1, pcm.length, sampleRate);
@@ -179,18 +234,37 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(context.destination);
-      const startAt = Math.max(context.currentTime + 0.02, nextStart);
+      const now = context.currentTime;
+      if (nextStart <= now && receiving) {
+        underrun = true;
+        playbackLead = Math.min(MAX_PLAYBACK_LEAD, playbackLead + PLAYBACK_LEAD_INCREASE);
+      }
+      // Keep scheduled audio contiguous. Add headroom only when starting from
+      // silence, including recovery when a delayed chunk missed its deadline.
+      const startAt = nextStart > now ? nextStart : now + playbackLead;
       source.start(startAt);
       nextStart = startAt + buffer.duration;
+      receiving = true;
       sources.add(source);
       source.onended = () => {
         sources.delete(source);
         settleDrain();
       };
     },
+    finish() {
+      worklet?.port.postMessage({ type: "finish" });
+      if (receiving && !underrun) {
+        playbackLead = Math.max(INITIAL_PLAYBACK_LEAD, playbackLead - PLAYBACK_LEAD_DECREASE);
+      }
+      receiving = false;
+      underrun = false;
+    },
     stop,
     close() {
+      closed = true;
       stop();
+      worklet?.disconnect();
+      worklet?.port.close();
       void context.close();
     },
     resume() {

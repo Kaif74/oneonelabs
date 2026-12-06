@@ -136,7 +136,7 @@ export function runtimeSocketUrl(sessionId: string): string {
 }
 
 export function runtimeAudioSocketUrl(sessionId: string): string {
-  return `${window.location.origin.replace(/^http/, "ws")}${API_BASE}/runtime/sessions/${encodeURIComponent(sessionId)}/audio`;
+  return `${window.location.origin.replace(/^http/, "ws")}${API_BASE}/runtime/sessions/${encodeURIComponent(sessionId)}/audio?output_rate=48000`;
 }
 
 export function createConnectionTicket(sessionId: string, voice: boolean) {

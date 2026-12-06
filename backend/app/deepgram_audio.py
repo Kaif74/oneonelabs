@@ -267,13 +267,16 @@ async def stream_deepgram(
     interrupt_ack = "Cleared" if aura else "SpeechInterrupted"
     completion_message = "Flushed" if aura else "SpeechMetadata"
     aura_flushes: deque[float] = deque()
+    output_rate = config.get("output_rate", 16000)
+    if not aura:
+        output_rate = min(output_rate, 24000)
     tts_url = (
         "wss://api.deepgram.com/v1/speak?" if aura else "wss://api.deepgram.com/v2/speak?"
     ) + urlencode(
         {
             "model": voice,
             "encoding": "linear16",
-            "sample_rate": 16000,
+            "sample_rate": output_rate,
         }
     )
     try:
@@ -522,9 +525,16 @@ async def stream_deepgram(
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
+                partial_sample = b""
                 async for raw in tts:
                     if isinstance(raw, bytes):
                         if not suppress_audio and not terminal_playback_stopped:
+                            # WebSocket messages can split a little-endian PCM16 sample.
+                            raw = partial_sample + raw
+                            aligned = len(raw) & ~1
+                            raw, partial_sample = raw[:aligned], raw[aligned:]
+                            if not raw:
+                                continue
                             if not speaking:
                                 speaking = True
                                 if turn_started_at is not None:
@@ -536,7 +546,7 @@ async def stream_deepgram(
                                 await emit(
                                     {
                                         "type": "audio.started",
-                                        "sample_rate": 16000,
+                                        "sample_rate": output_rate,
                                         "generation": reply_generation,
                                     }
                                 )
@@ -555,11 +565,12 @@ async def stream_deepgram(
                         await emit(
                             {
                                 "type": "audio.started",
-                                "sample_rate": 16000,
+                                "sample_rate": output_rate,
                                 "generation": reply_generation,
                             }
                         )
                     elif kind == completion_message and pending_flushes and not suppress_audio:
+                        partial_sample = b""
                         pending_flushes -= 1
                         if pending_flushes == 0 and not unflushed_tts:
                             await announce_audio_completed()
@@ -571,6 +582,7 @@ async def stream_deepgram(
                             and event.get("code") == "NO_AUDIO_GENERATED"
                         )
                     ):
+                        partial_sample = b""
                         suppress_audio = False
                         pending_flushes = 0
                         unflushed_tts = False

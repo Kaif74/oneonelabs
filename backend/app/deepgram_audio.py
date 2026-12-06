@@ -935,35 +935,63 @@ async def stream_deepgram(
                         guard=guard,
                     )
                 ) as events:
-                    async for event in events:
-                        if event["type"] == "assistant.delta" and not suppress_audio:
-                            piece = str(event.get("text", ""))
-                            if first_delta_at is None:
-                                first_delta_at = time.monotonic()
+                    # Keep exactly one model read pending. While the model stalls,
+                    # release safe phrases once Track D's deadline for the current
+                    # hold expires so the caller hears useful speech before the
+                    # reply completes.
+                    stream = events.__aiter__()
+                    pending = asyncio.ensure_future(stream.__anext__())
+                    try:
+                        while True:
+                            deadline = spoken_reply.deadline
+                            timeout = (
+                                None
+                                if deadline is None
+                                else max(0.0, deadline - time.monotonic())
+                            )
+                            done, _ = await asyncio.wait({pending}, timeout=timeout)
+                            if pending not in done:
+                                phrase = spoken_reply.release_due()
+                                if phrase:
+                                    await speak(phrase)
+                                continue
+                            try:
+                                event = pending.result()
+                            except StopAsyncIteration:
+                                break
+                            pending = asyncio.ensure_future(stream.__anext__())
+                            if event["type"] == "assistant.delta" and not suppress_audio:
+                                piece = str(event.get("text", ""))
+                                if first_delta_at is None:
+                                    first_delta_at = time.monotonic()
+                                    logger.info(
+                                        "voice turn first delta ms=%.0f session=%s",
+                                        (first_delta_at - started_at) * 1000,
+                                        session_id,
+                                    )
+                                await speak(spoken_reply.push(piece))
+                            terminal = (
+                                event["type"] == "assistant.completed"
+                                and event.get("session_status") == "ended"
+                            )
+                            if terminal:
+                                terminal_reply.set()
+                            if event["type"] == "assistant.completed":
+                                await speak(spoken_reply.finish())
+                            await emit(event)
+                            if event["type"] == "assistant.completed":
                                 logger.info(
-                                    "voice turn first delta ms=%.0f session=%s",
-                                    (first_delta_at - started_at) * 1000,
+                                    "voice turn llm complete ms=%.0f session=%s",
+                                    (time.monotonic() - started_at) * 1000,
                                     session_id,
                                 )
-                            await speak(spoken_reply.push(piece))
-                        terminal = (
-                            event["type"] == "assistant.completed"
-                            and event.get("session_status") == "ended"
-                        )
-                        if terminal:
-                            terminal_reply.set()
-                        if event["type"] == "assistant.completed":
-                            await speak(spoken_reply.finish())
-                        await emit(event)
-                        if event["type"] == "assistant.completed":
-                            logger.info(
-                                "voice turn llm complete ms=%.0f session=%s",
-                                (time.monotonic() - started_at) * 1000,
-                                session_id,
-                            )
-                            await flush_tts(terminal=terminal)
-                        elif event["type"] == "error":
-                            await interrupt()
+                                await flush_tts(terminal=terminal)
+                            elif event["type"] == "error":
+                                await interrupt()
+                    finally:
+                        if not pending.done():
+                            pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
 
             async def dispatch():
                 nonlocal turn_task

@@ -159,6 +159,7 @@ interface ReplyPlayback {
   playedSeconds: number;
   firstAudioAt: number | null;
   cleared: boolean;
+  pending: number;
   sources: Map<AudioBufferSourceNode, { start: number; duration: number }>;
 }
 
@@ -166,6 +167,8 @@ type PlaybackResult = "finished" | "cleared";
 
 export interface PcmPlayer {
   /** Start a new reply. Subsequent chunks belong to this playback id. */
+  setSampleRate: (rate: number) => void;
+  finish: () => void;
   beginReply: (playbackId: string) => void;
   play: (chunk: ArrayBuffer) => void;
   stop: () => void;
@@ -188,6 +191,12 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   const replyOrder: string[] = [];
   let currentReply = UNKNOWN_REPLY;
   let nextStart = context.currentTime;
+  let worklet: AudioWorkletNode | undefined;
+  let playbackStarted = false;
+  let closed = false;
+  let revision = 0;
+  const chunks = new Map<number, { reply: ReplyPlayback; rate: number; played: number }>();
+  let playbackLead = 0.06;
   let drainWaiters: Array<{
     playbackId: string | null;
     resolve: (result: PlaybackResult) => void;
@@ -201,6 +210,7 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
         playedSeconds: 0,
         firstAudioAt: null,
         cleared: false,
+        pending: 0,
         sources: new Map(),
       };
       replies.set(playbackId, reply);
@@ -215,7 +225,7 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       const index = replyOrder.findIndex(
         (playbackId) =>
           playbackId !== currentReply &&
-          (replies.get(playbackId)?.sources.size ?? 0) === 0
+          pendingSources(playbackId) === 0
       );
       if (index < 0) return;
       const [playbackId] = replyOrder.splice(index, 1);
@@ -226,10 +236,11 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   function pendingSources(playbackId: string | null): number {
     if (playbackId === null) {
       let count = 0;
-      for (const reply of replies.values()) count += reply.sources.size;
+      for (const reply of replies.values()) count += reply.sources.size + reply.pending;
       return count;
     }
-    return replies.get(playbackId)?.sources.size ?? 0;
+    const reply = replies.get(playbackId);
+    return reply ? reply.sources.size + reply.pending : 0;
   }
 
   function settleDrain() {
@@ -256,9 +267,12 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
   }
 
   function stop() {
+    worklet?.port.postMessage({ type: "stop" });
+    chunks.clear();
     const now = context.currentTime;
     for (const [playbackId, reply] of replies) {
-      if (playbackId === currentReply || reply.sources.size > 0) reply.cleared = true;
+      if (playbackId === currentReply || reply.sources.size > 0 || reply.pending) reply.cleared = true;
+      reply.pending = 0;
       if (reply.sources.size === 0) continue;
       reply.playedSeconds = playedAt(reply, now);
       const sources = [...reply.sources.keys()];
@@ -275,7 +289,45 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     settleDrain();
   }
 
+  if (context.audioWorklet) {
+    void context.audioWorklet.addModule("/voice-playback.js").then(() => {
+      if (closed || playbackStarted) return;
+      const node = new AudioWorkletNode(context, "voice-playback", {
+        numberOfInputs: 0,
+        outputChannelCount: [1],
+      });
+      node.port.onmessage = (event: MessageEvent<{
+        revision: number; consumed: number; complete: boolean;
+      }>) => {
+        const { revision, consumed, complete } = event.data;
+        const chunk = chunks.get(revision);
+        if (!chunk) return;
+        chunk.reply.playedSeconds += (consumed - chunk.played) / chunk.rate;
+        chunk.played = consumed;
+        if (complete) {
+          chunks.delete(revision);
+          chunk.reply.pending -= 1;
+          settleDrain();
+        }
+      };
+      node.onprocessorerror = () => {
+        node.disconnect();
+        node.port.close();
+        worklet = undefined;
+        stop();
+      };
+      node.connect(context.destination);
+      worklet = node;
+    }).catch(() => undefined);
+  }
+
   return {
+    setSampleRate(rate) {
+      sampleRate = rate;
+    },
+    finish() {
+      worklet?.port.postMessage({ type: "finish" });
+    },
     beginReply(playbackId) {
       currentReply = playbackId;
       evictFinishedReplies();
@@ -285,6 +337,15 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       if (chunk.byteLength < 2) return;
       if (context.state === "suspended") void context.resume();
       const reply = replyFor(currentReply);
+      playbackStarted = true;
+      if (worklet) {
+        reply.firstAudioAt ??= performance.now();
+        reply.scheduledSeconds += Math.floor(chunk.byteLength / 2) / sampleRate;
+        reply.pending += 1;
+        chunks.set(++revision, { reply, rate: sampleRate, played: 0 });
+        worklet.port.postMessage({ type: "pcm", chunk, rate: sampleRate, revision }, [chunk]);
+        return;
+      }
       const usable = chunk.byteLength - (chunk.byteLength % 2);
       const pcm = new Int16Array(chunk, 0, usable / 2);
       const buffer = context.createBuffer(1, pcm.length, sampleRate);
@@ -295,7 +356,9 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(context.destination);
-      const startAt = Math.max(context.currentTime + 0.02, nextStart);
+      const now = context.currentTime;
+      if (nextStart < now && reply.sources.size > 0) playbackLead = Math.min(0.12, playbackLead + 0.02);
+      const startAt = nextStart > now ? nextStart : now + playbackLead;
       if (reply.firstAudioAt === null) {
         reply.firstAudioAt = performance.now();
       }
@@ -310,7 +373,10 @@ export function createPcmPlayer(sampleRate = 16000): PcmPlayer {
     },
     stop,
     close() {
+      closed = true;
       stop();
+      worklet?.disconnect();
+      worklet?.port.close();
       void context.close();
     },
     resume() {

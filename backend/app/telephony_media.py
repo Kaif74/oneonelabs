@@ -20,8 +20,10 @@ import binascii
 import hmac
 import json
 import logging
+import math
 import sys
 from array import array
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -153,6 +155,49 @@ def pcm16_to_mulaw(audio: bytes, *, sample_rate: int = 16000) -> bytes:
     resampled = resample_pcm16(audio, sample_rate, TWILIO_SAMPLE_RATE)
     samples = _samples_from_pcm16(resampled)
     return bytes(_ULAW_ENCODE[sample + 32768] for sample in samples)
+
+
+def _phone_low_pass() -> tuple[float, ...]:
+    # A Blackman-windowed sinc at 3.4 kHz limits foldover into the phone band.
+    cutoff = 3400 / 16000
+    taps = []
+    for index in range(31):
+        distance = index - 15
+        sinc = (
+            math.sin(2 * math.pi * cutoff * distance) / (math.pi * distance)
+            if distance
+            else 2 * cutoff
+        )
+        angle = 2 * math.pi * index / 30
+        taps.append(sinc * (0.42 - 0.5 * math.cos(angle) + 0.08 * math.cos(2 * angle)))
+    gain = sum(taps)
+    return tuple(tap / gain for tap in taps)
+
+
+_PHONE_LOW_PASS = _phone_low_pass()
+
+
+class PhoneAudioEncoder:
+    """Keep the anti-alias filter and decimation phase across PCM packets."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._history = deque([0] * len(_PHONE_LOW_PASS), maxlen=len(_PHONE_LOW_PASS))
+        self._emit_next = False
+
+    def encode(self, audio: bytes, *, sample_rate: int) -> bytes:
+        if sample_rate != 16000:
+            return pcm16_to_mulaw(audio, sample_rate=sample_rate)
+        output = bytearray()
+        for sample in _samples_from_pcm16(audio):
+            self._history.append(sample)
+            if self._emit_next:
+                value = round(sum(map(float.__mul__, _PHONE_LOW_PASS, self._history)))
+                output.append(_ULAW_ENCODE[max(-32768, min(32767, value)) + 32768])
+            self._emit_next = not self._emit_next
+        return bytes(output)
 
 
 class MediaStreamRejected(Exception):
@@ -483,6 +528,7 @@ class TwilioMediaBridge:
         self._engine = engine
         self._target = target
         self._sample_rate = settings.audio_sample_rate
+        self._encoder = PhoneAudioEncoder()
         self._send_lock = asyncio.Lock()
         self._pipeline: Any | None = None
         self._closed = False
@@ -573,6 +619,8 @@ class TwilioMediaBridge:
     async def _emit(self, message: dict[str, Any]) -> None:
         """Runtime events are for local observability, not the Twilio protocol."""
         event_type = str(message.get("type", ""))
+        if event_type in {"audio.started", "audio.interrupted"}:
+            self._encoder.reset()
         if event_type == "error":
             logger.warning(
                 "Media session %s runtime error: %s",
@@ -589,7 +637,7 @@ class TwilioMediaBridge:
     async def _send_audio(self, audio: bytes) -> None:
         if not audio or self._closed:
             return
-        payload = pcm16_to_mulaw(audio, sample_rate=self._sample_rate)
+        payload = self._encoder.encode(audio, sample_rate=self._sample_rate)
         for index in range(0, len(payload), TWILIO_CHUNK_BYTES):
             chunk = payload[index : index + TWILIO_CHUNK_BYTES]
             if not chunk:

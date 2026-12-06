@@ -444,7 +444,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
 
     async def events(engine, session_id, workspace_id, text, **options):
         if text == "Simulate a turn failure":
-            yield {"type": "assistant.delta", "text": "Partial reply"}
+            yield {"type": "assistant.delta", "text": "Partial reply. "}
             yield {"type": "error", "detail": "Test error"}
         else:
             async for event in turn_events(engine, session_id, workspace_id, text, **options):
@@ -455,11 +455,12 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
     monkeypatch.setattr("app.deepgram_audio.turn_events", events)
     session_id = start(client)
     with client.websocket_connect(
-        f"/api/v1/runtime/sessions/{session_id}/audio",
+        f"/api/v1/runtime/sessions/{session_id}/audio?output_rate=48000",
         headers=ORIGIN.copy(),
         subprotocols=ticket(client, session_id, "audio"),
     ) as ws:
-        assert ws.receive_json()["type"] == "audio.ready"
+        ready = ws.receive_json()
+        assert ready["type"] == "audio.ready" and ready["sample_rate"] == 16000
         while True:
             greeting_event = ws.receive()
             if greeting_event.get("text"):
@@ -467,6 +468,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                 if greeting_payload["type"] == "audio.started":
                     assert greeting_payload["playback_id"] == "pb1"
                     assert greeting_payload["turn_id"] == "greeting"
+                    assert greeting_payload["sample_rate"] == 48000
                     break
         ws.send_json({"type": "interrupt"})
         while True:
@@ -522,6 +524,8 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
         for _, kwargs in seen
     )
     assert "/v1/speak?" in seen[1][0]
+    assert "sample_rate=16000" in seen[0][0]
+    assert "sample_rate=48000" in seen[1][0]
     assert sum(command["type"] == "Clear" for command in commands) == 2
     assert all(command["type"] != "Interrupt" for command in commands)
     assert sum(command["type"] == "Finalize" for command in commands) == 1

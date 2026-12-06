@@ -23,7 +23,25 @@ def test_remove_visual_formatting_from_speech(source, spoken):
 def test_model_chunks_preserve_words_and_hide_split_markup():
     formatter = StreamingSpeechText()
     first = formatter.push("I can help with ")
-    assert first == "I can help with "
+    assert first == ""
     pieces = ["**set", "up** and the [setup ", "guide](", "https://example.com", ") [", "1] 😊."]
     spoken = first + "".join(formatter.push(piece) for piece in pieces) + formatter.finish()
     assert " ".join(spoken.split()) == "I can help with setup and the setup guide ."
+
+
+def test_streaming_sends_complete_sentences_before_reply_finishes():
+    formatter = StreamingSpeechText()
+    assert formatter.push("It costs $5.") == ""
+    assert formatter.push("50 to re") == ""
+    assert formatter.push("place. Next") == "It costs $5.50 to replace. "
+    assert formatter.push(" steps are easy। ") == "Next steps are easy। "
+    assert formatter.finish() == ""
+
+
+def test_long_speech_phrase_breaks_at_a_word_boundary():
+    formatter = StreamingSpeechText()
+    text = "a longer reply " * 25
+    phrase = formatter.push(text)
+    assert 200 <= len(phrase) <= 221
+    assert phrase.endswith(" ")
+    assert phrase + formatter.finish() == text

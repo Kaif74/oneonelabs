@@ -101,7 +101,7 @@ export function AgentPreviewProvider({
   const [voiceEngine, setVoiceEngine] = React.useState<{
     stt: string;
     tts: string;
-    sampleRate: number;
+    sampleRate?: number;
   } | null>(null);
   const [effectiveModel, setEffectiveModel] = React.useState(agent.llmModel);
   const [readinessIssue, setReadinessIssue] = React.useState<VoiceReadiness | null>(null);
@@ -300,7 +300,6 @@ export function AgentPreviewProvider({
         setVoiceEngine({
           stt: payload.stt_provider,
           tts: payload.tts_provider,
-          sampleRate: payload.sample_rate,
         });
         setCallState("live");
         return;
@@ -340,6 +339,9 @@ export function AgentPreviewProvider({
       } else if (payload.type === "audio.started") {
         // An old start can already be on the wire when the user presses Stop.
         if (pendingStopRef.current !== null) return;
+        const rate = payload.sample_rate ?? 16000;
+        playerRef.current?.setSampleRate(rate);
+        setVoiceEngine((engine) => engine && { ...engine, sampleRate: rate });
         liveAudioRef.current = true;
         const playbackId = payload.playback_id ?? "unknown";
         playerRef.current?.beginReply(playbackId);
@@ -375,6 +377,7 @@ export function AgentPreviewProvider({
       } else if (payload.type === "audio.completed") {
         liveAudioRef.current = false;
         const player = playerRef.current;
+        player?.finish();
         const active = activePlaybackRef.current;
         const playbackId = payload.playback_id ?? (active?.ackable ? active.id : null);
         recordVoiceEvent("audio.completed", {
@@ -474,7 +477,7 @@ export function AgentPreviewProvider({
         return;
       }
       playerRef.current?.close();
-      const player = createPcmPlayer(16000);
+      const player = createPcmPlayer();
       player.resume();
       playerRef.current = player;
       try {
@@ -981,7 +984,7 @@ export function AgentPreviewProvider({
                   ? voiceEngine
                     ? `Voice preview — ${engineLabel(voiceEngine.stt)} listening, ${engineLabel(
                         voiceEngine.tts
-                      )} speaking.`
+                      )} speaking${voiceEngine.sampleRate ? ` at ${voiceEngine.sampleRate / 1000} kHz` : ""}.`
                     : "Voice preview — connecting to the speech engine."
                   : "Connected to the OneOne runtime — grounded answers, citations, and tool calls. Switch to Voice for the audio pipeline."
                 : "Start a preview to connect to OneOne. Assign LLM and speech providers in Settings → AI connections."}

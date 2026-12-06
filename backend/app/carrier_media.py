@@ -47,8 +47,8 @@ from app.session_lifecycle import as_utc, session_deadline_expired
 from app.telephony_media import (
     TWILIO_CHUNK_BYTES,
     TWILIO_SAMPLE_RATE,
+    PhoneAudioEncoder,
     mulaw_to_pcm16,
-    pcm16_to_mulaw,
 )
 from app.voice_gateway import relay_voice_session
 
@@ -528,6 +528,7 @@ class TwilioMediaStreamIO:
         self.engine = engine
         self.target = target
         self.sample_rate = sample_rate
+        self._encoder = PhoneAudioEncoder()
         self.silence_timeout_seconds = silence_timeout_seconds
         self.on_dtmf = on_dtmf
         self.last_inbound_at = time.monotonic()
@@ -660,7 +661,7 @@ class TwilioMediaStreamIO:
     async def send_bytes(self, data: bytes) -> None:
         if self.closed or not data:
             return
-        mulaw = pcm16_to_mulaw(data, sample_rate=self.sample_rate)
+        mulaw = self._encoder.encode(data, sample_rate=self.sample_rate)
         for offset in range(0, len(mulaw), TWILIO_CHUNK_BYTES):
             chunk = mulaw[offset : offset + TWILIO_CHUNK_BYTES]
             await self._send(
@@ -685,6 +686,7 @@ class TwilioMediaStreamIO:
             self._completed_reply = True
             self._recognized_turn = False
         elif event_type == "audio.interrupted":
+            self._encoder.reset()
             # Stop any audio Twilio has queued for playback so stale audio
             # cannot resume after a caller barge-in or ownership loss.
             playback_id = event.get("playback_id") or self._current_playback_id
@@ -702,6 +704,7 @@ class TwilioMediaStreamIO:
             self._queue_ack(playback_id, "cleared", played_ms)
             self._current_playback_id = None
         elif event_type == "audio.started":
+            self._encoder.reset()
             self.playing = True
             self._queued_audio_seconds = 0.0
             self._estimated_playback_end = None

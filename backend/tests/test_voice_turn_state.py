@@ -1,0 +1,625 @@
+"""Reply identity, render feedback and echo-safe turn ownership.
+
+These tests drive the real ``stream_deepgram`` transport with fake Deepgram
+sockets. They reproduce the bug where a final transcript of the agent's own
+speakers (echo) interrupts the reply and starts a second turn, then verify the
+per-reply playback identity, the consumption of browser ``playback.progress``
+and the bounded fallback for clients that never acknowledge.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from contextlib import asynccontextmanager
+
+from app.deepgram_audio import (
+    _accept_played_samples,
+    _reply_outstanding,
+    _ReplyState,
+    _transcript_is_echo,
+    stream_deepgram,
+)
+
+SAMPLE_RATE = 16000
+
+
+# --- pure helpers -----------------------------------------------------------
+
+
+def _reply(**overrides) -> _ReplyState:
+    values = {
+        "playback_id": "reply-1",
+        "generation": 0,
+        "created_at": 0.0,
+        "started_at": 0.0,
+        "sent_samples": SAMPLE_RATE,
+        "spoken_text": "The pool closes at ten in the evening.",
+    }
+    values.update(overrides)
+    return _ReplyState(**values)
+
+
+def test_played_samples_accepts_monotonic_progress_and_rejects_regressions():
+    reply = _reply(played_samples=4000, saw_progress=True, progress_at=1.0)
+    assert _accept_played_samples(reply, 8000, sample_rate=SAMPLE_RATE, now=1.1) == 8000
+    # A lower count is a regression, not a rewind.
+    assert _accept_played_samples(reply, 2000, sample_rate=SAMPLE_RATE, now=1.1) is None
+
+
+def test_played_samples_rejects_impossible_and_malformed_counts():
+    reply = _reply()
+    assert _accept_played_samples(reply, SAMPLE_RATE * 10, sample_rate=SAMPLE_RATE, now=1.0) is None
+    assert _accept_played_samples(reply, -1, sample_rate=SAMPLE_RATE, now=1.0) is None
+    assert _accept_played_samples(reply, True, sample_rate=SAMPLE_RATE, now=1.0) is None
+    assert _accept_played_samples(reply, "4000", sample_rate=SAMPLE_RATE, now=1.0) is None
+
+
+def test_transcript_matching_rendered_tail_is_echo():
+    reply = _reply(
+        sent_samples=SAMPLE_RATE,
+        played_samples=SAMPLE_RATE,
+        saw_progress=True,
+        progress_at=1.0,
+    )
+    assert _transcript_is_echo(
+        "the pool closes at ten",
+        reply=reply,
+        previous_reply=None,
+        now=1.05,
+        sample_rate=SAMPLE_RATE,
+        speech_started_at=None,
+    )
+
+
+def test_transcript_matching_old_render_is_a_quote_not_echo():
+    # The client confirmed the whole reply two seconds ago and no longer renders.
+    reply = _reply(
+        sent_samples=SAMPLE_RATE,
+        played_samples=SAMPLE_RATE,
+        saw_progress=True,
+        progress_at=1.0,
+    )
+    assert not _transcript_is_echo(
+        "the pool closes at ten",
+        reply=reply,
+        previous_reply=None,
+        now=3.5,
+        sample_rate=SAMPLE_RATE,
+        speech_started_at=None,
+    )
+
+
+def test_drained_reply_can_never_be_echo():
+    reply = _reply(drained=True, saw_progress=True, progress_at=1.0)
+    assert not _transcript_is_echo(
+        "the pool closes at ten",
+        reply=reply,
+        previous_reply=None,
+        now=1.05,
+        sample_rate=SAMPLE_RATE,
+        speech_started_at=None,
+    )
+
+
+def test_reply_outstanding_is_bounded_without_acknowledgments():
+    reply = _reply(sent_samples=SAMPLE_RATE)
+    assert _reply_outstanding(reply, now=0.5, sample_rate=SAMPLE_RATE)
+    # One second of audio plus the fallback margin, then it is assumed drained.
+    assert not _reply_outstanding(reply, now=2.5, sample_rate=SAMPLE_RATE)
+
+
+# --- fake transport ---------------------------------------------------------
+
+
+class _Gate:
+    def push(self, _audio):
+        return None
+
+
+class _FakeSocket:
+    def __init__(self, owner: FakeSpeech, url: str) -> None:
+        self.owner = owner
+        self.url = url
+        self.is_stt = "/listen?" in url
+        self.queue = owner.stt if self.is_stt else owner.tts
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.queue.get()
+
+    async def send(self, data):
+        if isinstance(data, bytes):
+            return
+        command = json.loads(data)
+        self.owner.commands.append(command)
+        if self.is_stt:
+            return
+        kind = command.get("type")
+        if kind == "Speak" and self.owner.auto_audio:
+            self.queue.put_nowait(self.owner.chunk)
+        elif kind == "Flush" and self.owner.auto_audio:
+            ack = "Flushed" if self.owner.aura else "SpeechMetadata"
+            self.queue.put_nowait(json.dumps({"type": ack}))
+        elif kind in {"Clear", "Interrupt"}:
+            ack = "Cleared" if self.owner.aura else "SpeechInterrupted"
+            self.queue.put_nowait(json.dumps({"type": ack}))
+
+
+class FakeSpeech:
+    def __init__(self, *, aura: bool, chunk: bytes, auto_audio: bool) -> None:
+        self.stt: asyncio.Queue = asyncio.Queue()
+        self.tts: asyncio.Queue = asyncio.Queue()
+        self.aura = aura
+        self.chunk = chunk
+        self.auto_audio = auto_audio
+        self.commands: list[dict] = []
+
+    def connect(self, url, **_options):
+        return _FakeSocket(self, url)
+
+    def push_stt(self, payload: dict) -> None:
+        self.stt.put_nowait(json.dumps(payload))
+
+    def push_tts(self, data: bytes) -> None:
+        self.tts.put_nowait(data)
+
+    def speak_texts(self) -> list[str]:
+        return [c["text"] for c in self.commands if c.get("type") == "Speak"]
+
+
+class IO:
+    def __init__(self) -> None:
+        self.incoming: asyncio.Queue = asyncio.Queue()
+        self.events: list[dict] = []
+        self.audio = bytearray()
+        self._changed = asyncio.Event()
+
+    async def send_json(self, event):
+        self.events.append(dict(event))
+        self._changed.set()
+
+    async def send_bytes(self, data):
+        self.audio.extend(data)
+        self._changed.set()
+
+    async def receive(self):
+        return await self.incoming.get()
+
+    def send_control(self, message: dict) -> None:
+        self.incoming.put_nowait({"type": "websocket.receive", "text": json.dumps(message)})
+
+    def typed(self, kind: str) -> list[dict]:
+        return [event for event in self.events if event.get("type") == kind]
+
+    async def wait_until(self, predicate, *, timeout: float = 3.0, label: str = "condition"):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = predicate()
+            if value:
+                return value
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                types = [event.get("type") for event in self.events]
+                raise AssertionError(f"Timed out waiting for {label}; events={types}")
+            self._changed.clear()
+            try:
+                await asyncio.wait_for(self._changed.wait(), timeout=min(remaining, 0.02))
+            except TimeoutError:
+                pass
+
+
+def _completed(text: str, session_status: str = "active") -> dict:
+    return {
+        "type": "assistant.completed",
+        "message": {
+            "id": "m",
+            "role": "agent",
+            "text": text,
+            "time": "",
+            "tool_name": None,
+            "tool_status": None,
+            "latency_ms": None,
+        },
+        "citations": [],
+        "tool_calls": [],
+        "guardrails": [],
+        "provider": "openai-compatible",
+        "provider_error": None,
+        "took_ms": 1,
+        "session_status": session_status,
+        "workflow_state": {},
+    }
+
+
+def _reply_events(text: str, *, session_status: str = "active"):
+    async def run(_engine, _session_id, _workspace_id, _text, **_options):
+        yield {"type": "assistant.delta", "text": text}
+        yield _completed(text, session_status)
+
+    return run
+
+
+@asynccontextmanager
+async def voice_session(
+    monkeypatch,
+    *,
+    voice: str = "aura-2-asteria-en",
+    stt_model: str = "nova-3",
+    turn_runner=None,
+    greeting: str = "",
+    turn_count: int = 0,
+    auto_audio: bool = True,
+    chunk: bytes = b"\x00\x01" * 512,
+):
+    aura = voice.startswith("aura-")
+    flux = stt_model.startswith("flux-")
+    fake = FakeSpeech(aura=aura, chunk=chunk, auto_audio=auto_audio)
+    io = IO()
+    monkeypatch.setattr("app.deepgram_audio.connect", fake.connect)
+    monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
+    monkeypatch.setattr(
+        "app.deepgram_audio.build_silero_gate", lambda: None if flux else _Gate()
+    )
+    transcript = [{"role": "agent", "text": greeting}] if greeting else []
+    monkeypatch.setattr(
+        "app.deepgram_audio.load_payload",
+        lambda *_args: {"transcript": transcript, "turn_count": turn_count},
+    )
+    runner = turn_runner or _reply_events("The pool closes at ten in the evening.")
+    config = {"key": "test", "voice": voice, "model": stt_model, "output_rate": SAMPLE_RATE}
+    transport = asyncio.create_task(
+        stream_deepgram(io, None, "ses_test", "ws_demo", config, turn_runner=runner)
+    )
+    try:
+        await io.wait_until(lambda: io.typed("audio.ready"), label="audio.ready")
+        yield fake, io
+    finally:
+        if not transport.done():
+            io.send_control({"type": "end"})
+            try:
+                await asyncio.wait_for(transport, timeout=5)
+            except (TimeoutError, asyncio.CancelledError):
+                transport.cancel()
+                await asyncio.gather(transport, return_exceptions=True)
+
+
+def _progress(io: IO, playback_id: str, state: str, played_samples: int | None = None) -> None:
+    command = {"type": "playback.progress", "playback_id": playback_id, "state": state}
+    if played_samples is not None:
+        command["played_samples"] = played_samples
+    io.send_control(command)
+
+
+async def _start_turn(io: IO) -> None:
+    io.send_control({"type": "user_message", "text": "When does the pool close?"})
+
+
+async def _finished_reply(io: IO, index: int = 0) -> dict:
+    await io.wait_until(
+        lambda: len(io.typed("audio.completed")) > index, label=f"audio.completed[{index}]"
+    )
+    return io.typed("audio.started")[index]
+
+
+# --- reply identity ---------------------------------------------------------
+
+
+def test_each_reply_has_its_own_playback_id(monkeypatch):
+    runner = _reply_events("The pool closes at ten in the evening.")
+
+    async def run():
+        async with voice_session(
+            monkeypatch, greeting="Welcome to the hotel.", turn_count=0, turn_runner=runner
+        ) as (fake, io):
+            greeting = await _finished_reply(io, 0)
+            greeting_id = greeting["playback_id"]
+            assert greeting_id
+            assert io.typed("audio.completed")[0]["playback_id"] == greeting_id
+            # Let the greeting finish rendering so the next turn does not stop it.
+            _progress(io, greeting_id, "drained")
+
+            await _start_turn(io)
+            turn = await _finished_reply(io, 1)
+            turn_id = turn["playback_id"]
+            assert turn_id and turn_id != greeting_id
+            assert io.typed("audio.completed")[1]["playback_id"] == turn_id
+
+            io.send_control({"type": "interrupt", "request_id": "stop-1"})
+            await io.wait_until(lambda: io.typed("audio.interrupted"), label="interrupt")
+            event = io.typed("audio.interrupted")[-1]
+            assert event["playback_id"] == turn_id
+            assert event["request_id"] == "stop-1"
+
+    asyncio.run(run())
+
+
+# --- echo suppression -------------------------------------------------------
+
+
+def test_nova_echo_final_neither_interrupts_nor_starts_a_turn(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            total = len(io.audio) // 2
+            assert total > 0
+            _progress(io, started["playback_id"], "playing", total)
+
+            fake.push_stt({"type": "SpeechStarted"})
+            fake.push_stt(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {"alternatives": [{"transcript": "in the evening"}]},
+                }
+            )
+            await asyncio.sleep(0.25)
+            assert io.typed("audio.interrupted") == []
+            assert len(io.typed("assistant.started")) == 1
+            assert io.typed("transcript.user")[-1]["text"] == "When does the pool close?"
+
+    asyncio.run(run())
+
+
+def test_nova_interim_echo_does_not_barge_in(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "playing", len(io.audio) // 2)
+
+            fake.push_stt({"type": "SpeechStarted"})
+            for text in ("in the", "in the evening"):
+                fake.push_stt(
+                    {
+                        "type": "Results",
+                        "is_final": False,
+                        "channel": {"alternatives": [{"transcript": text}]},
+                    }
+                )
+            await asyncio.sleep(0.2)
+            assert io.typed("audio.interrupted") == []
+
+    asyncio.run(run())
+
+
+def test_flux_echo_turn_neither_interrupts_nor_starts_a_turn(monkeypatch):
+    async def run():
+        async with voice_session(
+            monkeypatch, voice="flux-haley-en", stt_model="flux-general-en"
+        ) as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "playing", len(io.audio) // 2)
+
+            fake.push_stt(
+                {
+                    "type": "TurnInfo",
+                    "event": "StartOfTurn",
+                    "transcript": "in the",
+                }
+            )
+            fake.push_stt(
+                {
+                    "type": "TurnInfo",
+                    "event": "EndOfTurn",
+                    "transcript": "in the evening",
+                }
+            )
+            await asyncio.sleep(0.25)
+            assert io.typed("audio.interrupted") == []
+            assert len(io.typed("assistant.started")) == 1
+
+    asyncio.run(run())
+
+
+def test_genuine_quote_after_playback_starts_a_turn(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "drained")
+
+            fake.push_stt({"type": "SpeechStarted"})
+            fake.push_stt(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {"alternatives": [{"transcript": "ten in the evening"}]},
+                }
+            )
+            await io.wait_until(
+                lambda: len(io.typed("assistant.started")) >= 2, label="quoted follow-up turn"
+            )
+            assert io.typed("audio.interrupted") == []
+            assert io.typed("transcript.user")[-1]["text"] == "ten in the evening"
+
+    asyncio.run(run())
+
+
+def test_genuine_interruption_during_playback_stops_promptly(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "playing", len(io.audio) // 2)
+
+            fake.push_stt({"type": "SpeechStarted"})
+            fake.push_stt(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {"alternatives": [{"transcript": "actually cancel that"}]},
+                }
+            )
+            await io.wait_until(lambda: io.typed("audio.interrupted"), label="interrupt")
+            event = io.typed("audio.interrupted")[-1]
+            assert event["playback_id"] == started["playback_id"]
+            await io.wait_until(
+                lambda: len(io.typed("assistant.started")) >= 2, label="follow-up turn"
+            )
+
+    asyncio.run(run())
+
+
+def test_manual_stop_is_immediate_even_while_echo_is_possible(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "playing", len(io.audio) // 2)
+
+            io.send_control({"type": "interrupt", "request_id": "manual-stop"})
+            await io.wait_until(lambda: io.typed("audio.interrupted"), label="manual stop")
+            event = io.typed("audio.interrupted")[-1]
+            assert event["request_id"] == "manual-stop"
+            assert event["playback_id"] == started["playback_id"]
+
+    asyncio.run(run())
+
+
+# --- per-reply isolation and validation -------------------------------------
+
+
+def test_late_progress_for_a_previous_reply_cannot_clear_the_current_one(monkeypatch):
+    runner = _reply_events("The pool closes at ten in the evening.")
+
+    async def run():
+        async with voice_session(
+            monkeypatch, greeting="Welcome to the hotel.", turn_count=0, turn_runner=runner
+        ) as (fake, io):
+            previous = await _finished_reply(io, 0)
+            _progress(io, previous["playback_id"], "drained")
+            await _start_turn(io)
+            current = await _finished_reply(io, 1)
+            _progress(io, current["playback_id"], "playing", len(io.audio) // 2)
+
+            # A stale "stopped" for the greeting must not drain the new reply.
+            _progress(io, previous["playback_id"], "stopped")
+            fake.push_stt({"type": "SpeechStarted"})
+            fake.push_stt(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {"alternatives": [{"transcript": "in the evening"}]},
+                }
+            )
+            await asyncio.sleep(0.2)
+            assert io.typed("audio.interrupted") == []
+            assert len(io.typed("assistant.started")) == 1
+
+    asyncio.run(run())
+
+
+def test_unknown_playback_id_is_ignored(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "playing", len(io.audio) // 2)
+
+            # A bogus id must not mark the real reply drained.
+            _progress(io, "not-a-real-id", "drained")
+            fake.push_stt({"type": "SpeechStarted"})
+            fake.push_stt(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {"alternatives": [{"transcript": "actually cancel that"}]},
+                }
+            )
+            await io.wait_until(lambda: io.typed("audio.interrupted"), label="interrupt")
+            assert io.typed("audio.interrupted")[-1]["playback_id"] == started["playback_id"]
+
+    asyncio.run(run())
+
+
+def test_duplicate_final_does_not_start_a_second_turn(monkeypatch):
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            started = await _finished_reply(io, 0)
+            _progress(io, started["playback_id"], "drained")
+
+            duplicate = {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "channel": {"alternatives": [{"transcript": "cancel my booking"}]},
+            }
+            fake.push_stt(duplicate)
+            fake.push_stt(duplicate)
+            await io.wait_until(
+                lambda: len(io.typed("assistant.started")) >= 2, label="first follow-up"
+            )
+            await asyncio.sleep(0.3)
+            assert len(io.typed("assistant.started")) == 2
+
+    asyncio.run(run())
+
+
+# --- cancellation -----------------------------------------------------------
+
+
+def test_audio_after_cancelled_synthesis_never_reopens_playback(monkeypatch):
+    runner = _reply_events("Hello there.")
+
+    async def run():
+        async with voice_session(
+            monkeypatch, stt_model="nova-3", turn_runner=runner, auto_audio=False
+        ) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands], label="synthesis"
+            )
+            io.send_control({"type": "interrupt", "request_id": "stop"})
+            await io.wait_until(lambda: io.typed("audio.interrupted"), label="interrupt")
+            # The provider had already produced audio for the cancelled reply.
+            fake.push_tts(b"\x01\x02" * 400)
+            await io.wait_until(lambda: io.typed("audio.completed"), label="suppressed drain")
+            await asyncio.sleep(0.1)
+            assert io.typed("audio.started") == []
+
+    asyncio.run(run())
+
+
+def test_stopped_reply_audio_is_discarded_and_never_reopens(monkeypatch):
+    runner = _reply_events("Hello there.")
+
+    async def run():
+        async with voice_session(
+            monkeypatch, stt_model="nova-3", turn_runner=runner, auto_audio=False
+        ) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands], label="synthesis flush"
+            )
+            fake.push_tts(b"\x01\x02" * 500)
+            await io.wait_until(lambda: io.typed("audio.started"), label="audio.started")
+            before = len(io.audio)
+
+            io.send_control({"type": "interrupt", "request_id": "stop"})
+            await io.wait_until(lambda: io.typed("audio.interrupted"), label="interrupt")
+            # Trailing PCM that was already in flight when the reply stopped.
+            fake.push_tts(b"\x03\x04" * 500)
+            await io.wait_until(lambda: io.typed("audio.completed"), label="audio.completed")
+            await asyncio.sleep(0.1)
+            assert len(io.audio) == before
+            assert len(io.typed("audio.started")) == 1
+
+    asyncio.run(run())

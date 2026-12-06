@@ -20,6 +20,23 @@ AUDIO_HEADER = struct.Struct(">4sQ")
 MAX_CONTROL_BYTES = 64_000
 MAX_AUDIO_BYTES = 32_000
 
+# Reply identity and browser playback feedback (frozen shared contract).
+PLAYBACK_STATES = ("playing", "drained", "stopped")
+MAX_PLAYBACK_ID_CHARS = 64
+# A single reply longer than one hour of 48 kHz mono PCM16 is implausible; a
+# larger count is a malformed or hostile frame rather than real playback.
+MAX_PLAYBACK_SAMPLES = 48_000 * 3600
+
+
+def _clean_playback_id(value: Any) -> str | None:
+    """Return a bounded opaque reply id, or ``None`` when absent/invalid."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > MAX_PLAYBACK_ID_CHARS:
+        return None
+    return value
+
 
 class VoiceProtocolError(ValueError):
     pass
@@ -80,6 +97,9 @@ class AudioReady(VoiceMessage):
     tts_provider: str = Field(min_length=1, max_length=80)
     worker_id: str = Field(min_length=1, max_length=200)
     worker_pid: int = Field(ge=1)
+    # Server capability advertisement: the reply path can consume
+    # ``playback.progress``. Absent on older workers means feedback is disabled.
+    playback_feedback: bool = False
 
 
 class TranscriptUser(VoiceMessage):
@@ -105,10 +125,22 @@ class AssistantCompleted(VoiceMessage):
 class AudioStarted(VoiceMessage):
     type: Literal["audio.started"] = "audio.started"
     sample_rate: int | None = None
+    playback_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_PLAYBACK_ID_CHARS,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class AudioCompleted(VoiceMessage):
     type: Literal["audio.completed"] = "audio.completed"
+    playback_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_PLAYBACK_ID_CHARS,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class AudioInterrupted(VoiceMessage):
@@ -116,6 +148,28 @@ class AudioInterrupted(VoiceMessage):
     request_id: str | None = Field(
         default=None, max_length=64, exclude_if=lambda value: value is None
     )
+    playback_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_PLAYBACK_ID_CHARS,
+        exclude_if=lambda value: value is None,
+    )
+
+
+class PlaybackProgress(VoiceMessage):
+    """Browser playback feedback relayed from the browser to the worker.
+
+    ``played_samples`` counts source samples rendered for one reply, excluding
+    inserted silence. Progress is advisory: the relay never lets it displace
+    control or audio, and the worker rejects stale ids and regressions.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    type: Literal["playback.progress"] = "playback.progress"
+    playback_id: str = Field(min_length=1, max_length=MAX_PLAYBACK_ID_CHARS)
+    state: Literal["playing", "drained", "stopped"]
+    played_samples: int = Field(ge=0, le=MAX_PLAYBACK_SAMPLES)
 
 
 class SessionEnded(VoiceMessage):
@@ -152,6 +206,7 @@ VoiceMessageUnion = Annotated[
         | AudioStarted
         | AudioCompleted
         | AudioInterrupted
+        | PlaybackProgress
         | SessionEnded
         | VoiceError
         | Heartbeat
@@ -169,6 +224,26 @@ def parse_message(raw: str) -> VoiceMessage:
         return _MESSAGE_ADAPTER.validate_json(raw)
     except ValidationError:
         raise VoiceProtocolError("Invalid voice protocol message") from None
+
+
+def playback_progress_from_command(
+    command: dict[str, Any], *, generation: int
+) -> PlaybackProgress:
+    """Validate a browser ``playback.progress`` object for the private hop.
+
+    Enforces size, type, state and count bounds. Ownership (whether the id is
+    still the active reply) is checked by the relay, which knows the reply
+    lifecycle, and again by the worker that consumes it.
+    """
+    try:
+        return PlaybackProgress(
+            generation=generation,
+            playback_id=command.get("playback_id"),
+            state=command.get("state"),
+            played_samples=command.get("played_samples"),
+        )
+    except ValidationError:
+        raise VoiceProtocolError("Invalid playback progress") from None
 
 
 def encode_audio(generation: int, pcm: bytes) -> bytes:
@@ -206,6 +281,7 @@ def event_to_message(event: dict[str, Any], *, generation: int) -> VoiceMessage:
             tts_provider=str(event.get("tts_provider", "deepgram-flux")),
             worker_id=str(event["worker_id"]),
             worker_pid=int(event["worker_pid"]),
+            playback_feedback=bool(event.get("playback_feedback", False)),
         )
     if kind == "transcript.user":
         return TranscriptUser(
@@ -227,11 +303,16 @@ def event_to_message(event: dict[str, Any], *, generation: int) -> VoiceMessage:
         return AudioStarted(
             **base,
             sample_rate=int(sample_rate) if sample_rate is not None else None,
+            playback_id=_clean_playback_id(event.get("playback_id")),
         )
     if kind == "audio.completed":
-        return AudioCompleted(**base)
+        return AudioCompleted(**base, playback_id=_clean_playback_id(event.get("playback_id")))
     if kind == "audio.interrupted":
-        return AudioInterrupted(**base, request_id=event.get("request_id"))
+        return AudioInterrupted(
+            **base,
+            request_id=event.get("request_id"),
+            playback_id=_clean_playback_id(event.get("playback_id")),
+        )
     if kind == "session.ended":
         return SessionEnded(**base, session=event["session"])
     if kind == "error":
@@ -247,7 +328,7 @@ def message_to_event(message: VoiceMessage) -> dict[str, Any] | None:
     Internal-only messages return ``None``.
     """
     if isinstance(message, AudioReady):
-        return {
+        event: dict[str, Any] = {
             "type": "audio.ready",
             "protocol": "oneone.runtime.v1",
             "session": message.session,
@@ -259,6 +340,9 @@ def message_to_event(message: VoiceMessage) -> dict[str, Any] | None:
             "worker_id": message.worker_id,
             "worker_pid": message.worker_pid,
         }
+        if message.playback_feedback:
+            event["playback_feedback"] = True
+        return event
     if isinstance(message, TranscriptUser):
         return {"type": "transcript.user", "text": message.text, "final": message.final}
     if isinstance(message, AssistantStarted):
@@ -268,16 +352,23 @@ def message_to_event(message: VoiceMessage) -> dict[str, Any] | None:
     if isinstance(message, AssistantCompleted):
         return {"type": "assistant.completed", **message.reply}
     if isinstance(message, AudioStarted):
-        event: dict[str, Any] = {"type": "audio.started"}
+        event = {"type": "audio.started"}
         if message.sample_rate is not None:
             event["sample_rate"] = message.sample_rate
+        if message.playback_id is not None:
+            event["playback_id"] = message.playback_id
         return event
     if isinstance(message, AudioCompleted):
-        return {"type": "audio.completed"}
+        event = {"type": "audio.completed"}
+        if message.playback_id is not None:
+            event["playback_id"] = message.playback_id
+        return event
     if isinstance(message, AudioInterrupted):
         event = {"type": "audio.interrupted"}
         if message.request_id is not None:
             event["request_id"] = message.request_id
+        if message.playback_id is not None:
+            event["playback_id"] = message.playback_id
         return event
     if isinstance(message, SessionEnded):
         return {"type": "session.ended", "session": message.session}
@@ -301,4 +392,13 @@ def command_payload(message: VoiceMessage) -> str:
         return json.dumps({"type": "end", "outcome": message.outcome})
     if isinstance(message, Ping):
         return json.dumps({"type": "ping"})
+    if isinstance(message, PlaybackProgress):
+        return json.dumps(
+            {
+                "type": "playback.progress",
+                "playback_id": message.playback_id,
+                "state": message.state,
+                "played_samples": message.played_samples,
+            }
+        )
     raise VoiceProtocolError("Message is not a browser control command")

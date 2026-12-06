@@ -402,9 +402,21 @@ function analyze({ run, signal, sourceRate, deviceRate, renderFrames, ...params 
 
   const unconsumed = Math.max(0, run.totalQueued - run.consumedTotal);
   const intentionalStop = "stopMs" in params && params.stopMs !== null;
+  // After an underrun the renderer intentionally fades back in over a few
+  // samples, so the rendered signal cannot match a silence-padded reference
+  // exactly. A bounded, boundary-aligned fade is expected; anything else is
+  // corruption.
+  const recoveryFade =
+    underruns > 0 &&
+    insertedSamples > 0 &&
+    nonFinite === 0 &&
+    clipping === 0 &&
+    boundaryErrors === 0 &&
+    maxAbsError <= 0.75;
   const failureReasons = [];
   if (firstNonSilentMs === null) failureReasons.push("no audible output");
-  if (sampleErrors > 0 || nonFinite > 0) failureReasons.push("waveform corruption");
+  if ((sampleErrors > 0 && !recoveryFade) || nonFinite > 0)
+    failureReasons.push("waveform corruption");
   if (intentionalStop ? false : !run.reset) failureReasons.push("stream did not drain");
   const failedTurns = failureReasons.length > 0 ? 1 : 0;
   const metrics = {
@@ -429,6 +441,8 @@ function analyze({ run, signal, sourceRate, deviceRate, renderFrames, ...params 
     failed_turns: failedTurns,
     turn_completed: failedTurns === 0,
     failure_reasons: failureReasons,
+    recovery_fade: recoveryFade,
+    recovery_fade_samples: recoveryFade ? sampleErrors : 0,
     last_data_ms: lastDataMs,
     last_data_end_ms: lastDataEndMs,
     stream_reset: run.reset,

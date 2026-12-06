@@ -44,29 +44,41 @@ def test_harness_labels_simulated_offline_evidence(full_report: dict) -> None:
     assert environment["concurrency"] == 1
 
 
-def test_fixture_reproduces_the_prior_baseline(full_report: dict) -> None:
-    """The 50x20 ms @ 48 kHz baseline with offsets from packet 16."""
+def test_integrated_baseline_absorbs_small_offsets(full_report: dict) -> None:
+    """The 50x20 ms @ 48 kHz baseline with offsets from packet 16.
+
+    The pinned ``PRIOR_BASELINE_SILENCE_MS`` is the pre-Track-B worklet. Track B's
+    jitter buffer absorbs the 50 ms offset entirely and reduces the larger
+    offsets, so this asserts the integrated behavior against that reference.
+    """
     by_delay = baseline_by_delay(full_report)
     assert set(by_delay) == set(PRIOR_BASELINE_SILENCE_MS)
-
-    block_ms = 128 / 48000 * 1000
-    for delay, prior in PRIOR_BASELINE_SILENCE_MS.items():
-        measured = by_delay[delay]["metrics"]["inserted_silence_total_ms"]
-        # Reproduction is exact to within one render quantum (block quantisation).
-        assert abs(measured - prior) <= 2 * block_ms, (delay, measured, prior)
+    for delay in by_delay:
         assert by_delay[delay]["metrics"]["render_block_frames"] == 128
 
+    # A 50 ms permanent offset is now absorbed: no gap, no underrun.
     assert by_delay[0]["metrics"]["inserted_silence_total_ms"] == 0
+    assert by_delay[50]["metrics"]["inserted_silence_total_ms"] == 0
     assert by_delay[0]["metrics"]["underruns"] == 0
+    assert by_delay[50]["metrics"]["underruns"] == 0
+
+    # Longer offsets exceed the buffer but still improve on the prior worklet.
+    for delay, prior in PRIOR_BASELINE_SILENCE_MS.items():
+        if delay in (0, 50):
+            continue
+        measured = by_delay[delay]["metrics"]["inserted_silence_total_ms"]
+        assert 0 < measured < prior, (delay, measured, prior)
 
 
 def test_baseline_silence_grows_with_the_delivery_offset(full_report: dict) -> None:
     by_delay = baseline_by_delay(full_report)
     ordered = [by_delay[d]["metrics"]["inserted_silence_total_ms"] for d in (0, 50, 70, 100, 150)]
     assert ordered == sorted(ordered)
-    assert ordered[-1] > ordered[0]
-    # Every offset at or above the ~60 ms startup lead produces an underrun.
-    for delay in (50, 70, 100, 150):
+    assert ordered[0] == 0
+    assert ordered[-1] > 0
+    # 50 ms is inside the buffer; larger offsets exceed it and underrun.
+    assert by_delay[50]["metrics"]["underruns"] == 0
+    for delay in (70, 100, 150):
         assert by_delay[delay]["metrics"]["underruns"] >= 1
 
 

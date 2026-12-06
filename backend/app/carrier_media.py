@@ -43,7 +43,12 @@ from app.limits import acquire_socket, release_socket
 from app.models import Call, Conversation, PhoneNumber, RuntimeSession, utcnow
 from app.publication import AgentRelease
 from app.session_lifecycle import as_utc, session_deadline_expired
-from app.telephony_media import TWILIO_CHUNK_BYTES, PhoneAudioEncoder, mulaw_to_pcm16
+from app.telephony_media import (
+    TWILIO_CHUNK_BYTES,
+    TWILIO_SAMPLE_RATE,
+    PhoneAudioEncoder,
+    mulaw_to_pcm16,
+)
 from app.voice_gateway import relay_voice_session
 
 logger = logging.getLogger("oneone.carrier_media")
@@ -610,9 +615,13 @@ class TwilioMediaStreamIO:
         if self.closed or not data:
             return
         self._queued_audio_seconds += len(data) / (self.sample_rate * 2)
-        mulaw = self._encoder.encode(data, sample_rate=self.sample_rate)
-        for offset in range(0, len(mulaw), TWILIO_CHUNK_BYTES):
-            chunk = mulaw[offset : offset + TWILIO_CHUNK_BYTES]
+        await self._send_mulaw(self._encoder.encode(data, sample_rate=self.sample_rate))
+
+    async def _send_mulaw(self, payload: bytes) -> None:
+        if not payload:
+            return
+        for offset in range(0, len(payload), TWILIO_CHUNK_BYTES):
+            chunk = payload[offset : offset + TWILIO_CHUNK_BYTES]
             await self._send(
                 {
                     "event": "media",
@@ -637,9 +646,14 @@ class TwilioMediaStreamIO:
             self.playing = True
             self._queued_audio_seconds = 0.0
         elif event_type == "audio.completed":
-            # Synthesis is complete, but Twilio still has queued media. Keep
-            # the silence timer paused and place a mark after the final chunk;
-            # the mark echo is the carrier's playback completion signal.
+            # Synthesis is complete, but Twilio still has queued media. Drain
+            # the encoder's group delay first so the final syllable is not
+            # clipped, then place a mark after the final chunk; the mark echo is
+            # the carrier's playback completion signal.
+            tail = self._encoder.flush()
+            if tail:
+                self._queued_audio_seconds += len(tail) / TWILIO_SAMPLE_RATE
+                await self._send_mulaw(tail)
             self._pending_playback_seconds = self._queued_audio_seconds
             self._queued_audio_seconds = 0.0
             self._mark_counter += 1

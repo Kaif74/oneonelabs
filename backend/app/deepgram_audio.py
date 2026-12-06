@@ -11,7 +11,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
+import uuid
 from collections import deque
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
@@ -77,6 +79,175 @@ def _is_deliberate_interim(text: str) -> bool:
 
     cleaned = text.strip().strip(".!?,").lower()
     return len(cleaned) >= _MIN_BARGE_IN_CHARS and cleaned not in _BACKCHANNELS
+
+
+# A reply owns one opaque playback identity. The browser echoes render progress
+# for that identity so the server can tell the agent's own audio (from the
+# speakers back through the microphone) apart from a caller who is interrupting.
+_ECHO_MIN_WORDS = 2
+_ECHO_MATCH_RATIO = 0.7
+_ECHO_MAX_AGE_SECONDS = 2.5
+_ECHO_TAIL_MARGIN_WORDS = 3
+_ECHO_FRONTIER_GAP_WORDS = 2
+_CALLER_LEAD_SECONDS = 0.15
+# Bounded fallback when a client never acknowledges playback: assume the queued
+# audio finishes within its own duration plus this margin.
+_PLAYBACK_TAIL_MARGIN_SECONDS = 0.75
+# Ignore a repeated final that arrives this soon after an identical one.
+_DUPLICATE_FINAL_SECONDS = 1.5
+# Acknowledged counts may not regress and may not grow faster than this multiple
+# of real time; impossible counts are dropped instead of corrupting turn state.
+_PROGRESS_RATE_SLACK = 3.0
+
+_WORD_RE = re.compile(r"[a-z0-9']+")
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(text.lower())
+
+
+@dataclass
+class _ReplyState:
+    """Per-reply playback identity and render accounting."""
+
+    playback_id: str
+    generation: int
+    created_at: float
+    started_at: float | None = None
+    sent_samples: int = 0
+    played_samples: int = 0
+    progress_at: float | None = None
+    saw_progress: bool = False
+    completed: bool = False
+    drained: bool = False
+    stopped: bool = False
+    spoken_text: str = ""
+
+    def note_speech_started(self, now: float) -> None:
+        if self.started_at is None:
+            self.started_at = now
+
+    def expected_end(self, sample_rate: int) -> float:
+        base = self.started_at if self.started_at is not None else self.created_at
+        return base + self.sent_samples / max(sample_rate, 1)
+
+
+def _new_playback_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _reply_outstanding(reply: _ReplyState | None, now: float, sample_rate: int) -> bool:
+    """Whether the browser is still expected to be rendering this reply."""
+
+    if reply is None or reply.started_at is None or reply.drained or reply.stopped:
+        return False
+    expected = reply.expected_end(sample_rate)
+    reference = (
+        reply.progress_at
+        if reply.saw_progress and reply.progress_at is not None
+        else reply.started_at
+    )
+    return now < max(expected, reference) + _PLAYBACK_TAIL_MARGIN_SECONDS
+
+
+def _rendered_samples(reply: _ReplyState, now: float, sample_rate: int) -> float:
+    if reply.saw_progress:
+        return float(max(reply.played_samples, 0))
+    elapsed = max(now - (reply.started_at or reply.created_at), 0.0)
+    estimate = elapsed * sample_rate
+    return min(estimate, float(max(reply.sent_samples, 1)))
+
+
+def _transcript_is_echo(
+    text: str,
+    *,
+    reply: _ReplyState | None,
+    previous_reply: _ReplyState | None,
+    now: float,
+    sample_rate: int,
+    speech_started_at: float | None,
+) -> bool:
+    """Whether a transcript is most likely the microphone re-hearing the agent.
+
+    The decision uses the words the client has *already rendered* (its
+    ``played_samples`` when available, otherwise a bounded time estimate), the
+    render frontier timing and local caller-speech evidence. It returns ``False``
+    whenever the reply has finished or the evidence is ambiguous, so a genuine
+    interruption is never suppressed for long.
+    """
+
+    transcript_words = _words(text)
+    if len(transcript_words) < _ECHO_MIN_WORDS:
+        return False
+    for candidate in (reply, previous_reply):
+        if candidate is None or not _reply_outstanding(candidate, now, sample_rate):
+            # Only audio that is still rendering can feed back through the mic.
+            continue
+        if (
+            speech_started_at is not None
+            and speech_started_at < candidate.started_at - _CALLER_LEAD_SECONDS
+        ):
+            # Caller speech began before this reply, so it cannot be its echo.
+            continue
+        words = _words(candidate.spoken_text)
+        if len(words) < _ECHO_MIN_WORDS or candidate.sent_samples <= 0:
+            continue
+        played = _rendered_samples(candidate, now, sample_rate)
+        fraction = min(max(played / candidate.sent_samples, 0.0), 1.0)
+        rendered_count = int(len(words) * fraction + 0.5)
+        if rendered_count < _ECHO_MIN_WORDS:
+            continue
+        tail_start = max(0, rendered_count - len(transcript_words) - _ECHO_TAIL_MARGIN_WORDS)
+        tail = words[tail_start:rendered_count]
+        if not tail:
+            continue
+        matched_indices = [
+            index
+            for index in range(tail_start, rendered_count)
+            if words[index] in transcript_words
+        ]
+        matched = sum(1 for word in transcript_words if word in tail)
+        if matched / len(transcript_words) < _ECHO_MATCH_RATIO:
+            continue
+        # The echoed phrase is the words being spoken now, so the newest matched
+        # word must sit near the render frontier. A caller quoting an earlier
+        # phrase sits well behind it.
+        if rendered_count - 1 - max(matched_indices) > _ECHO_FRONTIER_GAP_WORDS:
+            continue
+        if candidate.saw_progress and candidate.progress_at is not None:
+            # The client last confirmed this render frontier at progress_at; a
+            # transcript arriving long after it is a caller, not an echo.
+            age = now - candidate.progress_at
+        else:
+            duration = candidate.sent_samples / max(sample_rate, 1)
+            age = now - (candidate.started_at + duration * (rendered_count / len(words)))
+        if age < 0:
+            age = 0.0
+        if age > _ECHO_MAX_AGE_SECONDS:
+            continue
+        return True
+    return False
+
+
+def _accept_played_samples(
+    reply: _ReplyState, value: object, *, sample_rate: int, now: float
+) -> int | None:
+    """Validate an acknowledged render count, rejecting impossible values."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    if reply.sent_samples <= 0:
+        return None
+    # Allow one second of slack for a final chunk in flight.
+    if value > reply.sent_samples + sample_rate:
+        return None
+    if reply.saw_progress and value < reply.played_samples:
+        return None
+    if reply.progress_at is not None:
+        growth = int((now - reply.progress_at) * sample_rate * _PROGRESS_RATE_SLACK) + sample_rate
+        if value - reply.played_samples > growth:
+            return None
+    return value
 
 
 class VoiceIO(Protocol):
@@ -179,7 +350,6 @@ async def stream_deepgram(
     suppress_audio = False
     terminal_playback_stopped = False
     speaking = False
-    playback_pending = False
     pending_flushes = 0
     unflushed_tts = False
     turn_started_at: float | None = None
@@ -192,9 +362,15 @@ async def stream_deepgram(
     audio_drained = asyncio.Event()
     run_events = turn_runner or partial(turn_events, cancellable_llm=True)
     # Replies are tagged with a generation so a client can drop packets from a
-    # stopped reply; the counter advances on every interruption.
+    # stopped reply; the counter advances on every interruption. Every spoken
+    # reply (including the greeting) also owns an opaque playback_id used to
+    # correlate the browser's render feedback with the reply it belongs to.
     reply_generation = 0
+    current_reply: _ReplyState | None = None
+    previous_reply: _ReplyState | None = None
     speech_active = False
+    speech_started_at: float | None = None
+    recent_final: tuple[str, float] | None = None
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
@@ -230,11 +406,71 @@ async def stream_deepgram(
         async with lock:
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
+    def begin_reply() -> _ReplyState:
+        nonlocal current_reply, previous_reply
+        if current_reply is not None and not current_reply.stopped:
+            previous_reply = current_reply
+        current_reply = _ReplyState(
+            playback_id=_new_playback_id(),
+            generation=reply_generation,
+            created_at=time.monotonic(),
+        )
+        return current_reply
+
+    def note_spoken(text: str) -> None:
+        if current_reply is not None and text:
+            current_reply.spoken_text += text
+
+    def reply_for(playback_id: str | None) -> _ReplyState | None:
+        if not playback_id:
+            return None
+        for reply in (current_reply, previous_reply):
+            if reply is not None and reply.playback_id == playback_id:
+                return reply
+        return None
+
+    def note_speech_start() -> None:
+        nonlocal speech_active, speech_started_at
+        speech_started_at = time.monotonic()
+        speech_active = True
+
+    def note_speech_end() -> None:
+        nonlocal speech_active, speech_started_at
+        speech_active = False
+        speech_started_at = None
+
+    def queue_turn(text: str) -> bool:
+        """Queue one caller turn, ignoring an immediately repeated final."""
+
+        nonlocal recent_final
+        now = time.monotonic()
+        if (
+            recent_final is not None
+            and recent_final[0] == text
+            and now - recent_final[1] < _DUPLICATE_FINAL_SECONDS
+        ):
+            return False
+        if turns.full():
+            raise ValueError("Voice turn queue is full")
+        recent_final = (text, now)
+        turns.put_nowait(text)
+        return True
+
+    def transcript_is_echo(text: str) -> bool:
+        return _transcript_is_echo(
+            text,
+            reply=current_reply,
+            previous_reply=previous_reply,
+            now=time.monotonic(),
+            sample_rate=output_rate,
+            speech_started_at=speech_started_at,
+        )
+
     async def send_audio(data: bytes):
-        nonlocal playback_pending
         async with lock:
             if not suppress_audio and not terminal_playback_stopped:
-                playback_pending = True
+                if current_reply is not None:
+                    current_reply.sent_samples += len(data) // 2
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
 
     headers = {"Authorization": f"Token {config['key']}"}
@@ -313,6 +549,10 @@ async def stream_deepgram(
                 "channels": 1,
                 "stt_provider": f"deepgram-{stt_model}",
                 "tts_provider": "deepgram-aura-2" if aura else "deepgram-flux",
+                # Modern browsers echo render progress so the server can tell
+                # speaker echo from a deliberate interruption. Older clients
+                # simply ignore the flag and fall back to time estimates.
+                "playback_feedback": True,
             }
             if worker_id is not None:
                 ready_event["worker_id"] = worker_id
@@ -322,7 +562,12 @@ async def stream_deepgram(
             async def announce_audio_completed():
                 nonlocal speaking
                 speaking = False
-                await emit({"type": "audio.completed", "generation": reply_generation})
+                if current_reply is not None:
+                    current_reply.completed = True
+                event: dict = {"type": "audio.completed", "generation": reply_generation}
+                if current_reply is not None:
+                    event["playback_id"] = current_reply.playback_id
+                await emit(event)
                 if terminal_reply.is_set():
                     audio_drained.set()
 
@@ -348,9 +593,17 @@ async def stream_deepgram(
                     terminal_flush_sent.set()
 
             async def interrupt(request_id: str | None = None) -> bool:
-                nonlocal suppress_audio, speaking, playback_pending, reply_generation
+                nonlocal suppress_audio, speaking, reply_generation
                 nonlocal terminal_playback_stopped
+                now = time.monotonic()
+                target = current_reply
+                if not _reply_outstanding(target, now, output_rate) and _reply_outstanding(
+                    previous_reply, now, output_rate
+                ):
+                    target = previous_reply
                 event = {"type": "audio.interrupted", "generation": reply_generation}
+                if target is not None:
+                    event["playback_id"] = target.playback_id
                 if request_id is not None:
                     event["request_id"] = request_id
                 if terminal_reply.is_set():
@@ -366,7 +619,8 @@ async def stream_deepgram(
                     return False
                 synthesizing = speaking or pending_flushes > 0 or unflushed_tts
                 turn_running = turn_task is not None and not turn_task.done()
-                if not (synthesizing or playback_pending or turn_running):
+                outstanding = _reply_outstanding(target, now, output_rate)
+                if not (synthesizing or outstanding or turn_running):
                     if request_id is not None:
                         await emit(event)
                     return False
@@ -374,7 +628,8 @@ async def stream_deepgram(
                     interrupt_done.clear()
                     suppress_audio = True
                     speaking = False
-                playback_pending = False
+                if target is not None:
+                    target.stopped = True
                 # Advance the generation so packets from the stopped reply no
                 # longer belong to the active one.
                 reply_generation += 1
@@ -390,6 +645,40 @@ async def stream_deepgram(
                 if synthesizing:
                     await send_provider(tts, json.dumps(interrupt_message))
                 return True
+
+            async def handle_playback_progress(command: dict) -> None:
+                """Consume the browser's render feedback for one reply.
+
+                Unknown, stale and impossible reports are ignored so a
+                malfunctioning or older client cannot corrupt turn ownership.
+                """
+
+                playback_id = command.get("playback_id")
+                if not isinstance(playback_id, str) or not playback_id or len(playback_id) > 64:
+                    return
+                reply = reply_for(playback_id)
+                if reply is None:
+                    return
+                state = command.get("state")
+                if state not in {"playing", "drained", "stopped"}:
+                    return
+                now = time.monotonic()
+                if state in {"drained", "stopped"}:
+                    reply.drained = True
+                    if state == "stopped":
+                        reply.stopped = True
+                    reply.progress_at = now
+                    if terminal_reply.is_set() and reply is current_reply:
+                        audio_drained.set()
+                    return
+                accepted = _accept_played_samples(
+                    reply, command.get("played_samples"), sample_rate=output_rate, now=now
+                )
+                if accepted is None:
+                    return
+                reply.played_samples = accepted
+                reply.saw_progress = True
+                reply.progress_at = now
 
             async def receive_browser():
                 nonlocal close_reason, end_outcome, speech_active
@@ -418,7 +707,7 @@ async def stream_deepgram(
                         if gate is not None:
                             transition = await asyncio.to_thread(gate.push, audio)
                             if transition == "start":
-                                speech_active = True
+                                note_speech_start()
                             elif transition == "end":
                                 # Local Silero end-of-speech: force the final
                                 # transcript now instead of waiting for
@@ -446,6 +735,8 @@ async def stream_deepgram(
                             if isinstance(request_id, str) and len(request_id) <= 64
                             else None
                         )
+                    elif kind == "playback.progress":
+                        await handle_playback_progress(command)
                     elif kind == "user_message":
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
@@ -456,7 +747,7 @@ async def stream_deepgram(
                         turns.put_nowait(text.strip())
 
             async def receive_stt():
-                nonlocal speech_active
+                nonlocal speech_active, speech_started_at
                 segments: list[str] = []
                 previous_words: list[str] = []
                 interim_barge_in = False
@@ -472,16 +763,24 @@ async def stream_deepgram(
                             if len(text) > 4000:
                                 raise ValueError("Caller utterance too large")
                             if text and event.get("event") == "StartOfTurn":
-                                interim_barge_in = await interrupt()
+                                if transcript_is_echo(text):
+                                    interim_barge_in = False
+                                else:
+                                    interim_barge_in = await interrupt()
                             elif event.get("event") == "EndOfTurn":
                                 if text:
-                                    if not interim_barge_in:
-                                        await interrupt()
-                                    turns.put_nowait(text)
+                                    if transcript_is_echo(text):
+                                        # The microphone is re-hearing the agent;
+                                        # neither stop the reply nor start a turn.
+                                        pass
+                                    else:
+                                        if not interim_barge_in:
+                                            await interrupt()
+                                        queue_turn(text)
                                 interim_barge_in = False
                         continue
                     if kind == "SpeechStarted":
-                        speech_active = True
+                        note_speech_start()
                     elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
                         text = alternatives[0].get("transcript") if alternatives else None
@@ -495,12 +794,13 @@ async def stream_deepgram(
                                 and previous_words
                                 and words[: len(previous_words)] == previous_words
                                 and _is_deliberate_interim(" ".join(previous_words))
+                                and not transcript_is_echo(" ".join(previous_words))
                             ):
                                 interim_barge_in = await interrupt()
                             previous_words = words
                             continue
                         previous_words = []
-                        if text:
+                        if text and not transcript_is_echo(text):
                             if not segments and not interim_barge_in:
                                 await interrupt()
                             segments.append(text)
@@ -508,15 +808,15 @@ async def stream_deepgram(
                             raise ValueError("Caller utterance too large")
                         if event.get("speech_final") or event.get("from_finalize"):
                             if segments:
-                                turns.put_nowait(" ".join(segments))
+                                queue_turn(" ".join(segments))
                                 segments.clear()
-                            speech_active = False
+                            note_speech_end()
                             interim_barge_in = False
                     elif kind == "UtteranceEnd":
                         if segments:
-                            turns.put_nowait(" ".join(segments))
+                            queue_turn(" ".join(segments))
                             segments.clear()
-                        speech_active = False
+                        note_speech_end()
                         previous_words = []
                         interim_barge_in = False
                     elif kind == "Error":
@@ -535,21 +835,29 @@ async def stream_deepgram(
                             raw, partial_sample = raw[:aligned], raw[aligned:]
                             if not raw:
                                 continue
+                            if current_reply is None:
+                                begin_reply()
+                            if current_reply is None or current_reply.stopped:
+                                # A stopped reply's trailing packets must never
+                                # reopen playback or look like a new turn.
+                                continue
                             if not speaking:
                                 speaking = True
+                                current_reply.note_speech_started(time.monotonic())
                                 if turn_started_at is not None:
                                     logger.info(
                                         "voice tts first audio ms=%.0f session=%s",
                                         (time.monotonic() - turn_started_at) * 1000,
                                         session_id,
                                     )
-                                await emit(
-                                    {
-                                        "type": "audio.started",
-                                        "sample_rate": output_rate,
-                                        "generation": reply_generation,
-                                    }
-                                )
+                                started = {
+                                    "type": "audio.started",
+                                    "sample_rate": output_rate,
+                                    "generation": reply_generation,
+                                }
+                                if current_reply is not None:
+                                    started["playback_id"] = current_reply.playback_id
+                                await emit(started)
                             for offset in range(0, len(raw), 32_000):
                                 await send_audio(raw[offset : offset + 32_000])
                         continue
@@ -561,14 +869,19 @@ async def stream_deepgram(
                         and not suppress_audio
                         and not terminal_playback_stopped
                     ):
+                        if current_reply is None:
+                            begin_reply()
+                        if current_reply is None or current_reply.stopped:
+                            continue
                         speaking = True
-                        await emit(
-                            {
-                                "type": "audio.started",
-                                "sample_rate": output_rate,
-                                "generation": reply_generation,
-                            }
-                        )
+                        current_reply.note_speech_started(time.monotonic())
+                        started = {
+                            "type": "audio.started",
+                            "sample_rate": output_rate,
+                            "generation": reply_generation,
+                        }
+                        started["playback_id"] = current_reply.playback_id
+                        await emit(started)
                     elif kind == completion_message and pending_flushes and not suppress_audio:
                         partial_sample = b""
                         pending_flushes -= 1
@@ -597,6 +910,7 @@ async def stream_deepgram(
             async def run_turn(text):
                 nonlocal turn_started_at
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
+                begin_reply()
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
@@ -606,6 +920,7 @@ async def stream_deepgram(
                     nonlocal unflushed_tts
                     if piece.strip() and not suppress_audio and not terminal_playback_stopped:
                         await check_provider_access()
+                        note_spoken(piece)
                         unflushed_tts = True
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
@@ -692,6 +1007,8 @@ async def stream_deepgram(
             greeting = next((m["text"] for m in payload["transcript"] if m["role"] == "agent"), "")
             greeting = speech_text(greeting).strip()
             if greeting and payload["turn_count"] == 0:
+                begin_reply()
+                note_spoken(greeting)
                 unflushed_tts = True
                 await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))
                 await flush_tts()

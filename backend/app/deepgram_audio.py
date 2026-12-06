@@ -938,7 +938,8 @@ async def stream_deepgram(
                     # Keep exactly one model read pending. While the model stalls,
                     # release safe phrases once Track D's deadline for the current
                     # hold expires so the caller hears useful speech before the
-                    # reply completes.
+                    # reply completes. Request the next read only after processing
+                    # the current event so the loop matches ``async for`` timing.
                     stream = events.__aiter__()
                     pending = asyncio.ensure_future(stream.__anext__())
                     try:
@@ -959,7 +960,6 @@ async def stream_deepgram(
                                 event = pending.result()
                             except StopAsyncIteration:
                                 break
-                            pending = asyncio.ensure_future(stream.__anext__())
                             if event["type"] == "assistant.delta" and not suppress_audio:
                                 piece = str(event.get("text", ""))
                                 if first_delta_at is None:
@@ -986,8 +986,13 @@ async def stream_deepgram(
                                     session_id,
                                 )
                                 await flush_tts(terminal=terminal)
-                            elif event["type"] == "error":
+                                # The model stream is finished; end the turn now so
+                                # a later caller turn never sees it as still running.
+                                break
+                            if event["type"] == "error":
                                 await interrupt()
+                                break
+                            pending = asyncio.ensure_future(stream.__anext__())
                     finally:
                         if not pending.done():
                             pending.cancel()

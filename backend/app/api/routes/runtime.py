@@ -466,10 +466,16 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
         return
 
     if readiness.speech_connection_id is not None:
+        # Older players assume 16 kHz for every reply. Only send higher-rate
+        # PCM to clients that explicitly request it.
+        requested_rate = websocket.query_params.get("output_rate")
+        output_rate = {"24000": 24000, "48000": 48000}.get(requested_rate or "", 16000)
         if settings.voice_worker_enabled:
             from app.voice_gateway import relay_voice_session
 
-            await relay_voice_session(websocket, engine, session_id, workspace_id)
+            await relay_voice_session(
+                websocket, engine, session_id, workspace_id, output_rate=output_rate
+            )
             return
 
         try:
@@ -482,6 +488,7 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
             )
             await _close_browser_socket(websocket, 4403)
             return
+        config["output_rate"] = output_rate
         close = await stream_deepgram(
             BrowserVoiceIO(websocket), engine, session_id, workspace_id, config
         )

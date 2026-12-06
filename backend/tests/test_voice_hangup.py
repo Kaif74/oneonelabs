@@ -89,7 +89,9 @@ def _install(monkeypatch, *, terminal: bool, hold_terminal_audio: bool = False) 
                 if hold_terminal_audio and command["text"].strip() == "Final reply":
                     held_socket = self
                 else:
-                    await self.queue.put(b"\x00\x01" * 512)
+                    pcm = b"\x00\x01" * 512
+                    await self.queue.put(pcm[:3])
+                    await self.queue.put(pcm[3:])
             elif kind == "Flush":
                 if held_socket is self:
                     terminal_flushed = True
@@ -191,6 +193,9 @@ def test_end_call_finalizes_and_releases_lease(client, monkeypatch, provider_htt
     session_id = start(client)
     with _open(client, session_id) as ws:
         assert ws.receive_json()["type"] == "audio.ready"
+        assert ws.receive_json()["type"] == "audio.started"
+        assert ws.receive_bytes() == b"\x00\x01"
+        assert ws.receive_bytes() == b"\x00\x01" * 511
         ws.send_json({"type": "end", "outcome": "Preview ended"})
         _drain_until_close(ws)
     _assert_finalized(client, session_id)

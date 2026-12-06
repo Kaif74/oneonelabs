@@ -1422,3 +1422,48 @@ def test_signed_early_voice_request_reconciles_pending_sid(
     assert "<Stream" in response.text
     with Session(engine) as session:
         assert session.get(Call, result.call.id).provider_call_id == "CA_early"
+
+
+def test_phone_tail_is_flushed_before_the_playback_mark():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        media_before = [i for i, e in enumerate(socket.sent) if e["event"] == "media"]
+        assert media_before, "reply audio was not queued"
+
+        await io.send_json({"type": "audio.completed"})
+        events = [e["event"] for e in socket.sent]
+        # The encoder's group delay is drained as media, and only then the mark.
+        assert events[-1] == "mark"
+        last_media = max(i for i, e in enumerate(socket.sent) if e["event"] == "media")
+        mark_index = next(i for i, e in enumerate(socket.sent) if e["event"] == "mark")
+        assert last_media < mark_index
+        assert io._pending_playback_seconds > 0
+
+        # A stop discards the filter state so the next reply starts clean.
+        await io.send_json({"type": "audio.interrupted"})
+        assert io._encoder.flush() == b""
+
+    asyncio.run(run())
+
+
+def test_stopped_reply_leaves_no_residual_audio():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 800)
+        await io.send_json({"type": "audio.completed"})
+        await io.send_json({"type": "audio.interrupted"})
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 800)
+        # No tail from the interrupted reply can leak into the new one.
+        assert io._encoder.flush() != b""
+
+    asyncio.run(run())

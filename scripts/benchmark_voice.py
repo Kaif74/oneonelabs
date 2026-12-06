@@ -1,11 +1,20 @@
-"""Replay a single-utterance WAV through the deployed audio endpoint."""
+"""Replay a single-utterance WAV through the deployed audio endpoint.
+
+With ``--replay`` this also drives the offline, deterministic playback harness
+``scripts/replay_voice.mjs`` (Track A), which loads the real
+``public/voice-playback.js`` in a Node AudioWorkletProcessor shim. Those results
+are SIMULATED/OFFLINE, not live-browser evidence.
+"""
 
 import argparse
 import asyncio
 import json
 import math
 import os
+import shutil
 import struct
+import subprocess
+import sys
 import wave
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -199,16 +208,33 @@ async def benchmark(args, frames):
     return passed
 
 
+def run_offline_replay(args) -> int:
+    """Drive the offline playback replay harness (SIMULATED/OFFLINE)."""
+    script = Path(__file__).resolve().parent / "replay_voice.mjs"
+    node = shutil.which("node") or shutil.which("node.exe")
+    if node is None:
+        print("Node.js is required for --replay", file=sys.stderr)
+        return 2
+    command = [node, str(script), "--scenario", args.replay, "--json"]
+    if args.replay_delay_ms is not None:
+        command += ["--delay", str(args.replay_delay_ms)]
+    if args.replay_out is not None:
+        command += ["--out", str(args.replay_out)]
+    if args.replay_emit_audio is not None:
+        command += ["--emit-audio", str(args.replay_emit_audio)]
+    return subprocess.run(command, check=False).returncode
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--origin", required=True, help="Same-origin frontend and API URL"
+        "--origin", help="Same-origin frontend and API URL"
     )
-    parser.add_argument("--agent", required=True)
+    parser.add_argument("--agent")
     parser.add_argument(
         "--published", action="store_true", help="Use the published agent release"
     )
-    parser.add_argument("--wav", type=Path, required=True)
+    parser.add_argument("--wav", type=Path)
     parser.add_argument(
         "--calls", type=int, default=1, help="Concurrent preview sessions"
     )
@@ -216,7 +242,44 @@ if __name__ == "__main__":
         "--turns", type=int, default=1, help="Sequential turns per session"
     )
     parser.add_argument("--target-ms", type=float, default=1200)
+    parser.add_argument(
+        "--replay",
+        nargs="?",
+        const="all",
+        metavar="SCENARIO",
+        help=(
+            "Run the offline, deterministic playback replay harness instead of "
+            "a live call. Optional scenario: all|baseline|stalls|jitter|"
+            "fidelity|interruption (default: all)."
+        ),
+    )
+    parser.add_argument(
+        "--replay-delay-ms",
+        type=float,
+        help="Baseline delivery offset in ms for the offline replay harness",
+    )
+    parser.add_argument(
+        "--replay-out",
+        type=Path,
+        help="Write the offline replay JSON report to this path",
+    )
+    parser.add_argument(
+        "--replay-emit-audio",
+        type=Path,
+        help="Directory for source/rendered/reference WAV fixtures",
+    )
     args = parser.parse_args()
+
+    if args.replay is not None:
+        raise SystemExit(run_offline_replay(args))
+
+    missing = [
+        name
+        for name in ("origin", "agent", "wav")
+        if getattr(args, name) in (None, "")
+    ]
+    if missing:
+        parser.error("--" + ", --".join(missing) + " are required for a live run")
     if min(args.calls, args.turns, args.target_ms) <= 0:
         parser.error("Calls, turns, and target must be positive")
     raise SystemExit(0 if asyncio.run(benchmark(args, read_frames(args.wav))) else 1)

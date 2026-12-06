@@ -1,24 +1,133 @@
-"""Opt-in loopback benchmark with 300 ms simulated endpointing and immediate providers."""
+"""Shared replay fixtures for the voice-quality tracks.
 
-import asyncio
+Two things live here:
+
+* ``test_latency_probe`` - the existing opt-in loopback latency benchmark with
+  simulated endpointing and immediate providers.
+* ``run_replay`` and friends - a thin wrapper around the offline Node replay
+  harness ``scripts/replay_voice.mjs`` that reproduces the playback baseline and
+  fidelity comparisons. Other tracks import ``run_replay`` to reuse the same
+  deterministic fixtures instead of inventing their own.
+
+The replay harness is SIMULATED/OFFLINE: it loads the real
+``public/voice-playback.js`` in a Node AudioWorkletProcessor shim, not a browser.
+Every report is labelled accordingly.
+
+One-command reproduction (from the repository root)::
+
+    node scripts/replay_voice.mjs --scenario all
+
+Focused tests::
+
+    backend/.venv/Scripts/python.exe -m pytest backend/tests/test_voice_replay.py -q
+"""
+
+from __future__ import annotations
+
 import json
-import socket
-import threading
-import time
-from functools import partial
+import shutil
+import subprocess
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
-import uvicorn
+
+# Imported at module level so pytest can resolve the provider_http fixture used
+# by test_latency_probe, matching the original fixture contract. conftest.py
+# already imports the app for the suite, so this adds no meaningful cost.
 from test_byok import AGENT, BASE, create_connection, provider_http  # noqa: F401
 
 from app.core.config import get_settings
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REPLAY_SCRIPT = REPO_ROOT / "scripts" / "replay_voice.mjs"
+WORKLET_PATH = REPO_ROOT / "public" / "voice-playback.js"
+
+# Prior audit simulation, for reference. Keys are the delivery offsets in ms
+# applied from packet 16 in the 50x20 ms @ 48 kHz baseline; values are the
+# measured internal silence in ms.
+PRIOR_BASELINE_SILENCE_MS = {0: 0.0, 50: 70.7, 70: 92.0, 100: 121.3, 150: 172.0}
+
+
+def node_executable() -> str | None:
+    """Return the Node executable path, or None when Node is unavailable."""
+    return shutil.which("node") or shutil.which("node.exe")
+
+
+def run_replay(
+    scenario: str = "all",
+    *,
+    delay: float | None = None,
+    source_rate: int | None = None,
+    device_rate: int | None = None,
+    render_block: int | None = None,
+    emit_audio: Path | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Run the offline replay harness and return the parsed JSON report.
+
+    Raises ``RuntimeError`` if Node is missing or the harness exits non-zero."""
+    node = node_executable()
+    if node is None:
+        raise RuntimeError("Node.js is required for the offline replay harness")
+    command = [node, str(REPLAY_SCRIPT), "--scenario", scenario, "--json"]
+    if delay is not None:
+        command += ["--delay", str(delay)]
+    if source_rate is not None:
+        command += ["--source-rate", str(source_rate)]
+    if device_rate is not None:
+        command += ["--device-rate", str(device_rate)]
+    if render_block is not None:
+        command += ["--render-block", str(render_block)]
+    if emit_audio is not None:
+        emit_audio.mkdir(parents=True, exist_ok=True)
+        command += ["--emit-audio", str(emit_audio)]
+    completed = subprocess.run(
+        command,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "replay harness failed "
+            f"(exit {completed.returncode}): {completed.stderr.strip()}"
+        )
+    return json.loads(completed.stdout)
+
+
+def baseline_by_delay(report: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Index baseline scenarios from a report by their delivery offset in ms."""
+    indexed: dict[int, dict[str, Any]] = {}
+    for scenario in report["scenarios"]:
+        if scenario["name"].startswith("baseline-delay-"):
+            delay = int(scenario["params"]["delay_ms"])
+            indexed[delay] = scenario
+    return indexed
+
+
+def scenario_by_name(report: dict[str, Any], name: str) -> dict[str, Any]:
+    for scenario in report["scenarios"]:
+        if scenario["name"] == name:
+            return scenario
+    raise KeyError(name)
+
 
 @pytest.mark.usefixtures("provider_http")
 def test_latency_probe(client, monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    """Opt-in loopback benchmark with 300 ms simulated endpointing."""
+    import asyncio
+    import socket
+    import threading
+    import time
+    from functools import partial
+    from types import SimpleNamespace
+
+    import uvicorn
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     from benchmark_voice import FRAME_BYTES, benchmark
 
     from app.deepgram_audio import stream_deepgram

@@ -554,8 +554,13 @@ def test_unknown_playback_id_is_ignored(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stt_model", ["nova-3", "flux-general-en"])
-def test_duplicate_final_keeps_active_reply_and_new_utterance_is_admitted(monkeypatch, stt_model):
+@pytest.mark.parametrize("onset", ["nova-provider", "nova-local", "nova-utterance-end", "flux"])
+def test_duplicate_final_keeps_active_reply_and_new_utterance_is_admitted(monkeypatch, onset):
+    stt_model = "flux-general-en" if onset == "flux" else "nova-3"
+    if onset == "nova-local":
+        transitions = iter(("start", "end"))
+        monkeypatch.setattr(_Gate, "push", lambda self, audio: next(transitions, None))
+
     async def run():
         async with voice_session(monkeypatch, stt_model=stt_model) as (fake, io):
             text = "cancel my booking"
@@ -570,22 +575,43 @@ def test_duplicate_final_keeps_active_reply_and_new_utterance_is_admitted(monkey
                     "speech_final": True,
                     "channel": {"alternatives": [{"transcript": text}]},
                 }
+            ends = [final]
+            if onset == "nova-utterance-end":
+                ends = [{**final, "speech_final": False}, {"type": "UtteranceEnd"}]
             fake.push_stt(start)
-            fake.push_stt(final)
+            for event in ends:
+                fake.push_stt(event)
             started = await _finished_reply(io)
 
             # Replay the final once the response is already playing.
-            fake.push_stt(final)
+            for event in ends:
+                fake.push_stt(event)
             await asyncio.sleep(0.1)
             assert not io.typed("audio.interrupted")
             assert len(io.typed("assistant.started")) == 1
 
             # The same words after a fresh onset are a new caller turn.
-            fake.push_stt(start)
-            fake.push_stt(final)
+            if onset == "nova-local":
+                for _ in range(2):
+                    io.incoming.put_nowait({
+                        "type": "websocket.receive",
+                        "bytes": b"\x01\x02" * 320,
+                    })
+                await io.wait_until(lambda: any(cmd["type"] == "Finalize" for cmd in fake.commands))
+                ends = [{**final, "speech_final": False, "from_finalize": True}]
+            else:
+                fake.push_stt(start)
+            for event in ends:
+                fake.push_stt(event)
             await io.wait_until(lambda: len(io.typed("assistant.started")) == 2)
             assert io.typed("audio.interrupted")[-1]["playback_id"] == started["playback_id"]
             assert [event["text"] for event in io.typed("transcript.user")] == [text, text]
+            await _finished_reply(io, 1)
+            for event in ends:
+                fake.push_stt(event)
+            await asyncio.sleep(0.1)
+            assert len(io.typed("audio.interrupted")) == 1
+            assert len(io.typed("assistant.started")) == 2
 
     asyncio.run(run())
 

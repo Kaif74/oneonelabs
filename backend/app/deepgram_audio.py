@@ -439,7 +439,8 @@ async def stream_deepgram(
 
     def note_speech_start() -> None:
         nonlocal speech_active, speech_started_at
-        speech_started_at = time.monotonic()
+        if not speech_active:
+            speech_started_at = time.monotonic()
         speech_active = True
 
     def note_speech_end() -> None:
@@ -679,7 +680,7 @@ async def stream_deepgram(
                         terminal_playback_done.set()
 
             async def receive_browser():
-                nonlocal close_reason, end_outcome, speech_active
+                nonlocal close_reason, end_outcome
                 audio_bytes = 0
                 flux_pcm = bytearray()
                 while True:
@@ -754,13 +755,13 @@ async def stream_deepgram(
                         turns.admit(text, new_utterance=True)
 
             async def receive_stt():
-                nonlocal speech_active, speech_started_at
                 segments: list[str] = []
                 previous_words: list[str] = []
                 interim_barge_in = False
-                new_utterance = False
 
                 async def admit_final(text: str) -> None:
+                    new_utterance = speech_active
+                    note_speech_end()
                     # Provider replays must have no playback side effects.
                     if not text or turns.is_duplicate(text, new_utterance=new_utterance):
                         return
@@ -780,19 +781,16 @@ async def stream_deepgram(
                             if len(text) > 4000:
                                 raise ValueError("Caller utterance too large")
                             if event.get("event") == "StartOfTurn":
-                                new_utterance = True
+                                note_speech_start()
                                 interim_barge_in = False
                                 if text and not transcript_is_echo(text):
                                     interim_barge_in = await interrupt()
                             elif event.get("event") == "EndOfTurn":
-                                if text and not transcript_is_echo(text):
-                                    await admit_final(text)
+                                await admit_final(text if not transcript_is_echo(text) else "")
                                 interim_barge_in = False
-                                new_utterance = False
                         continue
                     if kind == "SpeechStarted":
                         note_speech_start()
-                        new_utterance = True
                     elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
                         text = alternatives[0].get("transcript") if alternatives else None
@@ -819,16 +817,12 @@ async def stream_deepgram(
                         if event.get("speech_final") or event.get("from_finalize"):
                             await admit_final(" ".join(segments))
                             segments.clear()
-                            note_speech_end()
                             interim_barge_in = False
-                            new_utterance = False
                     elif kind == "UtteranceEnd":
                         await admit_final(" ".join(segments))
                         segments.clear()
-                        note_speech_end()
                         previous_words = []
                         interim_barge_in = False
-                        new_utterance = False
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")

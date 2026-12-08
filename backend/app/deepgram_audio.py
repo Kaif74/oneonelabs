@@ -95,6 +95,7 @@ _CALLER_LEAD_SECONDS = 0.15
 # Bounded fallback when a client never acknowledges playback: assume the queued
 # audio finishes within its own duration plus this margin.
 _PLAYBACK_TAIL_MARGIN_SECONDS = 0.75
+_PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
 _STT_CLOCK_TOLERANCE_SECONDS = 0.000001
 # Acknowledged counts may not regress and may not grow faster than this multiple
 # of real time; impossible counts are dropped instead of corrupting turn state.
@@ -128,10 +129,14 @@ class _ReplyState:
     created_at: float
     turn_id: str | None = None
     started_at: float | None = None
+    estimated_end_at: float | None = None
+    completed_at: float | None = None
+    drained_at: float | None = None
     sent_samples: int = 0
     played_samples: int = 0
     progress_at: float | None = None
     saw_progress: bool = False
+    position_confirmed: bool = False
     completed: bool = False
     drained: bool = False
     stopped: bool = False
@@ -142,6 +147,8 @@ class _ReplyState:
             self.started_at = now
 
     def expected_end(self, sample_rate: int) -> float:
+        if self.estimated_end_at is not None:
+            return self.estimated_end_at
         base = self.started_at if self.started_at is not None else self.created_at
         return base + self.sent_samples / max(sample_rate, 1)
 
@@ -150,12 +157,18 @@ def _new_playback_id() -> str:
     return uuid.uuid4().hex
 
 
-def _reply_outstanding(reply: _ReplyState | None, now: float, sample_rate: int) -> bool:
+def _reply_outstanding(
+    reply: _ReplyState | None, now: float, sample_rate: int, *, ack_expected: bool = False
+) -> bool:
     """Whether the browser is still expected to be rendering this reply."""
 
     if reply is None or reply.started_at is None or reply.drained or reply.stopped:
         return False
     expected = reply.expected_end(sample_rate)
+    if ack_expected and reply.completed_at is not None and now < (
+        max(expected, reply.completed_at) + _PLAYBACK_ACK_TIMEOUT_SECONDS
+    ):
+        return True
     reference = (
         reply.progress_at
         if reply.saw_progress and reply.progress_at is not None
@@ -167,9 +180,8 @@ def _reply_outstanding(reply: _ReplyState | None, now: float, sample_rate: int) 
 def _rendered_samples(reply: _ReplyState, now: float, sample_rate: int) -> float:
     if reply.saw_progress:
         return float(max(reply.played_samples, 0))
-    elapsed = max(now - (reply.started_at or reply.created_at), 0.0)
-    estimate = elapsed * sample_rate
-    return min(estimate, float(max(reply.sent_samples, 1)))
+    remaining = max(reply.expected_end(sample_rate) - now, 0.0) * sample_rate
+    return max(0.0, reply.sent_samples - remaining)
 
 
 def _transcript_is_echo(
@@ -185,17 +197,22 @@ def _transcript_is_echo(
 
     The decision uses the words the client has *already rendered* (its
     ``played_samples`` when available, otherwise a bounded time estimate), the
-    render frontier timing and local caller-speech evidence. It returns ``False``
-    whenever the reply has finished or the evidence is ambiguous, so a genuine
-    interruption is never suppressed for long.
+    render frontier timing and local caller-speech evidence. A short window
+    after a drain covers recognition results that were still in flight.
     """
 
     transcript_words = _words(text)
     if len(transcript_words) < _ECHO_MIN_WORDS:
         return False
     for candidate in (reply, previous_reply):
-        if candidate is None or not _reply_outstanding(candidate, now, sample_rate):
-            # Only audio that is still rendering can feed back through the mic.
+        if candidate is None or candidate.started_at is None:
+            continue
+        just_drained = (
+            candidate.drained_at is not None
+            and now - candidate.drained_at <= _PLAYBACK_TAIL_MARGIN_SECONDS
+            and (speech_started_at is None or speech_started_at < candidate.drained_at)
+        )
+        if not just_drained and not _reply_outstanding(candidate, now, sample_rate):
             continue
         if (
             speech_started_at is not None
@@ -376,6 +393,7 @@ async def stream_deepgram(
     terminal_flush_sent = asyncio.Event()
     audio_drained = asyncio.Event()
     terminal_playback_done = asyncio.Event()
+    expects_playback_ack = getattr(io, "expects_playback_ack", False)
     interrupted_reply: _ReplyState | None = None
     interruption_time = 0.0
     interruption_feedback = asyncio.Event()
@@ -475,6 +493,11 @@ async def stream_deepgram(
         async with lock:
             if not suppress_audio and not terminal_playback_stopped:
                 if current_reply is not None:
+                    now = time.monotonic()
+                    current_reply.estimated_end_at = (
+                        max(now, current_reply.estimated_end_at or now)
+                        + len(data) / (2 * output_rate)
+                    )
                     current_reply.sent_samples += len(data) // 2
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
 
@@ -569,6 +592,7 @@ async def stream_deepgram(
                 speaking = False
                 if current_reply is not None and not cancelled:
                     current_reply.completed = True
+                    current_reply.completed_at = time.monotonic()
                 event: dict = {"type": "audio.completed", "generation": reply_generation}
                 if current_reply is not None:
                     event["playback_id"] = current_reply.playback_id
@@ -604,8 +628,10 @@ async def stream_deepgram(
                 nonlocal interrupted_reply, interruption_time
                 now = time.monotonic()
                 target = current_reply
-                if not _reply_outstanding(target, now, output_rate) and _reply_outstanding(
-                    previous_reply, now, output_rate
+                if not _reply_outstanding(
+                    target, now, output_rate, ack_expected=expects_playback_ack
+                ) and _reply_outstanding(
+                    previous_reply, now, output_rate, ack_expected=expects_playback_ack
                 ):
                     target = previous_reply
                 event = {"type": "audio.interrupted", "generation": reply_generation}
@@ -627,7 +653,9 @@ async def stream_deepgram(
                     return False
                 synthesizing = speaking or pending_flushes > 0 or unflushed_tts
                 turn_running = turn_task is not None and not turn_task.done()
-                outstanding = _reply_outstanding(target, now, output_rate)
+                outstanding = _reply_outstanding(
+                    target, now, output_rate, ack_expected=expects_playback_ack
+                )
                 if not (synthesizing or outstanding or turn_running):
                     if request_id is not None:
                         await emit(event)
@@ -658,7 +686,9 @@ async def stream_deepgram(
                     await send_provider(tts, json.dumps(interrupt_message))
                 return True
 
-            async def handle_playback_progress(command: dict) -> None:
+            async def handle_playback_progress(
+                command: dict, *, exact_position: bool = True
+            ) -> None:
                 """Consume the browser's render feedback for one reply.
 
                 Unknown, stale and impossible reports are ignored so a
@@ -685,8 +715,11 @@ async def stream_deepgram(
                 reply.progress_at = now
                 if state in {"drained", "stopped"}:
                     reply.drained = True
+                    reply.position_confirmed = exact_position
                     if state == "stopped":
                         reply.stopped = True
+                    else:
+                        reply.drained_at = now
                     if reply is interrupted_reply:
                         interruption_feedback.set()
                     if terminal_reply.is_set() and reply is current_reply:
@@ -755,11 +788,16 @@ async def stream_deepgram(
                         if status in {"finished", "cleared"}:
                             ms = command.get("position_ms", command.get("played_ms"))
                             if type(ms) is int and 0 <= ms <= 86_400_000:
-                                await handle_playback_progress({
-                                    "playback_id": command.get("playback_id"),
-                                    "state": "drained" if status == "finished" else "stopped",
-                                    "played_samples": ms * output_rate // 1000,
-                                })
+                                await handle_playback_progress(
+                                    {
+                                        "playback_id": command.get("playback_id"),
+                                        "state": "drained" if status == "finished" else "stopped",
+                                        "played_samples": ms * output_rate // 1000,
+                                    },
+                                    exact_position=(
+                                        status == "finished" or "position_ms" in command
+                                    ),
+                                )
                     elif kind == "user_message":
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
@@ -965,7 +1003,7 @@ async def stream_deepgram(
                 note = None
                 if interrupted_reply is not None:
                     clipped = interrupted_reply
-                    if not clipped.drained and getattr(io, "expects_playback_ack", False):
+                    if not clipped.drained and expects_playback_ack:
                         try:
                             await asyncio.wait_for(interruption_feedback.wait(), timeout=0.12)
                         except TimeoutError:
@@ -978,7 +1016,7 @@ async def stream_deepgram(
                         clipped.spoken_text,
                         played_ms=round(heard_samples * 1000 / output_rate),
                         total_ms=round(clipped.sent_samples * 1000 / output_rate),
-                        uncertain=not clipped.drained,
+                        uncertain=not clipped.position_confirmed,
                         synthesis_complete=clipped.completed,
                     )
                     interrupted_reply = None
@@ -1009,7 +1047,7 @@ async def stream_deepgram(
                         workspace_id,
                         text,
                         guard=guard,
-                        **({"delivery_note": note} if note is not None else {}),
+                        delivery_note=note,
                     )
                 ) as events:
                     # Keep exactly one model read pending. While the model stalls,
@@ -1114,11 +1152,15 @@ async def stream_deepgram(
                     await asyncio.wait_for(audio_drained.wait(), timeout=10)
                 except TimeoutError:
                     pass
-                if current_reply is not None and current_reply.sent_samples and getattr(
-                    io, "expects_playback_ack", False
+                if (
+                    expects_playback_ack
+                    and current_reply is not None
+                    and current_reply.sent_samples
                 ):
                     try:
-                        await asyncio.wait_for(terminal_playback_done.wait(), timeout=5)
+                        await asyncio.wait_for(
+                            terminal_playback_done.wait(), timeout=_PLAYBACK_ACK_TIMEOUT_SECONDS
+                        )
                     except TimeoutError:
                         pass
                 close_reason = "ended"

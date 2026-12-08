@@ -619,6 +619,69 @@ def test_duplicate_final_keeps_active_reply_and_new_utterance_is_admitted(monkey
 # --- cancellation -----------------------------------------------------------
 
 
+@pytest.mark.parametrize("onset", ["provider", "local"])
+@pytest.mark.parametrize("late_event", ["final", "end", "both"])
+def test_late_nova_events_do_not_consume_the_next_utterance(monkeypatch, onset, late_event):
+    transcript = "cancel my booking"
+    if onset == "local":
+        transitions = iter(("start", "end"))
+        monkeypatch.setattr(_Gate, "push", lambda self, audio: next(transitions, None))
+
+    def result(start, end, **flags):
+        return {
+            "type": "Results",
+            "is_final": True,
+            "start": start,
+            "duration": end - start,
+            "channel": {
+                "alternatives": [{"transcript": transcript, "words": [{"end": end}]}],
+            },
+            **flags,
+        }
+
+    async def run():
+        async with voice_session(monkeypatch) as (fake, io):
+            first = result(0.0, 0.6, speech_final=True)
+            fake.push_stt({"type": "SpeechStarted", "timestamp": 0.0})
+            fake.push_stt(first)
+            started = await _finished_reply(io)
+
+            if onset == "local":
+                for _ in range(2):
+                    io.incoming.put_nowait({
+                        "type": "websocket.receive",
+                        "bytes": b"\x01\x02" * 320,
+                    })
+                await io.wait_until(lambda: any(cmd["type"] == "Finalize" for cmd in fake.commands))
+            else:
+                fake.push_stt({"type": "SpeechStarted", "timestamp": 1.4})
+
+            if late_event in {"final", "both"}:
+                fake.push_stt(first)
+            if late_event in {"end", "both"}:
+                fake.push_stt({"type": "UtteranceEnd", "last_word_end": 0.6})
+            await asyncio.sleep(0.1)
+            assert not io.typed("audio.interrupted")
+            assert len(io.typed("assistant.started")) == 1
+
+            if onset == "local":
+                fake.push_stt(result(1.4, 2.0, from_finalize=True))
+            else:
+                # Nova can deliver a final text segment before its endpoint.
+                fake.push_stt(result(1.4, 2.0))
+                fake.push_stt({"type": "UtteranceEnd", "last_word_end": 0.6})
+                await asyncio.sleep(0.1)
+                assert len(io.typed("assistant.started")) == 1
+                fake.push_stt({"type": "UtteranceEnd", "last_word_end": 2.0})
+            await io.wait_until(lambda: len(io.typed("assistant.started")) == 2)
+            assert [event["text"] for event in io.typed("transcript.user")] == [transcript] * 2
+            assert [event["playback_id"] for event in io.typed("audio.interrupted")] == [
+                started["playback_id"]
+            ]
+
+    asyncio.run(run())
+
+
 def test_cancelled_synthesis_stays_in_follow_up_context_after_all_sent_audio_played(monkeypatch):
     notes = []
 

@@ -95,6 +95,7 @@ _CALLER_LEAD_SECONDS = 0.15
 # Bounded fallback when a client never acknowledges playback: assume the queued
 # audio finishes within its own duration plus this margin.
 _PLAYBACK_TAIL_MARGIN_SECONDS = 0.75
+_STT_CLOCK_TOLERANCE_SECONDS = 0.000001
 # Acknowledged counts may not regress and may not grow faster than this multiple
 # of real time; impossible counts are dropped instead of corrupting turn state.
 _PROGRESS_RATE_SLACK = 3.0
@@ -104,6 +105,18 @@ _WORD_RE = re.compile(r"[a-z0-9']+")
 
 def _words(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
+
+
+def _nova_result_end(event: dict, alternative: dict) -> float | None:
+    """Use the speech clock shared by Nova results and UtteranceEnd events."""
+    words = alternative.get("words") or []
+    word_end = words[-1].get("end") if words else None
+    if isinstance(word_end, (int, float)):
+        return word_end
+    start, duration = event.get("start"), event.get("duration")
+    if isinstance(start, (int, float)) and isinstance(duration, (int, float)):
+        return start + duration
+    return None
 
 
 @dataclass
@@ -758,6 +771,9 @@ async def stream_deepgram(
                 segments: list[str] = []
                 previous_words: list[str] = []
                 interim_barge_in = False
+                nova_onset = -1.0
+                nova_pending_end = -1.0
+                nova_closed_end = -1.0
 
                 async def admit_final(text: str) -> None:
                     new_utterance = speech_active
@@ -768,6 +784,15 @@ async def stream_deepgram(
                     if not interim_barge_in:
                         await interrupt()
                     turns.admit(text, new_utterance=new_utterance)
+
+                async def finish_nova_utterance() -> None:
+                    nonlocal nova_pending_end, nova_closed_end, interim_barge_in
+                    nova_closed_end = max(nova_closed_end, nova_pending_end)
+                    nova_pending_end = -1.0
+                    await admit_final(" ".join(segments))
+                    segments.clear()
+                    previous_words.clear()
+                    interim_barge_in = False
 
                 async for raw in stt:
                     event = json.loads(raw)
@@ -790,11 +815,25 @@ async def stream_deepgram(
                                 interim_barge_in = False
                         continue
                     if kind == "SpeechStarted":
+                        timestamp = event.get("timestamp")
+                        if isinstance(timestamp, (int, float)):
+                            if timestamp <= max(nova_closed_end, nova_onset):
+                                continue
+                            nova_onset = timestamp
                         note_speech_start()
                     elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
-                        text = alternatives[0].get("transcript") if alternatives else None
+                        best = alternatives[0] if alternatives else {}
+                        text = best.get("transcript")
                         text = text.strip() if isinstance(text, str) else ""
+                        result_end = _nova_result_end(event, best)
+                        if (
+                            result_end is not None
+                            and result_end <= max(nova_closed_end, nova_onset)
+                        ):
+                            # A delayed result belongs to earlier audio even if
+                            # the browser has already detected new speech.
+                            continue
                         if not event.get("is_final"):
                             words = text.lower().strip(".!?,").split()
                             if (
@@ -809,20 +848,27 @@ async def stream_deepgram(
                                 interim_barge_in = await interrupt()
                             previous_words = words
                             continue
+                        if text and result_end is not None and result_end <= nova_pending_end:
+                            continue
+                        if result_end is not None:
+                            nova_pending_end = max(nova_pending_end, result_end)
                         previous_words = []
                         if text and not transcript_is_echo(text):
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
                         if event.get("speech_final") or event.get("from_finalize"):
-                            await admit_final(" ".join(segments))
-                            segments.clear()
-                            interim_barge_in = False
+                            await finish_nova_utterance()
                     elif kind == "UtteranceEnd":
-                        await admit_final(" ".join(segments))
-                        segments.clear()
-                        previous_words = []
-                        interim_barge_in = False
+                        last_word_end = event.get("last_word_end")
+                        if isinstance(last_word_end, (int, float)) and last_word_end <= max(
+                            nova_onset,
+                            nova_closed_end,
+                            nova_pending_end - _STT_CLOCK_TOLERANCE_SECONDS,
+                        ):
+                            continue
+                        if segments or nova_pending_end >= 0:
+                            await finish_nova_utterance()
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")

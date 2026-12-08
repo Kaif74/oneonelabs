@@ -11,7 +11,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
+import uuid
 from collections import deque
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
@@ -26,7 +28,6 @@ from websockets.asyncio.client import connect
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
-from app.playback import FINISHED, PlaybackTracker
 from app.provider_connections import runtime_connection
 from app.provider_models import FLUX_STT_MODELS, NOVA_STT_LANGUAGES
 from app.provider_network import public_address
@@ -35,15 +36,249 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
-from app.voice_barge_in import CallerSpeechPolicy, delivery_note, is_stop_request
+from app.voice_barge_in import delivery_note
 from app.voice_readiness import preview_readiness
-from app.voice_turns import DUPLICATE, EMPTY, VoiceTurnQueue
+from app.voice_turns import VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
-_PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
-_INTERRUPTION_ACK_TIMEOUT_SECONDS = 0.2
 _AURA_FLUSH_LIMIT = 20
 _AURA_FLUSH_WINDOW_SECONDS = 60
+
+# A barge-in fires on a stable, non-empty interim transcript so the caller does
+# not have to wait for the final segment. Very short fragments and backchannel
+# acknowledgments are ignored so the agent's own audio or a stray "mm-hm" does
+# not routinely cut the reply off.
+_MIN_BARGE_IN_CHARS = 3
+_BACKCHANNELS = frozenset(
+    {
+        "ok",
+        "okay",
+        "k",
+        "yeah",
+        "yep",
+        "yes",
+        "yup",
+        "no",
+        "nope",
+        "mm",
+        "mhm",
+        "hmm",
+        "uh",
+        "uhhuh",
+        "mmhm",
+        "right",
+        "sure",
+        "thanks",
+        "thank you",
+        "hi",
+        "hello",
+    }
+)
+
+
+def _is_deliberate_interim(text: str) -> bool:
+    """Whether an interim transcript is deliberate enough to stop the reply."""
+
+    cleaned = text.strip().strip(".!?,").lower()
+    return len(cleaned) >= _MIN_BARGE_IN_CHARS and cleaned not in _BACKCHANNELS
+
+
+# A reply owns one opaque playback identity. The browser echoes render progress
+# for that identity so the server can tell the agent's own audio (from the
+# speakers back through the microphone) apart from a caller who is interrupting.
+_ECHO_MIN_WORDS = 2
+_ECHO_MATCH_RATIO = 0.7
+_ECHO_MAX_AGE_SECONDS = 2.5
+_ECHO_TAIL_MARGIN_WORDS = 3
+_ECHO_FRONTIER_GAP_WORDS = 2
+_CALLER_LEAD_SECONDS = 0.15
+# Bounded fallback when a client never acknowledges playback: assume the queued
+# audio finishes within its own duration plus this margin.
+_PLAYBACK_TAIL_MARGIN_SECONDS = 0.75
+_PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
+_STT_CLOCK_TOLERANCE_SECONDS = 0.000001
+# Acknowledged counts may not regress and may not grow faster than this multiple
+# of real time; impossible counts are dropped instead of corrupting turn state.
+_PROGRESS_RATE_SLACK = 3.0
+
+_WORD_RE = re.compile(r"[a-z0-9']+")
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(text.lower())
+
+
+def _nova_result_end(event: dict, alternative: dict) -> float | None:
+    """Use the speech clock shared by Nova results and UtteranceEnd events."""
+    words = alternative.get("words") or []
+    word_end = words[-1].get("end") if words else None
+    if isinstance(word_end, (int, float)):
+        return word_end
+    start, duration = event.get("start"), event.get("duration")
+    if isinstance(start, (int, float)) and isinstance(duration, (int, float)):
+        return start + duration
+    return None
+
+
+@dataclass
+class _ReplyState:
+    """Per-reply playback identity and render accounting."""
+
+    playback_id: str
+    generation: int
+    created_at: float
+    turn_id: str | None = None
+    started_at: float | None = None
+    estimated_end_at: float | None = None
+    completed_at: float | None = None
+    drained_at: float | None = None
+    sent_samples: int = 0
+    played_samples: int = 0
+    progress_at: float | None = None
+    saw_progress: bool = False
+    position_confirmed: bool = False
+    completed: bool = False
+    drained: bool = False
+    stopped: bool = False
+    spoken_text: str = ""
+
+    def note_speech_started(self, now: float) -> None:
+        if self.started_at is None:
+            self.started_at = now
+
+    def expected_end(self, sample_rate: int) -> float:
+        if self.estimated_end_at is not None:
+            return self.estimated_end_at
+        base = self.started_at if self.started_at is not None else self.created_at
+        return base + self.sent_samples / max(sample_rate, 1)
+
+
+def _new_playback_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _reply_outstanding(
+    reply: _ReplyState | None, now: float, sample_rate: int, *, ack_expected: bool = False
+) -> bool:
+    """Whether the browser is still expected to be rendering this reply."""
+
+    if reply is None or reply.started_at is None or reply.drained or reply.stopped:
+        return False
+    expected = reply.expected_end(sample_rate)
+    if ack_expected and reply.completed_at is not None and now < (
+        max(expected, reply.completed_at) + _PLAYBACK_ACK_TIMEOUT_SECONDS
+    ):
+        return True
+    reference = (
+        reply.progress_at
+        if reply.saw_progress and reply.progress_at is not None
+        else reply.started_at
+    )
+    return now < max(expected, reference) + _PLAYBACK_TAIL_MARGIN_SECONDS
+
+
+def _rendered_samples(reply: _ReplyState, now: float, sample_rate: int) -> float:
+    if reply.saw_progress:
+        return float(max(reply.played_samples, 0))
+    remaining = max(reply.expected_end(sample_rate) - now, 0.0) * sample_rate
+    return max(0.0, reply.sent_samples - remaining)
+
+
+def _transcript_is_echo(
+    text: str,
+    *,
+    reply: _ReplyState | None,
+    previous_reply: _ReplyState | None,
+    now: float,
+    sample_rate: int,
+    speech_started_at: float | None,
+) -> bool:
+    """Whether a transcript is most likely the microphone re-hearing the agent.
+
+    The decision uses the words the client has *already rendered* (its
+    ``played_samples`` when available, otherwise a bounded time estimate), the
+    render frontier timing and local caller-speech evidence. A short window
+    after a drain covers recognition results that were still in flight.
+    """
+
+    transcript_words = _words(text)
+    if len(transcript_words) < _ECHO_MIN_WORDS:
+        return False
+    for candidate in (reply, previous_reply):
+        if candidate is None or candidate.started_at is None:
+            continue
+        just_drained = (
+            candidate.drained_at is not None
+            and now - candidate.drained_at <= _PLAYBACK_TAIL_MARGIN_SECONDS
+            and (speech_started_at is None or speech_started_at < candidate.drained_at)
+        )
+        if not just_drained and not _reply_outstanding(candidate, now, sample_rate):
+            continue
+        if (
+            speech_started_at is not None
+            and speech_started_at < candidate.started_at - _CALLER_LEAD_SECONDS
+        ):
+            # Caller speech began before this reply, so it cannot be its echo.
+            continue
+        words = _words(candidate.spoken_text)
+        if len(words) < _ECHO_MIN_WORDS or candidate.sent_samples <= 0:
+            continue
+        played = _rendered_samples(candidate, now, sample_rate)
+        fraction = min(max(played / candidate.sent_samples, 0.0), 1.0)
+        rendered_count = int(len(words) * fraction + 0.5)
+        if rendered_count < _ECHO_MIN_WORDS:
+            continue
+        tail_start = max(0, rendered_count - len(transcript_words) - _ECHO_TAIL_MARGIN_WORDS)
+        tail = words[tail_start:rendered_count]
+        if not tail:
+            continue
+        matched_indices = [
+            index
+            for index in range(tail_start, rendered_count)
+            if words[index] in transcript_words
+        ]
+        matched = sum(1 for word in transcript_words if word in tail)
+        if matched / len(transcript_words) < _ECHO_MATCH_RATIO:
+            continue
+        # The echoed phrase is the words being spoken now, so the newest matched
+        # word must sit near the render frontier. A caller quoting an earlier
+        # phrase sits well behind it.
+        if rendered_count - 1 - max(matched_indices) > _ECHO_FRONTIER_GAP_WORDS:
+            continue
+        if candidate.saw_progress and candidate.progress_at is not None:
+            # The client last confirmed this render frontier at progress_at; a
+            # transcript arriving long after it is a caller, not an echo.
+            age = now - candidate.progress_at
+        else:
+            duration = candidate.sent_samples / max(sample_rate, 1)
+            age = now - (candidate.started_at + duration * (rendered_count / len(words)))
+        if age < 0:
+            age = 0.0
+        if age > _ECHO_MAX_AGE_SECONDS:
+            continue
+        return True
+    return False
+
+
+def _accept_played_samples(
+    reply: _ReplyState, value: object, *, sample_rate: int, now: float
+) -> int | None:
+    """Validate an acknowledged render count, rejecting impossible values."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    if reply.sent_samples <= 0:
+        return None
+    # Allow one second of slack for a final chunk in flight.
+    if value > reply.sent_samples + sample_rate:
+        return None
+    if reply.saw_progress and value < reply.played_samples:
+        return None
+    if reply.progress_at is not None:
+        growth = int((now - reply.progress_at) * sample_rate * _PROGRESS_RATE_SLACK) + sample_rate
+        if value - reply.played_samples > growth:
+            return None
+    return value
 
 
 class VoiceIO(Protocol):
@@ -60,20 +295,10 @@ class VoiceClose:
     outcome: str | None = None
 
 
-@dataclass(frozen=True)
-class InterruptedReply:
-    text: str
-    total_ms: int
-    estimated_ms: int
-    playback_id: str | None
-    synthesis_complete: bool
-
-
 class BrowserVoiceIO:
-    """Adapter for the public same-origin browser WebSocket."""
-
-    # The browser reports finished/cleared playback for the terminal reply.
     expects_playback_ack = True
+
+    """Adapter for the public same-origin browser WebSocket."""
 
     def __init__(self, websocket: WebSocket):
         self.websocket = websocket
@@ -157,7 +382,6 @@ async def stream_deepgram(
     suppress_audio = False
     terminal_playback_stopped = False
     speaking = False
-    playback_pending = False
     pending_flushes = 0
     unflushed_tts = False
     turn_started_at: float | None = None
@@ -168,27 +392,22 @@ async def stream_deepgram(
     terminal_reply = asyncio.Event()
     terminal_flush_sent = asyncio.Event()
     audio_drained = asyncio.Event()
+    terminal_playback_done = asyncio.Event()
+    expects_playback_ack = getattr(io, "expects_playback_ack", False)
+    interrupted_reply: _ReplyState | None = None
+    interruption_time = 0.0
+    interruption_feedback = asyncio.Event()
+    turn_counter = 0
     run_events = turn_runner or partial(turn_events, cancellable_llm=True)
     # Replies are tagged with a generation so a client can drop packets from a
-    # stopped reply; the counter advances on every interruption.
+    # stopped reply; the counter advances on every interruption. Every spoken
+    # reply (including the greeting) also owns an opaque playback_id used to
+    # correlate the browser's render feedback with the reply it belongs to.
     reply_generation = 0
-    # One unique playback id per spoken reply, plus bounded acknowledgment state.
-    playback = PlaybackTracker()
-    turn_counter = 0
-    current_turn_id: str | None = None
+    current_reply: _ReplyState | None = None
+    previous_reply: _ReplyState | None = None
     speech_active = False
-    # One policy decides barge-in and turn admission for both Nova and Flux.
-    speech_policy = CallerSpeechPolicy()
-    assistant_echo_text = ""
-    assistant_spoken_parts: list[str] = []
-    estimated_playback_end: float | None = None
-    playback_completed_at: float | None = None
-    playback_audio_seconds = 0.0
-    expects_playback_ack = getattr(io, "expects_playback_ack", False)
-    # What the caller actually heard of an interrupted reply, forwarded to the
-    # next turn so it does not assume undelivered words were heard.
-    interrupted_reply: InterruptedReply | None = None
-    interruption_ack = asyncio.Event()
+    speech_started_at: float | None = None
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
@@ -218,53 +437,69 @@ async def stream_deepgram(
 
     async def check_provider_access():
         if guard is not None:
-            # Input frames arrive about 31 times a second; use the guard's
-            # throttled input check when it has one. Commits and outbound sends
-            # still take the full ownership path.
-            check = getattr(guard, "check_input", None)
-            await asyncio.to_thread(check or guard)
+            await asyncio.to_thread(guard)
 
     # InternalVoiceIO fences each outgoing frame at the actual worker send.
     async def emit(event):
         async with lock:
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
+    def begin_reply(turn_id: str | None = None) -> _ReplyState:
+        nonlocal current_reply, previous_reply
+        if current_reply is not None and not current_reply.stopped:
+            previous_reply = current_reply
+        current_reply = _ReplyState(
+            playback_id=_new_playback_id(),
+            generation=reply_generation,
+            created_at=time.monotonic(),
+            turn_id=turn_id,
+        )
+        return current_reply
+
+    def note_spoken(text: str) -> None:
+        if current_reply is not None and text:
+            current_reply.spoken_text += text
+
+    def reply_for(playback_id: str | None) -> _ReplyState | None:
+        if not playback_id:
+            return None
+        for reply in (current_reply, previous_reply):
+            if reply is not None and reply.playback_id == playback_id:
+                return reply
+        return None
+
+    def note_speech_start() -> None:
+        nonlocal speech_active, speech_started_at
+        if not speech_active:
+            speech_started_at = time.monotonic()
+        speech_active = True
+
+    def note_speech_end() -> None:
+        nonlocal speech_active, speech_started_at
+        speech_active = False
+        speech_started_at = None
+
+    def transcript_is_echo(text: str) -> bool:
+        return _transcript_is_echo(
+            text,
+            reply=current_reply,
+            previous_reply=previous_reply,
+            now=time.monotonic(),
+            sample_rate=output_rate,
+            speech_started_at=speech_started_at,
+        )
+
     async def send_audio(data: bytes):
-        nonlocal playback_pending, playback_audio_seconds, estimated_playback_end
         async with lock:
             if not suppress_audio and not terminal_playback_stopped:
-                playback_pending = True
-                duration = len(data) / (output_rate * 2)
-                playback_audio_seconds += duration
-                now = time.monotonic()
-                # A new chunk extends the queue or starts after a synthesis gap.
-                estimated_playback_end = max(now, estimated_playback_end or now) + duration
+                if current_reply is not None:
+                    now = time.monotonic()
+                    current_reply.estimated_end_at = (
+                        max(now, current_reply.estimated_end_at or now)
+                        + len(data) / (2 * output_rate)
+                    )
+                    current_reply.sent_samples += len(data) // 2
                 await asyncio.wait_for(io.send_bytes(data), timeout=5)
-
-    def playback_state(now: float) -> tuple[bool, float | None]:
-        """Whether a reply may still be audible, plus its estimated end."""
-
-        if not suppress_audio and (
-            playback.current is not None or pending_flushes or unflushed_tts
-        ):
-            return True, None
-        last = playback.last
-        if last is None:
-            return False, None
-        report = playback.report(last)
-        if report is not None:
-            return False, report.confirmed_at if report.status == FINISHED else None
-        if estimated_playback_end is None or not playback_pending:
-            return False, None
-        if now < estimated_playback_end:
-            return True, None
-        if expects_playback_ack and playback_completed_at is not None:
-            ack_deadline = (
-                max(estimated_playback_end, playback_completed_at) + _PLAYBACK_ACK_TIMEOUT_SECONDS
-            )
-            if now < ack_deadline:
-                return True, None
-        return False, estimated_playback_end
 
     headers = {"Authorization": f"Token {config['key']}"}
     stt_parameters = {"model": stt_model, "encoding": "linear16", "sample_rate": 16000}
@@ -342,29 +577,28 @@ async def stream_deepgram(
                 "channels": 1,
                 "stt_provider": f"deepgram-{stt_model}",
                 "tts_provider": "deepgram-aura-2" if aura else "deepgram-flux",
+                # Modern browsers echo render progress so the server can tell
+                # speaker echo from a deliberate interruption. Older clients
+                # simply ignore the flag and fall back to time estimates.
+                "playback_feedback": True,
             }
             if worker_id is not None:
                 ready_event["worker_id"] = worker_id
                 ready_event["worker_pid"] = os.getpid()
             await emit(ready_event)
 
-            async def announce_audio_completed():
-                nonlocal speaking, playback_completed_at
+            async def announce_audio_completed(*, cancelled: bool = False):
+                nonlocal speaking
                 speaking = False
-                playback_id = playback.current
-                playback.finish_current()
-                event: dict = {
-                    "type": "audio.completed",
-                    "generation": reply_generation,
-                }
-                if playback_id is not None:
-                    playback_completed_at = time.monotonic()
-                    event["playback_id"] = playback_id
-                if current_turn_id is not None:
-                    event["turn_id"] = current_turn_id
+                if current_reply is not None and not cancelled:
+                    current_reply.completed = True
+                    current_reply.completed_at = time.monotonic()
+                event: dict = {"type": "audio.completed", "generation": reply_generation}
+                if current_reply is not None:
+                    event["playback_id"] = current_reply.playback_id
+                    event["turn_id"] = current_reply.turn_id
                 await emit(event)
                 if terminal_reply.is_set():
-                    playback.expect_terminal(playback_id)
                     audio_drained.set()
 
             async def flush_tts(*, terminal=False):
@@ -389,13 +623,21 @@ async def stream_deepgram(
                     terminal_flush_sent.set()
 
             async def interrupt(request_id: str | None = None) -> bool:
-                nonlocal suppress_audio, speaking, playback_pending, reply_generation
-                nonlocal terminal_playback_stopped, interrupted_reply
+                nonlocal suppress_audio, speaking, reply_generation
+                nonlocal terminal_playback_stopped
+                nonlocal interrupted_reply, interruption_time
+                now = time.monotonic()
+                target = current_reply
+                if not _reply_outstanding(
+                    target, now, output_rate, ack_expected=expects_playback_ack
+                ) and _reply_outstanding(
+                    previous_reply, now, output_rate, ack_expected=expects_playback_ack
+                ):
+                    target = previous_reply
                 event = {"type": "audio.interrupted", "generation": reply_generation}
-                if playback.last is not None:
-                    event["playback_id"] = playback.last
-                if current_turn_id is not None:
-                    event["turn_id"] = current_turn_id
+                if target is not None:
+                    event["playback_id"] = target.playback_id
+                    event["turn_id"] = target.turn_id
                 if request_id is not None:
                     event["request_id"] = request_id
                 if terminal_reply.is_set():
@@ -403,8 +645,6 @@ async def stream_deepgram(
                         # The result has already ended the session. Drop its audio
                         # and let the normal synthesis drain finish the transport.
                         terminal_playback_stopped = True
-                        playback.expect_terminal(playback.last)
-                        audio_drained.set()
                         await emit(event)
                     return False
                 if not interrupt_done.is_set():
@@ -413,31 +653,10 @@ async def stream_deepgram(
                     return False
                 synthesizing = speaking or pending_flushes > 0 or unflushed_tts
                 turn_running = turn_task is not None and not turn_task.done()
-                if synthesizing or playback_pending:
-                    # Record what the caller had heard when the reply stopped.
-                    # The acknowledgment below refines the position if it
-                    # arrives. The queue estimate covers clients that never
-                    # acknowledge playback.
-                    total_ms = round(playback_audio_seconds * 1000)
-                    if assistant_spoken_parts:
-                        remaining_seconds = (
-                            max(0.0, estimated_playback_end - time.monotonic())
-                            if estimated_playback_end is not None
-                            else 0.0
-                        )
-                        interruption_ack.clear()
-                        interrupted_reply = InterruptedReply(
-                            text=" ".join(assistant_spoken_parts),
-                            total_ms=total_ms,
-                            estimated_ms=round(
-                                max(0.0, playback_audio_seconds - remaining_seconds) * 1000
-                            ),
-                            playback_id=(
-                                playback.last if estimated_playback_end is not None else None
-                            ),
-                            synthesis_complete=not synthesizing,
-                        )
-                if not (synthesizing or playback_pending or turn_running):
+                outstanding = _reply_outstanding(
+                    target, now, output_rate, ack_expected=expects_playback_ack
+                )
+                if not (synthesizing or outstanding or turn_running):
                     if request_id is not None:
                         await emit(event)
                     return False
@@ -445,7 +664,12 @@ async def stream_deepgram(
                     interrupt_done.clear()
                     suppress_audio = True
                     speaking = False
-                playback_pending = False
+                if target is not None:
+                    if target.spoken_text and not target.drained and not target.stopped:
+                        interrupted_reply = target
+                        interruption_time = now
+                        interruption_feedback.clear()
+                    target.stopped = True
                 # Advance the generation so packets from the stopped reply no
                 # longer belong to the active one.
                 reply_generation += 1
@@ -462,8 +686,47 @@ async def stream_deepgram(
                     await send_provider(tts, json.dumps(interrupt_message))
                 return True
 
+            async def handle_playback_progress(
+                command: dict, *, exact_position: bool = True
+            ) -> None:
+                """Consume the browser's render feedback for one reply.
+
+                Unknown, stale and impossible reports are ignored so a
+                malfunctioning or older client cannot corrupt turn ownership.
+                """
+
+                playback_id = command.get("playback_id")
+                if not isinstance(playback_id, str) or not playback_id or len(playback_id) > 64:
+                    return
+                reply = reply_for(playback_id)
+                if reply is None:
+                    return
+                state = command.get("state")
+                if state not in {"playing", "drained", "stopped"}:
+                    return
+                now = time.monotonic()
+                accepted = _accept_played_samples(
+                    reply, command.get("played_samples"), sample_rate=output_rate, now=now
+                )
+                if accepted is None:
+                    return
+                reply.played_samples = accepted
+                reply.saw_progress = True
+                reply.progress_at = now
+                if state in {"drained", "stopped"}:
+                    reply.drained = True
+                    reply.position_confirmed = exact_position
+                    if state == "stopped":
+                        reply.stopped = True
+                    else:
+                        reply.drained_at = now
+                    if reply is interrupted_reply:
+                        interruption_feedback.set()
+                    if terminal_reply.is_set() and reply is current_reply:
+                        terminal_playback_done.set()
+
             async def receive_browser():
-                nonlocal close_reason, end_outcome, speech_active, playback_pending
+                nonlocal close_reason, end_outcome
                 audio_bytes = 0
                 flux_pcm = bytearray()
                 while True:
@@ -489,7 +752,7 @@ async def stream_deepgram(
                         if gate is not None:
                             transition = await asyncio.to_thread(gate.push, audio)
                             if transition == "start":
-                                speech_active = True
+                                note_speech_start()
                             elif transition == "end":
                                 # Local Silero end-of-speech: force the final
                                 # transcript now instead of waiting for
@@ -517,105 +780,57 @@ async def stream_deepgram(
                             if isinstance(request_id, str) and len(request_id) <= 64
                             else None
                         )
+                    elif kind == "playback.progress":
+                        await handle_playback_progress(command)
                     elif kind == "playback":
-                        playback_id = command.get("playback_id")
+                        # Carrier marks and pre-progress browser clients report milliseconds.
                         status = command.get("status")
-                        if (
-                            isinstance(playback_id, str)
-                            and 1 <= len(playback_id) <= 64
-                            and isinstance(status, str)
-                        ):
-                            played_ms = command.get("played_ms")
-                            position_ms = command.get("position_ms")
-                            played = (
-                                played_ms
-                                if isinstance(played_ms, int)
-                                and 0 <= played_ms <= 86_400_000
-                                else 0
-                            )
-                            position = (
-                                position_ms
-                                if isinstance(position_ms, int)
-                                and 0 <= position_ms <= 86_400_000
-                                else None
-                            )
-                            accepted = playback.confirm(
-                                playback_id,
-                                status,
-                                played_ms=played,
-                                position_ms=position,
-                            )
-                            if accepted and playback_id == playback.last:
-                                playback_pending = False
-                            if (
-                                accepted
-                                and interrupted_reply is not None
-                                and playback_id == interrupted_reply.playback_id
-                            ):
-                                interruption_ack.set()
-                            logger.info(
-                                "voice playback ack session=%s playback=%s status=%s played_ms=%s",
-                                session_id,
-                                playback_id,
-                                status,
-                                played,
-                            )
+                        if status in {"finished", "cleared"}:
+                            ms = command.get("position_ms", command.get("played_ms"))
+                            if type(ms) is int and 0 <= ms <= 86_400_000:
+                                await handle_playback_progress(
+                                    {
+                                        "playback_id": command.get("playback_id"),
+                                        "state": "drained" if status == "finished" else "stopped",
+                                        "played_samples": ms * output_rate // 1000,
+                                    },
+                                    exact_position=(
+                                        status == "finished" or "position_ms" in command
+                                    ),
+                                )
                     elif kind == "user_message":
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                             raise ValueError("Invalid caller text")
                         await interrupt()
-                        outcome = turns.admit(text, new_utterance=True)
-                        logger.info(
-                            "voice turn admitted source=user_message outcome=%s queued=%d "
-                            "session=%s",
-                            outcome,
-                            len(turns),
-                            session_id,
-                        )
+                        turns.admit(text, new_utterance=True)
 
             async def receive_stt():
-                nonlocal speech_active
                 segments: list[str] = []
+                previous_words: list[str] = []
                 interim_barge_in = False
-                new_utterance = False
+                nova_onset = -1.0
+                nova_pending_end = -1.0
+                nova_closed_end = -1.0
 
-                def decide(text: str, *, final: bool, end: bool):
-                    now = time.monotonic()
-                    active, ended_at = playback_state(now)
-                    return speech_policy.observe(
-                        text,
-                        final=final,
-                        end_of_utterance=end,
-                        playback_active=active,
-                        playback_ended_at=ended_at,
-                        assistant_text=assistant_echo_text,
-                        now=now,
-                    )
-
-                async def handle_final(text: str, source: str, *, end: bool) -> None:
-                    nonlocal interim_barge_in
-                    if turns.is_duplicate(text, new_utterance=new_utterance):
+                async def admit_final(text: str) -> None:
+                    new_utterance = speech_active
+                    note_speech_end()
+                    # Provider replays must have no playback side effects.
+                    if not text or turns.is_duplicate(text, new_utterance=new_utterance):
                         return
-                    decision = decide(text, final=True, end=end)
-                    if decision.enqueue:
-                        outcome = turns.admit(text, new_utterance=new_utterance)
-                        if outcome in {DUPLICATE, EMPTY}:
-                            return
-                        logger.info(
-                            "voice turn admitted source=%s outcome=%s queued=%d session=%s",
-                            source,
-                            outcome,
-                            len(turns),
-                            session_id,
-                        )
-                    # A real follow-up can arrive before the LLM or TTS produces audio.
-                    turn_running = turn_task is not None and not turn_task.done()
-                    if not interim_barge_in and (
-                        decision.interrupt
-                        or (decision.enqueue and (turn_running or pending_flushes or unflushed_tts))
-                    ):
-                        interim_barge_in = await interrupt()
+                    if not interim_barge_in:
+                        await interrupt()
+                    turns.admit(text, new_utterance=new_utterance)
+
+                async def finish_nova_utterance() -> None:
+                    nonlocal nova_pending_end, nova_closed_end, interim_barge_in
+                    nova_closed_end = max(nova_closed_end, nova_pending_end)
+                    nova_pending_end = -1.0
+                    await admit_final(" ".join(segments))
+                    segments.clear()
+                    previous_words.clear()
+                    interim_barge_in = False
 
                 async for raw in stt:
                     event = json.loads(raw)
@@ -628,65 +843,76 @@ async def stream_deepgram(
                             text = text.strip() if isinstance(text, str) else ""
                             if len(text) > 4000:
                                 raise ValueError("Caller utterance too large")
-                            turn_event = event.get("event")
-                            if turn_event == "StartOfTurn":
-                                new_utterance = True
-                                if text:
-                                    decision = decide(text, final=False, end=False)
-                                    if decision.interrupt and not interim_barge_in:
-                                        interim_barge_in = await interrupt()
-                            elif turn_event == "EndOfTurn":
-                                if text:
-                                    await handle_final(text, "flux", end=True)
+                            if event.get("event") == "StartOfTurn":
+                                note_speech_start()
                                 interim_barge_in = False
-                                new_utterance = False
-                                speech_policy.reset()
+                                if text and not transcript_is_echo(text):
+                                    interim_barge_in = await interrupt()
+                            elif event.get("event") == "EndOfTurn":
+                                await admit_final(text if not transcript_is_echo(text) else "")
+                                interim_barge_in = False
                         continue
                     if kind == "SpeechStarted":
-                        speech_active = True
-                        new_utterance = True
+                        timestamp = event.get("timestamp")
+                        if isinstance(timestamp, (int, float)):
+                            if timestamp <= max(nova_closed_end, nova_onset):
+                                continue
+                            nova_onset = timestamp
+                        note_speech_start()
                     elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
-                        text = alternatives[0].get("transcript") if alternatives else None
+                        best = alternatives[0] if alternatives else {}
+                        text = best.get("transcript")
                         text = text.strip() if isinstance(text, str) else ""
-                        if not event.get("is_final"):
-                            if text and (speech_active or is_stop_request(text)):
-                                decision = decide(text, final=False, end=False)
-                                if decision.interrupt and not interim_barge_in:
-                                    interim_barge_in = await interrupt()
+                        result_end = _nova_result_end(event, best)
+                        if (
+                            result_end is not None
+                            and result_end <= max(nova_closed_end, nova_onset)
+                        ):
+                            # A delayed result belongs to earlier audio even if
+                            # the browser has already detected new speech.
                             continue
-                        if text:
+                        if not event.get("is_final"):
+                            words = text.lower().strip(".!?,").split()
+                            if (
+                                speech_active
+                                and not segments
+                                and not interim_barge_in
+                                and previous_words
+                                and words[: len(previous_words)] == previous_words
+                                and _is_deliberate_interim(" ".join(previous_words))
+                                and not transcript_is_echo(" ".join(previous_words))
+                            ):
+                                interim_barge_in = await interrupt()
+                            previous_words = words
+                            continue
+                        if text and result_end is not None and result_end <= nova_pending_end:
+                            continue
+                        if result_end is not None:
+                            nova_pending_end = max(nova_pending_end, result_end)
+                        previous_words = []
+                        if text and not transcript_is_echo(text):
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
-                        end = bool(
-                            event.get("speech_final") or event.get("from_finalize")
-                        )
-                        utterance = " ".join(segments)
-                        if utterance:
-                            await handle_final(utterance, "nova_final", end=end)
-                        if end:
-                            segments.clear()
-                            speech_active = False
-                            interim_barge_in = False
-                            new_utterance = False
-                            speech_policy.reset()
+                        if event.get("speech_final") or event.get("from_finalize"):
+                            await finish_nova_utterance()
                     elif kind == "UtteranceEnd":
-                        utterance = " ".join(segments)
-                        if utterance:
-                            await handle_final(utterance, "nova_utterance_end", end=True)
-                            segments.clear()
-                        speech_active = False
-                        interim_barge_in = False
-                        new_utterance = False
-                        speech_policy.reset()
+                        last_word_end = event.get("last_word_end")
+                        if isinstance(last_word_end, (int, float)) and last_word_end <= max(
+                            nova_onset,
+                            nova_closed_end,
+                            nova_pending_end - _STT_CLOCK_TOLERANCE_SECONDS,
+                        ):
+                            continue
+                        if segments or nova_pending_end >= 0:
+                            await finish_nova_utterance()
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
-                nonlocal estimated_playback_end, playback_audio_seconds
                 partial_sample = b""
                 async for raw in tts:
                     if isinstance(raw, bytes):
@@ -697,27 +923,30 @@ async def stream_deepgram(
                             raw, partial_sample = raw[:aligned], raw[aligned:]
                             if not raw:
                                 continue
+                            if current_reply is None:
+                                begin_reply()
+                            if current_reply is None or current_reply.stopped:
+                                # A stopped reply's trailing packets must never
+                                # reopen playback or look like a new turn.
+                                continue
                             if not speaking:
                                 speaking = True
-                                playback_id = playback.begin()
-                                estimated_playback_end = time.monotonic()
-                                playback_audio_seconds = 0.0
+                                current_reply.note_speech_started(time.monotonic())
                                 if turn_started_at is not None:
                                     logger.info(
-                                        "voice tts first audio ms=%.0f session=%s turn_playback=%s",
+                                        "voice tts first audio ms=%.0f session=%s",
                                         (time.monotonic() - turn_started_at) * 1000,
                                         session_id,
-                                        playback_id,
                                     )
-                                started_event: dict = {
+                                started = {
                                     "type": "audio.started",
                                     "sample_rate": output_rate,
                                     "generation": reply_generation,
-                                    "playback_id": playback_id,
                                 }
-                                if current_turn_id is not None:
-                                    started_event["turn_id"] = current_turn_id
-                                await emit(started_event)
+                                if current_reply is not None:
+                                    started["playback_id"] = current_reply.playback_id
+                                    started["turn_id"] = current_reply.turn_id
+                                await emit(started)
                             for offset in range(0, len(raw), 32_000):
                                 await send_audio(raw[offset : offset + 32_000])
                         continue
@@ -729,19 +958,20 @@ async def stream_deepgram(
                         and not suppress_audio
                         and not terminal_playback_stopped
                     ):
+                        if current_reply is None:
+                            begin_reply()
+                        if current_reply is None or current_reply.stopped:
+                            continue
                         speaking = True
-                        playback_id = playback.begin()
-                        estimated_playback_end = time.monotonic()
-                        playback_audio_seconds = 0.0
-                        started_event: dict = {
+                        current_reply.note_speech_started(time.monotonic())
+                        started = {
                             "type": "audio.started",
                             "sample_rate": output_rate,
                             "generation": reply_generation,
-                            "playback_id": playback_id,
                         }
-                        if current_turn_id is not None:
-                            started_event["turn_id"] = current_turn_id
-                        await emit(started_event)
+                        started["playback_id"] = current_reply.playback_id
+                        started["turn_id"] = current_reply.turn_id
+                        await emit(started)
                     elif kind == completion_message and pending_flushes and not suppress_audio:
                         partial_sample = b""
                         pending_flushes -= 1
@@ -759,7 +989,7 @@ async def stream_deepgram(
                         suppress_audio = False
                         pending_flushes = 0
                         unflushed_tts = False
-                        await announce_audio_completed()
+                        await announce_audio_completed(cancelled=True)
                         interrupt_done.set()
                     elif kind == "Error":
                         raise RuntimeError("Speech synthesis failed")
@@ -768,68 +998,47 @@ async def stream_deepgram(
                 raise RuntimeError("Speech synthesis disconnected")
 
             async def run_turn(text):
-                nonlocal turn_started_at, turn_counter, current_turn_id
-                nonlocal assistant_echo_text, estimated_playback_end, playback_completed_at
-                nonlocal playback_audio_seconds
-                nonlocal interrupted_reply
+                nonlocal turn_started_at, turn_counter, interrupted_reply
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 note = None
                 if interrupted_reply is not None:
                     clipped = interrupted_reply
-                    report = None
-                    if clipped.playback_id is not None:
-                        report = playback.report(clipped.playback_id)
-                        if report is None and expects_playback_ack:
-                            try:
-                                await asyncio.wait_for(
-                                    interruption_ack.wait(), _INTERRUPTION_ACK_TIMEOUT_SECONDS
-                                )
-                            except TimeoutError:
-                                pass
-                            report = playback.report(clipped.playback_id)
-                    heard_ms = clipped.estimated_ms
-                    if report is not None:
-                        heard_ms = (
-                            report.position_ms
-                            if report.position_ms is not None
-                            else report.played_ms
-                        )
+                    if not clipped.drained and expects_playback_ack:
+                        try:
+                            await asyncio.wait_for(interruption_feedback.wait(), timeout=0.12)
+                        except TimeoutError:
+                            pass
+                    heard_samples = min(
+                        clipped.sent_samples,
+                        _rendered_samples(clipped, interruption_time, output_rate),
+                    )
                     note = delivery_note(
-                        clipped.text,
-                        played_ms=min(heard_ms, clipped.total_ms),
-                        total_ms=clipped.total_ms,
-                        uncertain=report is None or (
-                            report.status != FINISHED and report.position_ms is None
-                        ),
-                        synthesis_complete=clipped.synthesis_complete,
+                        clipped.spoken_text,
+                        played_ms=round(heard_samples * 1000 / output_rate),
+                        total_ms=round(clipped.sent_samples * 1000 / output_rate),
+                        uncertain=not clipped.position_confirmed,
+                        synthesis_complete=clipped.completed,
                     )
                     interrupted_reply = None
                 turn_counter += 1
                 turn_id = f"t{turn_counter}"
-                current_turn_id = turn_id
-                assistant_echo_text = ""
-                assistant_spoken_parts.clear()
-                estimated_playback_end = None
-                playback_completed_at = None
-                playback_audio_seconds = 0.0
+                begin_reply(turn_id)
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
                 spoken_reply = StreamingSpeechText()
 
                 async def speak(piece: str) -> None:
-                    nonlocal unflushed_tts, assistant_echo_text
-                    spoken_piece = piece.strip()
-                    if spoken_piece and not suppress_audio and not terminal_playback_stopped:
+                    nonlocal unflushed_tts
+                    if piece.strip() and not suppress_audio and not terminal_playback_stopped:
                         await check_provider_access()
-                        assistant_spoken_parts.append(spoken_piece)
-                        assistant_echo_text = f"{assistant_echo_text} {spoken_piece}"[-2000:]
+                        note_spoken(piece)
                         unflushed_tts = True
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
-                await emit(
-                    {"type": "transcript.user", "text": text, "final": True, "turn_id": turn_id}
-                )
+                await emit({
+                    "type": "transcript.user", "text": text, "final": True, "turn_id": turn_id,
+                })
                 await emit({"type": "assistant.started", "turn_id": turn_id})
                 async with aclosing(
                     run_events(
@@ -841,39 +1050,70 @@ async def stream_deepgram(
                         delivery_note=note,
                     )
                 ) as events:
-                    async for event in events:
-                        if event["type"] in {"assistant.delta", "assistant.completed"}:
-                            event = {**event, "turn_id": turn_id}
-                        if event["type"] == "assistant.delta" and not suppress_audio:
-                            piece = str(event.get("text", ""))
-                            if first_delta_at is None:
-                                first_delta_at = time.monotonic()
-                                logger.info(
-                                    "voice turn first delta ms=%.0f session=%s turn=%s",
-                                    (first_delta_at - started_at) * 1000,
-                                    session_id,
-                                    turn_id,
-                                )
-                            await speak(spoken_reply.push(piece))
-                        terminal = (
-                            event["type"] == "assistant.completed"
-                            and event.get("session_status") == "ended"
-                        )
-                        if terminal:
-                            terminal_reply.set()
-                        if event["type"] == "assistant.completed":
-                            await speak(spoken_reply.finish())
-                        await emit(event)
-                        if event["type"] == "assistant.completed":
-                            logger.info(
-                                "voice turn llm complete ms=%.0f session=%s turn=%s",
-                                (time.monotonic() - started_at) * 1000,
-                                session_id,
-                                turn_id,
+                    # Keep exactly one model read pending. While the model stalls,
+                    # release safe phrases once Track D's deadline for the current
+                    # hold expires so the caller hears useful speech before the
+                    # reply completes. Request the next read only after processing
+                    # the current event so the loop matches ``async for`` timing.
+                    stream = events.__aiter__()
+                    pending = asyncio.ensure_future(stream.__anext__())
+                    try:
+                        while True:
+                            deadline = spoken_reply.deadline
+                            timeout = (
+                                None
+                                if deadline is None
+                                else max(0.0, deadline - time.monotonic())
                             )
-                            await flush_tts(terminal=terminal)
-                        elif event["type"] == "error":
-                            await interrupt()
+                            done, _ = await asyncio.wait({pending}, timeout=timeout)
+                            if pending not in done:
+                                phrase = spoken_reply.release_due()
+                                if phrase:
+                                    await speak(phrase)
+                                continue
+                            try:
+                                event = pending.result()
+                            except StopAsyncIteration:
+                                break
+                            if event["type"] in {"assistant.delta", "assistant.completed"}:
+                                event = {**event, "turn_id": turn_id}
+                            if event["type"] == "assistant.delta" and not suppress_audio:
+                                piece = str(event.get("text", ""))
+                                if first_delta_at is None:
+                                    first_delta_at = time.monotonic()
+                                    logger.info(
+                                        "voice turn first delta ms=%.0f session=%s",
+                                        (first_delta_at - started_at) * 1000,
+                                        session_id,
+                                    )
+                                await speak(spoken_reply.push(piece))
+                            terminal = (
+                                event["type"] == "assistant.completed"
+                                and event.get("session_status") == "ended"
+                            )
+                            if terminal:
+                                terminal_reply.set()
+                            if event["type"] == "assistant.completed":
+                                await speak(spoken_reply.finish())
+                            await emit(event)
+                            if event["type"] == "assistant.completed":
+                                logger.info(
+                                    "voice turn llm complete ms=%.0f session=%s",
+                                    (time.monotonic() - started_at) * 1000,
+                                    session_id,
+                                )
+                                await flush_tts(terminal=terminal)
+                                # The model stream is finished; end the turn now so
+                                # a later caller turn never sees it as still running.
+                                break
+                            if event["type"] == "error":
+                                await interrupt()
+                                break
+                            pending = asyncio.ensure_future(stream.__anext__())
+                    finally:
+                        if not pending.done():
+                            pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
 
             async def dispatch():
                 nonlocal turn_task
@@ -898,12 +1138,6 @@ async def stream_deepgram(
                         if not pending.done():
                             pending.cancel()
                     if not terminal_reply.is_set():
-                        logger.info(
-                            "voice turn start queue_age_ms=%.0f queued=%d session=%s",
-                            turns.last_wait_seconds * 1000,
-                            len(turns),
-                            session_id,
-                        )
                         turn_task = asyncio.create_task(run_turn(text))
 
             async def keepalive():
@@ -918,16 +1152,24 @@ async def stream_deepgram(
                     await asyncio.wait_for(audio_drained.wait(), timeout=10)
                 except TimeoutError:
                     pass
-                if expects_playback_ack:
-                    await playback.wait_terminal(_PLAYBACK_ACK_TIMEOUT_SECONDS)
+                if (
+                    expects_playback_ack
+                    and current_reply is not None
+                    and current_reply.sent_samples
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            terminal_playback_done.wait(), timeout=_PLAYBACK_ACK_TIMEOUT_SECONDS
+                        )
+                    except TimeoutError:
+                        pass
                 close_reason = "ended"
 
             greeting = next((m["text"] for m in payload["transcript"] if m["role"] == "agent"), "")
             greeting = speech_text(greeting).strip()
             if greeting and payload["turn_count"] == 0:
-                current_turn_id = "greeting"
-                assistant_spoken_parts.append(greeting)
-                assistant_echo_text = greeting[-2000:]
+                begin_reply("greeting")
+                note_spoken(greeting)
                 unflushed_tts = True
                 await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))
                 await flush_tts()
@@ -976,9 +1218,6 @@ async def stream_deepgram(
                 task.cancel()
             if turn_task and not turn_task.cancelling():
                 turn_task.cancel()
-            guard_stats = getattr(guard, "stats", None)
-            if callable(guard_stats):
-                logger.info("voice guard stats %s session=%s", guard_stats(), session_id)
             await asyncio.gather(
                 *tasks, *([turn_task] if turn_task else []), return_exceptions=True
             )

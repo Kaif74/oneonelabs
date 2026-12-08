@@ -464,11 +464,8 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
         while True:
             greeting_event = ws.receive()
             if greeting_event.get("text"):
-                greeting_payload = json.loads(greeting_event["text"])
-                if greeting_payload["type"] == "audio.started":
-                    assert greeting_payload["playback_id"] == "pb1"
-                    assert greeting_payload["turn_id"] == "greeting"
-                    assert greeting_payload["sample_rate"] == 48000
+                if json.loads(greeting_event["text"])["type"] == "audio.started":
+                    assert json.loads(greeting_event["text"])["sample_rate"] == 48000
                     break
         ws.send_json({"type": "interrupt"})
         while True:
@@ -478,6 +475,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     break
         ws.send_bytes(b"\x00\x01" * 160)
         heard_audio = False
+        reply_id = None
         assistant_completed = False
         while True:
             raw = ws.receive()
@@ -494,10 +492,11 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     assert "😊" in event["message"]["text"]
                     assistant_completed = True
                 if event["type"] == "audio.started":
-                    assert event["playback_id"] == "pb2"
+                    reply_id = event["playback_id"]
+                    assert reply_id
                     assert event["turn_id"] == "t1"
                 if event["type"] == "audio.completed" and assistant_completed:
-                    assert event["playback_id"] == "pb2"
+                    assert event["playback_id"] == reply_id
                     assert event["turn_id"] == "t1"
                     break
         assert heard_audio

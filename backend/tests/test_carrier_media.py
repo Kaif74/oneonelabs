@@ -503,6 +503,8 @@ def test_diagnostic_requires_a_carrier_acknowledged_reply(
         inbound = base64.b64encode(b"\xaf" * 160).decode("ascii")
         ws.send_json({"event": "media", "media": {"track": "inbound", "payload": inbound}})
         assert ws.receive_json()["event"] == "media"
+        # The encoder flushes its filter tail ahead of the carrier mark.
+        assert ws.receive_json()["event"] == "media"
         mark = ws.receive_json()
         assert mark["event"] == "mark"
         ws.send_json(mark)
@@ -838,11 +840,16 @@ def test_carrier_mark_acknowledges_the_reply_id_that_finished():
         )
         message = await asyncio.wait_for(reader, timeout=2)
         ack = json.loads(message["text"])
+        media_samples = sum(
+            len(base64.b64decode(event["media"]["payload"]))
+            for event in socket.sent
+            if event["event"] == "media"
+        )
         assert ack == {
             "type": "playback",
             "playback_id": "pb4",
             "status": "finished",
-            "played_ms": 100,
+            "played_ms": round(media_samples / 8),
         }
 
     asyncio.run(run())
@@ -1665,3 +1672,48 @@ def test_signed_early_voice_request_reconciles_pending_sid(
     assert "<Stream" in response.text
     with Session(engine) as session:
         assert session.get(Call, result.call.id).provider_call_id == "CA_early"
+
+
+def test_phone_tail_is_flushed_before_the_playback_mark():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        media_before = [i for i, e in enumerate(socket.sent) if e["event"] == "media"]
+        assert media_before, "reply audio was not queued"
+
+        await io.send_json({"type": "audio.completed"})
+        events = [e["event"] for e in socket.sent]
+        # The encoder's group delay is drained as media, and only then the mark.
+        assert events[-1] == "mark"
+        last_media = max(i for i, e in enumerate(socket.sent) if e["event"] == "media")
+        mark_index = next(i for i, e in enumerate(socket.sent) if e["event"] == "mark")
+        assert last_media < mark_index
+        assert io._pending_playback_seconds > 0
+
+        # A stop discards the filter state so the next reply starts clean.
+        await io.send_json({"type": "audio.interrupted"})
+        assert io._encoder.flush() == b""
+
+    asyncio.run(run())
+
+
+def test_stopped_reply_leaves_no_residual_audio():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 800)
+        await io.send_json({"type": "audio.completed"})
+        await io.send_json({"type": "audio.interrupted"})
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 800)
+        # No tail from the interrupted reply can leak into the new one.
+        assert io._encoder.flush() != b""
+
+    asyncio.run(run())

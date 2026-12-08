@@ -113,6 +113,8 @@ export type RuntimeEvent =
       tts_provider: string;
       worker_id?: string;
       worker_pid?: number;
+      /** Present and true when the server accepts `playback.progress`. */
+      playback_feedback?: boolean;
     }
   | { type: "transcript.user"; text: string; final: boolean; turn_id?: string }
   | { type: "assistant.started"; turn_id?: string }

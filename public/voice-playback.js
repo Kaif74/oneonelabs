@@ -1,26 +1,36 @@
-// Render one continuous PCM stream at the audio device's rate.
+// Render queued PCM for one reply at the audio device's rate.
+//
+// Continuity policy: start once STARTUP_SECONDS of source audio is buffered
+// (covers a one-off delivery offset plus one packet interval), then resume after
+// an underrun once RECOVERY_SECONDS is buffered so a stall does not snowball.
+// Queue growth is bounded by MAX_QUEUE_SECONDS and every discontinuity gets a
+// short fade. Playback work per render quantum is bounded by the output length.
+//
+// Messages in:
+//   {type:"begin", playbackId, sourceRate}         open a new reply, drop stale audio
+//   {type:"pcm", chunk, rate, format?, revision}   queue audio ("pcm16" | "f32")
+//   {type:"finish"}                                no more input for this reply
+//   {type:"stop"}                                  drop queued audio immediately
+// Messages out:
+//   {type:"progress", playbackId, state:"playing", first, playedSamples}
+//   {type:"progress", playbackId, state:"drained"|"stopped", first:false, playedSamples, revision}
+//   {type:"overrun", playbackId, droppedSamples, queuedSeconds}
+
+const STARTUP_SECONDS = 0.07;
+const RECOVERY_SECONDS = 0.02;
+const MAX_QUEUE_SECONDS = 15;
+const FADE_SECONDS = 0.004;
+const PROGRESS_SECONDS = 0.1;
+
 class VoicePlayback extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.lead = 0.06;
+    this.fadeFrames = Math.max(1, Math.round(FADE_SECONDS * sampleRate));
+    this.progressFrames = Math.max(1, Math.round(PROGRESS_SECONDS * sampleRate));
+    this.port.onmessage = ({ data }) => this.handle(data);
+    this.following = [];
+    this.queuedSeconds = 0;
     this.reset();
-    this.port.onmessage = ({ data }) => {
-      if (data.type === "stop") {
-        this.reset();
-      } else if (data.type === "finish") {
-        const tail = this.queue.at(-1);
-        if (tail) {
-          tail.endsReply = true;
-          this.finishedThrough = tail.revision;
-        } else {
-          this.finishReply();
-        }
-      } else if (data.type === "pcm") {
-        const samples = new Int16Array(data.chunk, 0, Math.floor(data.chunk.byteLength / 2));
-        this.queue.push({ samples, rate: data.rate, revision: data.revision, reported: 0 });
-        this.available += samples.length;
-      }
-    };
   }
 
   reset() {
@@ -29,66 +39,169 @@ class VoicePlayback extends AudioWorkletProcessor {
     this.offset = 0;
     this.phase = 0;
     this.playing = false;
-    this.finishedThrough = 0;
-    this.underrun = false;
+    this.finished = false;
+    this.started = false;
+    this.played = 0;
+    this.fadeRemaining = 0;
+    this.framesSinceReport = 0;
+    this.firstReported = false;
+    this.revision = null;
+    this.playbackId = null;
+    this.sourceRate = sampleRate;
+    this.halted = false;
   }
 
-  finishReply() {
-    if (!this.underrun) this.lead = Math.max(0.06, this.lead - 0.01);
-    this.phase = 0;
-    this.playing = false;
-    this.underrun = false;
+  handle(data) {
+    if (data.type === "stop") {
+      this.following = [];
+      this.queuedSeconds = 0;
+      this.terminate("stopped");
+      // Drop any stale audio still on the wire until the next reply begins.
+      this.halted = true;
+      return;
+    }
+    if (data.type === "pcm") {
+      if (this.halted && !this.following.length) return;
+      const samples = data.chunk.byteLength / (data.format === "f32" ? 4 : 2);
+      this.queuedSeconds += samples / (data.rate || sampleRate);
+      if (this.queuedSeconds > MAX_QUEUE_SECONDS) {
+        this.port.postMessage({
+          type: "overrun", playbackId: data.playbackId ?? this.playbackId,
+          droppedSamples: samples, queuedSeconds: this.queuedSeconds,
+        });
+        this.handle({ type: "stop" });
+        return;
+      }
+    }
+    if (
+      this.following.length ||
+      (data.type === "begin" && (this.available > 0 || (this.finished && this.firstReported)))
+    ) {
+      this.following.push(data);
+      return;
+    }
+    this.apply(data);
+  }
+
+  apply(data) {
+    if (data.type === "begin") {
+      this.reset();
+      this.playbackId = data.playbackId ?? null;
+      if (data.sourceRate) this.sourceRate = data.sourceRate;
+    } else if (data.type === "finish") {
+      this.finished = true;
+    } else if (data.type === "pcm") {
+      if (this.halted) return;
+      const format = data.format === "f32" ? "f32" : "pcm16";
+      const samples =
+        format === "f32"
+          ? new Float32Array(data.chunk)
+          : new Int16Array(data.chunk, 0, Math.floor(data.chunk.byteLength / 2));
+      if (!samples.length) return;
+      this.queue.push({ samples, format, rate: data.rate || sampleRate });
+      this.available += samples.length;
+      this.finished = false;
+      if (data.revision != null) this.revision = data.revision;
+      if (data.playbackId != null) this.playbackId = data.playbackId;
+    }
+  }
+
+  report(state, extra) {
+    this.port.postMessage({
+      type: "progress",
+      state,
+      playbackId: this.playbackId,
+      playedSamples: Math.round(this.played),
+      first: false,
+      ...extra,
+    });
+  }
+
+  terminate(state) {
+    if (this.firstReported || this.played > 0) this.report(state, { revision: this.revision });
+    this.reset();
   }
 
   process(_inputs, outputs) {
     const output = outputs[0][0];
     output.fill(0);
-    for (let index = 0; index < output.length && this.available; index += 1) {
-      const { samples, rate, revision, endsReply } = this.queue[0];
-      const finished = revision <= this.finishedThrough;
-      if (!this.playing) {
-        if (!finished && this.available < rate * this.lead) break;
-        this.playing = true;
+    const frames = output.length;
+    let index = 0;
+
+    while (index < frames) {
+      if (!this.available) {
+        this.playing = false;
+        break;
       }
-      const step = rate / sampleRate;
+      if (!this.playing) {
+        const lead = (this.started ? RECOVERY_SECONDS : STARTUP_SECONDS) * sampleRate;
+        if (!this.finished && this.available < lead) break;
+        this.playing = true;
+        // Fade only when resuming after a discontinuity, not on the first start.
+        this.fadeRemaining = this.started ? this.fadeFrames : 0;
+        this.started = true;
+      }
+
+      const head = this.queue[0];
+      const step = head.format === "f32" ? 1 : head.rate / sampleRate;
       const advance = Math.floor(this.phase + step);
       const needed = Math.max(advance, this.phase ? 2 : 1);
-      if (!finished && this.available < needed) break;
+      if (!this.finished && this.available < needed) {
+        this.playing = false;
+        break;
+      }
 
-      const value = samples[this.offset];
-      const next = samples[this.offset + 1] ?? (endsReply ? value : this.queue[1]?.samples[0]) ?? value;
-      output[index] = (value + (next - value) * this.phase) / 32768;
+      const value = head.samples[this.offset];
+      const next = head.samples[this.offset + 1] ?? this.queue[1]?.samples[0] ?? value;
+      let sample =
+        head.format === "f32" ? value : (value + (next - value) * this.phase) / 32768;
+      if (this.fadeRemaining > 0) {
+        sample *= 1 - this.fadeRemaining / this.fadeFrames;
+        this.fadeRemaining -= 1;
+      }
+      output[index] = sample;
+
       this.phase += step - advance;
       let remaining = Math.min(advance, this.available);
-      while (remaining) {
-        const head = this.queue[0];
-        const headLength = head.samples.length;
+      this.available -= remaining;
+      // Report progress in source samples; a pre-resampled float chunk feeds
+      // one device frame per source-sample fraction.
+      this.played +=
+        head.format === "f32" ? remaining * (this.sourceRate / sampleRate) : remaining;
+      while (remaining > 0) {
+        const headLength = this.queue[0].samples.length;
         const consumed = Math.min(remaining, headLength - this.offset);
+        this.queuedSeconds = Math.max(0, this.queuedSeconds - consumed / this.queue[0].rate);
         this.offset += consumed;
         remaining -= consumed;
-        this.available -= consumed;
-        const complete = this.offset === headLength;
-        if (complete || this.offset - head.reported >= head.rate * 0.01) {
-          head.reported = this.offset;
-          this.port.postMessage({ revision: head.revision, consumed: this.offset, complete });
-        }
-        if (complete) {
+        if (this.offset === headLength) {
           this.queue.shift();
           this.offset = 0;
-          if (head.endsReply) {
-            this.finishReply();
-            break;
-          }
         }
       }
-      if (index + 1 === output.length) return true;
+
+      index += 1;
+      this.framesSinceReport += 1;
+      if (!this.firstReported) {
+        this.firstReported = true;
+        this.framesSinceReport = 0;
+        this.report("playing", { first: true });
+      } else if (this.framesSinceReport >= this.progressFrames) {
+        this.framesSinceReport = 0;
+        this.report("playing", { first: false });
+      }
     }
 
-    if (this.playing) {
-      // An empty queue before synthesis finishes needs more headroom.
-      this.playing = false;
-      this.underrun = true;
-      this.lead = Math.min(0.12, this.lead + 0.02);
+    if (this.finished && !this.available && (this.firstReported || this.played > 0)) {
+      // End of input reached and rendered: report the terminal drain once.
+      this.terminate("drained");
+    }
+    if (!this.available && this.following.length) {
+      // Open the next reply only after the old reply's drain was reported.
+      this.apply(this.following.shift());
+      while (this.following.length && this.following[0].type !== "begin") {
+        this.apply(this.following.shift());
+      }
     }
     return true;
   }

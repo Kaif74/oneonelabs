@@ -52,6 +52,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import func, or_, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from sqlmodel import Session, select
 
 from app.call_control import (
@@ -103,6 +104,9 @@ logger = logging.getLogger("oneone.campaign.dispatch")
 
 ACTIVE_JOB_STATUSES = ("queued", "claimed", "dialing", "accepted", "ambiguous")
 PENDING_JOB_STATUSES = ("queued", "claimed")
+# Past the documented cancellation boundary: a carrier request may already have
+# left the worker, so these are reported as in flight rather than cancelled.
+IN_FLIGHT_JOB_STATUSES = ("dialing", "accepted", "ambiguous")
 TERMINAL_JOB_STATUSES = ("terminal", "cancelled", "blocked")
 ACTIVE_ATTEMPT_STATUSES = ("claimed", "dialing", "accepted", "ambiguous")
 TERMINAL_ATTEMPT_STATUSES = ("terminal", "cancelled")
@@ -1650,9 +1654,15 @@ def process_job(
             or owned.lease_expires_at is None
             or _as_utc(owned.lease_expires_at) <= _as_utc(checked_at)
         ):
-            mark_call_failed(session, prepared.call, "Dispatch ownership lost before dial")
-            discard_prepared_call(session, prepared, outcome="Dispatch ownership lost")
-            session.commit()
+            try:
+                mark_call_failed(session, prepared.call, "Dispatch ownership lost before dial")
+                discard_prepared_call(session, prepared, outcome="Dispatch ownership lost")
+                session.commit()
+            except (ObjectDeletedError, StaleDataError):
+                # A concurrent purge may already have removed the prepared call
+                # or its session. The ownership fence stopped the dial; there is
+                # nothing left to mark, so discard the stale unit of work.
+                session.rollback()
             return {"status": "cancelled", "reason": "claim_invalidated"}
         owned.lease_expires_at = checked_at + timedelta(
             seconds=_settings().campaign_job_lease_seconds

@@ -157,28 +157,39 @@ def pcm16_to_mulaw(audio: bytes, *, sample_rate: int = 16000) -> bytes:
     return bytes(_ULAW_ENCODE[sample + 32768] for sample in samples)
 
 
-def _phone_low_pass() -> tuple[float, ...]:
-    # A Blackman-windowed sinc at 3.4 kHz limits foldover into the phone band.
+def _phone_low_pass(taps: int = 63) -> tuple[float, ...]:
+    # A Blackman-windowed sinc at 3.4 kHz limits foldover into the phone band
+    # before the 2:1 decimation.  63 taps (rather than 31) keep the passband
+    # flat to ~3 kHz and push foldover from just above 4 kHz below the 16-bit
+    # noise floor, at a small, fixed CPU cost.
     cutoff = 3400 / 16000
-    taps = []
-    for index in range(31):
-        distance = index - 15
+    half = taps // 2
+    values = []
+    for index in range(taps):
+        distance = index - half
         sinc = (
             math.sin(2 * math.pi * cutoff * distance) / (math.pi * distance)
             if distance
             else 2 * cutoff
         )
-        angle = 2 * math.pi * index / 30
-        taps.append(sinc * (0.42 - 0.5 * math.cos(angle) + 0.08 * math.cos(2 * angle)))
-    gain = sum(taps)
-    return tuple(tap / gain for tap in taps)
+        angle = 2 * math.pi * index / (taps - 1)
+        values.append(sinc * (0.42 - 0.5 * math.cos(angle) + 0.08 * math.cos(2 * angle)))
+    gain = sum(values)
+    return tuple(value / gain for value in values)
 
 
 _PHONE_LOW_PASS = _phone_low_pass()
 
 
 class PhoneAudioEncoder:
-    """Keep the anti-alias filter and decimation phase across PCM packets."""
+    """Keep the anti-alias filter and decimation phase across PCM packets.
+
+    The input contract is mono PCM16 at 16 kHz (the pipeline wire format).  The
+    carrier never feeds browser device audio here: it is the pipeline that owns
+    the reply rate, so the phone output is independent of the browser's output
+    rate.  ``flush`` drains the filter's group delay at the end of a reply;
+    ``reset`` discards it so a stopped reply leaves nothing for the next one.
+    """
 
     def __init__(self) -> None:
         self.reset()
@@ -186,17 +197,46 @@ class PhoneAudioEncoder:
     def reset(self) -> None:
         self._history = deque([0] * len(_PHONE_LOW_PASS), maxlen=len(_PHONE_LOW_PASS))
         self._emit_next = False
+        self._fed = False
+        self._flushed = False
+
+    def _filter(self) -> int:
+        value = round(sum(map(float.__mul__, _PHONE_LOW_PASS, self._history)))
+        return _ULAW_ENCODE[max(-32768, min(32767, value)) + 32768]
 
     def encode(self, audio: bytes, *, sample_rate: int) -> bytes:
         if sample_rate != 16000:
             return pcm16_to_mulaw(audio, sample_rate=sample_rate)
+        samples = _samples_from_pcm16(audio)
+        if not samples:
+            return b""
+        self._fed = True
+        self._flushed = False
+        history = self._history
+        emit_next = self._emit_next
         output = bytearray()
-        for sample in _samples_from_pcm16(audio):
-            self._history.append(sample)
-            if self._emit_next:
-                value = round(sum(map(float.__mul__, _PHONE_LOW_PASS, self._history)))
-                output.append(_ULAW_ENCODE[max(-32768, min(32767, value)) + 32768])
-            self._emit_next = not self._emit_next
+        for sample in samples:
+            history.append(sample)
+            if emit_next:
+                output.append(self._filter())
+            emit_next = not emit_next
+        self._emit_next = emit_next
+        return bytes(output)
+
+    def flush(self) -> bytes:
+        """Emit the filter's remaining group delay as silence-padded tail."""
+        if not self._fed or self._flushed:
+            return b""
+        self._flushed = True
+        history = self._history
+        emit_next = self._emit_next
+        output = bytearray()
+        for _ in range(len(_PHONE_LOW_PASS)):
+            history.append(0)
+            if emit_next:
+                output.append(self._filter())
+            emit_next = not emit_next
+        self._emit_next = emit_next
         return bytes(output)
 
 
@@ -621,6 +661,10 @@ class TwilioMediaBridge:
         event_type = str(message.get("type", ""))
         if event_type in {"audio.started", "audio.interrupted"}:
             self._encoder.reset()
+        if event_type == "audio.completed":
+            # Drain the encoder's group delay before the reply is considered
+            # finished so the final syllable is not clipped.
+            await self._send_mulaw(self._encoder.flush())
         if event_type == "error":
             logger.warning(
                 "Media session %s runtime error: %s",
@@ -637,7 +681,13 @@ class TwilioMediaBridge:
     async def _send_audio(self, audio: bytes) -> None:
         if not audio or self._closed:
             return
-        payload = self._encoder.encode(audio, sample_rate=self._sample_rate)
+        await self._send_mulaw(
+            self._encoder.encode(audio, sample_rate=self._sample_rate)
+        )
+
+    async def _send_mulaw(self, payload: bytes) -> None:
+        if not payload or self._closed:
+            return
         for index in range(0, len(payload), TWILIO_CHUNK_BYTES):
             chunk = payload[index : index + TWILIO_CHUNK_BYTES]
             if not chunk:

@@ -661,9 +661,13 @@ class TwilioMediaStreamIO:
     async def send_bytes(self, data: bytes) -> None:
         if self.closed or not data:
             return
-        mulaw = self._encoder.encode(data, sample_rate=self.sample_rate)
-        for offset in range(0, len(mulaw), TWILIO_CHUNK_BYTES):
-            chunk = mulaw[offset : offset + TWILIO_CHUNK_BYTES]
+        await self._send_mulaw(self._encoder.encode(data, sample_rate=self.sample_rate))
+
+    async def _send_mulaw(self, payload: bytes) -> None:
+        if not payload:
+            return
+        for offset in range(0, len(payload), TWILIO_CHUNK_BYTES):
+            chunk = payload[offset : offset + TWILIO_CHUNK_BYTES]
             await self._send(
                 {
                     "event": "media",
@@ -714,9 +718,13 @@ class TwilioMediaStreamIO:
                 playback_id if isinstance(playback_id, str) and playback_id else None
             )
         elif event_type == "audio.completed":
-            # Synthesis is complete, but Twilio still has queued media. Keep
-            # the silence timer paused and place a mark after the final chunk;
-            # the mark echo is the carrier's playback completion signal.
+            # Synthesis is complete, but Twilio still has queued media. Drain
+            # the encoder's group delay first so the final syllable is not
+            # clipped, then place a mark after the final chunk; the mark echo is
+            # the carrier's playback completion signal.
+            tail = self._encoder.flush()
+            if tail:
+                await self._send_mulaw(tail)
             self._pending_playback_seconds = self._queued_audio_seconds
             self._queued_audio_seconds = 0.0
             self._pending_reply = self._completed_reply

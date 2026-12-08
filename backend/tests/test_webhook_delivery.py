@@ -19,14 +19,17 @@ import pytest
 from sqlalchemy import create_engine
 from sqlmodel import Session, SQLModel, select
 
+import app.api.routes.data as data_routes
 from app.backup.quarantine import quarantine_restored_database
 from app.core.config import Settings, get_settings
 from app.core.db import TenantSession
 from app.models import (
+    WebhookDelivery,
     WebhookDeliveryAttempt,
     WebhookDeliveryJob,
     WebhookEndpoint,
     Workspace,
+    WorkspacePurgeMarker,
 )
 from app.webhook_delivery import (
     ATTEMPT_ABANDONED,
@@ -36,6 +39,7 @@ from app.webhook_delivery import (
     CATEGORY_MAX_ATTEMPTS,
     CATEGORY_SERVER,
     JOB_BLOCKED,
+    JOB_CANCELLED,
     JOB_FAILED,
     JOB_QUEUED,
     JOB_RUNNING,
@@ -56,6 +60,7 @@ from app.webhook_delivery import (
 from tests.conftest import ACME_WORKSPACE_ID, DEMO_WORKSPACE_ID
 
 FIXED_NOW = datetime(2026, 11, 22, 12, tzinfo=UTC)
+PURGE_NOW = datetime(2026, 11, 22, 13, tzinfo=UTC)
 SECRET = "whsec_test_durable_delivery"
 
 
@@ -101,6 +106,66 @@ def _job(engine, job_id: str) -> WebhookDeliveryJob:
 
 def _outcome(success: bool, retryable: bool, category: str) -> DeliveryOutcome:
     return DeliveryOutcome(success, 200 if success else 503, category, retryable, 3.5)
+
+
+def _enqueue_in(engine, workspace_id: str, **kwargs):
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        result = enqueue_event(session, **kwargs)
+        session.commit()
+    return result
+
+
+def _claim(engine, job_id: str, workspace_id: str = DEMO_WORKSPACE_ID, *, now=FIXED_NOW):
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        token = claim_job(
+            session,
+            job_id=job_id,
+            workspace_id=workspace_id,
+            worker_id="test-worker",
+            now=now,
+        )
+    return token
+
+
+def _purge_workspace(engine, workspace_id: str, monkeypatch, *, at=PURGE_NOW):
+    """Run the full purge transaction with a pinned boundary instant."""
+
+    monkeypatch.setattr(data_routes, "utcnow", lambda: at)
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        deleted, unlinked = data_routes._purge_all(session)
+        session.commit()
+    return deleted, unlinked
+
+
+def _seed_job(
+    engine,
+    *,
+    job_id: str,
+    status: str = JOB_QUEUED,
+    workspace_id: str = DEMO_WORKSPACE_ID,
+    endpoint_id: str = "wh_events",
+    created_at: datetime = FIXED_NOW,
+    payload: dict | None = None,
+) -> None:
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        session.add(
+            WebhookDeliveryJob(
+                id=job_id,
+                workspace_id=workspace_id,
+                endpoint_id=endpoint_id,
+                event_id=f"evt_{job_id}",
+                event="conversation.ended",
+                status=status,
+                attempts=0,
+                max_attempts=1,
+                available_at=created_at,
+                payload=payload if payload is not None else {"conversation_id": "straggler"},
+                body_created_at=created_at,
+                created_at=created_at,
+                updated_at=created_at,
+            )
+        )
+        session.commit()
 
 
 def test_lifecycle_wakeup_waits_for_outer_commit_and_discards_rollback(
@@ -745,3 +810,428 @@ def test_publish_job_carries_only_ids(monkeypatch) -> None:
         "args": ["whd_abc", "ws_xyz"],
         "queue": "webhooks",
     }
+
+
+# ---------------------------------------------------------------------------
+# Full customer-data purge as a hard webhook boundary
+# ---------------------------------------------------------------------------
+
+
+def test_enqueue_event_respects_purge_cutoff(engine, monkeypatch) -> None:
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    blocked = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_before_cutoff",
+        event="conversation.ended",
+        data={"conversation_id": "conv_before"},
+        now=FIXED_NOW,
+    )
+    assert blocked.created == 0
+    assert blocked.deliveries == []
+    with Session(engine) as session:
+        assert session.exec(select(WebhookDeliveryJob)).all() == []
+
+    fresh = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_after_cutoff",
+        event="conversation.ended",
+        data={"conversation_id": "conv_after"},
+        now=PURGE_NOW + timedelta(minutes=1),
+    )
+    assert fresh.created == 1
+    assert fresh.job_ids
+
+
+def test_repeated_purge_upserts_single_marker(engine, monkeypatch) -> None:
+    first, _ = _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch, at=PURGE_NOW)
+    second, _ = _purge_workspace(
+        engine, DEMO_WORKSPACE_ID, monkeypatch, at=PURGE_NOW + timedelta(minutes=5)
+    )
+    assert first["webhook_delivery_jobs"] >= 0
+    assert second["webhook_delivery_jobs"] == 0
+
+    with Session(engine) as session:
+        markers = session.exec(select(WorkspacePurgeMarker)).all()
+        assert len(markers) == 1
+        assert markers[0].workspace_id == DEMO_WORKSPACE_ID
+        assert markers[0].webhook_cutoff_at is not None
+        assert session.get(WorkspacePurgeMarker, ACME_WORKSPACE_ID) is None
+
+
+def test_full_purge_clears_webhook_state(engine, monkeypatch) -> None:
+    first = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_purge_one",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    second = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_purge_two",
+        event="tool.failed",
+        data={"x": 2},
+        now=FIXED_NOW,
+    )
+    assert first.created == second.created == 1
+    assert _claim(engine, first.job_ids[0]) is not None
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        legacy_before = len(session.exec(select(WebhookDelivery)).all())
+        endpoints_before = len(session.exec(select(WebhookEndpoint)).all())
+    assert legacy_before > 0
+    assert endpoints_before > 0
+
+    deleted, _unlinked = _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    assert deleted["webhook_in_flight"] == 1
+    assert deleted["webhook_delivery_jobs"] == 2
+    assert deleted["webhook_delivery_attempts"] == 1
+    assert deleted["webhook_deliveries"] == legacy_before
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.exec(select(WebhookDeliveryJob)).all() == []
+        assert session.exec(select(WebhookDeliveryAttempt)).all() == []
+        assert session.exec(select(WebhookDelivery)).all() == []
+        # Endpoint configuration survives a data purge.
+        assert len(session.exec(select(WebhookEndpoint)).all()) == endpoints_before
+        marker = session.get(WorkspacePurgeMarker, DEMO_WORKSPACE_ID)
+        assert marker is not None
+        assert marker.webhook_cutoff_at is not None
+
+
+def test_queued_job_not_delivered_after_purge(engine, monkeypatch) -> None:
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_queued",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    job_id = result.job_ids[0]
+
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    calls: list[DeliveryRequest] = []
+
+    def adapter(request: DeliveryRequest) -> DeliveryOutcome:
+        calls.append(request)
+        return _outcome(True, False, "delivered")
+
+    outcome = process_delivery_job(
+        job_id, DEMO_WORKSPACE_ID, engine=engine, adapter=adapter, now=FIXED_NOW
+    )
+    assert calls == []
+    assert outcome["status"] in {"busy_or_rejected", "rejected", JOB_CANCELLED}
+    with Session(engine) as session:
+        assert session.get(WebhookDeliveryJob, job_id) is None
+
+
+def test_claimed_job_not_delivered_after_purge(engine, monkeypatch) -> None:
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_claimed",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    job_id = result.job_ids[0]
+    token = _claim(engine, job_id)
+    assert token is not None
+
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    calls: list[DeliveryRequest] = []
+
+    def adapter(request: DeliveryRequest) -> DeliveryOutcome:
+        calls.append(request)
+        return _outcome(True, False, "delivered")
+
+    outcome = process_delivery_job(
+        job_id, DEMO_WORKSPACE_ID, engine=engine, adapter=adapter, now=FIXED_NOW
+    )
+    assert calls == []
+    assert outcome["status"] in {"busy_or_rejected", "rejected", JOB_CANCELLED}
+
+    # The pre-purge owner's late finalize must not resurrect or overwrite state.
+    stale = _finalize(
+        engine,
+        job_id=job_id,
+        workspace_id=DEMO_WORKSPACE_ID,
+        token=token,
+        now=FIXED_NOW,
+        outcome=_outcome(True, False, "delivered"),
+        category="delivered",
+        retryable=False,
+        success=True,
+    )
+    assert stale["status"] == "stale"
+    with Session(engine) as session:
+        assert session.get(WebhookDeliveryJob, job_id) is None
+
+
+def test_in_flight_send_is_exposed_as_in_flight(engine, monkeypatch) -> None:
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_in_flight",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    job_id = result.job_ids[0]
+
+    entered = threading.Event()
+    release = threading.Event()
+    seen: list[DeliveryRequest] = []
+    holder: dict[str, object] = {}
+
+    def adapter(request: DeliveryRequest) -> DeliveryOutcome:
+        seen.append(request)
+        entered.set()
+        assert release.wait(timeout=10)
+        return _outcome(True, False, "delivered")
+
+    def worker() -> None:
+        holder["result"] = process_delivery_job(
+            job_id, DEMO_WORKSPACE_ID, engine=engine, adapter=adapter, now=FIXED_NOW
+        )
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(timeout=10)
+        # The request is already in the adapter: it may well have escaped, so it
+        # is reported as in flight, never as cancelled.
+        deleted, _unlinked = _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+        assert deleted["webhook_in_flight"] == 1
+    finally:
+        release.set()
+        thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert len(seen) == 1
+    assert holder["result"]["status"] == "stale"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(WebhookDeliveryJob, job_id) is None
+        assert session.exec(select(WebhookDeliveryJob)).all() == []
+
+
+def test_recovery_discards_queued_pre_cutoff_straggler(engine, monkeypatch) -> None:
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+    # A producer transaction that commits after the purge but carries a
+    # pre-cutoff creation time must not be republished.
+    _seed_job(engine, job_id="whd_straggler", status=JOB_QUEUED, created_at=FIXED_NOW)
+
+    published: list[str] = []
+    counts = recover_deliveries(
+        engine,
+        now=PURGE_NOW + timedelta(hours=1),
+        publish=lambda job_id, _ws: published.append(job_id) or True,
+    )
+    assert counts["purged"] == 1
+    assert published == []
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(WebhookDeliveryJob, "whd_straggler")
+        assert job is not None
+        assert job.status == JOB_CANCELLED
+        assert job.payload == {}
+
+
+def test_retryable_finalize_after_purge_cannot_revive(engine, monkeypatch) -> None:
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_revive",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    job_id = result.job_ids[0]
+    token = _claim(engine, job_id)
+    assert token is not None
+
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    stale = _finalize(
+        engine,
+        job_id=job_id,
+        workspace_id=DEMO_WORKSPACE_ID,
+        token=token,
+        now=FIXED_NOW,
+        outcome=DeliveryOutcome(False, 503, CATEGORY_SERVER, True, 1.0),
+        category=CATEGORY_SERVER,
+        retryable=True,
+        success=False,
+    )
+    assert stale["status"] == "stale"
+
+    published: list[str] = []
+    recover_deliveries(
+        engine,
+        now=PURGE_NOW + timedelta(hours=1),
+        publish=lambda job_id, _ws: published.append(job_id) or True,
+    )
+    assert published == []
+    with Session(engine) as session:
+        assert session.get(WebhookDeliveryJob, job_id) is None
+
+
+def test_process_delivery_discards_post_purge_straggler(engine, monkeypatch) -> None:
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+    _seed_job(engine, job_id="whd_after_purge", status=JOB_QUEUED, created_at=FIXED_NOW)
+
+    calls: list[DeliveryRequest] = []
+
+    def adapter(request: DeliveryRequest) -> DeliveryOutcome:
+        calls.append(request)
+        return _outcome(True, False, "delivered")
+
+    outcome = process_delivery_job(
+        "whd_after_purge",
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        adapter=adapter,
+        now=PURGE_NOW,
+    )
+    assert calls == []
+    assert outcome["status"] == JOB_CANCELLED
+    assert outcome["purged"] is True
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(WebhookDeliveryJob, "whd_after_purge")
+        assert job is not None
+        assert job.status == JOB_CANCELLED
+        assert job.claim_token is None
+        assert job.payload == {}
+
+
+def test_completed_purge_leaves_no_stored_payload(engine, monkeypatch) -> None:
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_payload",
+        event="conversation.ended",
+        data={"conversation_id": "conv_payload"},
+        now=FIXED_NOW,
+    )
+    job_id = result.job_ids[0]
+    assert _job(engine, job_id).payload == {"conversation_id": "conv_payload"}
+
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(WebhookDeliveryJob, job_id) is None
+        assert session.exec(select(WebhookDeliveryJob)).all() == []
+        assert session.exec(select(WebhookDelivery)).all() == []
+
+
+def test_new_event_after_cutoff_still_delivers(engine, monkeypatch) -> None:
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_post_purge",
+        event="conversation.ended",
+        data={"x": 1},
+        now=PURGE_NOW + timedelta(minutes=1),
+    )
+    assert result.created == 1
+    job_id = result.job_ids[0]
+
+    calls: list[DeliveryRequest] = []
+
+    def adapter(request: DeliveryRequest) -> DeliveryOutcome:
+        calls.append(request)
+        return _outcome(True, False, "delivered")
+
+    outcome = process_delivery_job(
+        job_id,
+        DEMO_WORKSPACE_ID,
+        engine=engine,
+        adapter=adapter,
+        now=PURGE_NOW + timedelta(minutes=2),
+    )
+    assert outcome["status"] == JOB_SUCCEEDED
+    assert len(calls) == 1
+
+
+def test_other_workspace_pending_event_survives_purge(engine, monkeypatch) -> None:
+    _add_endpoint(
+        engine,
+        endpoint_id="wh_acme_purge",
+        workspace_id=ACME_WORKSPACE_ID,
+        events=["conversation.ended"],
+    )
+    acme = _enqueue_in(
+        engine,
+        ACME_WORKSPACE_ID,
+        event_id="evt_acme_keep",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    demo = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_demo_drop",
+        event="conversation.ended",
+        data={"x": 2},
+        now=FIXED_NOW,
+    )
+    assert acme.created == demo.created == 1
+    acme_job = acme.job_ids[0]
+
+    _purge_workspace(engine, DEMO_WORKSPACE_ID, monkeypatch)
+
+    with Session(engine) as session:
+        assert session.get(WebhookDeliveryJob, demo.job_ids[0]) is None
+        kept = session.get(WebhookDeliveryJob, acme_job)
+        assert kept is not None
+        assert kept.status == JOB_QUEUED
+
+    calls: list[DeliveryRequest] = []
+
+    def adapter(request: DeliveryRequest) -> DeliveryOutcome:
+        calls.append(request)
+        return _outcome(True, False, "delivered")
+
+    outcome = process_delivery_job(
+        acme_job, ACME_WORKSPACE_ID, engine=engine, adapter=adapter, now=FIXED_NOW
+    )
+    assert outcome["status"] == JOB_SUCCEEDED
+    assert len(calls) == 1
+
+
+def test_purge_response_exposes_in_flight_disposition(
+    client, engine, monkeypatch
+) -> None:
+    result = _enqueue_in(
+        engine,
+        DEMO_WORKSPACE_ID,
+        event_id="evt_response",
+        event="conversation.ended",
+        data={"x": 1},
+        now=FIXED_NOW,
+    )
+    assert _claim(engine, result.job_ids[0]) is not None
+
+    monkeypatch.setattr(data_routes, "utcnow", lambda: PURGE_NOW)
+    response = client.post(
+        "/api/v1/data/purge",
+        json={"confirmation": "PURGE Inni's workspace", "scope": "all"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["dispositions"]["webhook_in_flight"] == 1
+    deleted = body["deleted"]
+    assert deleted["webhook_delivery_jobs"] == 1
+    assert "webhook_in_flight" not in deleted
+    assert body["deleted_total"] == sum(deleted.values())

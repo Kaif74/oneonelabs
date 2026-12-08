@@ -30,6 +30,7 @@ from app.voice_protocol import (
     encode_audio,
     message_to_event,
     parse_message,
+    playback_progress_from_command,
 )
 from app.voice_registry import (
     VoiceAdmissionError,
@@ -168,6 +169,7 @@ async def relay_voice_session(
                     "Authorization": f"Bearer {settings.voice_worker_secret}",
                     "X-OneOne-Voice-Proof": proof,
                     "X-OneOne-Output-Rate": str(output_rate),
+                    "X-OneOne-Playback-Feedback": "1",
                 },
                 subprotocols=[VOICE_PROTOCOL],
                 open_timeout=settings.voice_worker_connect_timeout_seconds,
@@ -332,9 +334,16 @@ async def _relay_connected(
     ended_payload: dict[str, Any] | None = None
     ended_sent = False
     browser_outcome: str | None = None
+    # Browser playback feedback is relayed only after the worker advertises the
+    # capability in ``audio.ready`` and only for the reply the worker is still
+    # producing. Older workers never see the new control message.
+    feedback_enabled = False
+    known_playback_ids: dict[str, None] = {}
+    feedback_forwarded = 0
+    feedback_rejected = 0
 
     async def browser_reader() -> str:
-        nonlocal browser_outcome
+        nonlocal browser_outcome, feedback_enabled, feedback_forwarded, feedback_rejected
         try:
             while True:
                 try:
@@ -417,6 +426,33 @@ async def _relay_connected(
                         message_model = End(generation=generation, outcome=browser_outcome)
                     elif kind == "ping":
                         message_model = Ping(generation=generation)
+                    elif kind == "playback.progress":
+                        # Browser playback feedback is advisory. When the worker
+                        # has not advertised support (older worker) or the id is
+                        # not the reply currently being produced, drop it here so
+                        # a strict parser never sees the new control message.
+                        if not feedback_enabled:
+                            feedback_rejected += 1
+                            continue
+                        try:
+                            progress = playback_progress_from_command(
+                                command, generation=generation
+                            )
+                        except VoiceProtocolError:
+                            feedback_rejected += 1
+                            continue
+                        if progress.playback_id not in known_playback_ids:
+                            feedback_rejected += 1
+                            continue
+                        try:
+                            to_worker.put_nowait(("json", progress.model_dump_json()))
+                        except asyncio.QueueFull:
+                            # Never let advisory feedback push the call into
+                            # backpressure or delay a following interrupt/end.
+                            feedback_rejected += 1
+                            continue
+                        feedback_forwarded += 1
+                        continue
                     else:
                         await _queue_json(
                             to_browser,
@@ -492,7 +528,7 @@ async def _relay_connected(
             return "send_error"
 
     async def worker_reader() -> str:
-        nonlocal ended_payload
+        nonlocal ended_payload, feedback_enabled
         try:
             while True:
                 try:
@@ -527,6 +563,16 @@ async def _relay_connected(
                 event = message_to_event(message)
                 if event is None:
                     continue
+                if event["type"] == "audio.ready":
+                    if getattr(message, "playback_feedback", False):
+                        feedback_enabled = True
+                elif event["type"] == "audio.started" and event.get("playback_id"):
+                    response_id = event["playback_id"]
+                    # The browser can drain the previous reply after receiving
+                    # the next start event. The worker also validates ownership.
+                    known_playback_ids[response_id] = None
+                    if len(known_playback_ids) > 2:
+                        del known_playback_ids[next(iter(known_playback_ids))]
                 try:
                     to_browser.put_nowait(("json", event))
                 except asyncio.QueueFull as exc:
@@ -641,9 +687,13 @@ async def _relay_connected(
     except VoiceRegistryUnavailable:
         pass
     logger.info(
-        "voice session relay closed session_id=%s worker_id=%s generation=%s reason=%s",
+        "voice session relay closed session_id=%s worker_id=%s generation=%s reason=%s "
+        "feedback_enabled=%s feedback_forwarded=%s feedback_rejected=%s",
         session_id,
         worker_id,
         generation,
         reason,
+        feedback_enabled,
+        feedback_forwarded,
+        feedback_rejected,
     )

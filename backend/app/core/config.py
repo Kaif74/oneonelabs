@@ -82,6 +82,22 @@ class Settings(BaseSettings):
         default=200_000_000, ge=1_000_000, le=2_000_000_000
     )
 
+    # Workspace data export. Exports stream stable, bounded batches from a single
+    # consistent transaction into a temporary artifact under ``export_dir`` and
+    # never hold the whole workspace in memory. ``export_batch_size`` caps rows
+    # read per round; ``export_concurrency_limit`` bounds simultaneous exports
+    # per process; ``export_min_free_bytes`` refuses a start that would run the
+    # filesystem out of room; ``export_max_bytes`` aborts an artifact that grows
+    # past the cap; and ``export_artifact_ttl_seconds`` ages out artifacts left
+    # behind by an interrupted download. An empty ``export_dir`` uses a
+    # dedicated subdirectory of the system temp directory.
+    export_batch_size: int = Field(default=500, ge=1, le=100_000)
+    export_concurrency_limit: int = Field(default=2, ge=1, le=64)
+    export_min_free_bytes: int = Field(default=200_000_000, ge=0, le=10_000_000_000_000)
+    export_max_bytes: int = Field(default=1_000_000_000, ge=1_000_000, le=10_000_000_000_000)
+    export_artifact_ttl_seconds: int = Field(default=3600, ge=60, le=604_800)
+    export_dir: str = ""
+
     # Durable campaign dispatch. Jobs are database rows; Redis only carries the
     # job and workspace identifiers. A lease is short because the carrier call
     # itself is never retried automatically after an ambiguous response.
@@ -174,6 +190,12 @@ class Settings(BaseSettings):
     knowledge_index_retention_days: int = Field(default=30, ge=1, le=3650)
     knowledge_index_build_max_attempts: int = Field(default=3, ge=1, le=10)
     knowledge_index_build_lease_seconds: int = Field(default=900, ge=60, le=7200)
+    # Upper bound on chunk rows materialized for a single search. Candidate
+    # selection pushes the workspace/version/document and lexical filters into
+    # storage and only full content for this many chunks is loaded before
+    # ranking. A larger value trades memory and latency for recall on lexical
+    # queries whose match set exceeds the bound.
+    knowledge_search_candidate_limit: int = Field(default=400, ge=1, le=100_000)
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""

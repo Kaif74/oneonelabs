@@ -63,6 +63,40 @@ def reject_release_update(*_):
     raise RuntimeError("Published releases are immutable")
 
 
+# Snapshot keys that carry customer knowledge. Removing them from a frozen
+# release or a pinned session snapshot revokes retrieval after a workspace purge.
+KNOWLEDGE_SNAPSHOT_KEYS = (
+    "documents",
+    "chunks",
+    "knowledge_index",
+    "knowledge_index_version_id",
+)
+
+
+def strip_embedded_knowledge(snapshot: dict | None) -> dict:
+    """Return a copy of a release/execution snapshot without customer knowledge.
+
+    Schema-2 snapshots pin an immutable index version by id; schema-1 snapshots
+    embed documents and chunks inline. Both shapes are cleared so a workspace
+    purge cannot leave retrievable customer material inside a frozen release or
+    a running session's pinned configuration, while every non-knowledge field
+    (agent, providers, tools, guardrails, procedures, workflow) is preserved.
+    """
+
+    if not isinstance(snapshot, dict):
+        return {}
+    cleaned = dict(snapshot)
+    for key in KNOWLEDGE_SNAPSHOT_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
+def snapshot_digest(snapshot: dict) -> str:
+    """Stable content digest so a sanitized snapshot stays internally consistent."""
+
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
 def _version_identity(version: KnowledgeIndexVersion) -> EmbeddingIdentity:
     return EmbeddingIdentity(
         provider=version.provider,
@@ -341,7 +375,7 @@ def publish(agent_id: str, payload: PublishRequest, session: WorkspaceSessionDep
         snapshot=snapshot,
         knowledge_index_version_id=snapshot.get("knowledge_index_version_id"),
         created_by=admin.user.id,
-        digest=hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest(),
+        digest=snapshot_digest(snapshot),
     )
     session.add(release)
     pointer = session.get(AgentPublication, agent_id) or AgentPublication(agent_id=agent_id)

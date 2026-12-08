@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import select
 
@@ -16,6 +17,7 @@ from app.embeddings import (
 from app.execution_config import execution_config
 from app.knowledge import IndexBuild, search_knowledge
 from app.knowledge_indexes import (
+    activate_version,
     cleanup_versions,
     process_index_job,
     recover_index_jobs,
@@ -33,6 +35,7 @@ from app.models import (
     KnowledgeIndexVersion,
     KnowledgeJob,
     RuntimeSession,
+    WorkspacePurgeMarker,
     utcnow,
 )
 from app.seed import DEMO_WORKSPACE_ID
@@ -779,3 +782,104 @@ def test_recovery_fails_orphaned_queued_job(client: TestClient, engine) -> None:
         job = session.get(KnowledgeIndexJob, orphan_id)
         assert job is not None and job.status == "failed"
         assert "Superseded" in job.error
+
+
+PHRASE_TEXT = (
+    "Zephyr revocation canary Quokka8472zebra must not republish after a purge."
+)
+
+
+def _record_revocation_boundary(engine, *, after_seconds: int = 5) -> None:
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        marker = session.get(WorkspacePurgeMarker, DEMO_WORKSPACE_ID)
+        if marker is None:
+            marker = WorkspacePurgeMarker(workspace_id=DEMO_WORKSPACE_ID)
+        marker.knowledge_revoked_at = utcnow() + timedelta(seconds=after_seconds)
+        session.add(marker)
+        session.commit()
+
+
+def test_resumed_pre_purge_build_cannot_activate_or_republish(
+    client: TestClient, engine
+) -> None:
+    _create_document(client, PHRASE_TEXT)
+    _run_document_jobs(engine)
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.exec(
+            select(KnowledgeIndexJob).where(KnowledgeIndexJob.status == "queued")
+        ).one()
+        version = session.get(KnowledgeIndexVersion, job.version_id)
+        assert version is not None
+        job_id, version_id = job.id, version.id
+
+    # A purge commits while the build is still queued, before it is finalized.
+    _record_revocation_boundary(engine)
+
+    result = process_index_job(
+        job_id, DEMO_WORKSPACE_ID, engine=engine, publish=lambda *_: True
+    )
+    assert result["status"] == "revoked", result
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        version = session.get(KnowledgeIndexVersion, version_id)
+        assert version is not None and version.status == "failed"
+        assert "revoked" in version.failure_reason.lower()
+        index = session.get(KnowledgeIndex, DEMO_WORKSPACE_ID)
+        assert index is not None
+        assert index.active_version_id is None
+        assert index.building_job_id is None
+        # No copied chunk text survives the rejected build.
+        assert (
+            session.exec(
+                select(KnowledgeIndexChunk).where(
+                    KnowledgeIndexChunk.version_id == version_id
+                )
+            ).all()
+            == []
+        )
+        # No replacement build was queued to snapshot the revoked sources.
+        assert (
+            session.exec(
+                select(KnowledgeIndexJob).where(KnowledgeIndexJob.status == "queued")
+            ).all()
+            == []
+        )
+
+
+def test_activate_rejects_pre_purge_version(client: TestClient, engine) -> None:
+    _create_document(client, PHRASE_TEXT)
+    _run_document_jobs(engine)
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    active = _active_version(engine)
+
+    _record_revocation_boundary(engine)
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        version = session.get(KnowledgeIndexVersion, active.id)
+        assert version is not None
+        with pytest.raises(ValueError, match="revoked"):
+            activate_version(session, version=version)
+
+    response = client.post(f"/api/v1/knowledge/indexes/{active.id}/activate")
+    assert response.status_code == 409, response.text
+    assert "revoked" in response.json()["detail"].lower()
+
+
+def test_request_index_build_after_boundary_produces_fresh_ready_version(
+    client: TestClient, engine
+) -> None:
+    _create_document(client, PHRASE_TEXT)
+    _run_document_jobs(engine)
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    stale = _active_version(engine)
+
+    _record_revocation_boundary(engine, after_seconds=-5)
+
+    # A build requested after the purge snapshots no revoked material and still
+    # works normally.
+    assert client.post("/api/v1/knowledge/indexes/build", json={}).status_code == 202
+    assert _run_index_jobs(engine)[0]["status"] == "completed"
+    fresh = _active_version(engine)
+    assert fresh.id != stale.id
+    assert fresh.status == "ready"

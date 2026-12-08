@@ -29,6 +29,8 @@ import {
 } from "@/lib/runtime-client";
 import {
   createPcmPlayer,
+  bufferedAudioMs,
+  STALE_AUDIO_BUFFER_MS,
   startMicrophone,
   type MicrophoneCapture,
   type PcmPlayer,
@@ -119,8 +121,8 @@ export function AgentPreviewProvider({
   const stopSequenceRef = React.useRef(0);
   const pendingStopRef = React.useRef<string | null>(null);
   // Browser feedback is opt-in: only send after the server advertises support.
+  const [staleAudio, setStaleAudio] = React.useState(false);
   const playbackFeedbackRef = React.useRef(false);
-  const playbackIdRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -168,7 +170,6 @@ export function AgentPreviewProvider({
     hangupAfterAudioRef.current = false;
     liveAudioRef.current = false;
     pendingStopRef.current = null;
-    playbackIdRef.current = null;
     setSpeaking(false);
   }
 
@@ -184,17 +185,18 @@ export function AgentPreviewProvider({
     // Stop the scheduled reply and tell the server to stop producing it, so a
     // packet already in flight cannot start playing again.
     liveAudioRef.current = false;
-    playerRef.current?.stop();
-    setSpeaking(false);
     const socket = socketRef.current;
     if (audioMode && socket?.readyState === WebSocket.OPEN && pendingStopRef.current === null) {
       const requestId = String(++stopSequenceRef.current);
       pendingStopRef.current = requestId;
       socket.send(JSON.stringify({ type: "interrupt", request_id: requestId }));
     }
+    playerRef.current?.stop();
+    setSpeaking(false);
   }
 
   function reset() {
+    setStaleAudio(false);
     callTokenRef.current += 1;
     closeSocket();
     stopAudio();
@@ -255,7 +257,6 @@ export function AgentPreviewProvider({
         audioReadyRef.current = true;
         liveAudioRef.current = false;
         playbackFeedbackRef.current = payload.playback_feedback === true;
-        playbackIdRef.current = null;
         setVoiceEngine({
           stt: payload.stt_provider,
           tts: payload.tts_provider,
@@ -301,7 +302,6 @@ export function AgentPreviewProvider({
         const rate = payload.sample_rate ?? 16000;
         const id = payload.playback_id ?? null;
         playerRef.current?.setSampleRate(rate);
-        playbackIdRef.current = id;
         playerRef.current?.beginReply(id);
         const diag = playerRef.current?.diagnostics();
         setVoiceEngine((engine) =>
@@ -361,7 +361,6 @@ export function AgentPreviewProvider({
       pendingStopRef.current = null;
       audioReadyRef.current = false;
       playbackFeedbackRef.current = false;
-      playbackIdRef.current = null;
       if (voice) stopMicrophone();
       setSpeaking(false);
       setCallState((current) => current === "connecting" || current === "live" ? "ended" : current);
@@ -422,7 +421,7 @@ export function AgentPreviewProvider({
         if (!playbackFeedbackRef.current) return;
         const socket = socketRef.current;
         if (socket?.readyState !== WebSocket.OPEN) return;
-        if (!progress.playbackId || progress.playbackId !== playbackIdRef.current) return;
+        if (!progress.playbackId) return;
         socket.send(
           JSON.stringify({
             type: "playback.progress",
@@ -432,12 +431,27 @@ export function AgentPreviewProvider({
           })
         );
       };
+      player.onOverrun = () => {
+        if (playerRef.current !== player) return;
+        stopPlayback();
+        toast.error("Playback could not keep up. Please ask the agent to repeat its reply.");
+      };
       playerRef.current = player;
       try {
         const microphone = await startMicrophone((chunk) => {
           if (!audioReadyRef.current) return;
           const socket = socketRef.current;
           if (socket?.readyState !== WebSocket.OPEN) return;
+          // Backpressure: queued send bytes are audio the server has not
+          // received yet. Past the budget, capture stops rather than delivering
+          // stale speech. Muted silence shares the same budget because it uses
+          // this same path.
+          const bufferedMs = bufferedAudioMs(socket);
+          if (bufferedMs > STALE_AUDIO_BUFFER_MS) {
+            setStaleAudio(true);
+            stopMicrophone();
+            return;
+          }
           if (mutedRef.current) {
             // Keep the audio cadence while muted by sending silence in place of
             // the microphone samples, so the speech detector can still observe
@@ -515,6 +529,14 @@ export function AgentPreviewProvider({
     } else {
       void endRuntimeSession(sessionId).catch(() => undefined);
     }
+  }
+
+  function reconnectAudio() {
+    // A backlogged transport cannot be flushed, so replace the socket instead
+    // of replaying delayed caller audio.
+    setStaleAudio(false);
+    reset();
+    void startCall();
   }
 
   async function sendMessage() {
@@ -709,6 +731,19 @@ export function AgentPreviewProvider({
                         />
                       ))}
                     </div>
+                    {staleAudio && callState === "live" ? (
+                      <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-left text-[11px] text-amber-700 dark:text-amber-300">
+                        Audio fell behind, so capture stopped. Reconnect for a fresh transport.
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="mt-1.5"
+                          onClick={reconnectAudio}
+                        >
+                          <RotateCcw className="size-3.5" /> Reconnect audio
+                        </Button>
+                      </div>
+                    ) : null}
                     {callState === "ended" ? (
                       <Button variant="secondary" size="sm" className="mt-2" onClick={reset}>
                         <RotateCcw className="size-3.5" /> Start over

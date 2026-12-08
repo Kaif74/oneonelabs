@@ -889,6 +889,23 @@ class PhoneNumber(SQLModel, table=True):
     )
 
 
+class InstallationDiagnosticAttempt(SQLModel, table=True):
+    """The current inbound setup diagnostic for a workspace."""
+
+    __tablename__ = "installation_diagnostic_attempts"
+
+    workspace_id: str = Field(foreign_key="workspaces.id", primary_key=True, max_length=64)
+    id: str = Field(max_length=64)
+    number_id: str = Field(max_length=64)
+    agent_id: str = Field(max_length=64)
+    release_id: str = Field(max_length=64)
+    challenge: str = Field(max_length=8)
+    started_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    expires_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    call_id: str | None = Field(default=None, max_length=64)
+    result: str = Field(default="", max_length=24)
+
+
 class Call(SQLModel, table=True):
     __tablename__ = "calls"
     __table_args__ = (

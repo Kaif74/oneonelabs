@@ -31,6 +31,62 @@ Interruption and final-reply playback:
 - The browser player exposes `drained()` and the preview waits for scheduled audio to finish before
   closing the socket, with a bounded fallback so a suspended `AudioContext` cannot strand the socket
   (`src/lib/audio-client.ts`, `src/components/agents/agent-preview.tsx`).
+- Nova interims/finals and Flux turn events now share one caller-speech policy. It treats
+  backchannels as acknowledgments (no interrupt, no new turn), rejects short reply echoes by
+  transcript overlap, holds unstable interims briefly, holds speech that falls in the reply's
+  acoustic tail, and always interrupts on "stop"/"wait". The same decision gates both cancellation
+  and turn admission (`backend/app/voice_barge_in.py`, `backend/app/deepgram_audio.py`).
+- When a reply is interrupted, the server keeps what the caller actually heard - a phrase-boundary
+  prefix derived from the played position, or an elapsed estimate when the client does not
+  acknowledge - and passes it to the next turn as context. The next turn is told not to assume the
+  undelivered rest was heard and not to repeat an action or booking that already committed
+  (`backend/app/voice_barge_in.py`, `backend/app/deepgram_audio.py`, `backend/app/runtime.py`,
+  `backend/app/runtime_stream.py`).
+
+Turn admission and browser transport:
+
+- Caller turns pass through one bounded, ordered queue instead of `put_nowait`. Provider finals are
+  de-duplicated, a full queue merges the newest speech into the queued turn so no words are lost, and
+  admission never blocks the recognition loop (`backend/app/voice_turns.py`,
+  `backend/app/deepgram_audio.py`). The queue size is `ONEONE_VOICE_TURN_QUEUE_SIZE`.
+- The browser converts queued send bytes to playback time and stops capture once the socket is more
+  than 1.5 s behind, offering a fresh connection instead of delivering stale audio. Muted silence
+  uses the same send path and the same budget (`src/lib/audio-client.ts`,
+  `src/components/agents/agent-preview.tsx`).
+
+Playback identity and correlation:
+
+- Every spoken reply, including the greeting, gets a distinct `playback_id`. The id is attached to
+  `audio.started`, `audio.completed` and `audio.interrupted`; the worker ownership `generation` is
+  unchanged and continues to fence stale transports (`backend/app/playback.py`,
+  `backend/app/deepgram_audio.py`, `backend/app/voice_protocol.py`).
+- The browser reports `finished` after the last scheduled source ends and `cleared` when playback is
+  stopped early, with the played position. The tracker accepts each id once; duplicate, unknown and
+  stale acknowledgments are ignored. Clients that never send an acknowledgment keep the bounded
+  terminal drain instead of blocking teardown.
+- Twilio mark echoes are associated with the reply id that scheduled them and produce the same
+  `finished`/`cleared` acknowledgment for the carrier path (`backend/app/carrier_media.py`).
+- Caller turns carry `turn_id` from the final transcript through assistant deltas/completion and the
+  audio events, so the benchmark can join capture, transcript, LLM, first TTS PCM and playback.
+- The loopback fixture now models aligned caller and assistant tracks for seven scenarios: English
+  and Hindi greetings, follow-ups and acknowledgments, an overlapping "wait, stop" barge-in, and a
+  repeated request. Echo coupling is calibrated per scenario; the speaker-only check keeps
+  assistant-only playback below the caller VAD threshold, and the overlap check keeps caller speech
+  above it (`backend/tests/voice_latency_fixture.py`).
+- The shared caller-speech policy is unit-tested for stop/wait commands, English and Hindi
+  backchannels, reply-echo overlap, stable and stale interims, acoustic-tail holds, and final turn
+  admission (`backend/tests/test_voice_barge_in_policy.py`). The existing Nova interim and Flux
+  terminal tests run through the same decision path.
+- Turn admission is unit-tested for ordering, provider de-duplication, full-queue merging, text-limit
+  replacement, blank input and waiting for the next turn (`backend/tests/test_voice_turns.py`).
+- The interrupted-reply context is unit-tested for phrase-boundary prefixes, empty prefixes and fully
+  delivered replies (`backend/tests/test_voice_barge_in_policy.py`); an integration test confirms the
+  note reaches the next turn's runner after a barge-in
+  (`backend/tests/test_voice_interim_barge_in.py`).
+- Ownership guard throttling and instrumentation are unit-tested for cached input checks,
+  always-verified outbound checks, expired leases, lost ownership and stale-generation counts
+  (`backend/tests/test_ownership_guard.py`). Queue age is covered in
+  `backend/tests/test_voice_turns.py`.
 
 ## Evidence
 
@@ -41,6 +97,12 @@ Local, deterministic (mocked providers, in-process runtime, SQLite):
   - final transcript p50 303.17 / p95 304.83 / p99 315.56 ms
   - first text p50 373.98 / p95 431.03 / p99 608.12 ms
   - first audible PCM p50 374.48 / p95 436.40 / p99 617.53 ms
+- Same fixture after adding per-reply playback ids and turn correlation: 20 of 20 turns completed,
+  20/20 final transcripts carried a `turn_id`, and 20 distinct `playback_id` values covered the
+  replies (plus the greeting):
+  - final transcript p50 306.37 / p95 314.78 / p99 316.96 ms
+  - first text p50 384.48 / p95 398.75 / p99 399.58 ms
+  - first audible PCM p50 385.39 / p95 400.20 / p99 400.76 ms
 - Same 20-turn workload before and after the transport and setup changes (first audible PCM, ms):
 
   | stage | before p50/p95/p99 | after p50/p95/p99 |
@@ -73,15 +135,23 @@ Browser playout:
 - An offline-render harness ran the compiled `PcmPlayer` in headless Edge. Playback was audible,
   `stop()` silenced queued audio, `drained()` waited for playback, `stop()` resolved an outstanding
   drain, and play-after-stop started fresh. All five checks passed.
+- The preview exposes a bounded `window.__oneoneVoiceTimeline` with `performance.now()` timestamps
+  for call start, microphone start/stop, socket open, audio ready, the first binary frame, audio
+  started/completed/interrupted, stop requests and playback acknowledgments. A browser harness can
+  therefore measure capture → receive → scheduled output → interruption → stop on one clock
+  (`src/lib/voice-timeline.ts`).
 
 Build and static checks:
 
-- The full backend suite passed: 549 collected, 100% complete, zero failures or errors (exit 0).
+- The full backend suite completed at 100% with no failures or errors; 787 tests collect on this
+  branch, including the new playback tracker, carrier acknowledgment, caller-speech policy, turn
+  admission, interrupted-reply context and ownership-guard suites.
 - The focused carrier and worker suites pass, with no slow drain hangs (slowest carrier test 3.71 s).
 - `npm run typecheck` passed.
 - The webpack production build passed (exit 0).
 - The Turbopack production build now also passed on this Windows host; the earlier CSS-worker startup
-  failure no longer reproduces.
+  failure no longer reproduces. The latest run compiles, typechecks and prerenders all 25 routes in
+  about 45 seconds.
 
 Known weak point:
 
@@ -93,6 +163,15 @@ Known weak point:
 The loopback fixture is single-call. The worker smoke test exercises two workers at capacity 1 and
 verifies admission, ownership and drain behavior under contention. No live or staging concurrency
 run has been recorded.
+
+Ownership guard instrumentation and input throttling:
+
+- `OwnershipGuard` records call count, Redis lookup time, cached input checks and stale-generation
+  rejections, and logs `stats()` at session close (`backend/app/voice_worker.py`). Input frames use a
+  throttled ownership check - roughly one Redis lookup per second at a 32 ms frame cadence instead of
+  about 31 - while outbound sends and commits keep the full ownership path.
+- Turn dispatch logs queue age and depth, and the turn queue records the wait before a turn starts
+  (`backend/app/voice_turns.py`, `backend/app/deepgram_audio.py`).
 
 ## Blockers for a production claim
 

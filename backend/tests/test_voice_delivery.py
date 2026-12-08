@@ -322,7 +322,7 @@ def test_relay_forwards_progress_only_after_capability_and_ownership():
             forwarded = [i for i in worker.forwarded() if i.get("type") == "playback.progress"]
             assert len(forwarded) == 1
 
-            # A new reply invalidates feedback for the previous one.
+            # A queued reply can still finish rendering after the next start.
             worker.push(
                 AudioStarted(
                     generation=admission.generation, sample_rate=48000, playback_id="reply-2"
@@ -339,7 +339,8 @@ def test_relay_forwards_progress_only_after_capability_and_ownership():
             )
             await asyncio.sleep(0.05)
             forwarded = [i for i in worker.forwarded() if i.get("type") == "playback.progress"]
-            assert len(forwarded) == 1
+            assert len(forwarded) == 2
+            assert forwarded[-1]["state"] == "drained"
             assert not task.done()
         finally:
             await _stop(task)

@@ -36,6 +36,7 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
+from app.voice_barge_in import delivery_note
 from app.voice_readiness import preview_readiness
 
 logger = logging.getLogger("oneone.deepgram")
@@ -113,6 +114,7 @@ class _ReplyState:
     playback_id: str
     generation: int
     created_at: float
+    turn_id: str | None = None
     started_at: float | None = None
     sent_samples: int = 0
     played_samples: int = 0
@@ -265,6 +267,8 @@ class VoiceClose:
 
 
 class BrowserVoiceIO:
+    expects_playback_ack = True
+
     """Adapter for the public same-origin browser WebSocket."""
 
     def __init__(self, websocket: WebSocket):
@@ -360,6 +364,11 @@ async def stream_deepgram(
     terminal_reply = asyncio.Event()
     terminal_flush_sent = asyncio.Event()
     audio_drained = asyncio.Event()
+    terminal_playback_done = asyncio.Event()
+    interrupted_reply: _ReplyState | None = None
+    interruption_time = 0.0
+    interruption_feedback = asyncio.Event()
+    turn_counter = 0
     run_events = turn_runner or partial(turn_events, cancellable_llm=True)
     # Replies are tagged with a generation so a client can drop packets from a
     # stopped reply; the counter advances on every interruption. Every spoken
@@ -406,7 +415,7 @@ async def stream_deepgram(
         async with lock:
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
-    def begin_reply() -> _ReplyState:
+    def begin_reply(turn_id: str | None = None) -> _ReplyState:
         nonlocal current_reply, previous_reply
         if current_reply is not None and not current_reply.stopped:
             previous_reply = current_reply
@@ -414,6 +423,7 @@ async def stream_deepgram(
             playback_id=_new_playback_id(),
             generation=reply_generation,
             created_at=time.monotonic(),
+            turn_id=turn_id,
         )
         return current_reply
 
@@ -567,6 +577,7 @@ async def stream_deepgram(
                 event: dict = {"type": "audio.completed", "generation": reply_generation}
                 if current_reply is not None:
                     event["playback_id"] = current_reply.playback_id
+                    event["turn_id"] = current_reply.turn_id
                 await emit(event)
                 if terminal_reply.is_set():
                     audio_drained.set()
@@ -595,6 +606,7 @@ async def stream_deepgram(
             async def interrupt(request_id: str | None = None) -> bool:
                 nonlocal suppress_audio, speaking, reply_generation
                 nonlocal terminal_playback_stopped
+                nonlocal interrupted_reply, interruption_time
                 now = time.monotonic()
                 target = current_reply
                 if not _reply_outstanding(target, now, output_rate) and _reply_outstanding(
@@ -604,6 +616,7 @@ async def stream_deepgram(
                 event = {"type": "audio.interrupted", "generation": reply_generation}
                 if target is not None:
                     event["playback_id"] = target.playback_id
+                    event["turn_id"] = target.turn_id
                 if request_id is not None:
                     event["request_id"] = request_id
                 if terminal_reply.is_set():
@@ -629,6 +642,10 @@ async def stream_deepgram(
                     suppress_audio = True
                     speaking = False
                 if target is not None:
+                    if target.spoken_text and not target.drained and not target.stopped:
+                        interrupted_reply = target
+                        interruption_time = now
+                        interruption_feedback.clear()
                     target.stopped = True
                 # Advance the generation so packets from the stopped reply no
                 # longer belong to the active one.
@@ -663,14 +680,6 @@ async def stream_deepgram(
                 if state not in {"playing", "drained", "stopped"}:
                     return
                 now = time.monotonic()
-                if state in {"drained", "stopped"}:
-                    reply.drained = True
-                    if state == "stopped":
-                        reply.stopped = True
-                    reply.progress_at = now
-                    if terminal_reply.is_set() and reply is current_reply:
-                        audio_drained.set()
-                    return
                 accepted = _accept_played_samples(
                     reply, command.get("played_samples"), sample_rate=output_rate, now=now
                 )
@@ -679,6 +688,14 @@ async def stream_deepgram(
                 reply.played_samples = accepted
                 reply.saw_progress = True
                 reply.progress_at = now
+                if state in {"drained", "stopped"}:
+                    reply.drained = True
+                    if state == "stopped":
+                        reply.stopped = True
+                    if reply is interrupted_reply:
+                        interruption_feedback.set()
+                    if terminal_reply.is_set() and reply is current_reply:
+                        terminal_playback_done.set()
 
             async def receive_browser():
                 nonlocal close_reason, end_outcome, speech_active
@@ -737,6 +754,17 @@ async def stream_deepgram(
                         )
                     elif kind == "playback.progress":
                         await handle_playback_progress(command)
+                    elif kind == "playback":
+                        # Carrier marks and pre-progress browser clients report milliseconds.
+                        status = command.get("status")
+                        if status in {"finished", "cleared"}:
+                            ms = command.get("position_ms", command.get("played_ms"))
+                            if type(ms) is int and 0 <= ms <= 86_400_000:
+                                await handle_playback_progress({
+                                    "playback_id": command.get("playback_id"),
+                                    "state": "drained" if status == "finished" else "stopped",
+                                    "played_samples": ms * output_rate // 1000,
+                                })
                     elif kind == "user_message":
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
@@ -857,6 +885,7 @@ async def stream_deepgram(
                                 }
                                 if current_reply is not None:
                                     started["playback_id"] = current_reply.playback_id
+                                    started["turn_id"] = current_reply.turn_id
                                 await emit(started)
                             for offset in range(0, len(raw), 32_000):
                                 await send_audio(raw[offset : offset + 32_000])
@@ -881,6 +910,7 @@ async def stream_deepgram(
                             "generation": reply_generation,
                         }
                         started["playback_id"] = current_reply.playback_id
+                        started["turn_id"] = current_reply.turn_id
                         await emit(started)
                     elif kind == completion_message and pending_flushes and not suppress_audio:
                         partial_sample = b""
@@ -908,9 +938,31 @@ async def stream_deepgram(
                 raise RuntimeError("Speech synthesis disconnected")
 
             async def run_turn(text):
-                nonlocal turn_started_at
+                nonlocal turn_started_at, turn_counter, interrupted_reply
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
-                begin_reply()
+                note = None
+                if interrupted_reply is not None:
+                    clipped = interrupted_reply
+                    if not clipped.drained and getattr(io, "expects_playback_ack", False):
+                        try:
+                            await asyncio.wait_for(interruption_feedback.wait(), timeout=0.12)
+                        except TimeoutError:
+                            pass
+                    heard_samples = min(
+                        clipped.sent_samples,
+                        _rendered_samples(clipped, interruption_time, output_rate),
+                    )
+                    note = delivery_note(
+                        clipped.spoken_text,
+                        played_ms=round(heard_samples * 1000 / output_rate),
+                        total_ms=round(clipped.sent_samples * 1000 / output_rate),
+                        uncertain=not clipped.drained,
+                        synthesis_complete=clipped.completed,
+                    )
+                    interrupted_reply = None
+                turn_counter += 1
+                turn_id = f"t{turn_counter}"
+                begin_reply(turn_id)
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
@@ -924,8 +976,10 @@ async def stream_deepgram(
                         unflushed_tts = True
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
-                await emit({"type": "transcript.user", "text": text, "final": True})
-                await emit({"type": "assistant.started"})
+                await emit({
+                    "type": "transcript.user", "text": text, "final": True, "turn_id": turn_id,
+                })
+                await emit({"type": "assistant.started", "turn_id": turn_id})
                 async with aclosing(
                     run_events(
                         engine,
@@ -933,6 +987,7 @@ async def stream_deepgram(
                         workspace_id,
                         text,
                         guard=guard,
+                        **({"delivery_note": note} if note is not None else {}),
                     )
                 ) as events:
                     # Keep exactly one model read pending. While the model stalls,
@@ -960,6 +1015,8 @@ async def stream_deepgram(
                                 event = pending.result()
                             except StopAsyncIteration:
                                 break
+                            if event["type"] in {"assistant.delta", "assistant.completed"}:
+                                event = {**event, "turn_id": turn_id}
                             if event["type"] == "assistant.delta" and not suppress_audio:
                                 piece = str(event.get("text", ""))
                                 if first_delta_at is None:
@@ -1035,12 +1092,19 @@ async def stream_deepgram(
                     await asyncio.wait_for(audio_drained.wait(), timeout=10)
                 except TimeoutError:
                     pass
+                if current_reply is not None and current_reply.sent_samples and getattr(
+                    io, "expects_playback_ack", False
+                ):
+                    try:
+                        await asyncio.wait_for(terminal_playback_done.wait(), timeout=5)
+                    except TimeoutError:
+                        pass
                 close_reason = "ended"
 
             greeting = next((m["text"] for m in payload["transcript"] if m["role"] == "agent"), "")
             greeting = speech_text(greeting).strip()
             if greeting and payload["turn_count"] == 0:
-                begin_reply()
+                begin_reply("greeting")
                 note_spoken(greeting)
                 unflushed_tts = True
                 await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))

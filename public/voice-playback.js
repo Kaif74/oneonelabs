@@ -18,7 +18,7 @@
 
 const STARTUP_SECONDS = 0.07;
 const RECOVERY_SECONDS = 0.02;
-const MAX_QUEUE_SECONDS = 2;
+const MAX_QUEUE_SECONDS = 15;
 const FADE_SECONDS = 0.004;
 const PROGRESS_SECONDS = 0.1;
 
@@ -28,6 +28,8 @@ class VoicePlayback extends AudioWorkletProcessor {
     this.fadeFrames = Math.max(1, Math.round(FADE_SECONDS * sampleRate));
     this.progressFrames = Math.max(1, Math.round(PROGRESS_SECONDS * sampleRate));
     this.port.onmessage = ({ data }) => this.handle(data);
+    this.following = [];
+    this.queuedSeconds = 0;
     this.reset();
   }
 
@@ -51,11 +53,38 @@ class VoicePlayback extends AudioWorkletProcessor {
 
   handle(data) {
     if (data.type === "stop") {
+      this.following = [];
+      this.queuedSeconds = 0;
       this.terminate("stopped");
       // Drop any stale audio still on the wire until the next reply begins.
       this.halted = true;
-    } else if (data.type === "begin") {
-      // A new reply supersedes anything still queued for the previous one.
+      return;
+    }
+    if (data.type === "pcm") {
+      if (this.halted && !this.following.length) return;
+      const samples = data.chunk.byteLength / (data.format === "f32" ? 4 : 2);
+      this.queuedSeconds += samples / (data.rate || sampleRate);
+      if (this.queuedSeconds > MAX_QUEUE_SECONDS) {
+        this.port.postMessage({
+          type: "overrun", playbackId: data.playbackId ?? this.playbackId,
+          droppedSamples: samples, queuedSeconds: this.queuedSeconds,
+        });
+        this.handle({ type: "stop" });
+        return;
+      }
+    }
+    if (
+      this.following.length ||
+      (data.type === "begin" && (this.available > 0 || (this.finished && this.firstReported)))
+    ) {
+      this.following.push(data);
+      return;
+    }
+    this.apply(data);
+  }
+
+  apply(data) {
+    if (data.type === "begin") {
       this.reset();
       this.playbackId = data.playbackId ?? null;
       if (data.sourceRate) this.sourceRate = data.sourceRate;
@@ -74,37 +103,7 @@ class VoicePlayback extends AudioWorkletProcessor {
       this.finished = false;
       if (data.revision != null) this.revision = data.revision;
       if (data.playbackId != null) this.playbackId = data.playbackId;
-      this.enforceBound();
     }
-  }
-
-  // Bound queued duration so latency and render cost stay predictable. Oldest
-  // audio is dropped first; the splice is an explicit, reported recovery.
-  enforceBound() {
-    const cap = MAX_QUEUE_SECONDS * sampleRate;
-    if (this.available <= cap) return;
-    let drop = this.available - cap;
-    let dropped = 0;
-    while (drop > 0 && this.queue.length) {
-      const head = this.queue[0];
-      const take = Math.min(drop, head.samples.length - this.offset);
-      this.offset += take;
-      this.available -= take;
-      drop -= take;
-      dropped += take;
-      if (this.offset >= head.samples.length) {
-        this.queue.shift();
-        this.offset = 0;
-      }
-    }
-    this.phase = 0;
-    if (this.playing) this.fadeRemaining = this.fadeFrames;
-    this.port.postMessage({
-      type: "overrun",
-      playbackId: this.playbackId,
-      droppedSamples: dropped,
-      queuedSeconds: this.available / sampleRate,
-    });
   }
 
   report(state, extra) {
@@ -172,6 +171,7 @@ class VoicePlayback extends AudioWorkletProcessor {
       while (remaining > 0) {
         const headLength = this.queue[0].samples.length;
         const consumed = Math.min(remaining, headLength - this.offset);
+        this.queuedSeconds = Math.max(0, this.queuedSeconds - consumed / this.queue[0].rate);
         this.offset += consumed;
         remaining -= consumed;
         if (this.offset === headLength) {
@@ -195,6 +195,13 @@ class VoicePlayback extends AudioWorkletProcessor {
     if (this.finished && !this.available && (this.firstReported || this.played > 0)) {
       // End of input reached and rendered: report the terminal drain once.
       this.terminate("drained");
+    }
+    if (!this.available && this.following.length) {
+      // Open the next reply only after the old reply's drain was reported.
+      this.apply(this.following.shift());
+      while (this.following.length && this.following[0].type !== "begin") {
+        this.apply(this.following.shift());
+      }
     }
     return true;
   }

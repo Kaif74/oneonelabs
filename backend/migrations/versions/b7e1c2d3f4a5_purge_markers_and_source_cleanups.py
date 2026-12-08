@@ -1,7 +1,7 @@
 """Workspace purge boundaries and durable source-file cleanups.
 
 Revision ID: b7e1c2d3f4a5
-Revises: e4b6c8d2f0a1
+Revises: d8f1c4a7e2b5
 Create Date: 2026-12-03
 """
 
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "b7e1c2d3f4a5"
-down_revision: str | Sequence[str] | None = "e4b6c8d2f0a1"
+down_revision: str | Sequence[str] | None = "d8f1c4a7e2b5"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

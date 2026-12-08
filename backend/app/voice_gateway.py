@@ -20,6 +20,7 @@ from app.voice_protocol import (
     End,
     Interrupt,
     Ping,
+    PlaybackAck,
     SessionAccepted,
     SessionStart,
     UserMessage,
@@ -336,7 +337,7 @@ async def _relay_connected(
     # capability in ``audio.ready`` and only for the reply the worker is still
     # producing. Older workers never see the new control message.
     feedback_enabled = False
-    known_playback_ids: set[str] = set()
+    known_playback_ids: dict[str, None] = {}
     feedback_forwarded = 0
     feedback_rejected = 0
 
@@ -410,6 +411,14 @@ async def _relay_connected(
                         message_model = Interrupt(
                             generation=generation, request_id=command.get("request_id")
                         )
+                    elif kind == "playback":
+                        message_model = PlaybackAck(
+                            generation=generation,
+                            playback_id=command.get("playback_id"),
+                            status=command.get("status"),
+                            played_ms=int(command.get("played_ms") or 0),
+                            position_ms=command.get("position_ms"),
+                        )
                     elif kind == "end":
                         outcome = command.get("outcome")
                         browser_outcome = str(outcome)[:200] if outcome else None
@@ -450,7 +459,7 @@ async def _relay_connected(
                                 "type": "error",
                                 "detail": (
                                     "Unknown audio message type. Send PCM16 bytes, "
-                                    "'user_message', 'interrupt', 'end', or 'ping'."
+                                    "'user_message', 'interrupt', 'playback', 'end', or 'ping'."
                                 ),
                             },
                         )
@@ -556,15 +565,13 @@ async def _relay_connected(
                 if event["type"] == "audio.ready":
                     if getattr(message, "playback_feedback", False):
                         feedback_enabled = True
-                elif event.get("playback_id"):
+                elif event["type"] == "audio.started" and event.get("playback_id"):
                     response_id = event["playback_id"]
-                    if event["type"] == "audio.started":
-                        # A new reply starts; feedback for any older reply is
-                        # stale and must not reach the worker.
-                        known_playback_ids.clear()
-                    elif len(known_playback_ids) >= 32:
-                        known_playback_ids.clear()
-                    known_playback_ids.add(response_id)
+                    # The browser can drain the previous reply after receiving
+                    # the next start event. The worker also validates ownership.
+                    known_playback_ids[response_id] = None
+                    if len(known_playback_ids) > 2:
+                        del known_playback_ids[next(iter(known_playback_ids))]
                 try:
                     to_browser.put_nowait(("json", event))
                 except asyncio.QueueFull as exc:

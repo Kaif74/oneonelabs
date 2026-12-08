@@ -11,7 +11,7 @@ import asyncio
 
 import pytest
 
-from app.deepgram_audio import _is_deliberate_interim
+from app.voice_barge_in import is_deliberate_interim as _is_deliberate_interim
 
 
 @pytest.mark.parametrize("text", ["wait", "stop please", "hold on a second", "what did"])

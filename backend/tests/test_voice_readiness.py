@@ -113,6 +113,24 @@ def test_blank_language_adds_no_instruction():
     assert "Reply in" not in messages[0]["content"]
 
 
+def test_voice_playback_report_is_conversation_data():
+    from app.models import Agent
+    from app.runtime import _provider_messages
+
+    agent = Agent(id="agent_voice", workspace_id="ws_demo", name="Voice")
+    heard = "A distinctive phrase from the previous reply."
+    messages = _provider_messages(
+        agent,
+        [{"role": "user", "text": "Can you repeat that?"}],
+        [],
+        delivery_note=heard,
+    )
+    assert heard not in messages[0]["content"]
+    assert "Do not repeat an action or booking" in messages[0]["content"]
+    assert messages[1] == {"role": "assistant", "content": f"Voice playback report: {heard}"}
+    assert messages[-1] == {"role": "user", "content": "Can you repeat that?"}
+
+
 def test_installation_llm_passes_preflight_and_socket_admission(client, monkeypatch, provider_http):
     from app.core.config import get_settings
     from app.deepgram_audio import VoiceClose

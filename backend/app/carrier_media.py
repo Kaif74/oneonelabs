@@ -25,6 +25,7 @@ import json
 import logging
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -509,6 +510,8 @@ async def _await_start(websocket: WebSocket, *, timeout_seconds: float = 20.0) -
 class TwilioMediaStreamIO:
     """Presents the browser ``VoiceIO`` interface over a Twilio Media Stream."""
 
+    expects_playback_ack = True
+
     def __init__(
         self,
         websocket: WebSocket,
@@ -534,14 +537,32 @@ class TwilioMediaStreamIO:
         self.silence_exceeded = False
         self.outcome: str | None = None
         self.assignment_generation: int | None = None
+        self.received_speech = False
+        self.confirmed_reply = False
+        self.diagnostic_digits = ""
+        self._recognized_turn = False
+        self._completed_reply = False
+        self._pending_reply = False
         self._mark_counter = 0
         self._send_lock = asyncio.Lock()
         # Twilio queues outbound media, so synthesis completion is not playback
         # completion. A mark placed after the final chunk is echoed once the
         # carrier reaches it; only then is it safe to close the media socket.
-        self._drain_mark: tuple[str, asyncio.Event] | None = None
+        # The mark carries the reply's playback id so a delayed echo cannot be
+        # mistaken for a later reply.
+        self._drain_mark: tuple[str, str | None, asyncio.Event] | None = None
         self._queued_audio_seconds = 0.0
         self._pending_playback_seconds = 0.0
+        self._current_playback_id: str | None = None
+        self._estimated_playback_end: float | None = None
+        self._playback_finished_at: float | None = None
+        # Browser-shaped playback acknowledgments generated from Twilio marks.
+        # ``receive`` returns them to the gateway like a browser would.
+        self._pending_acks: deque[dict[str, Any]] = deque()
+        # Wake ``receive`` when an ack is queued outside the reader path without
+        # cancelling an in-flight websocket read (which could drop a frame).
+        self._ack_event = asyncio.Event()
+        self._receive_task: asyncio.Task | None = None
 
     @property
     def playback_drain_timeout_seconds(self) -> float:
@@ -556,7 +577,30 @@ class TwilioMediaStreamIO:
 
     async def receive(self) -> dict[str, Any]:
         while True:
-            message = await self._websocket.receive()
+            self._ack_event.clear()
+            if self._pending_acks:
+                return {
+                    "type": "websocket.receive",
+                    "text": json.dumps(self._pending_acks.popleft()),
+                }
+            if self._receive_task is None:
+                self._receive_task = asyncio.create_task(self._websocket.receive())
+            task = self._receive_task
+            ack_wait = asyncio.create_task(self._ack_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {task, ack_wait}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                ack_wait.cancel()
+            if task not in done:
+                # An acknowledgment was queued while the carrier was silent;
+                # return it without cancelling the pending websocket read.
+                continue
+            self._receive_task = None
+            if task.cancelled():
+                return {"type": "websocket.disconnect"}
+            message = task.result()
             if message.get("type") == "websocket.disconnect":
                 self.outcome = self.outcome or "disconnect"
                 return {"type": "websocket.disconnect"}
@@ -577,11 +621,14 @@ class TwilioMediaStreamIO:
                     # energy gate tracks audible input separately from packet arrival.
                     samples = memoryview(pcm).cast("h")
                     if samples and sum(value * value for value in samples) / len(samples) > 250**2:
+                        self.received_speech = True
                         self.last_inbound_at = time.monotonic()
                     return {"type": "websocket.receive", "bytes": pcm}
                 continue
             if event == "dtmf":
                 digit = str((payload.get("dtmf") or {}).get("digit", ""))
+                if digit in ALLOWED_DTMF and len(self.diagnostic_digits) < MAX_DTMF_DIGITS:
+                    self.diagnostic_digits += digit
                 if self.on_dtmf is not None:
                     self.on_dtmf(digit)
                 continue
@@ -614,7 +661,6 @@ class TwilioMediaStreamIO:
     async def send_bytes(self, data: bytes) -> None:
         if self.closed or not data:
             return
-        self._queued_audio_seconds += len(data) / (self.sample_rate * 2)
         await self._send_mulaw(self._encoder.encode(data, sample_rate=self.sample_rate))
 
     async def _send_mulaw(self, payload: bytes) -> None:
@@ -629,22 +675,48 @@ class TwilioMediaStreamIO:
                     "media": {"payload": base64.b64encode(chunk).decode("ascii")},
                 }
             )
+            if self.closed:
+                return
+            duration = len(chunk) / TWILIO_SAMPLE_RATE
+            now = time.monotonic()
+            self._queued_audio_seconds += duration
+            self._estimated_playback_end = max(now, self._estimated_playback_end or now) + duration
 
     async def send_json(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
-        if event_type == "audio.interrupted":
+        if event_type == "transcript.user" and event.get("final") and event.get("text"):
+            self._recognized_turn = True
+        elif event_type == "assistant.completed" and self._recognized_turn:
+            self._completed_reply = True
+            self._recognized_turn = False
+        elif event_type == "audio.interrupted":
             self._encoder.reset()
             # Stop any audio Twilio has queued for playback so stale audio
             # cannot resume after a caller barge-in or ownership loss.
+            playback_id = event.get("playback_id") or self._current_playback_id
+            played_ms = self._estimated_played_ms()
             self.playing = False
             self._queued_audio_seconds = 0.0
             self._pending_playback_seconds = 0.0
-            await self._send({"event": "clear", "streamSid": self.stream_sid})
+            self._estimated_playback_end = None
+            self._playback_finished_at = None
+            self._recognized_turn = False
+            self._completed_reply = False
+            self._pending_reply = False
             self._release_playback_mark()
+            await self._send({"event": "clear", "streamSid": self.stream_sid})
+            self._queue_ack(playback_id, "cleared", played_ms)
+            self._current_playback_id = None
         elif event_type == "audio.started":
             self._encoder.reset()
             self.playing = True
             self._queued_audio_seconds = 0.0
+            self._estimated_playback_end = None
+            self._playback_finished_at = None
+            playback_id = event.get("playback_id")
+            self._current_playback_id = (
+                playback_id if isinstance(playback_id, str) and playback_id else None
+            )
         elif event_type == "audio.completed":
             # Synthesis is complete, but Twilio still has queued media. Drain
             # the encoder's group delay first so the final syllable is not
@@ -652,13 +724,15 @@ class TwilioMediaStreamIO:
             # the carrier's playback completion signal.
             tail = self._encoder.flush()
             if tail:
-                self._queued_audio_seconds += len(tail) / TWILIO_SAMPLE_RATE
                 await self._send_mulaw(tail)
             self._pending_playback_seconds = self._queued_audio_seconds
             self._queued_audio_seconds = 0.0
+            self._pending_reply = self._completed_reply
+            self._completed_reply = False
             self._mark_counter += 1
             name = f"oneone.playback.{self._mark_counter}"
-            self._drain_mark = (name, asyncio.Event())
+            playback_id = event.get("playback_id") or self._current_playback_id
+            self._drain_mark = (name, playback_id, asyncio.Event())
             await self._send(
                 {
                     "event": "mark",
@@ -681,22 +755,59 @@ class TwilioMediaStreamIO:
             )
         # transcript/assistant events are not sent to Twilio.
 
+    def _queue_ack(
+        self, playback_id: str | None, status: str, played_ms: int
+    ) -> None:
+        if not playback_id:
+            return
+        ack: dict[str, Any] = {
+            "type": "playback",
+            "playback_id": playback_id,
+            "status": status,
+            "played_ms": max(0, played_ms),
+        }
+        # The carrier confirms completion with a mark. Clear only gives us
+        # a local estimate of how much audio reached the caller.
+        self._pending_acks.append(ack)
+        self._ack_event.set()
+
+    def _estimated_played_ms(self) -> int:
+        if self._estimated_playback_end is None:
+            return 0
+        remaining = max(0.0, self._estimated_playback_end - time.monotonic())
+        pending = self._drain_mark
+        total = (
+            self._pending_playback_seconds
+            if pending is not None and pending[1] == self._current_playback_id
+            else self._queued_audio_seconds
+        )
+        return round(max(0.0, total - remaining) * 1000)
+
     def _confirm_playback_mark(self, mark: dict[str, Any]) -> None:
         pending = self._drain_mark
         if pending is None or str(mark.get("name", "")) != pending[0]:
             return
+        if self._pending_playback_seconds > 0 and self._pending_reply:
+            self.confirmed_reply = True
+        self._pending_reply = False
         self._drain_mark = None
+        played_ms = round(self._pending_playback_seconds * 1000)
         self._pending_playback_seconds = 0.0
-        self.playing = False
-        self.last_inbound_at = time.monotonic()
-        pending[1].set()
+        if pending[1] == self._current_playback_id:
+            self.playing = False
+            self._playback_finished_at = time.monotonic()
+            self.last_inbound_at = self._playback_finished_at
+            self._current_playback_id = None
+            self._estimated_playback_end = None
+        self._queue_ack(pending[1], "finished", played_ms)
+        pending[2].set()
 
     def _release_playback_mark(self) -> None:
         pending = self._drain_mark
         if pending is None:
             return
         self._drain_mark = None
-        pending[1].set()
+        pending[2].set()
 
     async def _await_playback_drain(self) -> None:
         pending = self._drain_mark
@@ -704,11 +815,8 @@ class TwilioMediaStreamIO:
             return
         try:
             await asyncio.wait_for(
-                pending[1].wait(), timeout=self.playback_drain_timeout_seconds
+                pending[2].wait(), timeout=self.playback_drain_timeout_seconds
             )
-            # The mark is reached when the last chunk enters the carrier's
-            # player; a short tail covers the final frame's acoustic output.
-            await asyncio.sleep(PLAYBACK_TAIL_SECONDS)
         except TimeoutError:
             logger.info(
                 "Carrier playback drain timed out call=%s queued_ms=%s",
@@ -733,16 +841,22 @@ class TwilioMediaStreamIO:
             self._release_playback_mark()
 
     async def finish_playback(self, *, pump_receive: bool = False) -> None:
-        """Wait for the carrier to reach the final playback mark."""
-        if self._drain_mark is None:
-            return
-        pump = asyncio.create_task(self._pump_playback_marks()) if pump_receive else None
+        """Wait for the final mark and its acoustic tail."""
+        pump = (
+            asyncio.create_task(self._pump_playback_marks())
+            if pump_receive and self._drain_mark is not None
+            else None
+        )
         try:
             await self._await_playback_drain()
         finally:
             if pump is not None:
                 pump.cancel()
                 await asyncio.gather(pump, return_exceptions=True)
+        if self._playback_finished_at is not None and not self.closed:
+            remaining = self._playback_finished_at + PLAYBACK_TAIL_SECONDS - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
 
     async def _send(self, payload: dict[str, Any]) -> None:
         if self.closed:
@@ -758,6 +872,9 @@ class TwilioMediaStreamIO:
         if self.closed:
             return
         self.closed = True
+        if self._receive_task is not None:
+            self._receive_task.cancel()
+            self._receive_task = None
         try:
             await self._websocket.close(code=code)
         except Exception:  # noqa: BLE001 - closing an already-closed socket is fine
@@ -801,7 +918,13 @@ async def _monitor(io: TwilioMediaStreamIO) -> None:
 
 
 def finalize_carrier_call(
-    engine: Engine, target: MediaTarget, *, outcome: str, generation: int | None = None
+    engine: Engine,
+    target: MediaTarget,
+    *,
+    outcome: str,
+    generation: int | None = None,
+    diagnostic_digits: str = "",
+    audio_exchanged: bool = False,
 ) -> None:
     """Persist the final carrier-call state and end the runtime session once."""
 
@@ -830,7 +953,13 @@ def finalize_carrier_call(
                     )
                 call.ended_at = ended
                 session.add(call)
-            runtime = session.get(RuntimeSession, target.session_id)
+            if call is not None and diagnostic_digits:
+                from app.installation_diagnostics import record_result
+
+                record_result(
+                    session, call=call, runtime=runtime, digits=diagnostic_digits,
+                    audio_exchanged=audio_exchanged, outcome=outcome,
+                )
             if runtime is not None and runtime.status == "active":
                 end_session(session, runtime, outcome=outcome)
             session.commit()
@@ -946,7 +1075,9 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
             outcome = "Completed"
         try:
             finalize_carrier_call(
-                engine, target, outcome=outcome, generation=io.assignment_generation
+                engine, target, outcome=outcome, generation=io.assignment_generation,
+                diagnostic_digits=io.diagnostic_digits,
+                audio_exchanged=io.received_speech and io.confirmed_reply,
             )
         finally:
             release_socket(target.session_id, claims.jti)

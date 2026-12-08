@@ -294,9 +294,12 @@ async def voice_session(
 
 
 def _progress(io: IO, playback_id: str, state: str, played_samples: int | None = None) -> None:
-    command = {"type": "playback.progress", "playback_id": playback_id, "state": state}
-    if played_samples is not None:
-        command["played_samples"] = played_samples
+    command = {
+        "type": "playback.progress",
+        "playback_id": playback_id,
+        "state": state,
+        "played_samples": len(io.audio) // 2 if played_samples is None else played_samples,
+    }
     io.send_control(command)
 
 

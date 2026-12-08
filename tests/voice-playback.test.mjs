@@ -200,15 +200,53 @@ test("manual stop reports stopped and never drains", () => {
   assert.ok(stopped[0].playedSamples > 0);
 });
 
-test("queue is bounded by duration and reports the overrun", () => {
-  const packets = pcmPackets(200, 960); // 4 s queued instantly
-  const { messages } = runFixture({ packets, packetMs: 0.01, drainMs: 200 });
-  const overruns = messages.filter((m) => m.type === "overrun");
-  assert.ok(overruns.length >= 1);
-  for (const overrun of overruns) {
-    assert.ok(overrun.droppedSamples > 0);
-    assert.ok(overrun.queuedSeconds <= 2.001, `queued ${overrun.queuedSeconds}s`);
+test("fast synthesis plays every sample of a five-second reply", () => {
+  const { proc, messages } = loadWorklet(48000);
+  const send = (data) => proc.port.onmessage({ data });
+  send({ type: "begin", playbackId: "burst" });
+  for (const packet of pcmPackets(250, 960, true)) {
+    send({ type: "pcm", chunk: packet.samples.buffer, rate: 48000 });
   }
+  send({ type: "finish" });
+  const output = new Float32Array(240000);
+  proc.process([], [[output]]);
+  assert.equal(output[0], 1000 / 32768);
+  assert.equal(output.at(-1), 1249 / 32768);
+  assert.equal(messages.find((event) => event.state === "drained").playedSamples, 240000);
+});
+
+test("queue overflow halts playback instead of dropping the opening words", () => {
+  const { proc, messages } = loadWorklet(48000);
+  const send = (data) => proc.port.onmessage({ data });
+  send({ type: "begin", playbackId: "burst" });
+  for (const packet of pcmPackets(800, 960)) {
+    send({ type: "pcm", chunk: packet.samples.buffer, rate: 48000 });
+  }
+  const output = new Float32Array(128);
+  proc.process([], [[output]]);
+  assert.ok(output.every((sample) => sample === 0));
+  assert.equal(messages.filter((event) => event.type === "overrun").length, 1);
+});
+
+test("a short completed reply drains before the next reply buffers", () => {
+  const { proc, messages } = loadWorklet(48000);
+  const send = (data) => proc.port.onmessage({ data });
+  const packet = (value) => ({
+    type: "pcm", chunk: new Int16Array(960).fill(value).buffer, rate: 48000,
+  });
+  send({ type: "begin", playbackId: "first" });
+  send(packet(1024));
+  send({ type: "finish" });
+  send({ type: "begin", playbackId: "next" });
+  send(packet(2048));
+  const output = new Float32Array(2048);
+  proc.process([], [[output]]);
+  assert.ok(output.slice(0, 960).every((sample) => sample === 1024 / 32768));
+  assert.ok(output.slice(960).every((sample) => sample === 0));
+  assert.equal(messages.find((event) => event.state === "drained").playbackId, "first");
+  send({ type: "finish" });
+  proc.process([], [[output]]);
+  assert.ok(output.slice(0, 960).every((sample) => sample === 2048 / 32768));
 });
 
 test("recovery fades the discontinuity instead of jumping", () => {

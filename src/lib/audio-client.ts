@@ -337,6 +337,7 @@ export function createPcmPlayer(
   const deviceRate = context.sampleRate || sampleRate;
   const loadBound = options.workletLoadBoundMs ?? WORKLET_LOAD_BOUND_MS;
   const sources = new Set<AudioBufferSourceNode>();
+  const bufferTiming = new Map<AudioBufferSourceNode, { start: number; samples: number; rate: number; epoch: number }>();
   const pending: QueuedChunk[] = [];
   let drainWaiters: Array<() => void> = [];
   let nextStart = context.currentTime;
@@ -357,6 +358,8 @@ export function createPcmPlayer(
   let replyActive = false;
   let replyReportedPlaying = false;
   let replyScheduledSamples = 0;
+  let replyPlayedSamples = 0;
+  let replyEpoch = 0;
   let resamplerCtor: VoiceResamplerCtor | null = null;
   let bridge: ResamplerBridge | null = null;
 
@@ -408,6 +411,8 @@ export function createPcmPlayer(
     replyActive = true;
     replyReportedPlaying = false;
     replyScheduledSamples = 0;
+    replyPlayedSamples = 0;
+    replyEpoch += 1;
     bridge?.reset();
     pending.length = 0;
     pendingSamples = 0;
@@ -512,6 +517,7 @@ export function createPcmPlayer(
     nextStart = startAt + buffer.duration;
     receiving = true;
     sources.add(source);
+    bufferTiming.set(source, { start: startAt, samples: pcm.length, rate: sampleRate, epoch: replyEpoch });
     replyScheduledSamples += pcm.length;
     if (!replyReportedPlaying) {
       replyReportedPlaying = true;
@@ -519,6 +525,9 @@ export function createPcmPlayer(
     }
     source.onended = () => {
       sources.delete(source);
+      const timing = bufferTiming.get(source);
+      bufferTiming.delete(source);
+      if (timing?.epoch === replyEpoch) replyPlayedSamples += timing.samples;
       settleDrain();
       if (finished && sources.size === 0 && replyActive && replyReportedPlaying) {
         replyActive = false;
@@ -598,7 +607,15 @@ export function createPcmPlayer(
     if (worklet) worklet.port.postMessage({ type: "stop" });
     revision += 1;
     workletPending = false;
+    pending.length = 0;
+    pendingSamples = 0;
+    let playedSamples = replyPlayedSamples;
+    const now = context.currentTime;
     for (const source of sources) {
+      const timing = bufferTiming.get(source);
+      if (timing?.epoch === replyEpoch) {
+        playedSamples += Math.min(timing.samples, Math.max(0, Math.floor((now - timing.start) * timing.rate)));
+      }
       try {
         source.stop();
       } catch {
@@ -606,6 +623,7 @@ export function createPcmPlayer(
       }
     }
     sources.clear();
+    bufferTiming.clear();
     nextStart = context.currentTime;
     receiving = false;
     underrun = false;
@@ -615,7 +633,7 @@ export function createPcmPlayer(
       player.onProgress?.({
         state: "stopped",
         playbackId,
-        playedSamples: replyScheduledSamples,
+        playedSamples,
         first: false,
       });
     }
@@ -675,4 +693,11 @@ export function createPcmPlayer(
   });
 
   return player;
+}
+
+export const STALE_AUDIO_BUFFER_MS = 1500;
+
+/** Convert queued outgoing audio bytes into playback time. */
+export function bufferedAudioMs(socket: WebSocket): number {
+  return socket.bufferedAmount / 32;
 }

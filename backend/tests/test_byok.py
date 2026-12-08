@@ -1,7 +1,10 @@
 import asyncio
 import json
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -13,7 +16,7 @@ from app.deepgram_audio import speech_config, stream_deepgram
 from app.models import ConnectionTicket, ProviderConnection, ProviderEvent, utcnow
 from app.provider_connections import validate_endpoint
 from app.schemas import VoiceRead
-from app.security import decrypt_secret
+from app.security import decrypt_secret, encrypt_secret
 
 AGENT = "hotel-reservation-agent"
 BASE = "/api/v1/provider-connections"
@@ -145,6 +148,42 @@ def test_connections_are_encrypted_rotatable_audited_and_scoped(client, engine, 
         ).status_code
         == 404
     )
+
+
+def test_rotation_resets_status_when_a_provider_test_commits_first(
+    client,
+    engine,
+    monkeypatch,
+    provider_http,
+):
+    record = create_connection(client)
+    connection_url = f"{BASE}/{record['id']}"
+    rotation_started, finish_rotation = Event(), Event()
+
+    def pause_encryption(value):
+        rotation_started.set()
+        assert finish_rotation.wait(timeout=15), "The provider test did not finish"
+        return encrypt_secret(value)
+
+    monkeypatch.setattr("app.provider_connections.encrypt_secret", pause_encryption)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, f"{connection_url}/rotate", json={"api_key": "new-key"})
+        try:
+            assert rotation_started.wait(timeout=15), "The provider rotation did not start"
+            tested = client.post(f"{connection_url}/test")
+            assert tested.status_code == 200, tested.text
+            assert tested.json()["status"] == "connected"
+            assert provider_http[-1].headers["authorization"] == "Bearer customer-private-key"
+        finally:
+            finish_rotation.set()
+        rotated = pending.result(timeout=15)
+
+    assert rotated.status_code == 200, rotated.text
+    assert rotated.json()["status"] == "untested"
+    with Session(engine) as session:
+        stored = session.get(ProviderConnection, record["id"])
+        assert stored.status == "untested"
+        assert decrypt_secret(stored.credentials_encrypted) == "new-key"
 
 
 def test_voice_catalog_uses_active_replacement_connection(client, monkeypatch, provider_http):
@@ -436,6 +475,7 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     break
         ws.send_bytes(b"\x00\x01" * 160)
         heard_audio = False
+        reply_id = None
         assistant_completed = False
         while True:
             raw = ws.receive()
@@ -451,7 +491,13 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
                     assert "**The pool closes**" in event["message"]["text"]
                     assert "😊" in event["message"]["text"]
                     assistant_completed = True
+                if event["type"] == "audio.started":
+                    reply_id = event["playback_id"]
+                    assert reply_id
+                    assert event["turn_id"] == "t1"
                 if event["type"] == "audio.completed" and assistant_completed:
+                    assert event["playback_id"] == reply_id
+                    assert event["turn_id"] == "t1"
                     break
         assert heard_audio
         ws.send_json({"type": "user_message", "text": "Simulate a turn failure"})
@@ -493,29 +539,102 @@ def test_deepgram_pcm_conversation_persists(client, monkeypatch, provider_http):
     assert "speech-private-key" not in json.dumps(detail)
 
 
-@pytest.mark.parametrize("interrupt_greeting", [False, True])
-def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_greeting):
+@pytest.mark.parametrize(
+    "prior_reply",
+    [
+        "none", "greeting", "generating", "pending_greeting", "delayed_ack",
+        "overdue_ack", "expired_ack", "duplicate", "echo_ack", "long_gap_long_reply",
+    ],
+)
+def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, prior_reply):
     async def exercise():
+        echo_ack = prior_reply == "echo_ack"
+        overdue_ack = prior_reply == "overdue_ack"
+        expired_ack = prior_reply == "expired_ack"
+        interrupt_greeting = echo_ack or prior_reply in {
+            "greeting", "pending_greeting", "delayed_ack", "overdue_ack", "expired_ack",
+        }
+        delayed_ack = prior_reply == "delayed_ack"
+        duplicate = prior_reply == "duplicate"
+        long_gap = prior_reply == "long_gap_long_reply"
         incoming = asyncio.Queue()
         played = []
         flushes = 0
         stt = asyncio.Queue()
+        note = None
+        audio = b"\x01\x02" * (16000 if delayed_ack or overdue_ack or long_gap else 1)
+        first_sentence = "The first sentence marks the start."
+        last_sentence = "The final sentence must stay unheard."
+        now = 100.0
+
+        def report(event, status, played_ms, *, exact=True):
+            ack = {
+                "type": "playback",
+                "playback_id": event["playback_id"],
+                "status": status,
+                "played_ms": played_ms,
+            }
+            if exact:
+                ack["position_ms"] = played_ms
+            incoming.put_nowait({
+                "type": "websocket.receive",
+                "text": json.dumps(ack),
+            })
+
+        def final_transcript(text):
+            stt.put_nowait(json.dumps({
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "channel": {"alternatives": [{"transcript": text}]},
+            }))
 
         class IO:
+            expects_playback_ack = delayed_ack or echo_ack or overdue_ack or expired_ack or long_gap
+
             async def send_json(self, event):
+                nonlocal now
                 if event["type"] == "audio.completed":
                     played.append("completed")
-                    if interrupt_greeting and flushes == 1:
-                        stt.put_nowait(json.dumps({
-                            "type": "Results",
-                            "is_final": True,
-                            "speech_final": True,
-                            "channel": {"alternatives": [{"transcript": "Bye"}]},
-                        }))
+                    if flushes == 1 and prior_reply in {"greeting", "delayed_ack", "duplicate"}:
+                        final_transcript("Bye")
+                    elif flushes == 1 and (overdue_ack or expired_ack):
+                        now += 10 if expired_ack else 2
+                        final_transcript("Bye")
+                    elif flushes == 1 and long_gap:
+                        # The first second played at t=100 and the remaining eight
+                        # start at t=108. The old deadline was t=114.
+                        now += 7
+                        final_transcript("Bye")
+                    elif echo_ack and flushes == 1:
+                        report(event, "finished", 1)
+                        incoming.put_nowait(
+                            {"type": "websocket.receive", "text": '{"type":"ping"}'}
+                        )
+                    elif self.expects_playback_ack and flushes == 2:
+                        report(event, "finished", 1000)
                 elif event["type"] == "audio.interrupted":
                     played.append("interrupted")
+                    if delayed_ack:
+                        asyncio.get_running_loop().call_later(
+                            0.02, report, event, "cleared", 400
+                        )
+                    elif overdue_ack:
+                        report(event, "cleared", 1000, exact=False)
+                    elif long_gap:
+                        report(event, "cleared", 8000)
+                elif event["type"] == "audio.started" and duplicate and flushes == 1:
+                    final_transcript("First request")
+                    await asyncio.sleep(0.01)  # Let recognition process the replay mid-synthesis.
+                elif event["type"] == "pong" and echo_ack:
+                    # The acknowledgment was processed before recognition delivers the echo.
+                    final_transcript("Second phrase")
+                    final_transcript("Bye")
 
             async def send_bytes(self, data):
+                nonlocal now
+                if long_gap and not played:
+                    now += 8
                 played.append(data)
 
             async def receive(self):
@@ -528,7 +647,12 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
                     incoming.put_nowait(
                         {
                             "type": "websocket.receive",
-                            "text": '{"type":"user_message","text":"Bye"}',
+                            "text": json.dumps({
+                                "type": "user_message",
+                                "text": "First request"
+                                if prior_reply in {"generating", "duplicate", "long_gap_long_reply"}
+                                else "Bye",
+                            }),
                         }
                     )
 
@@ -547,18 +671,41 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
             async def send(self, raw):
                 nonlocal flushes
                 kind = json.loads(raw)["type"]
-                assert kind != "Interrupt", "Raw voice activity must not interrupt synthesis"
+                if kind == "Interrupt":
+                    assert prior_reply == "pending_greeting"
+                    self.queue.put_nowait('{"type":"SpeechInterrupted"}')
                 if kind == "Flush":
                     flushes += 1
+                    if prior_reply == "pending_greeting" and flushes == 1:
+                        final_transcript("Bye")
+                        return  # The greeting is buffered in TTS. No audio has arrived yet.
                     if interrupt_greeting and flushes == 1:
                         stt.put_nowait('{"type":"SpeechStarted"}')
                     self.queue.put_nowait('{"type":"Flushed"}')
                     # Give the receive task a chance to process Flushed before audio arrives.
                     await asyncio.sleep(0.01)
-                    self.queue.put_nowait(b"\x01\x02")
+                    self.queue.put_nowait(audio)
+                    if long_gap and flushes == 1:
+                        self.queue.put_nowait(audio * 8)
                     self.queue.put_nowait('{"type":"SpeechMetadata"}')
 
-        async def events(*_args, **_kwargs):
+        async def events(_engine, _session_id, _workspace_id, text, **kwargs):
+            nonlocal note
+            if text == "First request":
+                if long_gap:
+                    for piece in [first_sentence, "A middle sentence. " * 130, last_sentence]:
+                        yield {"type": "assistant.delta", "text": piece + " "}
+                    yield {"type": "assistant.completed", "session_status": "active"}
+                    return
+                if duplicate:
+                    yield {"type": "assistant.delta", "text": "The first answer."}
+                    yield {"type": "assistant.completed", "session_status": "active"}
+                    return
+                final_transcript("Bye")
+                await asyncio.Future()  # Simulate generation that has produced no audio yet.
+                pytest.fail("The caller's correction must cancel this turn")
+            assert text == "Bye"
+            note = kwargs["delivery_note"]
             yield {"type": "assistant.delta", "text": "Thanks. "}
             yield {"type": "assistant.delta", "text": "Goodbye."}
             yield {"type": "assistant.completed", "session_status": "ended"}
@@ -566,7 +713,11 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
         monkeypatch.setattr("app.deepgram_audio.connect", Socket)
         monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
         monkeypatch.setattr("app.deepgram_audio.build_silero_gate", lambda: None)
-        transcript = [{"role": "agent", "text": "Hello"}] if interrupt_greeting else []
+        if overdue_ack or expired_ack or long_gap:
+            monkeypatch.setattr("app.deepgram_audio.time", SimpleNamespace(monotonic=lambda: now))
+        transcript = (
+            [{"role": "agent", "text": "Hello. Second phrase."}] if interrupt_greeting else []
+        )
         monkeypatch.setattr(
             "app.deepgram_audio.load_payload",
             lambda *_: {"transcript": transcript, "turn_count": 0},
@@ -579,10 +730,30 @@ def test_flux_terminal_reply_waits_for_speech_metadata(monkeypatch, interrupt_gr
             timeout=2,
         )
         assert close.reason == "ended"
-        expected = [b"\x01\x02", "completed"]
-        if interrupt_greeting:
+        expected = [audio, "completed"]
+        if prior_reply == "pending_greeting":
+            assert flushes == 2
+            assert played == ["interrupted", "completed", *expected]
+            assert "before any complete phrase played" in note
+        elif long_gap:
+            assert flushes == 2
+            assert played == [*([audio] * 9), "completed", "interrupted", *expected]
+            assert f'heard up to: "{first_sentence}' in note
+            assert last_sentence not in note
+        elif echo_ack or expired_ack:
+            assert flushes == 2
+            assert played == [*expected, *expected]
+        elif interrupt_greeting or duplicate:
             assert flushes == 2
             assert played == [*expected, "interrupted", *expected]
+            if delayed_ack:
+                assert 'heard up to: "Hello."' in note
+                assert "Second phrase" not in note
+            elif overdue_ack:
+                assert "The portion heard is unknown" in note
+        elif prior_reply == "generating":
+            assert flushes == 1
+            assert played == ["interrupted", *expected]
         else:
             assert flushes == 1
             assert played == expected

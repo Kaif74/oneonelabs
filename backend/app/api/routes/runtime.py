@@ -597,6 +597,11 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
                 await pipeline.interrupt(
                     request_id if isinstance(request_id, str) and len(request_id) <= 64 else None
                 )
+            elif command_type == "playback":
+                # Per-reply playback completion from the browser. The local
+                # pipeline does not gate teardown on these acknowledgments, but
+                # accepting them keeps the protocol identical to the worker path.
+                pass
             elif command_type == "end":
                 ended = await run_in_threadpool(
                     _end_for_websocket, engine, session_id, workspace_id, command.get("outcome")
@@ -609,7 +614,7 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
                         "type": "error",
                         "detail": (
                             "Unknown audio message type. Send PCM16 bytes, 'user_message', "
-                            "'interrupt', 'end', or 'ping'."
+                            "'interrupt', 'playback', 'end', or 'ping'."
                         ),
                     }
                 )

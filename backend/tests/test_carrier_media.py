@@ -15,6 +15,7 @@ import hmac
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ from app.models import (
     Call,
     CarrierConnection,
     CarrierNumber,
+    InstallationDiagnosticAttempt,
     PhoneNumber,
     RuntimeSession,
 )
@@ -461,6 +463,60 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
     assert any(item.get("role") == "dtmf" for item in conversation.transcript)
 
 
+@pytest.mark.parametrize("reply_played", [False, True])
+def test_diagnostic_requires_a_carrier_acknowledged_reply(
+    client: TestClient, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+    reply_played,
+):
+    from app.installation_diagnostics import start_attempt
+
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        attempt = start_attempt(
+            session, workspace_id=WORKSPACE_ID, number_id="pn_01", agent_id=AGENT_ID,
+            release_id="rel_media",
+        )
+        keypad_code = f"#{attempt.challenge}#"
+    call_sid = "CA_diagnostic_media"
+    result, token = _create_bound_call(engine, twilio_number, call_sid=call_sid)
+
+    async def fake_stream(io, _engine, session_id, workspace_id, _config):
+        assert (await io.receive())["bytes"]
+        with TenantSession(engine, workspace_id=workspace_id) as session:
+            runtime = session.get(RuntimeSession, session_id)
+            runtime.turn_count = 1
+            session.commit()
+        await io.send_json({"type": "audio.started"})
+        await io.send_bytes(b"\x00\x10" * 320)
+        if reply_played:
+            await io.send_json({"type": "transcript.user", "text": "Hello", "final": True})
+            await io.send_json({"type": "assistant.completed"})
+        await io.send_json({"type": "audio.completed"})
+        await io.receive()
+
+    monkeypatch.setattr(carrier_media, "speech_config", lambda *_: {"key": "k", "voice": "v"})
+    monkeypatch.setattr(carrier_media, "stream_deepgram", fake_stream)
+
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
+        ws.send_json(_start_message(token, call_sid=call_sid, call_id=result.call.id))
+        for digit in keypad_code:
+            ws.send_json({"event": "dtmf", "dtmf": {"digit": digit}})
+        inbound = base64.b64encode(b"\xaf" * 160).decode("ascii")
+        ws.send_json({"event": "media", "media": {"track": "inbound", "payload": inbound}})
+        assert ws.receive_json()["event"] == "media"
+        # The encoder flushes its filter tail ahead of the carrier mark.
+        assert ws.receive_json()["event"] == "media"
+        mark = ws.receive_json()
+        assert mark["event"] == "mark"
+        ws.send_json(mark)
+        ws.send_json({"event": "stop"})
+        assert ws.receive()["type"] == "websocket.close"
+
+    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
+        attempt = session.get(InstallationDiagnosticAttempt, WORKSPACE_ID)
+        assert attempt.call_id == result.call.id
+        assert attempt.result == ("passed" if reply_played else "media_incomplete")
+
+
 def test_carrier_stream_rejects_bad_authorization(
     client: TestClient, engine, twilio_number, published_media_agent, media_settings
 ):
@@ -698,6 +754,40 @@ def test_terminal_hangup_waits_for_the_final_playback_mark():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("worker_enabled", [False, True])
+def test_terminal_hangup_preserves_the_tail_after_a_confirmed_mark(monkeypatch, worker_enabled):
+    async def run():
+        now = 100.0
+        sleeps = []
+        socket = _MarkSocket()
+        io = _media_io(socket)
+
+        async def sleep(delay):
+            nonlocal now
+            assert not socket.closed
+            sleeps.append(delay)
+            now += delay
+
+        monkeypatch.setattr(carrier_media, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(carrier_media.asyncio, "sleep", sleep)
+        await io.send_json({"type": "audio.started", "playback_id": "pb1"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb1"})
+        io._confirm_playback_mark(socket.sent[-1]["mark"])
+        assert io._drain_mark is None
+        now += 0.05  # Time already spent relaying the playback acknowledgment.
+
+        if worker_enabled:
+            await io.send_json({"type": "session.ended"})
+        await io.finish_playback(pump_receive=True)
+        if not worker_enabled:
+            await io.close()
+        assert sleeps == pytest.approx([0.1])
+        assert socket.closed
+
+    asyncio.run(run())
+
+
 def test_barge_in_clear_releases_the_terminal_playback_drain():
     import asyncio
     import time
@@ -720,6 +810,166 @@ def test_barge_in_clear_releases_the_terminal_playback_drain():
         )
         assert time.monotonic() - started < 1
         assert socket.closed is True
+
+    asyncio.run(run())
+
+
+def test_carrier_mark_acknowledges_the_reply_id_that_finished():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb4"})
+        await io.send_bytes(b"\x00\x10" * 1600)  # 100 ms at 16 kHz mono PCM16.
+        await io.send_json({"type": "audio.completed", "playback_id": "pb4"})
+
+        mark = socket.sent[-1]
+        assert mark["event"] == "mark"
+        assert io._drain_mark is not None
+        assert io._drain_mark[1] == "pb4"
+
+        reader = asyncio.create_task(io.receive())
+        await socket.incoming.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"event": "mark", "mark": {"name": mark["mark"]["name"]}}
+                ),
+            }
+        )
+        message = await asyncio.wait_for(reader, timeout=2)
+        ack = json.loads(message["text"])
+        media_samples = sum(
+            len(base64.b64decode(event["media"]["payload"]))
+            for event in socket.sent
+            if event["event"] == "media"
+        )
+        assert ack == {
+            "type": "playback",
+            "playback_id": "pb4",
+            "status": "finished",
+            "played_ms": round(media_samples / 8),
+        }
+
+    asyncio.run(run())
+
+
+def test_carrier_clear_acknowledges_the_interrupted_reply(monkeypatch):
+    import asyncio
+
+    async def run():
+        now = 100.0
+        monkeypatch.setattr(carrier_media, "time", SimpleNamespace(monotonic=lambda: now))
+
+        class ClearEchoSocket(_MarkSocket):
+            async def send_text(self, data):
+                await super().send_text(data)
+                if self.sent[-1]["event"] == "clear":
+                    mark = next(event["mark"] for event in self.sent if event["event"] == "mark")
+                    io._confirm_playback_mark(mark)
+
+        socket = ClearEchoSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb5"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        now += 0.4  # A synthesis gap leaves the carrier's queue empty.
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb5"})
+        now += 0.01
+        await io.send_json({"type": "audio.interrupted", "playback_id": "pb5"})
+
+        message = await asyncio.wait_for(io.receive(), timeout=2)
+        ack = json.loads(message["text"])
+        assert ack["type"] == "playback"
+        assert ack["playback_id"] == "pb5"
+        assert ack["status"] == "cleared"
+        assert ack["played_ms"] == 110
+        assert "position_ms" not in ack
+        assert "clear" in [event["event"] for event in socket.sent]
+
+    asyncio.run(run())
+
+
+def test_delayed_carrier_mark_preserves_newer_playback(monkeypatch):
+    async def run():
+        now = 100.0
+        monkeypatch.setattr(carrier_media, "time", SimpleNamespace(monotonic=lambda: now))
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "old"})
+        await io.send_bytes(b"\x00\x10" * 16000)
+        await io.send_json({"type": "audio.completed", "playback_id": "old"})
+        old_mark = socket.sent[-1]["mark"]
+
+        await io.send_json({"type": "audio.started", "playback_id": "new"})
+        assert io._estimated_played_ms() == 0
+        await io.send_bytes(b"\x00\x10" * 16000)
+        now += 0.05
+        io._confirm_playback_mark(old_mark)
+        finished = json.loads((await asyncio.wait_for(io.receive(), timeout=2))["text"])
+        assert finished["playback_id"] == "old"
+        assert finished["status"] == "finished"
+        assert io.playing
+
+        await io.send_json({"type": "audio.interrupted", "playback_id": "new"})
+        cleared = json.loads((await asyncio.wait_for(io.receive(), timeout=2))["text"])
+        assert cleared["playback_id"] == "new"
+        assert cleared["status"] == "cleared"
+        assert cleared["played_ms"] == 50
+        assert "position_ms" not in cleared
+
+    asyncio.run(run())
+
+
+def test_carrier_clear_ack_wakes_a_blocked_receive():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb7"})
+
+        reader = asyncio.create_task(io.receive())
+        await asyncio.sleep(0)
+        await io.send_json({"type": "audio.interrupted", "playback_id": "pb7"})
+        message = await asyncio.wait_for(reader, timeout=2)
+        ack = json.loads(message["text"])
+        assert ack["playback_id"] == "pb7"
+        assert ack["status"] == "cleared"
+
+        # The in-flight websocket read survives the ack wake-up.
+        await socket.incoming.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"event": "stop"}),
+            }
+        )
+        message = await asyncio.wait_for(io.receive(), timeout=2)
+        assert json.loads(message["text"]) == {"type": "end"}
+
+    asyncio.run(run())
+
+
+def test_carrier_ignores_a_mark_for_an_unknown_reply():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb6"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb6"})
+        assert io._drain_mark is not None
+
+        io._confirm_playback_mark({"name": "oneone.playback.999"})
+        assert io._drain_mark is not None
+        assert len(io._pending_acks) == 0
+
+        pending = io._drain_mark
+        io._confirm_playback_mark({"name": pending[0]})
+        assert io._drain_mark is None
+        assert io._pending_acks[-1]["playback_id"] == "pb6"
 
     asyncio.run(run())
 

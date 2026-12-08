@@ -14,6 +14,8 @@ import json
 import time
 from contextlib import asynccontextmanager
 
+import pytest
+
 from app.deepgram_audio import (
     _accept_played_samples,
     _reply_outstanding,
@@ -552,26 +554,38 @@ def test_unknown_playback_id_is_ignored(monkeypatch):
     asyncio.run(run())
 
 
-def test_duplicate_final_does_not_start_a_second_turn(monkeypatch):
+@pytest.mark.parametrize("stt_model", ["nova-3", "flux-general-en"])
+def test_duplicate_final_keeps_active_reply_and_new_utterance_is_admitted(monkeypatch, stt_model):
     async def run():
-        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
-            await _start_turn(io)
-            started = await _finished_reply(io, 0)
-            _progress(io, started["playback_id"], "drained")
+        async with voice_session(monkeypatch, stt_model=stt_model) as (fake, io):
+            text = "cancel my booking"
+            if stt_model.startswith("flux"):
+                start = {"type": "TurnInfo", "event": "StartOfTurn"}
+                final = {"type": "TurnInfo", "event": "EndOfTurn", "transcript": text}
+            else:
+                start = {"type": "SpeechStarted"}
+                final = {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {"alternatives": [{"transcript": text}]},
+                }
+            fake.push_stt(start)
+            fake.push_stt(final)
+            started = await _finished_reply(io)
 
-            duplicate = {
-                "type": "Results",
-                "is_final": True,
-                "speech_final": True,
-                "channel": {"alternatives": [{"transcript": "cancel my booking"}]},
-            }
-            fake.push_stt(duplicate)
-            fake.push_stt(duplicate)
-            await io.wait_until(
-                lambda: len(io.typed("assistant.started")) >= 2, label="first follow-up"
-            )
-            await asyncio.sleep(0.3)
-            assert len(io.typed("assistant.started")) == 2
+            # Replay the final once the response is already playing.
+            fake.push_stt(final)
+            await asyncio.sleep(0.1)
+            assert not io.typed("audio.interrupted")
+            assert len(io.typed("assistant.started")) == 1
+
+            # The same words after a fresh onset are a new caller turn.
+            fake.push_stt(start)
+            fake.push_stt(final)
+            await io.wait_until(lambda: len(io.typed("assistant.started")) == 2)
+            assert io.typed("audio.interrupted")[-1]["playback_id"] == started["playback_id"]
+            assert [event["text"] for event in io.typed("transcript.user")] == [text, text]
 
     asyncio.run(run())
 

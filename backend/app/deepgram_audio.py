@@ -38,6 +38,7 @@ from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
 from app.voice_barge_in import delivery_note
 from app.voice_readiness import preview_readiness
+from app.voice_turns import VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
 _AURA_FLUSH_LIMIT = 20
@@ -94,8 +95,6 @@ _CALLER_LEAD_SECONDS = 0.15
 # Bounded fallback when a client never acknowledges playback: assume the queued
 # audio finishes within its own duration plus this margin.
 _PLAYBACK_TAIL_MARGIN_SECONDS = 0.75
-# Ignore a repeated final that arrives this soon after an identical one.
-_DUPLICATE_FINAL_SECONDS = 1.5
 # Acknowledged counts may not regress and may not grow faster than this multiple
 # of real time; impossible counts are dropped instead of corrupting turn state.
 _PROGRESS_RATE_SLACK = 3.0
@@ -348,7 +347,6 @@ async def stream_deepgram(
     or ``cancelled``. The caller owns database finalization and WebSocket close.
     """
     lock = asyncio.Lock()
-    turns: asyncio.Queue[str] = asyncio.Queue(maxsize=2)
     turn_task: asyncio.Task | None = None
     tasks: list[asyncio.Task] = []
     suppress_audio = False
@@ -379,10 +377,10 @@ async def stream_deepgram(
     previous_reply: _ReplyState | None = None
     speech_active = False
     speech_started_at: float | None = None
-    recent_final: tuple[str, float] | None = None
     # PCM can queue while Silero and the provider connections initialize.
     transport_started = time.monotonic()
     settings = get_settings()
+    turns = VoiceTurnQueue(maxsize=settings.voice_turn_queue_size)
     stt_model = config.get("model", "nova-3")
     flux_stt = stt_model in FLUX_STT_MODELS
     gate = None if flux_stt else await asyncio.to_thread(build_silero_gate)
@@ -448,23 +446,6 @@ async def stream_deepgram(
         nonlocal speech_active, speech_started_at
         speech_active = False
         speech_started_at = None
-
-    def queue_turn(text: str) -> bool:
-        """Queue one caller turn, ignoring an immediately repeated final."""
-
-        nonlocal recent_final
-        now = time.monotonic()
-        if (
-            recent_final is not None
-            and recent_final[0] == text
-            and now - recent_final[1] < _DUPLICATE_FINAL_SECONDS
-        ):
-            return False
-        if turns.full():
-            raise ValueError("Voice turn queue is full")
-        recent_final = (text, now)
-        turns.put_nowait(text)
-        return True
 
     def transcript_is_echo(text: str) -> bool:
         return _transcript_is_echo(
@@ -770,15 +751,23 @@ async def stream_deepgram(
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                             raise ValueError("Invalid caller text")
                         await interrupt()
-                        if turns.full():
-                            raise ValueError("Voice turn queue is full")
-                        turns.put_nowait(text.strip())
+                        turns.admit(text, new_utterance=True)
 
             async def receive_stt():
                 nonlocal speech_active, speech_started_at
                 segments: list[str] = []
                 previous_words: list[str] = []
                 interim_barge_in = False
+                new_utterance = False
+
+                async def admit_final(text: str) -> None:
+                    # Provider replays must have no playback side effects.
+                    if not text or turns.is_duplicate(text, new_utterance=new_utterance):
+                        return
+                    if not interim_barge_in:
+                        await interrupt()
+                    turns.admit(text, new_utterance=new_utterance)
+
                 async for raw in stt:
                     event = json.loads(raw)
                     kind = event.get("type")
@@ -790,25 +779,20 @@ async def stream_deepgram(
                             text = text.strip() if isinstance(text, str) else ""
                             if len(text) > 4000:
                                 raise ValueError("Caller utterance too large")
-                            if text and event.get("event") == "StartOfTurn":
-                                if transcript_is_echo(text):
-                                    interim_barge_in = False
-                                else:
+                            if event.get("event") == "StartOfTurn":
+                                new_utterance = True
+                                interim_barge_in = False
+                                if text and not transcript_is_echo(text):
                                     interim_barge_in = await interrupt()
                             elif event.get("event") == "EndOfTurn":
-                                if text:
-                                    if transcript_is_echo(text):
-                                        # The microphone is re-hearing the agent;
-                                        # neither stop the reply nor start a turn.
-                                        pass
-                                    else:
-                                        if not interim_barge_in:
-                                            await interrupt()
-                                        queue_turn(text)
+                                if text and not transcript_is_echo(text):
+                                    await admit_final(text)
                                 interim_barge_in = False
+                                new_utterance = False
                         continue
                     if kind == "SpeechStarted":
                         note_speech_start()
+                        new_utterance = True
                     elif kind == "Results":
                         alternatives = event.get("channel", {}).get("alternatives", [])
                         text = alternatives[0].get("transcript") if alternatives else None
@@ -829,24 +813,22 @@ async def stream_deepgram(
                             continue
                         previous_words = []
                         if text and not transcript_is_echo(text):
-                            if not segments and not interim_barge_in:
-                                await interrupt()
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
                         if event.get("speech_final") or event.get("from_finalize"):
-                            if segments:
-                                queue_turn(" ".join(segments))
-                                segments.clear()
+                            await admit_final(" ".join(segments))
+                            segments.clear()
                             note_speech_end()
                             interim_barge_in = False
+                            new_utterance = False
                     elif kind == "UtteranceEnd":
-                        if segments:
-                            queue_turn(" ".join(segments))
-                            segments.clear()
+                        await admit_final(" ".join(segments))
+                        segments.clear()
                         note_speech_end()
                         previous_words = []
                         interim_barge_in = False
+                        new_utterance = False
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")

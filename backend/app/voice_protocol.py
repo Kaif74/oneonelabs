@@ -99,7 +99,7 @@ class AudioReady(VoiceMessage):
     worker_pid: int = Field(ge=1)
     # Server capability advertisement: the reply path can consume
     # ``playback.progress``. Absent on older workers means feedback is disabled.
-    playback_feedback: bool = False
+    playback_feedback: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class TranscriptUser(VoiceMessage):

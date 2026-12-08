@@ -418,10 +418,21 @@ export function AgentPreviewProvider({
             );
           }
         }
-        if (!playbackFeedbackRef.current) return;
         const socket = socketRef.current;
         if (socket?.readyState !== WebSocket.OPEN) return;
         if (!progress.playbackId) return;
+        if (!playbackFeedbackRef.current) {
+          if (progress.state === "playing") return;
+          const playedMs = Math.round(progress.playedSamples * 1000 / player.diagnostics().sourceRate);
+          socket.send(JSON.stringify({
+            type: "playback",
+            playback_id: progress.playbackId,
+            status: progress.state === "drained" ? "finished" : "cleared",
+            played_ms: playedMs,
+            ...(progress.state === "stopped" ? { position_ms: playedMs } : {}),
+          }));
+          return;
+        }
         socket.send(
           JSON.stringify({
             type: "playback.progress",

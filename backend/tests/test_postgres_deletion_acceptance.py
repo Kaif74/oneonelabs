@@ -23,7 +23,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm.exc import ObjectDeletedError
 from sqlmodel import Session, create_engine, select
 
@@ -1119,6 +1119,46 @@ def test_postgres_webhook_purge_discards_pre_cutoff_work_and_delivers_new_events
     )
     assert delivered["status"] == JOB_SUCCEEDED
     assert len(sends) == 1
+
+
+def test_postgres_webhook_purge_locks_jobs_before_counting_in_flight_work(
+    pg_env, monkeypatch
+) -> None:
+    engine = pg_env.engine
+    workspace_id = pg_env.workspace_id
+    _add_endpoint(engine, workspace_id, f"wh_claim_race_{pg_env.suffix}")
+    result = _enqueue_webhook(engine, workspace_id, f"evt_claim_race_{pg_env.suffix}",
+                              now=WEBHOOK_NOW)
+    job_id = result.job_ids[0]
+    delete_rows = data_routes._delete_rows
+    checked = False
+
+    def check_claim_after_classification(session, model, *criteria):
+        nonlocal checked
+        if model is WebhookDeliveryAttempt:
+            with TenantSession(engine, workspace_id=workspace_id) as claimant:
+                claimant.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                with pytest.raises(OperationalError) as blocked:
+                    claim_delivery_job(
+                        claimant, job_id=job_id, workspace_id=workspace_id,
+                        worker_id="pg-webhook-worker", now=WEBHOOK_NOW,
+                    )
+                assert blocked.value.orig.sqlstate == "55P03"
+            checked = True
+        return delete_rows(session, model, *criteria)
+
+    monkeypatch.setattr(data_routes, "_delete_rows", check_claim_after_classification)
+    monkeypatch.setattr(data_routes, "utcnow", lambda: PURGE_NOW)
+    response = pg_env.client.post(
+        "/api/v1/data/purge",
+        json={"confirmation": pg_env.workspace_name, "scope": "all"},
+    )
+    assert response.status_code == 200, response.text
+    assert checked
+    assert response.json()["deleted"]["webhook_delivery_jobs"] == 1
+    assert response.json()["dispositions"].get("webhook_in_flight", 0) == 0
+    with TenantSession(engine, workspace_id=workspace_id) as session:
+        assert session.get(WebhookDeliveryJob, job_id) is None
 
 
 def test_postgres_in_flight_webhook_send_is_exposed_and_stale_after_purge(

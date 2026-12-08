@@ -569,10 +569,10 @@ async def stream_deepgram(
                 ready_event["worker_pid"] = os.getpid()
             await emit(ready_event)
 
-            async def announce_audio_completed():
+            async def announce_audio_completed(*, cancelled: bool = False):
                 nonlocal speaking
                 speaking = False
-                if current_reply is not None:
+                if current_reply is not None and not cancelled:
                     current_reply.completed = True
                 event: dict = {"type": "audio.completed", "generation": reply_generation}
                 if current_reply is not None:
@@ -929,7 +929,7 @@ async def stream_deepgram(
                         suppress_audio = False
                         pending_flushes = 0
                         unflushed_tts = False
-                        await announce_audio_completed()
+                        await announce_audio_completed(cancelled=True)
                         interrupt_done.set()
                     elif kind == "Error":
                         raise RuntimeError("Speech synthesis failed")

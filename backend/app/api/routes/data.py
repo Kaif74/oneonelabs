@@ -130,8 +130,8 @@ def export_workspace_data(
     )
 
 
-def _delete_rows(session: TenantSession, model: Any) -> int:
-    rows = session.exec(select(model)).all()
+def _delete_rows(session: TenantSession, model: Any, *criteria: Any) -> int:
+    rows = session.exec(select(model).where(*criteria)).all()
     for row in rows:
         session.delete(row)
     return len(rows)
@@ -500,13 +500,23 @@ def _purge_all(
     # key into dispositions so it is not counted as a deleted row. Attempt
     # history is removed before the jobs it points at, and endpoint
     # configuration is deliberately preserved.
-    deleted["webhook_in_flight"] = len(
-        session.exec(
-            select(WebhookDeliveryJob).where(WebhookDeliveryJob.status == JOB_RUNNING)
-        ).all()
+    # Claim and finalization also lock the job before touching attempts. Once
+    # these locks are held, classify and delete the same set of jobs.
+    webhook_jobs = session.exec(
+        select(WebhookDeliveryJob)
+        .order_by(WebhookDeliveryJob.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    deleted["webhook_in_flight"] = sum(job.status == JOB_RUNNING for job in webhook_jobs)
+    deleted["webhook_delivery_attempts"] = _delete_rows(
+        session,
+        WebhookDeliveryAttempt,
+        WebhookDeliveryAttempt.job_id.in_([job.id for job in webhook_jobs]),
     )
-    deleted["webhook_delivery_attempts"] = _delete_rows(session, WebhookDeliveryAttempt)
-    deleted["webhook_delivery_jobs"] = _delete_rows(session, WebhookDeliveryJob)
+    for job in webhook_jobs:
+        session.delete(job)
+    deleted["webhook_delivery_jobs"] = len(webhook_jobs)
 
     # Customer activity that is not part of the narrower scopes.
     for key, model in (

@@ -169,6 +169,7 @@ async def relay_voice_session(
                     "Authorization": f"Bearer {settings.voice_worker_secret}",
                     "X-OneOne-Voice-Proof": proof,
                     "X-OneOne-Output-Rate": str(output_rate),
+                    "X-OneOne-Playback-Feedback": "1",
                 },
                 subprotocols=[VOICE_PROTOCOL],
                 open_timeout=settings.voice_worker_connect_timeout_seconds,

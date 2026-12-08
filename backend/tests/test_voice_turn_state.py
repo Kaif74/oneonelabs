@@ -579,6 +579,35 @@ def test_duplicate_final_does_not_start_a_second_turn(monkeypatch):
 # --- cancellation -----------------------------------------------------------
 
 
+def test_cancelled_synthesis_stays_in_follow_up_context_after_all_sent_audio_played(monkeypatch):
+    notes = []
+
+    async def runner(_engine, _session_id, _workspace_id, text, **options):
+        notes.append(options.get("delivery_note"))
+        reply = "Your booking is confirmed. The door code is 1234."
+        yield {"type": "assistant.delta", "text": reply}
+        yield _completed(text, "active")
+
+    async def run():
+        async with voice_session(monkeypatch, turn_runner=runner, auto_audio=False) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(lambda: any(cmd["type"] == "Flush" for cmd in fake.commands))
+            fake.push_tts(b"\x01\x02" * 1600)
+            started = await io.wait_until(lambda: io.typed("audio.started"))
+            await io.wait_until(lambda: len(io.audio) == 3200)
+            io.send_control({"type": "interrupt", "request_id": "stop"})
+            await io.wait_until(lambda: io.typed("audio.interrupted"))
+            _progress(io, started[0]["playback_id"], "stopped", 1600)
+            await io.wait_until(lambda: io.typed("audio.completed"))
+            io.send_control({"type": "user_message", "text": "Can you repeat that?"})
+            await io.wait_until(lambda: len(notes) == 2)
+            assert notes[1] is not None
+            assert "before synthesis finished" in notes[1]
+            assert "1234" not in notes[1]
+
+    asyncio.run(run())
+
+
 def test_audio_after_cancelled_synthesis_never_reopens_playback(monkeypatch):
     runner = _reply_events("Hello there.")
 

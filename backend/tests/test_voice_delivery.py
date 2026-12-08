@@ -200,6 +200,7 @@ def test_playback_identity_round_trips_and_progress_validation():
         worker_pid=3,
     )
     assert "playback_feedback" not in message_to_event(parse_message(legacy.model_dump_json()))
+    assert "playback_feedback" not in json.loads(legacy.model_dump_json())
 
     progress = playback_progress_from_command(
         {"playback_id": "reply-1", "state": "playing", "played_samples": 9600},
@@ -224,6 +225,35 @@ def test_playback_identity_round_trips_and_progress_validation():
     ):
         with pytest.raises(VoiceProtocolError):
             playback_progress_from_command(bad, generation=3)
+
+
+@pytest.mark.parametrize("gateway_support", [False, True])
+def test_worker_only_serializes_feedback_for_a_capable_gateway(gateway_support):
+    messages = []
+
+    class Socket:
+        async def send_text(self, payload):
+            messages.append(payload)
+
+    async def run():
+        io = InternalVoiceIO(
+            Socket(), generation=1, guard=lambda: None, playback_feedback=gateway_support
+        )
+        await io.send_json({
+            "type": "audio.ready",
+            "session": {"id": "s"},
+            "worker_id": "w",
+            "worker_pid": 3,
+            "playback_feedback": True,
+        })
+
+    asyncio.run(run())
+    ready = json.loads(messages[0])
+    assert ("playback_feedback" in ready) is gateway_support
+    assert ready.get("playback_feedback", False) is gateway_support
+    assert message_to_event(parse_message(messages[0])).get(
+        "playback_feedback", False
+    ) is gateway_support
 
 
 def test_internal_io_accepts_progress_without_breaking_strict_parser():
@@ -373,6 +403,18 @@ def test_relay_drops_progress_for_older_worker_without_capability():
             assert not [
                 i for i in worker.forwarded() if i.get("type") == "playback.progress"
             ]
+            browser.push({
+                "type": "playback",
+                "playback_id": "reply-1",
+                "status": "finished",
+                "played_ms": 100,
+            })
+            await _wait_for(
+                lambda: any(item.get("type") == "playback" for item in worker.forwarded())
+            )
+            legacy_ack = next(item for item in worker.forwarded() if item["type"] == "playback")
+            assert legacy_ack["played_ms"] == 100
+            assert legacy_ack["playback_id"] == "reply-1"
             assert not task.done()
         finally:
             await _stop(task)

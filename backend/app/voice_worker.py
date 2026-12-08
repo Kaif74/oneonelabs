@@ -156,10 +156,12 @@ class InternalVoiceIO:
         generation: int,
         guard: OwnershipGuard,
         idle_timeout_seconds: float | None = None,
+        playback_feedback: bool = False,
     ):
         self.websocket = websocket
         self.generation = generation
         self.guard = guard
+        self.playback_feedback = playback_feedback
         self.idle_timeout_seconds = (
             idle_timeout_seconds
             if idle_timeout_seconds is not None
@@ -168,6 +170,8 @@ class InternalVoiceIO:
 
     async def send_json(self, event: dict) -> None:
         await asyncio.to_thread(self.guard)
+        if event.get("type") == "audio.ready" and not self.playback_feedback:
+            event = {**event, "playback_feedback": False}
         message = event_to_message(event, generation=self.generation)
         await asyncio.wait_for(self.websocket.send_text(message.model_dump_json()), timeout=5)
 
@@ -580,6 +584,7 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             generation=generation,
             guard=guard,
             idle_timeout_seconds=settings.voice_worker_idle_timeout_seconds,
+            playback_feedback=websocket.headers.get("x-oneone-playback-feedback") == "1",
         )
         from app.voice_pipeline import pipecat_turn_events
 

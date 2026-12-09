@@ -97,8 +97,11 @@ def validate_endpoint(endpoint: str, kind: str) -> str:
         )
     if kind == "speech" and endpoint.rstrip("/") != DEEPGRAM_ENDPOINT:
         raise ValueError(f"Speech connections require {DEEPGRAM_ENDPOINT}")
-    allowed = get_settings().provider_allowed_hosts
-    if parsed.hostname.lower() not in allowed:
+    settings = get_settings()
+    if (
+        not settings.provider_allow_any_host
+        and parsed.hostname.lower() not in settings.provider_allowed_hosts
+    ):
         raise ValueError("Provider host must be enabled by the deployment administrator")
     public_address(parsed.hostname)
     return endpoint.rstrip("/")

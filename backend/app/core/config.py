@@ -150,6 +150,11 @@ class Settings(BaseSettings):
         "generativelanguage.googleapis.com",
         "api.deepgram.com",
     ]
+    # Self-hosted/dev escape hatch: accept any public HTTPS provider host instead
+    # of requiring an allowlist entry. The host must still resolve to a public
+    # address and be reached over HTTPS/443, which keeps SSRF protections in
+    # place. Keep this false for managed deployments.
+    provider_allow_any_host: bool = False
     allow_installation_llm: bool = False
     allow_unpublished_agents: bool = False
     # Absolute lifetime of a runtime session, applied to every continuation path

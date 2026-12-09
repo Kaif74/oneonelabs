@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from collections.abc import AsyncIterator
 from contextvars import copy_context
@@ -9,6 +10,8 @@ from contextvars import copy_context
 from app.core.db import TenantSession
 from app.runtime import process_message, resolve_agent, resolve_runtime, voice_llm_request
 from app.voice_ownership import VoiceOwnershipLost
+
+logger = logging.getLogger("oneone.runtime_stream")
 
 _voice_turn_executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="voice-turn")
 
@@ -96,6 +99,7 @@ async def turn_events(
             pass
         except Exception:
             if not cancelled.is_set():
+                logger.exception("Agent turn failed session=%s", session_id)
                 put({"type": "error", "detail": "Agent turn failed; check provider connections"})
         finally:
             voice_llm_request.reset(token)

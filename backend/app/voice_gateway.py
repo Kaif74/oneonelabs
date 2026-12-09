@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import ExitStack
 from typing import Any
 
 from fastapi import WebSocket
@@ -13,6 +14,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from app.core.config import get_settings
+from app.telemetry import inject_trace_headers, session_ref, span
 from app.voice_auth import VoiceAuthError, sign_assignment
 from app.voice_ownership import bind_assignment, finish_assignment, generation_floor
 from app.voice_protocol import (
@@ -77,6 +79,28 @@ def _still_owner(session_id: str, worker_id: str, generation: int) -> bool:
         return True
 
 
+def _handshake_headers(
+    settings: Any,
+    *,
+    proof: str,
+    output_rate: int,
+    context: Any = None,
+) -> dict[str, str]:
+    """Build the private worker handshake headers and inject trace context.
+
+    ``context`` defaults to the current context, so a caller that builds the
+    headers while the gateway admission span is active propagates that span to
+    the worker. The browser boundary never contributes a context.
+    """
+    headers = {
+        "Authorization": f"Bearer {settings.voice_worker_secret}",
+        "X-OneOne-Voice-Proof": proof,
+        "X-OneOne-Output-Rate": str(output_rate),
+        "X-OneOne-Playback-Feedback": "1",
+    }
+    return inject_trace_headers(headers, context=context)
+
+
 async def relay_voice_session(
     websocket: WebSocket,
     engine,
@@ -97,180 +121,224 @@ async def relay_voice_session(
         return
     exclude: set[str] = set()
     last_error = "Voice worker is unavailable"
-    for _ in range(settings.voice_worker_retries + 1):
-        try:
-            workers = await asyncio.to_thread(
-                list_workers,
-                stale_after_seconds=max(5, settings.voice_worker_heartbeat_seconds * 3),
-            )
-            candidates = [
-                worker.worker_id
-                for worker in workers
-                if not worker.draining
-                and worker.active < worker.capacity
-                and worker.worker_id not in exclude
-            ]
-            admission = await asyncio.to_thread(
-                admit_voice_session,
-                session_id,
-                workspace_id,
-                workspace_limit=settings.voice_workspace_max_sessions,
-                installation_limit=settings.voice_installation_max_sessions,
-                lease_seconds=settings.voice_ownership_lease_seconds,
-                stale_after_seconds=max(5, settings.voice_worker_heartbeat_seconds * 3),
-                candidate_ids=candidates,
-                generation_floor=await asyncio.to_thread(
-                    generation_floor, engine, session_id, workspace_id
-                ),
-            )
-        except VoiceAdmissionError as exc:
-            await _browser_error(
-                websocket,
-                _admission_message(exc.reason),
-                code=(
-                    4429
-                    if exc.reason.endswith("capacity") or exc.reason == "already_owned"
-                    else 1013
-                ),
-            )
-            return
-        except VoiceRegistryUnavailable:
-            await _browser_error(websocket, "Voice capacity service is unavailable", code=1013)
-            return
-
-        try:
-            proof = sign_assignment(
-                settings.voice_worker_secret,
-                worker_id=admission.worker_id,
-                session_id=session_id,
-                workspace_id=workspace_id,
-                generation=admission.generation,
-                ttl_seconds=30,
-            )
-        except VoiceAuthError:
-            await asyncio.to_thread(
-                release_voice_session,
-                session_id,
-                admission.worker_id,
-                admission.generation,
-            )
-            await _browser_error(websocket, "Voice assignment is unavailable", code=1011)
-            return
-
-        handshake_done = False
-        try:
-            await asyncio.to_thread(bind_assignment, engine, session_id, workspace_id, admission)
-            assignment_callback = getattr(websocket, "voice_assignment_started", None)
-            if assignment_callback is not None:
-                assignment_callback(admission.generation)
-            async with connect(
-                admission.url,
-                additional_headers={
-                    "Authorization": f"Bearer {settings.voice_worker_secret}",
-                    "X-OneOne-Voice-Proof": proof,
-                    "X-OneOne-Output-Rate": str(output_rate),
-                    "X-OneOne-Playback-Feedback": "1",
-                },
-                subprotocols=[VOICE_PROTOCOL],
-                open_timeout=settings.voice_worker_connect_timeout_seconds,
-                close_timeout=5,
-                max_size=128_000,
-                max_queue=settings.voice_worker_queue_size,
-                ping_interval=10,
-                ping_timeout=20,
-                proxy=None,
-            ) as worker:
-                await asyncio.wait_for(
-                    worker.send(
-                        SessionStart(
-                            generation=admission.generation,
-                            session_id=session_id,
-                            workspace_id=workspace_id,
-                        ).model_dump_json()
-                    ),
-                    timeout=5,
+    # The browser boundary is untrusted: a browser-supplied ``traceparent`` is
+    # never extracted, so the admission span always starts a fresh trace.
+    with ExitStack() as admission_scope:
+        admission_span = admission_scope.enter_context(
+            span("voice.gateway.admission", session_ref=session_ref(session_id))
+        )
+        for attempt in range(settings.voice_worker_retries + 1):
+            try:
+                workers = await asyncio.to_thread(
+                    list_workers,
+                    stale_after_seconds=max(5, settings.voice_worker_heartbeat_seconds * 3),
                 )
-                # The worker only owns the session after it accepts. Reading the
-                # acceptance here keeps a pre-accept rejection (capacity or
-                # configuration) retryable against another worker.
-                try:
-                    raw = await asyncio.wait_for(
-                        worker.recv(),
-                        timeout=settings.voice_worker_connect_timeout_seconds,
-                    )
-                except (TimeoutError, ConnectionClosed, WebSocketException) as exc:
-                    raise _WorkerHandshakeRejected("Voice worker did not accept") from exc
-                if isinstance(raw, bytes):
-                    raise _WorkerHandshakeRejected("Voice worker sent audio before accepting")
-                accepted = parse_message(raw)
-                if not isinstance(accepted, SessionAccepted) or (
-                    accepted.generation != admission.generation
-                ):
-                    raise _WorkerHandshakeRejected("Voice worker did not accept the assignment")
-                handshake_done = True
-                await _relay_connected(
+                candidates = [
+                    worker.worker_id
+                    for worker in workers
+                    if not worker.draining
+                    and worker.active < worker.capacity
+                    and worker.worker_id not in exclude
+                ]
+                # The registry rejects an empty candidate pool before consulting
+                # the generation floor, so skip the ownership lookup then.
+                floor = (
+                    await asyncio.to_thread(generation_floor, engine, session_id, workspace_id)
+                    if candidates
+                    else 0
+                )
+                admission = await asyncio.to_thread(
+                    admit_voice_session,
+                    session_id,
+                    workspace_id,
+                    workspace_limit=settings.voice_workspace_max_sessions,
+                    installation_limit=settings.voice_installation_max_sessions,
+                    lease_seconds=settings.voice_ownership_lease_seconds,
+                    stale_after_seconds=max(5, settings.voice_worker_heartbeat_seconds * 3),
+                    candidate_ids=candidates,
+                    generation_floor=floor,
+                )
+            except VoiceAdmissionError as exc:
+                admission_span.set_attribute("outcome", exc.reason)
+                await _browser_error(
                     websocket,
-                    worker,
-                    engine,
-                    session_id,
-                    workspace_id,
-                    admission.worker_id,
-                    admission.generation,
-                    settings,
+                    _admission_message(exc.reason),
+                    code=(
+                        4429
+                        if exc.reason.endswith("capacity") or exc.reason == "already_owned"
+                        else 1013
+                    ),
                 )
                 return
-        except (
-            OSError,
-            TimeoutError,
-            WebSocketException,
-            ConnectionClosed,
-            VoiceProtocolError,
-            _WorkerHandshakeRejected,
-        ) as exc:
-            last_error = "Voice worker is unavailable"
-            logger.warning(
-                "voice worker connect failed worker_id=%s session_id=%s error=%s",
-                admission.worker_id,
-                session_id,
-                type(exc).__name__,
-            )
-            if handshake_done:
-                await _end_if_owned(
-                    engine,
+            except VoiceRegistryUnavailable:
+                admission_span.set_attribute("outcome", "registry_unavailable")
+                await _browser_error(websocket, "Voice capacity service is unavailable", code=1013)
+                return
+
+            try:
+                proof = sign_assignment(
+                    settings.voice_worker_secret,
+                    worker_id=admission.worker_id,
+                    session_id=session_id,
+                    workspace_id=workspace_id,
+                    generation=admission.generation,
+                    ttl_seconds=30,
+                )
+            except VoiceAuthError:
+                await asyncio.to_thread(
+                    release_voice_session,
                     session_id,
-                    workspace_id,
                     admission.worker_id,
                     admission.generation,
-                    "Voice worker disconnected",
                 )
-                await _browser_error(websocket, "Voice worker disconnected", code=1013)
+                admission_span.set_attribute("outcome", "unavailable")
+                await _browser_error(websocket, "Voice assignment is unavailable", code=1011)
                 return
-            await asyncio.to_thread(
-                release_voice_session, session_id, admission.worker_id, admission.generation
+
+            # Built while the admission span is current so the worker session
+            # span is its child whichever candidate attempt succeeds.
+            headers = _handshake_headers(
+                settings, proof=proof, output_rate=output_rate, context=None
             )
-            exclude.add(admission.worker_id)
-        except Exception:  # noqa: BLE001 - no replay after a started session
-            last_error = "Voice worker is unavailable"
-            logger.exception(
-                "voice worker relay failed worker_id=%s session_id=%s",
-                admission.worker_id,
-                session_id,
-            )
-            if handshake_done:
-                await _end_if_owned(
-                    engine,
-                    session_id,
-                    workspace_id,
-                    admission.worker_id,
-                    admission.generation,
-                    "Voice gateway failed",
+            handshake_done = False
+            with ExitStack() as attempt_scope:
+                attempt_span = attempt_scope.enter_context(
+                    span(
+                        "voice.gateway.admission.attempt",
+                        attempt=attempt,
+                        worker_id=admission.worker_id,
+                    )
                 )
-                await _browser_error(websocket, "Voice gateway failed", code=1013)
-                return
-            await asyncio.to_thread(
-                release_voice_session, session_id, admission.worker_id, admission.generation
-            )
-            exclude.add(admission.worker_id)
+                try:
+                    await asyncio.to_thread(
+                        bind_assignment, engine, session_id, workspace_id, admission
+                    )
+                    assignment_callback = getattr(websocket, "voice_assignment_started", None)
+                    if assignment_callback is not None:
+                        assignment_callback(admission.generation)
+                    async with connect(
+                        admission.url,
+                        additional_headers=headers,
+                        subprotocols=[VOICE_PROTOCOL],
+                        open_timeout=settings.voice_worker_connect_timeout_seconds,
+                        close_timeout=5,
+                        max_size=128_000,
+                        max_queue=settings.voice_worker_queue_size,
+                        ping_interval=10,
+                        ping_timeout=20,
+                        proxy=None,
+                    ) as worker:
+                        await asyncio.wait_for(
+                            worker.send(
+                                SessionStart(
+                                    generation=admission.generation,
+                                    session_id=session_id,
+                                    workspace_id=workspace_id,
+                                ).model_dump_json()
+                            ),
+                            timeout=5,
+                        )
+                        # The worker only owns the session after it accepts.
+                        # Reading the acceptance here keeps a pre-accept
+                        # rejection (capacity or configuration) retryable
+                        # against another worker.
+                        try:
+                            raw = await asyncio.wait_for(
+                                worker.recv(),
+                                timeout=settings.voice_worker_connect_timeout_seconds,
+                            )
+                        except (TimeoutError, ConnectionClosed, WebSocketException) as exc:
+                            raise _WorkerHandshakeRejected("Voice worker did not accept") from exc
+                        if isinstance(raw, bytes):
+                            raise _WorkerHandshakeRejected(
+                                "Voice worker sent audio before accepting"
+                            )
+                        accepted = parse_message(raw)
+                        if not isinstance(accepted, SessionAccepted) or (
+                            accepted.generation != admission.generation
+                        ):
+                            raise _WorkerHandshakeRejected(
+                                "Voice worker did not accept the assignment"
+                            )
+                        handshake_done = True
+                        # Admission is complete: end both spans before the long
+                        # relay so neither measures the terminal session.
+                        attempt_span.set_attribute("outcome", "admitted")
+                        attempt_scope.close()
+                        admission_span.set_attribute("outcome", "admitted")
+                        admission_scope.close()
+                        await _relay_connected(
+                            websocket,
+                            worker,
+                            engine,
+                            session_id,
+                            workspace_id,
+                            admission.worker_id,
+                            admission.generation,
+                            settings,
+                        )
+                        return
+                except (
+                    OSError,
+                    TimeoutError,
+                    WebSocketException,
+                    ConnectionClosed,
+                    VoiceProtocolError,
+                    _WorkerHandshakeRejected,
+                ) as exc:
+                    last_error = "Voice worker is unavailable"
+                    logger.warning(
+                        "voice worker connect failed worker_id=%s session_id=%s error=%s",
+                        admission.worker_id,
+                        session_id,
+                        type(exc).__name__,
+                    )
+                    if handshake_done:
+                        await _end_if_owned(
+                            engine,
+                            session_id,
+                            workspace_id,
+                            admission.worker_id,
+                            admission.generation,
+                            "Voice worker disconnected",
+                        )
+                        await _browser_error(websocket, "Voice worker disconnected", code=1013)
+                        return
+                    attempt_span.set_attribute("outcome", "unavailable")
+                    await asyncio.to_thread(
+                        release_voice_session,
+                        session_id,
+                        admission.worker_id,
+                        admission.generation,
+                    )
+                    exclude.add(admission.worker_id)
+                except Exception:  # noqa: BLE001 - no replay after a started session
+                    last_error = "Voice worker is unavailable"
+                    logger.exception(
+                        "voice worker relay failed worker_id=%s session_id=%s",
+                        admission.worker_id,
+                        session_id,
+                    )
+                    if handshake_done:
+                        await _end_if_owned(
+                            engine,
+                            session_id,
+                            workspace_id,
+                            admission.worker_id,
+                            admission.generation,
+                            "Voice gateway failed",
+                        )
+                        await _browser_error(websocket, "Voice gateway failed", code=1013)
+                        return
+                    attempt_span.set_attribute("outcome", "error")
+                    await asyncio.to_thread(
+                        release_voice_session,
+                        session_id,
+                        admission.worker_id,
+                        admission.generation,
+                    )
+                    exclude.add(admission.worker_id)
+        admission_span.set_attribute("outcome", "unavailable")
     await _browser_error(websocket, last_error, code=1013)
 
 

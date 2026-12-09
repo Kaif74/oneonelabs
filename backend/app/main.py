@@ -1,5 +1,6 @@
 import hmac
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -24,7 +25,9 @@ from app.embeddings import (
     warm_embedding_model,
 )
 from app.licensing.admission import LicenseAdmissionError
+from app.logging_setup import configure_logging
 from app.observability import record_request, render_metrics
+from app.telemetry import configure_telemetry, shutdown_telemetry
 
 logger = logging.getLogger("oneone.api")
 _REQUEST_ID = "X-Request-ID"
@@ -41,15 +44,18 @@ def _route_label(request: Request) -> str:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
-    if get_settings().embedding_warmup:
-        try:
-            if warm_embedding_model():
-                logger.info("Local embedding model loaded")
-        except Exception as exc:  # noqa: BLE001 - explicit local configuration is fatal
-            logger.error("Local embedding model warmup failed: %s", type(exc).__name__)
-            raise
-    yield
+    try:
+        init_db()
+        if get_settings().embedding_warmup:
+            try:
+                if warm_embedding_model():
+                    logger.info("Local embedding model loaded")
+            except Exception as exc:  # noqa: BLE001 - explicit local configuration is fatal
+                logger.error("Local embedding model warmup failed: %s", type(exc).__name__)
+                raise
+        yield
+    finally:
+        shutdown_telemetry(timeout_seconds=get_settings().otel_export_timeout_seconds)
 
 
 class ProductionMiddleware(BaseHTTPMiddleware):
@@ -127,9 +133,19 @@ class ProductionMiddleware(BaseHTTPMiddleware):
 
 def create_app(*, init_storage: bool = True, engine: Engine | None = None) -> FastAPI:
     settings = get_settings()
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    version = settings.build_version or "0.1.0"
+    configure_logging(
+        service_name="oneone-api",
+        level=settings.log_level,
+        environment=settings.environment,
+        version=version,
+    )
+    configure_telemetry(
+        service_name=settings.otel_service_name or "oneone-api",
+        environment=settings.environment,
+        version=version,
+        instance_id=str(os.getpid()),
+        settings=settings,
     )
     if settings.is_production and not settings.license_admin_emails:
         logger.warning(

@@ -6,10 +6,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
-  createProviderConnection, DEEPGRAM_ENDPOINT, getAgentConnections, GROQ_ENDPOINT,
+  createProviderConnection, DEEPGRAM_ENDPOINT, getAgentConnections, getProviderCatalog, GROQ_ENDPOINT,
   listConnectionModels, listProviderConnections, previewProviderModels, rotateProviderConnection,
   saveAgentConnections, saveConnectionModels, testProviderConnection,
-  type AgentConnections, type ModelOption, type ProviderConnection, type ProviderModelCatalog,
+  type AgentConnections, type ModelOption, type ProviderCatalog, type ProviderCatalogEntry,
+  type ProviderConnection, type ProviderModelCatalog,
 } from "@/lib/provider-client";
 import type { AgentDirectoryEntry } from "@/lib/types";
 
@@ -61,8 +62,17 @@ function ModelSelect({ label, value, options, onChange, disabled, allowCustom = 
   );
 }
 
-type ProviderType = "custom" | "deepgram" | "groq";
 type ModelEdit = { id: string; model: string; voice: string; catalog: ProviderModelCatalog };
+
+// Only Groq and Deepgram expose a live model catalog; their model picker loads
+// options on demand instead of offering a free-text datalist. Identify them by
+// provider id or by their endpoint so generic/self-hosted entries stay editable.
+function modelCatalogProviderFor(entry: ProviderCatalogEntry | undefined): "groq" | "deepgram" | null {
+  if (!entry) return null;
+  if (entry.id === "groq" || entry.endpoint === GROQ_ENDPOINT) return "groq";
+  if (entry.id === "deepgram" || entry.endpoint === DEEPGRAM_ENDPOINT) return "deepgram";
+  return null;
+}
 
 export type ProviderSettingsData = { connections: ProviderConnection[]; agents: AgentDirectoryEntry[] };
 
@@ -77,8 +87,9 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
   const agents = data?.agents ?? [];
   const [agentId, setAgentId] = React.useState("");
   const [binding, setBinding] = React.useState<AgentConnections>(emptyBinding);
-  const [provider, setProvider] = React.useState<ProviderType>("custom");
-  const kind = provider === "deepgram" ? "speech" : "llm";
+  const [provider, setProvider] = React.useState("custom");
+  const [kind, setKind] = React.useState<"llm" | "speech">("llm");
+  const [providerCatalog, setProviderCatalog] = React.useState<ProviderCatalog | null>(null);
   const [catalog, setCatalog] = React.useState<ProviderModelCatalog | null>(null);
   const [editing, setEditing] = React.useState<ModelEdit | null>(null);
   const [catalogBusy, setCatalogBusy] = React.useState(false);
@@ -93,6 +104,9 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
   const loading = !data && !loadFailed;
   const [bindingLoading, setBindingLoading] = React.useState(false);
   const [error, setError] = React.useState("");
+  const selectedEntry = providerCatalog?.providers.find((entry) => entry.id === provider);
+  const modelCatalogProvider = modelCatalogProviderFor(selectedEntry);
+  const modelListId = React.useId();
 
   React.useEffect(() => {
     if (data || loadFailed) return;
@@ -114,6 +128,24 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
       .finally(() => { if (current) setBindingLoading(false); });
     return () => { current = false; };
   }, [agentId]);
+  React.useEffect(() => {
+    let current = true;
+    void getProviderCatalog()
+      .then((next) => {
+        if (!current) return;
+        setProviderCatalog(next);
+        // Without a custom option the "custom" default cannot render; fall back
+        // to the first offered provider instead of leaving the select blank.
+        const first = next.providers[0];
+        if (!next.allow_custom && first) {
+          setProvider(first.id);
+          setKind(first.kind);
+          setEndpoint(first.endpoint);
+        }
+      })
+      .catch(() => { if (current) setProviderCatalog({ providers: [], allow_custom: true }); });
+    return () => { current = false; };
+  }, []);
 
   function perform(action: () => Promise<unknown>, message: string) {
     return runAction(async () => {
@@ -144,9 +176,9 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
       if (record) {
         const available = await listConnectionModels(record.id);
         setEditing({ id: record.id, model: record.model, voice: record.voice, catalog: available });
-      } else if (provider !== "custom") {
-        const available = await previewProviderModels(provider, secret);
-        if (provider === "deepgram" ? !available.stt.length || !available.tts.length : !available.llm.length) {
+      } else if (modelCatalogProvider) {
+        const available = await previewProviderModels(modelCatalogProvider, secret);
+        if (modelCatalogProvider === "deepgram" ? !available.stt.length || !available.tts.length : !available.llm.length) {
           throw new Error("The provider returned no compatible models for this connection.");
         }
         setCatalog(available);
@@ -160,11 +192,11 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
     }
   }
 
-  function selectProvider(next: ProviderType) {
+  function selectProvider(next: string) {
+    const entry = providerCatalog?.providers.find((item) => item.id === next);
     setProvider(next);
-    setEndpoint(
-      next === "deepgram" ? DEEPGRAM_ENDPOINT : next === "groq" ? GROQ_ENDPOINT : "https://api.openai.com/v1"
-    );
+    setKind(entry ? entry.kind : "llm");
+    setEndpoint(entry ? entry.endpoint : "https://api.openai.com/v1");
     setSecret("");
     setCatalog(null);
     setModel("");
@@ -242,10 +274,11 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
           <label className="space-y-1 text-xs">Connection name<Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
           <label className="space-y-1 text-xs">Provider type
             <select className={selectClass} value={provider} disabled={catalogBusy}
-              onChange={(event) => selectProvider(event.target.value as ProviderType)}>
-              <option value="custom">Compatible streaming LLM</option>
-              <option value="groq">Groq</option>
-              <option value="deepgram">Deepgram speech (STT + TTS)</option>
+              onChange={(event) => selectProvider(event.target.value)}>
+              {providerCatalog?.allow_custom && <option value="custom">Custom provider</option>}
+              {providerCatalog?.providers.map((entry) => (
+                <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind})</option>
+              ))}
             </select>
           </label>
           {provider === "custom" && <>
@@ -256,6 +289,17 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
               <Input required value={model} maxLength={100} onChange={(e) => setModel(e.target.value)} />
             </label>
           </>}
+          {provider !== "custom" && !modelCatalogProvider && selectedEntry && (
+            <label className="space-y-1 text-xs">Model
+              <Input required value={model} list={modelListId} maxLength={100}
+                onChange={(e) => setModel(e.target.value)} />
+              {selectedEntry.models.length > 0 && (
+                <datalist id={modelListId}>
+                  {selectedEntry.models.map((option) => <option key={option} value={option} />)}
+                </datalist>
+              )}
+            </label>
+          )}
           <label className="space-y-1 text-xs">API key
             <Input type="password" autoComplete="new-password" required value={secret}
               disabled={catalogBusy} maxLength={4096} onChange={(e) => {
@@ -264,7 +308,7 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
                 if (provider !== "custom") { setModel(""); setVoice(""); }
               }} />
           </label>
-          {provider !== "custom" && <>
+          {modelCatalogProvider && <>
             <div className="flex items-end">
               <Button type="button" variant="outline" disabled={!secret.trim() || busy || catalogBusy}
                 onClick={() => void loadCatalog()}>

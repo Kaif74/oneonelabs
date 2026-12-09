@@ -1,0 +1,233 @@
+"""Root-wide JSON logging with redaction.
+
+:func:`configure_logging` replaces the root logger's handlers with a single
+:class:`logging.StreamHandler` that renders one JSON object per line to stdout.
+The formatter emits correlation metadata (service, environment, trace/span ids),
+merges the allowlisted ``record.telemetry`` fields produced by
+:func:`app.telemetry.log_event`, and records exceptions by type name only.
+
+Free-form messages are sanitized (bearer tokens, ``sk-`` API keys, e-mail
+addresses, and long digit runs such as phone numbers are replaced) and truncated
+so unbounded or sensitive text cannot reach the log stream. Exception text is
+never emitted: only the type name, and only when it is an allowlisted built-in
+type, otherwise the literal ``"unexpected"``.
+"""
+
+from __future__ import annotations
+
+import builtins
+import json
+import logging
+import re
+import sys
+import threading
+from datetime import UTC, datetime
+from typing import Any
+
+from app.telemetry import allowed_attributes
+
+try:  # pragma: no cover - import guard for SDK-less deployments
+    from opentelemetry import trace
+except ImportError:  # pragma: no cover - keep logging usable without the SDK
+    trace = None  # type: ignore[assignment]
+
+#: Maximum length of any free-form string written to the log stream.
+MAX_MESSAGE_LENGTH = 512
+
+#: Replacement written in place of a redacted secret.
+REDACTION = "[redacted]"
+
+#: Trace/span placeholders used when there is no active span.
+_ZERO_TRACE_ID = "0" * 32
+_ZERO_SPAN_ID = "0" * 16
+
+_BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
+_API_KEY_RE = re.compile(r"sk-[A-Za-z0-9_-]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(r"\+?\d{10,}")
+
+#: Built-in exception type names that are safe to emit verbatim. Anything else
+#: (custom exception classes that may embed tenant or payload details) collapses
+#: to ``"unexpected"``.
+_ALLOWED_EXCEPTION_TYPES: frozenset[str] = frozenset(
+    name
+    for name in dir(builtins)
+    if isinstance(getattr(builtins, name), type)
+    and issubclass(getattr(builtins, name), BaseException)
+)
+
+_configure_lock = threading.Lock()
+_configured = False
+
+
+def sanitize_message(text: str) -> str:
+    """Redact secrets from ``text`` and truncate it to :data:`MAX_MESSAGE_LENGTH`.
+
+    Redaction runs before truncation so a secret straddling the length boundary
+    is replaced whole rather than being written in part.
+    """
+    sanitized = str(text)
+    sanitized = _BEARER_RE.sub(REDACTION, sanitized)
+    sanitized = _API_KEY_RE.sub(REDACTION, sanitized)
+    sanitized = _EMAIL_RE.sub(REDACTION, sanitized)
+    sanitized = _PHONE_RE.sub(REDACTION, sanitized)
+    if len(sanitized) > MAX_MESSAGE_LENGTH:
+        sanitized = sanitized[:MAX_MESSAGE_LENGTH]
+    return sanitized
+
+
+def _resolve_level(level: str | int) -> int:
+    """Return the numeric logging level for ``level``, defaulting to ``INFO``."""
+    if isinstance(level, int):
+        return level
+    resolved = logging.getLevelName(str(level).upper())
+    return resolved if isinstance(resolved, int) else logging.INFO
+
+
+def _current_span_context() -> Any | None:
+    """Return the active span context, or ``None`` when there is no active span."""
+    if trace is None:  # pragma: no cover - SDK absent
+        return None
+    try:
+        span = trace.get_current_span()
+    except Exception:  # noqa: BLE001 - correlation must never break logging
+        return None
+    if span is None:
+        return None
+    return span.get_span_context()
+
+
+def _current_trace_id() -> str:
+    """Return the 32-hex-character trace id, or zeros when no span is active."""
+    context = _current_span_context()
+    trace_id = getattr(context, "trace_id", 0) if context is not None else 0
+    if not trace_id:
+        return _ZERO_TRACE_ID
+    return format(trace_id, "032x")
+
+
+def _current_span_id() -> str:
+    """Return the 16-hex-character span id, or zeros when no span is active."""
+    context = _current_span_context()
+    span_id = getattr(context, "span_id", 0) if context is not None else 0
+    if not span_id:
+        return _ZERO_SPAN_ID
+    return format(span_id, "016x")
+
+
+def _exception_type(exc_info: Any) -> str | None:
+    """Return the allowlisted exception type name, or ``"unexpected"``.
+
+    Returns ``None`` when there is no exception. Only the type name is ever
+    returned; the exception message and traceback are deliberately discarded.
+    """
+    if not exc_info:
+        return None
+    exception = exc_info[1] if len(exc_info) > 1 else None
+    name = type(exception).__name__ if exception is not None else None
+    if name in _ALLOWED_EXCEPTION_TYPES:
+        return name
+    return "unexpected"
+
+
+class JsonFormatter(logging.Formatter):
+    """Render a :class:`logging.LogRecord` as a single-line JSON object.
+
+    The ``service``, ``service_version``, and ``environment`` fields are captured
+    at construction time from the values passed to :func:`configure_logging`.
+    Trace and span ids are read from the trace context active when the record is
+    formatted and default to zero-filled placeholders when no span is active.
+    """
+
+    def __init__(self, *, service_name: str, environment: str, version: str) -> None:
+        super().__init__()
+        self._service_name = service_name
+        self._environment = environment
+        self._version = version
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "event": sanitize_message(record.getMessage()),
+            "severity": record.levelname,
+            "ts": _format_timestamp(record),
+            "service": self._service_name,
+            "service_version": self._version,
+            "environment": self._environment,
+            "trace_id": _current_trace_id(),
+            "span_id": _current_span_id(),
+        }
+        self._merge_telemetry(payload, record)
+        exception_type = _exception_type(getattr(record, "exc_info", None))
+        if exception_type is not None:
+            payload["exception"] = {"type": exception_type}
+        # ``ensure_ascii`` stays on so a non-UTF-8 stdout can never raise while
+        # writing a record; non-ASCII is escaped as \\uXXXX, which is still valid
+        # JSON and decodes back to the original text.
+        return json.dumps(payload, default=str)
+
+    @staticmethod
+    def _merge_telemetry(payload: dict[str, Any], record: logging.LogRecord) -> None:
+        """Merge the allowlisted ``record.telemetry`` fields into ``payload``.
+
+        Fields are re-filtered against the telemetry allowlist so a record that
+        attaches ``extra`` directly cannot smuggle a forbidden key. ``suppressed``
+        is a counting field owned by the rate limiter rather than a free-form
+        telemetry attribute, so it is copied only when it is a positive integer.
+        """
+        telemetry_fields = getattr(record, "telemetry", None)
+        if not isinstance(telemetry_fields, dict):
+            return
+        payload.update(allowed_attributes(**telemetry_fields))
+        suppressed = telemetry_fields.get("suppressed")
+        if isinstance(suppressed, int) and not isinstance(suppressed, bool) and suppressed > 0:
+            payload["suppressed"] = suppressed
+
+
+def _format_timestamp(record: logging.LogRecord) -> str:
+    """Return the record creation time as an ISO-8601 UTC timestamp."""
+    created = getattr(record, "created", None)
+    moment = datetime.fromtimestamp(created or 0, tz=UTC)
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def configure_logging(
+    *,
+    service_name: str,
+    level: str | int,
+    environment: str,
+    version: str,
+    stream: Any = None,
+) -> None:
+    """Install a single JSON handler on the root logger.
+
+    The call is idempotent: every invocation removes the handlers currently on
+    the root logger and installs exactly one :class:`JsonFormatter` handler, then
+    sets the root level to ``level``. ``stream`` is a test seam and defaults to
+    ``sys.stdout``.
+    """
+    global _configured
+    handler = logging.StreamHandler(stream if stream is not None else sys.stdout)
+    handler.setFormatter(
+        JsonFormatter(service_name=service_name, environment=environment, version=version)
+    )
+    root = logging.getLogger()
+    with _configure_lock:
+        for existing in list(root.handlers):
+            root.removeHandler(existing)
+            _close_quietly(existing)
+        root.addHandler(handler)
+        root.setLevel(_resolve_level(level))
+        _configured = True
+
+
+def is_configured() -> bool:
+    """Return whether :func:`configure_logging` has run in this process."""
+    return _configured
+
+
+def _close_quietly(handler: logging.Handler) -> None:
+    """Close a handler, ignoring failures raised while it is torn down."""
+    try:
+        handler.close()
+    except Exception:  # noqa: BLE001 - teardown failures are not actionable
+        return None

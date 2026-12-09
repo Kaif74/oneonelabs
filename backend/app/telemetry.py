@@ -15,7 +15,9 @@ import base64
 import hashlib
 import hmac
 import logging
+import threading
 import time
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -125,6 +127,77 @@ _SEVERITY_LEVELS: dict[str, int] = {
     "ERROR": logging.ERROR,
     "CRITICAL": logging.CRITICAL,
 }
+
+#: Rate limiter defaults for repeating failure events: at most
+#: ``_RATE_LIMIT_MAX_EVENTS`` emissions per ``_RATE_LIMIT_WINDOW_SECONDS``,
+#: after which one record carrying a ``suppressed`` count is emitted every
+#: ``_RATE_LIMIT_REPORT_EVERY`` suppressed repeats.
+_RATE_LIMIT_WINDOW_SECONDS = 10.0
+_RATE_LIMIT_MAX_EVENTS = 5
+_RATE_LIMIT_REPORT_EVERY = 5
+#: Upper bound on distinct ``(event, reason)`` keys tracked at once.
+_RATE_LIMIT_MAX_KEYS = 1024
+
+
+class _RateLimiter:
+    """Bounded, thread-safe rate limiter keyed by ``(event, reason)``.
+
+    ``check`` returns ``(emit, suppressed)``. ``emit`` is ``True`` for the first
+    ``max_events`` occurrences inside the window and for each summary record
+    emitted once every ``report_every`` repeats have been suppressed.
+    ``suppressed`` is the running count of repeats folded into the record (``0``
+    for a normal emission); it resets once the window clears.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float = _RATE_LIMIT_WINDOW_SECONDS,
+        max_events: int = _RATE_LIMIT_MAX_EVENTS,
+        report_every: int = _RATE_LIMIT_REPORT_EVERY,
+        max_keys: int = _RATE_LIMIT_MAX_KEYS,
+    ) -> None:
+        self._window = max(0.0, window_seconds)
+        self._max_events = max(1, max_events)
+        self._report_every = max(1, report_every)
+        self._max_keys = max(1, max_keys)
+        self._events: dict[tuple[str, object], deque[float]] = {}
+        self._suppressed: dict[tuple[str, object], int] = {}
+        self._lock = threading.Lock()
+
+    def check(self, key: tuple[str, object]) -> tuple[bool, int]:
+        now = time.monotonic()
+        with self._lock:
+            if key not in self._events:
+                self._evict(now)
+            timestamps = self._events.setdefault(key, deque())
+            cutoff = now - self._window
+            while timestamps and timestamps[0] <= cutoff:
+                timestamps.popleft()
+            if len(timestamps) < self._max_events:
+                timestamps.append(now)
+                return True, self._suppressed.pop(key, 0)
+            suppressed = self._suppressed.get(key, 0) + 1
+            self._suppressed[key] = suppressed
+            if suppressed % self._report_every == 0:
+                return True, suppressed
+            return False, suppressed
+
+    def _evict(self, now: float) -> None:
+        """Drop stale keys, then oldest keys, keeping the map bounded."""
+        if len(self._events) < self._max_keys:
+            return
+        cutoff = now - self._window
+        for key in [k for k, stamps in self._events.items() if not stamps or stamps[-1] <= cutoff]:
+            self._events.pop(key, None)
+            self._suppressed.pop(key, None)
+        while len(self._events) >= self._max_keys:
+            oldest = next(iter(self._events))
+            self._events.pop(oldest, None)
+            self._suppressed.pop(oldest, None)
+
+
+_rate_limiter = _RateLimiter()
 
 
 @dataclass
@@ -463,9 +536,21 @@ def log_event(event: str, *, severity: str = "INFO", **fields: object) -> None:
 
     The event name is the log message and the allowlisted fields are attached
     under ``extra={"telemetry": ...}`` for the JSON formatter to merge.
+
+    Repeating failures (``WARNING`` and above, or any event carrying a
+    ``reason``) are rate limited per ``(event, reason)``: the first few pass
+    through, then repeats are folded into an occasional record that carries a
+    ``suppressed`` count instead of emitting every failure.
     """
     level = _SEVERITY_LEVELS.get(severity.upper(), logging.INFO)
-    _logger.log(level, event, extra={"telemetry": allowed_attributes(**fields)})
+    attributes = allowed_attributes(**fields)
+    if level >= logging.WARNING or "reason" in attributes:
+        emit, suppressed = _rate_limiter.check((event, attributes.get("reason")))
+        if not emit:
+            return
+        if suppressed:
+            attributes = {**attributes, "suppressed": suppressed}
+    _logger.log(level, event, extra={"telemetry": attributes})
 
 
 def _propagator() -> Any:

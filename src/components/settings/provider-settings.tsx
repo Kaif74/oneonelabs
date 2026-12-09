@@ -106,6 +106,9 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
   const [error, setError] = React.useState("");
   const selectedEntry = providerCatalog?.providers.find((entry) => entry.id === provider);
   const modelCatalogProvider = modelCatalogProviderFor(selectedEntry);
+  // Custom providers and generic allowlisted hosts need an editable endpoint;
+  // registry entries keep the hidden prefilled endpoint.
+  const showEndpoint = provider === "custom" || selectedEntry?.known === false;
   const modelListId = React.useId();
 
   React.useEffect(() => {
@@ -273,22 +276,26 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
         }}>
           <label className="space-y-1 text-xs">Connection name<Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
           <label className="space-y-1 text-xs">Provider type
-            <select className={selectClass} value={provider} disabled={catalogBusy}
+            <select className={selectClass} value={provider} disabled={catalogBusy || !providerCatalog}
               onChange={(event) => selectProvider(event.target.value)}>
-              {providerCatalog?.allow_custom && <option value="custom">Custom provider</option>}
-              {providerCatalog?.providers.map((entry) => (
-                <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind})</option>
-              ))}
+              {providerCatalog ? <>
+                {providerCatalog.allow_custom && <option value="custom">Custom provider</option>}
+                {providerCatalog.providers.map((entry) => (
+                  <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind})</option>
+                ))}
+              </> : <option value={provider} disabled>Loading providers…</option>}
             </select>
           </label>
-          {provider === "custom" && <>
+          {showEndpoint && (
             <label className="space-y-1 text-xs">HTTPS endpoint
               <Input type="url" required value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
             </label>
+          )}
+          {provider === "custom" && (
             <label className="space-y-1 text-xs">Model
               <Input required value={model} maxLength={100} onChange={(e) => setModel(e.target.value)} />
             </label>
-          </>}
+          )}
           {provider !== "custom" && !modelCatalogProvider && selectedEntry && (
             <label className="space-y-1 text-xs">Model
               <Input required value={model} list={modelListId} maxLength={100}
@@ -322,7 +329,7 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
               onChange={setVoice} options={catalog?.tts ?? []} disabled={!catalog || catalogBusy} />}
           </>}
           <div className="sm:col-span-2">
-            <Button type="submit" disabled={busy || !data || catalogBusy || !model || (kind === "speech" && !voice)}>
+            <Button type="submit" disabled={busy || !data || !providerCatalog || catalogBusy || !model || (kind === "speech" && !voice)}>
               Save connection
             </Button>
           </div>

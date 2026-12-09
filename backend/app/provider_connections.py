@@ -85,10 +85,12 @@ class ProviderEventRead(BaseModel):
 class ProviderCatalogEntry(BaseModel):
     id: str
     label: str
-    kind: str
+    kind: Literal["llm", "speech"]
     endpoint: str
     models: tuple[str, ...] = ()
     docs_url: str | None = None
+    # False for generic allowlisted hosts whose endpoint may need a path prefix.
+    known: bool
 
 
 class ProviderCatalogRead(BaseModel):

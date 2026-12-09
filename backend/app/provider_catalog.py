@@ -47,19 +47,45 @@ def _known(
 # Registry order is the order the deployment offers these providers. The host
 # is derived from the endpoint so the allowlist check stays in one place.
 KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
-    _known("openai", "OpenAI", "https://api.openai.com/v1"),
-    _known("anthropic", "Anthropic", "https://api.anthropic.com/v1"),
+    _known("openai", "OpenAI", "https://api.openai.com/v1", models=("gpt-4o", "gpt-4o-mini")),
+    _known(
+        "anthropic",
+        "Anthropic",
+        "https://api.anthropic.com/v1",
+        models=("claude-sonnet-4-5", "claude-haiku-4-5"),
+    ),
     _known(
         "gemini",
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
+        models=("gemini-2.5-flash", "gemini-2.5-pro"),
     ),
-    _known("groq", "Groq", "https://api.groq.com/openai/v1"),
-    _known("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
-    _known("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
-    _known("mistral", "Mistral AI", "https://api.mistral.ai/v1"),
+    _known(
+        "groq",
+        "Groq",
+        "https://api.groq.com/openai/v1",
+        models=("openai/gpt-oss-120b", "llama-3.3-70b-versatile"),
+    ),
+    _known(
+        "openrouter",
+        "OpenRouter",
+        "https://openrouter.ai/api/v1",
+        models=("openai/gpt-4o-mini",),
+    ),
+    _known(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com/v1",
+        models=("deepseek-chat", "deepseek-reasoner"),
+    ),
+    _known(
+        "mistral",
+        "Mistral AI",
+        "https://api.mistral.ai/v1",
+        models=("mistral-large-latest",),
+    ),
     _known("together", "Together AI", "https://api.together.xyz/v1"),
-    _known("xai", "xAI", "https://api.x.ai/v1"),
+    _known("xai", "xAI", "https://api.x.ai/v1", models=("grok-4",)),
     _known("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
     _known("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1"),
     _known("perplexity", "Perplexity", "https://api.perplexity.ai"),
@@ -84,9 +110,9 @@ def _entry(provider: KnownProvider) -> dict[str, object]:
         "label": provider.label,
         "kind": provider.kind,
         "endpoint": provider.endpoint,
-        "host": provider.host,
         "models": list(provider.models),
         "docs_url": provider.docs_url,
+        "known": True,
     }
 
 
@@ -96,22 +122,24 @@ def _generic_entry(host: str) -> dict[str, object]:
         "label": host,
         "kind": "llm",
         "endpoint": f"https://{host}",
-        "host": host,
         "models": [],
         "docs_url": None,
+        "known": False,
     }
 
 
 def catalog_for(settings: Settings) -> list[dict[str, object]]:
     """Return the provider entries the deployment offers, in a stable order."""
-    allowed = set(settings.provider_allowed_hosts)
+    # Compare hosts case-insensitively so an operator's mixed-case allowlist
+    # entry still matches the registry's canonical host.
+    allowed = {host.lower() for host in settings.provider_allowed_hosts}
     allow_any = settings.provider_allow_any_host
     entries = [
         _entry(provider)
         for provider in KNOWN_PROVIDERS
-        if allow_any or provider.host in allowed
+        if allow_any or provider.host.lower() in allowed
     ]
     if not allow_any:
-        known_hosts = {provider.host for provider in KNOWN_PROVIDERS}
+        known_hosts = {provider.host.lower() for provider in KNOWN_PROVIDERS}
         entries.extend(_generic_entry(host) for host in sorted(allowed - known_hosts))
     return entries

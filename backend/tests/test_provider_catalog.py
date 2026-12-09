@@ -1,13 +1,17 @@
+import pytest
+
 from app.core.config import Settings
 from app.provider_catalog import catalog_for
+from app.provider_connections import validate_endpoint
 
 
 def test_catalog_filters_to_the_allowlist():
     settings = Settings(
         provider_allowed_hosts=["api.openai.com"], provider_allow_any_host=False
     )
-    hosts = {entry["host"] for entry in catalog_for(settings)}
-    assert hosts == {"api.openai.com"}
+    entries = catalog_for(settings)
+    assert [entry["id"] for entry in entries] == ["openai"]
+    assert entries[0]["known"] is True
 
 
 def test_unknown_allowed_host_becomes_a_generic_entry():
@@ -19,6 +23,7 @@ def test_unknown_allowed_host_becomes_a_generic_entry():
     assert entries[0]["label"] == "llm.example.com"
     assert entries[0]["endpoint"] == "https://llm.example.com"
     assert entries[0]["kind"] == "llm"
+    assert entries[0]["known"] is False
 
 
 def test_generic_entries_have_unique_ids():
@@ -37,6 +42,14 @@ def test_cohere_entry_matches_the_default_allowlist_host():
     assert entries and entries[0]["endpoint"] == "https://api.cohere.com/compatibility/v1"
 
 
+def test_allowlist_matching_is_case_insensitive():
+    settings = Settings(
+        provider_allowed_hosts=["API.OpenAI.com"], provider_allow_any_host=False
+    )
+    ids = {entry["id"] for entry in catalog_for(settings)}
+    assert ids == {"openai"}
+
+
 def test_allow_any_host_offers_every_known_provider():
     settings = Settings(provider_allowed_hosts=[], provider_allow_any_host=True)
     ids = {entry["id"] for entry in catalog_for(settings)}
@@ -50,3 +63,47 @@ def test_catalog_endpoint_shape(client, monkeypatch):
     body = response.json()
     assert isinstance(body["providers"], list)
     assert isinstance(body["allow_custom"], bool)
+    for provider in body["providers"]:
+        assert set(provider) == {
+            "id",
+            "label",
+            "kind",
+            "endpoint",
+            "models",
+            "docs_url",
+            "known",
+        }
+        assert provider["known"] is True
+
+
+def test_allow_any_host_accepts_a_non_allowlisted_public_host(monkeypatch):
+    monkeypatch.setattr(
+        "app.provider_connections.get_settings",
+        lambda: Settings(provider_allowed_hosts=["api.openai.com"], provider_allow_any_host=True),
+    )
+    monkeypatch.setattr("app.provider_connections.public_address", lambda _host: "93.184.216.34")
+    assert validate_endpoint("https://llm.corp.example/v1", "llm") == "https://llm.corp.example/v1"
+
+
+def test_allow_any_host_still_rejects_a_private_address(monkeypatch):
+    monkeypatch.setattr(
+        "app.provider_connections.get_settings",
+        lambda: Settings(provider_allowed_hosts=[], provider_allow_any_host=True),
+    )
+
+    def private(_host):
+        raise ValueError("Provider endpoints must resolve exclusively to public addresses")
+
+    monkeypatch.setattr("app.provider_connections.public_address", private)
+    with pytest.raises(ValueError, match="public addresses"):
+        validate_endpoint("https://internal.example/v1", "llm")
+
+
+def test_non_allowlisted_host_is_rejected_when_any_host_is_disabled(monkeypatch):
+    monkeypatch.setattr(
+        "app.provider_connections.get_settings",
+        lambda: Settings(provider_allowed_hosts=["api.openai.com"], provider_allow_any_host=False),
+    )
+    monkeypatch.setattr("app.provider_connections.public_address", lambda _host: "93.184.216.34")
+    with pytest.raises(ValueError, match="enabled by the deployment administrator"):
+        validate_endpoint("https://llm.corp.example/v1", "llm")

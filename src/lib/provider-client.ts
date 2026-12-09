@@ -35,6 +35,8 @@ export interface ProviderCatalogEntry {
   endpoint: string;
   models: string[];
   docs_url: string | null;
+  // False for generic allowlisted hosts whose endpoint may need a path prefix.
+  known: boolean;
 }
 
 export interface ProviderCatalog {

@@ -16,6 +16,7 @@ from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.core.config import get_settings
 from app.execution_config import current_config
 from app.models import Agent, AgentConnection, ProviderConnection, ProviderEvent, utcnow
+from app.provider_catalog import catalog_for
 from app.provider_models import (
     DEEPGRAM_ENDPOINT,
     DEEPGRAM_STT_MODELS,
@@ -79,6 +80,20 @@ class ProviderEventRead(BaseModel):
     actor_id: str
     action: str
     created_at: datetime
+
+
+class ProviderCatalogEntry(BaseModel):
+    id: str
+    label: str
+    kind: str
+    endpoint: str
+    models: tuple[str, ...] = ()
+    docs_url: str | None = None
+
+
+class ProviderCatalogRead(BaseModel):
+    providers: list[ProviderCatalogEntry]
+    allow_custom: bool
 
 
 def validate_endpoint(endpoint: str, kind: str) -> str:
@@ -170,6 +185,15 @@ def list_events(session: WorkspaceSessionDep, admin: AdminDep):
             select(ProviderEvent).order_by(ProviderEvent.created_at.desc()).limit(100),
         ).all()
     ]
+
+
+@router.get("/catalog", response_model=ProviderCatalogRead)
+def provider_catalog(session: WorkspaceSessionDep) -> ProviderCatalogRead:
+    settings = get_settings()
+    return ProviderCatalogRead(
+        providers=[ProviderCatalogEntry(**entry) for entry in catalog_for(settings)],
+        allow_custom=settings.provider_allow_any_host,
+    )
 
 
 @router.post("", response_model=ConnectionRead, status_code=201)

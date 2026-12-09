@@ -22,6 +22,44 @@ def test_allowlist_drops_unknown_and_forbidden():
     assert out == {"session_ref": "abc", "turn_id": "t1"}
 
 
+# The seven previously-missing brief-mandated forbidden keys.
+_FORBIDDEN_KEYS = (
+    "prompt",
+    "reply",
+    "audio",
+    "name",
+    "key",
+    "error.message",
+    "exception.message",
+)
+
+_FORBIDDEN_INPUTS = {
+    "text": "SECRET",
+    "transcript": "SECRET",
+    "prompt": "SECRET",
+    "reply": "SECRET",
+    "audio": b"SECRET",
+    "phone": "+15551234567",
+    "email": "secret@example.test",
+    "name": "SECRET",
+    "authorization": "Bearer x",
+    "url": "https://example.test",
+    "query": "secret=1",
+    "error.message": "SECRET",
+    "exception.message": "SECRET",
+    "headers": {"authorization": "Bearer x"},
+    "key": "SECRET",
+}
+
+
+def test_allowlist_drops_all_forbidden_keys():
+    out = telemetry.allowed_attributes(session_ref="abc", turn_id="t1", **_FORBIDDEN_INPUTS)
+    assert out == {"session_ref": "abc", "turn_id": "t1"}
+    for key in _FORBIDDEN_KEYS:
+        assert key in telemetry.FORBIDDEN_ATTRIBUTES
+        assert key not in out
+
+
 def test_disabled_span_is_non_recording():
     telemetry.reset_telemetry_for_tests()
     with telemetry.span("voice.test") as span:

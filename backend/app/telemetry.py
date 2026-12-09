@@ -63,6 +63,9 @@ FORBIDDEN_ATTRIBUTES: frozenset[str] = frozenset(
         "text",
         "content",
         "transcript",
+        "prompt",
+        "reply",
+        "audio",
         "payload",
         "body",
         "headers",
@@ -73,6 +76,10 @@ FORBIDDEN_ATTRIBUTES: frozenset[str] = frozenset(
         "password",
         "email",
         "phone",
+        "name",
+        "key",
+        "error.message",
+        "exception.message",
         "workspace_id",
     }
 )

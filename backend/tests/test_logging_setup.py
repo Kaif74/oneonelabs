@@ -82,6 +82,20 @@ def test_free_form_record_keeps_message():
     assert record["message"] == "hello there"
 
 
+def test_loguru_bridge_installs_one_sink_and_emits_message():
+    stream = io.StringIO()
+    configure_logging(service_name="oneone-api", level="INFO",
+                      environment="test", version="1", stream=stream)
+    configure_logging(service_name="oneone-api", level="INFO",
+                      environment="test", version="1", stream=stream)
+    assert len(logger._core.handlers) == 1  # single sink after repeated setup
+    with telemetry.span("voice.test"):
+        logger.info("bridged once")
+    record = _records(stream)[-1]
+    assert record["message"] == "bridged once"
+    assert record["trace_id"]
+
+
 def test_loguru_bridge_preserves_real_trace_id():
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 

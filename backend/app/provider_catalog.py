@@ -67,7 +67,7 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
     _known("novita", "Novita AI", "https://api.novita.ai/v3/openai"),
     _known("hyperbolic", "Hyperbolic", "https://api.hyperbolic.xyz/v1"),
     _known("moonshot", "Moonshot AI", "https://api.moonshot.cn/v1"),
-    _known("cohere", "Cohere", "https://api.cohere.ai/compatibility/v1"),
+    _known("cohere", "Cohere", "https://api.cohere.com/compatibility/v1"),
     _known(
         "deepgram",
         "Deepgram",
@@ -92,7 +92,7 @@ def _entry(provider: KnownProvider) -> dict[str, object]:
 
 def _generic_entry(host: str) -> dict[str, object]:
     return {
-        "id": host.replace(".", "-"),
+        "id": host,
         "label": host,
         "kind": "llm",
         "endpoint": f"https://{host}",

@@ -2,6 +2,8 @@ import io
 import json
 import logging
 
+from loguru import logger
+
 from app import telemetry
 from app.logging_setup import configure_logging, sanitize_message
 
@@ -59,3 +61,17 @@ def test_repeating_failures_are_rate_limited():
 def test_unicode_and_oversize_do_not_raise():
     text = sanitize_message("नमस्ते " + "x" * 5000)
     assert len(text) <= 512
+
+
+def test_loguru_bridge_is_single_and_keeps_trace_id():
+    stream = io.StringIO()
+    configure_logging(service_name="oneone-api", level="INFO",
+                      environment="test", version="1", stream=stream)
+    configure_logging(service_name="oneone-api", level="INFO",
+                      environment="test", version="1", stream=stream)
+    assert len(logger._core.handlers) == 1  # single sink after repeated setup
+    with telemetry.span("voice.test") as span:
+        logger.info("bridged message")
+    record = [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()][-1]
+    assert record["message"] == "bridged message"
+    assert record["trace_id"] == format(span.get_span_context().trace_id, "032x")

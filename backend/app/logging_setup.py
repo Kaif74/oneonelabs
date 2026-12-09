@@ -11,6 +11,12 @@ addresses, and long digit runs such as phone numbers are replaced) and truncated
 so unbounded or sensitive text cannot reach the log stream. Exception text is
 never emitted: only the type name, and only when it is an allowlisted built-in
 type, otherwise the literal ``"unexpected"``.
+
+Loguru (a Pipecat dependency that installs its own stderr sink at import) is
+bridged into the same stream once per process: :func:`configure_logging` removes
+Loguru's sinks and installs a single :class:`LoguruBridge` callable sink that
+re-enters stdlib logging under the originating module name, so Loguru records
+are rendered as JSON with the trace context active when they were logged.
 """
 
 from __future__ import annotations
@@ -30,6 +36,11 @@ try:  # pragma: no cover - import guard for SDK-less deployments
     from opentelemetry import trace
 except ImportError:  # pragma: no cover - keep logging usable without the SDK
     trace = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - import guard for deployments without Loguru
+    from loguru import logger as _loguru_logger
+except ImportError:  # pragma: no cover - Loguru absent, stdlib logging still works
+    _loguru_logger = None  # type: ignore[assignment]
 
 #: Maximum length of any free-form string written to the log stream.
 MAX_MESSAGE_LENGTH = 512
@@ -58,6 +69,8 @@ _ALLOWED_EXCEPTION_TYPES: frozenset[str] = frozenset(
 
 _configure_lock = threading.Lock()
 _configured = False
+_loguru_lock = threading.Lock()
+_loguru_configured = False
 
 
 def sanitize_message(text: str) -> str:
@@ -146,8 +159,13 @@ class JsonFormatter(logging.Formatter):
         self._version = version
 
     def format(self, record: logging.LogRecord) -> str:
+        message = sanitize_message(record.getMessage())
         payload: dict[str, Any] = {
-            "event": sanitize_message(record.getMessage()),
+            # ``event`` is the canonical structured field name; ``message`` mirrors
+            # the same sanitized free-form text so Loguru-bridged records (and any
+            # reader that expects the human-readable field) find it by that name.
+            "event": message,
+            "message": message,
             "severity": record.levelname,
             "ts": _format_timestamp(record),
             "service": self._service_name,
@@ -190,6 +208,74 @@ def _format_timestamp(record: logging.LogRecord) -> str:
     return moment.isoformat().replace("+00:00", "Z")
 
 
+#: Loguru level names mapped onto their stdlib numeric equivalents. Loguru's
+#: ``SUCCESS`` and ``TRACE`` have no stdlib counterpart and collapse to
+#: ``INFO`` and ``DEBUG`` respectively.
+_LOGURU_LEVELS: dict[str, int] = {
+    "TRACE": logging.DEBUG,
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "SUCCESS": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+#: Logger name used when a Loguru record carries no originating module name.
+_LOGGER_FALLBACK_NAME = "loguru"
+
+
+class LoguruBridge:
+    """Callable Loguru sink that re-enters stdlib :mod:`logging`.
+
+    Loguru does not accept a :class:`logging.Handler`, so the bridge is a plain
+    callable: Loguru invokes it with a message object whose ``record`` carries the
+    originating module name, level, message text, and exception. The bridge
+    rebuilds an equivalent :class:`logging.LogRecord` and hands it to
+    ``logging.getLogger(record["name"]).handle``, which propagates to the root
+    JSON handler. Because the record is formatted while the original call is still
+    on the stack, the formatter reads the trace context that was active when
+    Loguru logged, so ``trace_id``/``span_id`` survive the bridge.
+    """
+
+    def __call__(self, message: Any) -> None:
+        record = message.record
+        name = record["name"] or _LOGGER_FALLBACK_NAME
+        level_no = _LOGURU_LEVELS.get(str(record["level"].name).upper(), logging.INFO)
+        logging.getLogger(name).handle(
+            logging.LogRecord(
+                name=name,
+                level=level_no,
+                pathname=record["file"].path,
+                lineno=record["line"],
+                msg=record["message"],
+                args=None,
+                exc_info=record["exception"],
+            )
+        )
+
+
+def _install_loguru_bridge(level: str | int) -> None:
+    """Install the single Loguru bridge sink once per process.
+
+    The first call removes Loguru's default stderr sink and adds exactly one
+    :class:`LoguruBridge`; later calls are no-ops, so repeated
+    :func:`configure_logging` invocations leave a single sink in place. A missing
+    Loguru dependency is ignored: stdlib logging is unaffected.
+    """
+    global _loguru_configured
+    if _loguru_logger is None:  # pragma: no cover - Loguru absent
+        return
+    if _loguru_configured:
+        return
+    with _loguru_lock:
+        if _loguru_configured:
+            return
+        _loguru_logger.remove()
+        _loguru_logger.add(LoguruBridge(), level=_resolve_level(level))
+        _loguru_configured = True
+
+
 def configure_logging(
     *,
     service_name: str,
@@ -202,8 +288,9 @@ def configure_logging(
 
     The call is idempotent: every invocation removes the handlers currently on
     the root logger and installs exactly one :class:`JsonFormatter` handler, then
-    sets the root level to ``level``. ``stream`` is a test seam and defaults to
-    ``sys.stdout``.
+    sets the root level to ``level``. Loguru is bridged into the same stream once
+    per process (its stderr sink is replaced by a single :class:`LoguruBridge`).
+    ``stream`` is a test seam and defaults to ``sys.stdout``.
     """
     global _configured
     handler = logging.StreamHandler(stream if stream is not None else sys.stdout)
@@ -218,6 +305,7 @@ def configure_logging(
         root.addHandler(handler)
         root.setLevel(_resolve_level(level))
         _configured = True
+    _install_loguru_bridge(level)
 
 
 def is_configured() -> bool:

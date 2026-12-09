@@ -516,6 +516,7 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 )
             except VoiceRegistryUnavailable:
                 admission.set_attribute("outcome", "stale_assignment")
+                admission.set_attribute("reason", "registry_unavailable")
                 await websocket.close(code=1013)
                 return
             if not consumed:
@@ -536,13 +537,13 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                     claims.generation,
                 )
             except LookupError:
+                admission.set_attribute("outcome", "stale_assignment")
                 await asyncio.to_thread(
                     release_voice_session,
                     claims.session_id,
                     state.worker_id,
                     claims.generation,
                 )
-                admission.set_attribute("outcome", "stale_assignment")
                 await websocket.close(code=4404)
                 return
 
@@ -560,13 +561,13 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 task=asyncio.current_task(),
             )
             if not await state.admit(active):
+                admission.set_attribute("outcome", "worker_capacity")
                 await asyncio.to_thread(
                     release_voice_session,
                     claims.session_id,
                     state.worker_id,
                     claims.generation,
                 )
-                admission.set_attribute("outcome", "worker_capacity")
                 await websocket.send_text(
                     VoiceError(
                         generation=generation,
@@ -585,6 +586,7 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             except (ValueError, RuntimeError, LookupError):
                 config = None
             if config is None:
+                admission.set_attribute("outcome", "speech_config_unavailable")
                 await asyncio.to_thread(
                     release_voice_session,
                     claims.session_id,
@@ -592,7 +594,6 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                     claims.generation,
                 )
                 await state.finish(claims.session_id)
-                admission.set_attribute("outcome", "speech_config_unavailable")
                 await websocket.send_text(
                     VoiceError(
                         generation=generation,

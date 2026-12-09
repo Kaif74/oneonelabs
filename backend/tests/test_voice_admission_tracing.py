@@ -4,7 +4,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from app import telemetry
 from app.core.config import get_settings
-from app.voice_auth import AssignmentClaims
+from app.voice_auth import AssignmentClaims, VoiceAuthError
 from app.voice_worker import VoiceWorkerState, _voice_socket
 
 
@@ -96,4 +96,36 @@ def test_no_worker_span_before_authentication(monkeypatch):
     # NOTE: flush the batch exporter first, otherwise a stray pre-auth span
     # would still be queued and this negative assertion would pass falsely.
     telemetry.shutdown_telemetry(timeout_seconds=1)
+    assert exporter.get_finished_spans() == ()
+
+
+def test_signature_failure_emits_no_worker_span(monkeypatch):
+    exporter = InMemorySpanExporter()
+    _configure(exporter)
+    # An attacker-supplied traceparent must never parent a worker span: the
+    # proof signature is rejected, so no span may exist at all.
+    headers = {
+        "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "authorization": "Bearer secret",
+        "x-oneone-voice-proof": "forged",
+    }
+    socket = FakeSocket(
+        headers,
+        ['{"protocol":"oneone.voice.v1","generation":1,'
+         '"type":"session.start","session_id":"s1","workspace_id":"ws1"}'],
+    )
+    state = VoiceWorkerState(engine=None)
+    verified = []
+
+    def reject(*args, **kwargs):
+        verified.append(args)
+        raise VoiceAuthError("bad signature")
+
+    monkeypatch.setattr("app.voice_worker._worker_auth", lambda _ws: True)
+    monkeypatch.setattr("app.voice_worker.verify_assignment", reject)
+
+    asyncio.run(_voice_socket(socket, state))
+
+    telemetry.shutdown_telemetry(timeout_seconds=1)
+    assert verified  # the forged proof actually reached signature verification
     assert exporter.get_finished_spans() == ()

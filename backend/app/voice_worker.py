@@ -30,8 +30,16 @@ from app.core.config import get_settings
 from app.core.db import TenantSession, get_engine
 from app.deepgram_audio import speech_config, stream_deepgram
 from app.limits import redis_client
+from app.logging_setup import configure_logging
 from app.runtime import resolve_agent, resolve_runtime
 from app.runtime_stream import TurnCancelled
+from app.telemetry import (
+    configure_telemetry,
+    extract_trace_context,
+    session_ref,
+    shutdown_telemetry,
+    span,
+)
 from app.voice_auth import VoiceAuthError, verify_assignment
 from app.voice_ownership import finish_assignment, lock_assignment, renew_deadline
 from app.voice_protocol import (
@@ -475,110 +483,134 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
         except VoiceAuthError:
             await websocket.close(code=4403)
             return
-        if (
-            claims.session_id != start.session_id
-            or claims.workspace_id != start.workspace_id
-            or claims.generation != start.generation
-        ):
-            await websocket.close(code=4403)
-            return
-        generation = claims.generation
-        try:
-            consumed = await asyncio.to_thread(
-                consume_assignment_proof,
-                claims.jti,
-                ttl_seconds=90,
-            )
-            owned = await asyncio.to_thread(
-                verify_voice_session,
-                claims.session_id,
-                state.worker_id,
-                claims.generation,
-            )
-        except VoiceRegistryUnavailable:
-            await websocket.close(code=1013)
-            return
-        if not consumed or not owned:
-            await websocket.close(code=4403)
-            return
-        try:
-            await asyncio.to_thread(
-                _load_runtime,
-                state.engine,
-                claims.session_id,
-                claims.workspace_id,
-                state.worker_id,
-                claims.generation,
-            )
-        except LookupError:
-            await asyncio.to_thread(
-                release_voice_session,
-                claims.session_id,
-                state.worker_id,
-                claims.generation,
-            )
-            await websocket.close(code=4404)
-            return
+        # The proof is authenticated, so the handshake trace context may now be
+        # trusted: extract it and open the admission span. A rejection before
+        # this point emits no worker span at all.
+        parent = extract_trace_context(websocket.headers)
+        with span(
+            "voice.worker.admission",
+            context=parent,
+            worker_id=state.worker_id,
+            session_ref=session_ref(claims.session_id),
+        ) as admission:
+            if (
+                claims.session_id != start.session_id
+                or claims.workspace_id != start.workspace_id
+                or claims.generation != start.generation
+            ):
+                admission.set_attribute("outcome", "invalid_proof")
+                await websocket.close(code=4403)
+                return
+            generation = claims.generation
+            try:
+                consumed = await asyncio.to_thread(
+                    consume_assignment_proof,
+                    claims.jti,
+                    ttl_seconds=90,
+                )
+                owned = await asyncio.to_thread(
+                    verify_voice_session,
+                    claims.session_id,
+                    state.worker_id,
+                    claims.generation,
+                )
+            except VoiceRegistryUnavailable:
+                admission.set_attribute("outcome", "stale_assignment")
+                await websocket.close(code=1013)
+                return
+            if not consumed:
+                admission.set_attribute("outcome", "proof_replayed")
+                await websocket.close(code=4403)
+                return
+            if not owned:
+                admission.set_attribute("outcome", "stale_assignment")
+                await websocket.close(code=4403)
+                return
+            try:
+                await asyncio.to_thread(
+                    _load_runtime,
+                    state.engine,
+                    claims.session_id,
+                    claims.workspace_id,
+                    state.worker_id,
+                    claims.generation,
+                )
+            except LookupError:
+                await asyncio.to_thread(
+                    release_voice_session,
+                    claims.session_id,
+                    state.worker_id,
+                    claims.generation,
+                )
+                admission.set_attribute("outcome", "stale_assignment")
+                await websocket.close(code=4404)
+                return
 
-        guard = OwnershipGuard(
-            time.time() + state.lease_seconds, claims.session_id, state.worker_id, claims.generation
-        )
-        active = ActiveVoice(
-            session_id=claims.session_id,
-            workspace_id=claims.workspace_id,
-            generation=claims.generation,
-            guard=guard,
-            task=asyncio.current_task(),
-        )
-        if not await state.admit(active):
-            await asyncio.to_thread(
-                release_voice_session,
+            guard = OwnershipGuard(
+                time.time() + state.lease_seconds,
                 claims.session_id,
                 state.worker_id,
                 claims.generation,
             )
+            active = ActiveVoice(
+                session_id=claims.session_id,
+                workspace_id=claims.workspace_id,
+                generation=claims.generation,
+                guard=guard,
+                task=asyncio.current_task(),
+            )
+            if not await state.admit(active):
+                await asyncio.to_thread(
+                    release_voice_session,
+                    claims.session_id,
+                    state.worker_id,
+                    claims.generation,
+                )
+                admission.set_attribute("outcome", "worker_capacity")
+                await websocket.send_text(
+                    VoiceError(
+                        generation=generation,
+                        detail="Voice worker is at capacity",
+                    ).model_dump_json()
+                )
+                await websocket.close(code=4429)
+                return
+            try:
+                config = await asyncio.to_thread(
+                    speech_config,
+                    state.engine,
+                    claims.session_id,
+                    claims.workspace_id,
+                )
+            except (ValueError, RuntimeError, LookupError):
+                config = None
+            if config is None:
+                await asyncio.to_thread(
+                    release_voice_session,
+                    claims.session_id,
+                    state.worker_id,
+                    claims.generation,
+                )
+                await state.finish(claims.session_id)
+                admission.set_attribute("outcome", "speech_config_unavailable")
+                await websocket.send_text(
+                    VoiceError(
+                        generation=generation,
+                        detail="Assigned speech connection is unavailable",
+                    ).model_dump_json()
+                )
+                await websocket.close(code=4403)
+                return
+
             await websocket.send_text(
-                VoiceError(
+                SessionAccepted(
                     generation=generation,
-                    detail="Voice worker is at capacity",
+                    worker_id=state.worker_id,
+                    capacity=state.capacity,
+                    active=len(state.active),
                 ).model_dump_json()
             )
-            await websocket.close(code=4429)
-            return
-        try:
-            config = await asyncio.to_thread(
-                speech_config,
-                state.engine,
-                claims.session_id,
-                claims.workspace_id,
-            )
-        except (ValueError, RuntimeError, LookupError):
-            config = None
-        if config is None:
-            await asyncio.to_thread(
-                release_voice_session,
-                claims.session_id,
-                state.worker_id,
-                claims.generation,
-            )
-            await state.finish(claims.session_id)
-            await websocket.send_text(
-                VoiceError(
-                    generation=generation,
-                    detail="Assigned speech connection is unavailable",
-                ).model_dump_json()
-            )
-            await websocket.close(code=4403)
-            return
-
-        await websocket.send_text(
-            SessionAccepted(
-                generation=generation,
-                worker_id=state.worker_id,
-                capacity=state.capacity,
-                active=len(state.active),
-            ).model_dump_json()
-        )
+            admission.set_attribute("outcome", "admitted")
         io = InternalVoiceIO(
             websocket,
             generation=generation,
@@ -678,20 +710,36 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
 
 
 def create_voice_worker_app(engine=None) -> FastAPI:
+    settings = get_settings()
+    version = settings.build_version or "0.1.0"
+    configure_logging(
+        service_name="oneone-voice-worker",
+        level=settings.log_level,
+        environment=settings.environment,
+        version=version,
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from app.core.config import get_settings
         from app.embeddings import warm_embedding_model
 
         if get_settings().embedding_warmup and warm_embedding_model():
             logger.info("Local embedding model loaded in voice worker")
         state = VoiceWorkerState(app.state.engine)
         app.state.voice = state
+        configure_telemetry(
+            service_name="oneone-voice-worker",
+            environment=settings.environment,
+            version=version,
+            instance_id=state.worker_id,
+            settings=settings,
+        )
         await state.start()
         try:
             yield
         finally:
             await state.shutdown()
+            shutdown_telemetry(timeout_seconds=settings.otel_export_timeout_seconds)
 
     app = FastAPI(
         title="OneOne Voice Worker",
@@ -771,6 +819,7 @@ def main():
             ws_max_size=128_000,
             ws_max_queue=get_settings().voice_worker_queue_size,
             access_log=False,
+            log_config=None,
         )
     ).run()
 

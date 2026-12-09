@@ -201,13 +201,10 @@ formatter refuses unknown keys.
   the originating module name; verify `trace_id`/`span_id` survive the bridge.
 - Keep the existing three timing logs as events, not as extra records.
 
-**Logging scope — decision pending (see final question).** The handoff asks for one structured stdout
-stream, which implies converting the whole process to JSON. That changes log output for non-voice
-endpoints and forces exception text down to an allowlisted exception type. Recommended: root-wide
-JSON with allowlisted structured fields, `exception.type` only (never `exc_info` text), and the
-existing voice call sites that log session/workspace ids or raw error text migrated in the same
-change. Alternative: JSON only for the voice/telemetry loggers, leaving the rest of the API on its
-current text format — two formats on one stdout stream, which a JSON collector must then handle.
+**Logging scope — decided: root-wide JSON.** Every process log becomes one JSON stream with the
+allowlisted structured fields, `exception.type` only (never `exc_info` text), and the existing voice
+call sites that log session/workspace ids or raw error text migrated in the same change. There is
+one ingestion route; a JSON-only collector can parse the whole stream.
 
 ### 3. Correlation and IDs
 
@@ -353,6 +350,10 @@ latency is a documented procedure, measured separately from browser playback.
 - `docker-compose.observability.yml` with `profiles: ["observability"]`: collector + Jaeger
   all-in-one (pin a version; v2 with a mapped config, or v1 for zero-config — decide at build and
   record the choice). Bind ports to loopback.
+- A second opt-in `profiles: ["dashboards"]` layer adds Prometheus + Grafana. Prometheus scrapes the
+  Collector's `prometheus` exporter (voice metrics) and the app's `/metrics` (HTTP metrics); Grafana
+  loads the dashboard JSON and alert rules. It is independent of the Jaeger profile, so either can
+  run alone.
 - `ONEONE_OTEL_ENDPOINT` is empty by default; enabling requires setting it and starting the profile.
   The app must never require the Collector.
 - Keep the existing `/metrics` scrape. The app's Prometheus file remains request-only; voice metrics
@@ -416,7 +417,7 @@ latency is a documented procedure, measured separately from browser playback.
 | Which event is "end of caller speech", and does the server histogram equal the 1,200 ms gate? | The gate is the client/acoustic measurement (benchmark_voice.py, replay loopback). Server histograms are explicitly labeled proxies; `voice.stt.endpoint`, `voice.stt.utterance_end.delay`, and `voice.turn.provider_eos_to_first_audio` are separate and documented against the endpointing window. `note_speech_end` is not a zero-length boundary. |
 | TTS histogram boundary | `voice.tts.first_pcm.duration` starts at a new `tts_request_at` captured at the `Speak` send. The existing `voice tts first audio ms` (measured from turn start) becomes `voice.turn.start_to_first_audio`, not TTS. |
 | Metrics transport to the PR 4 dashboard | The Collector's metrics pipeline gets a `prometheus`/`prometheusremotewrite` exporter in the `dashboards` profile; Prometheus scrapes it. App `/metrics` stays request-only. Metrics are not duplicated. |
-| JSON logging blast radius | **Open — user decision.** Recommended root-wide JSON with exception type only and migrated voice call sites; alternative is voice-scoped JSON. |
+| JSON logging blast radius | **Decided: root-wide JSON** with exception type only and migrated voice call sites. |
 | What `find_spec("pipecat")` gates | Only Pipecat bridge/pipeline spans. `stream_deepgram` stage spans are unconditional (it does not import Pipecat). |
 | Who records playback summaries, and does a late summary survive the gateway id window? | The socket-owning process records (gateway for worker path, `stream_deepgram`/`BrowserVoiceIO` for local). The gateway known-id window is widened by one with a bounded grace; late summaries attach to the active/recently completed reply and are never reassigned. |
 | Admission retries | One parent `voice.gateway.admission` span; one child attempt span per candidate with `attempt`; the admission context is injected on every attempt; terminal session outcome counted once, reconnect attempts counted separately. |
@@ -424,9 +425,6 @@ latency is a documented procedure, measured separately from browser playback.
 ## What is left to the builder
 
 - Exact Grafana/PromQL panel layout, alert thresholds, and the retention policy.
-- Dashboard delivery: optional Prometheus/Grafana `dashboards` profile vs artifacts only
-  (user question).
-- Logging scope: root-wide JSON vs voice-scoped (user question).
 - Whether to wire `CallerSpeechPolicy` into the live path (out of scope here) or count the
   interruption decisions that `deepgram_audio.py` actually makes.
 - Jaeger v1 vs v2 for the local profile.

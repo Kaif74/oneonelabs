@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app import main, telemetry
+from app.core.config import get_settings
 
 
 def test_create_app_configures_logging_and_telemetry(monkeypatch):
@@ -21,3 +22,21 @@ def test_metrics_endpoint_still_works(monkeypatch):
     response = TestClient(app).get("/metrics")
     assert response.status_code == 200
     assert "oneone_http_requests_total" in response.text
+
+
+def test_lifespan_shuts_down_telemetry(monkeypatch):
+    shutdown_calls = []
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "configure_logging", lambda **kw: None)
+    monkeypatch.setattr(main, "configure_telemetry", lambda **kw: True)
+    monkeypatch.setattr(
+        main, "shutdown_telemetry", lambda **kw: shutdown_calls.append(kw)
+    )
+
+    app = main.create_app(init_storage=True)
+    with TestClient(app) as client:
+        assert client.get("/metrics").status_code == 200
+
+    assert shutdown_calls == [
+        {"timeout_seconds": get_settings().otel_export_timeout_seconds}
+    ]

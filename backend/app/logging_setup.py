@@ -161,11 +161,11 @@ class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         message = sanitize_message(record.getMessage())
         payload: dict[str, Any] = {
-            # ``event`` is the canonical structured field name; ``message`` mirrors
-            # the same sanitized free-form text so Loguru-bridged records (and any
-            # reader that expects the human-readable field) find it by that name.
+            # ``event`` is the canonical field name for every record. ``message``
+            # is added only for free-form records; a structured event (one that
+            # carries ``record.telemetry``) keeps ``event`` alone so the two
+            # schemas stay distinct.
             "event": message,
-            "message": message,
             "severity": record.levelname,
             "ts": _format_timestamp(record),
             "service": self._service_name,
@@ -175,6 +175,10 @@ class JsonFormatter(logging.Formatter):
             "span_id": _current_span_id(),
         }
         self._merge_telemetry(payload, record)
+        if getattr(record, "telemetry", None) is None:
+            # Free-form/bridged records (stdlib and Loguru alike) carry no
+            # ``telemetry`` extra, so they also expose the human-readable field.
+            payload["message"] = message
         exception_type = _exception_type(getattr(record, "exc_info", None))
         if exception_type is not None:
             payload["exception"] = {"type": exception_type}

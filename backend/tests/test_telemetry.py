@@ -162,3 +162,21 @@ def test_malformed_traceparent_is_ignored():
     ctx = telemetry.extract_trace_context({"traceparent": "garbage"})
     span_context = trace.get_current_span(ctx).get_span_context()
     assert span_context.is_valid is False
+
+
+def test_shutdown_clears_providers_so_configure_rearms():
+    telemetry.reset_telemetry_for_tests()
+    first = InMemorySpanExporter()
+    kwargs = dict(service_name="oneone-api", environment="test", version="0.1",
+                  instance_id="pid-1", settings=_settings())
+    assert telemetry.configure_telemetry(span_exporter=first, **kwargs) is True
+    with telemetry.span("voice.one"):
+        pass
+    telemetry.shutdown_telemetry(timeout_seconds=1)
+    telemetry.reset_telemetry_for_tests()
+    second = InMemorySpanExporter()
+    assert telemetry.configure_telemetry(span_exporter=second, **kwargs) is True
+    with telemetry.span("voice.two"):
+        pass
+    telemetry.shutdown_telemetry(timeout_seconds=1)
+    assert [s.name for s in second.get_finished_spans()] == ["voice.two"]

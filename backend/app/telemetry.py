@@ -400,6 +400,12 @@ def shutdown_telemetry(*, timeout_seconds: float = 5.0) -> None:
     ``force_flush`` then ``shutdown`` run for each provider under a shared
     deadline; exporter failures are logged once at warning level and never
     raised. A no-op when no provider is installed.
+
+    The stored providers are cleared once shut down, so no shut-down provider
+    stays reachable through :func:`get_tracer`/:func:`get_meter` and a later
+    :func:`reset_telemetry_for_tests` + :func:`configure_telemetry` can install a
+    fresh exporter. ``global_set`` is deliberately left unchanged: the
+    OpenTelemetry process globals may only be published once.
     """
     providers = [
         provider for provider in (_state.provider, _state.meter_provider) if provider is not None
@@ -413,6 +419,9 @@ def shutdown_telemetry(*, timeout_seconds: float = 5.0) -> None:
         timeout_millis = max(1, int(remaining * 1000))
         _flush_provider(provider, timeout_millis)
         _shutdown_provider(provider)
+
+    _state.provider = None
+    _state.meter_provider = None
 
 
 def _flush_provider(provider: object, timeout_millis: int) -> None:
@@ -487,13 +496,18 @@ def get_tracer(name: str = "oneone") -> Any:
     """Return a tracer for ``name``.
 
     Prefers the provider stored on ``_state`` (installed by
-    :func:`configure_telemetry`); otherwise falls back to the global
-    OpenTelemetry tracer, which yields non-recording spans when no provider is
-    configured.
+    :func:`configure_telemetry`). Before any provider is published the global
+    OpenTelemetry tracer is used, which yields non-recording spans when no
+    provider is configured. Once :func:`configure_telemetry` has published the
+    process globals (``global_set``), an empty ``_state.provider`` means telemetry
+    was shut down or reset, so a no-op tracer is returned rather than a possibly
+    shut-down global provider.
     """
     if _state.provider is not None:
         return _state.provider.get_tracer(name)
     if trace is None:  # pragma: no cover - SDK absent
+        return _NULL_TRACER
+    if _state.global_set:
         return _NULL_TRACER
     return trace.get_tracer(name)
 
@@ -502,12 +516,17 @@ def get_meter(name: str = "oneone") -> Any:
     """Return a meter for ``name``.
 
     Prefers the provider stored on ``_state`` (installed by
-    :func:`configure_telemetry`); otherwise falls back to the global
-    OpenTelemetry meter, or a no-op meter when the SDK is absent.
+    :func:`configure_telemetry`). Before any provider is published the global
+    OpenTelemetry meter is used, or a no-op meter when the SDK is absent. Once
+    ``configure_telemetry`` has published the process globals, an empty
+    ``_state.meter_provider`` yields a no-op meter rather than a possibly
+    shut-down global one.
     """
     if _state.meter_provider is not None:
         return _state.meter_provider.get_meter(name)
     if metrics is None:  # pragma: no cover - SDK absent
+        return _NULL_METER
+    if _state.global_set:
         return _NULL_METER
     return metrics.get_meter(name)
 

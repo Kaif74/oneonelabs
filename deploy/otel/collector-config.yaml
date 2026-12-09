@@ -1,0 +1,111 @@
+# OpenTelemetry Collector configuration for the opt-in `observability` profile.
+#
+# This is a deployment artifact only: no application service requires the
+# collector to be running. It receives OTLP HTTP from the backend and the voice
+# workers (ONEONE_OTEL_ENDPOINT, see docker-compose.observability.yml), strips
+# everything outside the span-attribute allowlist, and forwards traces to Jaeger
+# and metrics to the Prometheus exporter.
+#
+# The `redaction.allowed_keys` list is kept in sync with
+# app.telemetry.ALLOWED_ATTRIBUTES plus the two resource attributes the
+# OpenTelemetry SDK always attaches (`service.name`, `deployment.environment`).
+# Keep the two lists aligned when either changes.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        # OTLP HTTP is what the app exporters target: <endpoint>/v1/traces.
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Must stay first so a burst is bounded before any other processor runs.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+
+  # Drop the secrets and URL/query strings the Gateway may stamp on spans,
+  # independent of the allowlist below (defense in depth).
+  attributes:
+    actions:
+      - key: authorization
+        action: delete
+      - key: url
+        action: delete
+      - key: query
+        action: delete
+
+  # Allowlist-only redaction: every attribute not listed here is removed, so
+  # transcript text, credentials, and unknown keys can never leave the process.
+  redaction:
+    allow_all_keys: false
+    allowed_keys:
+      - session_ref
+      - turn_id
+      - playback_id
+      - worker_id
+      - channel
+      - execution_mode
+      - stage
+      - provider
+      - voice
+      - codec
+      - outcome
+      - reason
+      - duration_ms
+      - queue_depth
+      - attempt
+      - service.name
+      - deployment.environment
+    summary: info
+
+  batch:
+    send_batch_size: 512
+    timeout: 5s
+
+  # Local visibility while developing the pipeline; the Jaeger exporter is the
+  # durable sink.
+  debug:
+    verbosity: basic
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+    # Queue and retry so a short Jaeger restart does not drop spans.
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      # The collector's own internal metrics (distinct from the scrape endpoint
+      # above), exposed at :8888 for local inspection.
+      address: ":8888"
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes, redaction, batch]
+      exporters: [otlp/jaeger, debug]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus, debug]

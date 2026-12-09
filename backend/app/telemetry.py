@@ -15,6 +15,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,14 +24,41 @@ from typing import Any
 from app.core.config import get_settings
 
 try:  # pragma: no cover - import guard for SDK-less deployments
-    from opentelemetry import trace
+    from opentelemetry import metrics, trace
     from opentelemetry.context import Context
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.sdk.trace.sampling import (
+        ALWAYS_OFF,
+        ALWAYS_ON,
+        ParentBased,
+        TraceIdRatioBased,
+    )
     from opentelemetry.trace import Link, Span
 except ImportError:  # pragma: no cover - SDK absent, keep telemetry a no-op
+    metrics = None  # type: ignore[assignment]
     trace = None  # type: ignore[assignment]
     Context = Any  # type: ignore[misc,assignment]
     Link = Any  # type: ignore[misc,assignment]
     Span = Any  # type: ignore[misc,assignment]
+    MeterProvider = None  # type: ignore[assignment,misc]
+    PeriodicExportingMetricReader = None  # type: ignore[assignment,misc]
+    Resource = None  # type: ignore[assignment,misc]
+    TracerProvider = None  # type: ignore[assignment,misc]
+    BatchSpanProcessor = None  # type: ignore[assignment,misc]
+    ParentBased = None  # type: ignore[assignment,misc]
+    TraceIdRatioBased = None  # type: ignore[assignment,misc]
+    ALWAYS_ON = ALWAYS_OFF = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - OTLP exporter is optional
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+except ImportError:  # pragma: no cover - exporter absent, export stays off
+    OTLPMetricExporter = None  # type: ignore[assignment,misc]
+    OTLPSpanExporter = None  # type: ignore[assignment,misc]
 
 
 #: Attribute keys that may be attached to a span or a structured log event.
@@ -148,6 +176,192 @@ class _NullTracer:
 _NULL_TRACER = _NullTracer()
 
 
+class _NullInstrument:
+    """Instrument-shaped no-op returned by :class:`_NullMeter`."""
+
+    def add(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def record(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+
+class _NullMeter:
+    """Meter-shaped no-op used when the OpenTelemetry SDK is absent."""
+
+    def create_counter(self, *_args: object, **_kwargs: object) -> _NullInstrument:
+        return _NullInstrument()
+
+    def create_histogram(self, *_args: object, **_kwargs: object) -> _NullInstrument:
+        return _NullInstrument()
+
+    def create_up_down_counter(self, *_args: object, **_kwargs: object) -> _NullInstrument:
+        return _NullInstrument()
+
+    def create_gauge(self, *_args: object, **_kwargs: object) -> _NullInstrument:
+        return _NullInstrument()
+
+
+_NULL_METER = _NullMeter()
+
+#: Sampler names accepted by ``settings.otel_traces_sampler``, keyed lowercase.
+_SAMPLER_FACTORIES = {
+    "always_on": lambda: ALWAYS_ON,
+    "always_off": lambda: ALWAYS_OFF,
+    "traceidratio": lambda: TraceIdRatioBased(1.0),
+    "parentbased_always_on": lambda: ParentBased(ALWAYS_ON),
+    "parentbased_always_off": lambda: ParentBased(ALWAYS_OFF),
+    "parentbased_traceidratio": lambda: ParentBased(TraceIdRatioBased(1.0)),
+}
+
+
+def _build_sampler(name: str) -> Any:
+    """Return a sampler for ``name``, defaulting to ``ParentBased(AlwaysOn)``."""
+    factory = _SAMPLER_FACTORIES.get((name or "").strip().lower())
+    if factory is None:
+        return ParentBased(ALWAYS_ON)
+    return factory()
+
+
+def _export_headers(settings: Any) -> dict[str, str] | None:
+    """Return the OTLP ``Authorization`` header, or ``None`` when unset."""
+    token = (getattr(settings, "otel_auth_token", "") or "").strip()
+    if not token:
+        return None
+    return {"Authorization": f"Bearer {token}"}
+
+
+def configure_telemetry(
+    *,
+    service_name: str,
+    environment: str,
+    version: str,
+    instance_id: str,
+    settings: Any,
+    span_exporter: Any = None,
+    metric_reader: Any = None,
+) -> bool:
+    """Build the process tracer/meter providers and publish the globals once.
+
+    Returns ``True`` when this call installed the providers and ``False`` when a
+    provider is already installed for the current generation. The OpenTelemetry
+    global setters are only invoked once per process (guarded by
+    ``_state.global_set``, which :func:`reset_telemetry_for_tests` never clears);
+    ``get_tracer``/``get_meter`` prefer the providers stored on ``_state`` so
+    tests can swap in a fresh exporter after a reset without fighting the
+    set-once globals. An empty ``settings.otel_endpoint`` never constructs an
+    OTLP exporter, and a missing SDK leaves the module a safe no-op.
+    """
+    if _state.provider is not None:
+        return False
+    if trace is None or TracerProvider is None:  # pragma: no cover - SDK absent
+        _logger.warning("telemetry disabled: OpenTelemetry SDK not installed")
+        return False
+
+    endpoint = (getattr(settings, "otel_endpoint", "") or "").strip()
+    headers = _export_headers(settings)
+    resource = Resource.create(
+        {
+            "service.name": service_name,
+            "service.version": version,
+            "deployment.environment": environment,
+            "service.instance.id": instance_id,
+        }
+    )
+
+    exporter = span_exporter
+    if exporter is None and endpoint and OTLPSpanExporter is not None:
+        exporter = OTLPSpanExporter(
+            endpoint=f"{endpoint.rstrip('/')}/v1/traces",
+            headers=headers,
+            timeout=settings.otel_export_timeout_seconds,
+        )
+
+    tracer_provider = TracerProvider(
+        resource=resource, sampler=_build_sampler(settings.otel_traces_sampler)
+    )
+    if exporter is not None:
+        tracer_provider.add_span_processor(
+            BatchSpanProcessor(
+                exporter,
+                schedule_delay_millis=settings.otel_trace_schedule_delay_ms,
+            )
+        )
+
+    reader = metric_reader
+    if reader is None and endpoint and OTLPMetricExporter is not None:
+        reader = PeriodicExportingMetricReader(
+            OTLPMetricExporter(
+                endpoint=f"{endpoint.rstrip('/')}/v1/metrics",
+                headers=headers,
+                timeout=settings.otel_export_timeout_seconds,
+            ),
+            export_interval_millis=int(settings.otel_metric_interval_seconds * 1000),
+        )
+    meter_provider = MeterProvider(
+        resource=resource, metric_readers=[reader] if reader is not None else []
+    )
+
+    _state.provider = tracer_provider
+    _state.meter_provider = meter_provider
+
+    if not _state.global_set:
+        trace.set_tracer_provider(tracer_provider)
+        metrics.set_meter_provider(meter_provider)
+        _state.global_set = True
+
+    return True
+
+
+def shutdown_telemetry(*, timeout_seconds: float = 5.0) -> None:
+    """Flush and shut down the stored providers within ``timeout_seconds``.
+
+    ``force_flush`` then ``shutdown`` run for each provider under a shared
+    deadline; exporter failures are logged once at warning level and never
+    raised. A no-op when no provider is installed.
+    """
+    providers = [
+        provider for provider in (_state.provider, _state.meter_provider) if provider is not None
+    ]
+    if not providers:
+        return
+
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    for provider in providers:
+        remaining = max(0.0, deadline - time.monotonic())
+        timeout_millis = max(1, int(remaining * 1000))
+        _flush_provider(provider, timeout_millis)
+        _shutdown_provider(provider)
+
+
+def _flush_provider(provider: object, timeout_millis: int) -> None:
+    force_flush = getattr(provider, "force_flush", None)
+    if not callable(force_flush):
+        return
+    try:
+        force_flush(timeout_millis=timeout_millis)
+    except Exception as exc:  # noqa: BLE001 - export failures must never escape
+        _logger.warning(
+            "telemetry flush failed: %s",
+            type(exc).__name__,
+            extra={"telemetry": {"outcome": "flush_failed"}},
+        )
+
+
+def _shutdown_provider(provider: object) -> None:
+    shutdown = getattr(provider, "shutdown", None)
+    if not callable(shutdown):
+        return
+    try:
+        shutdown()
+    except Exception as exc:  # noqa: BLE001 - shutdown failures must never escape
+        _logger.warning(
+            "telemetry shutdown failed: %s",
+            type(exc).__name__,
+            extra={"telemetry": {"outcome": "shutdown_failed"}},
+        )
+
+
 def reset_telemetry_for_tests() -> None:
     """Reset stored providers so tests can install a fresh one.
 
@@ -191,15 +405,30 @@ def session_ref(session_id: str) -> str:
 def get_tracer(name: str = "oneone") -> Any:
     """Return a tracer for ``name``.
 
-    Task 4 will make this prefer the provider stored on ``_state``; until then
-    it uses the global OpenTelemetry tracer, which yields non-recording spans
-    when no provider is configured.
+    Prefers the provider stored on ``_state`` (installed by
+    :func:`configure_telemetry`); otherwise falls back to the global
+    OpenTelemetry tracer, which yields non-recording spans when no provider is
+    configured.
     """
     if _state.provider is not None:
         return _state.provider.get_tracer(name)
     if trace is None:  # pragma: no cover - SDK absent
         return _NULL_TRACER
     return trace.get_tracer(name)
+
+
+def get_meter(name: str = "oneone") -> Any:
+    """Return a meter for ``name``.
+
+    Prefers the provider stored on ``_state`` (installed by
+    :func:`configure_telemetry`); otherwise falls back to the global
+    OpenTelemetry meter, or a no-op meter when the SDK is absent.
+    """
+    if _state.meter_provider is not None:
+        return _state.meter_provider.get_meter(name)
+    if metrics is None:  # pragma: no cover - SDK absent
+        return _NULL_METER
+    return metrics.get_meter(name)
 
 
 @contextmanager

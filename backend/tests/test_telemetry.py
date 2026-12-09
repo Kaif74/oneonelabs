@@ -1,10 +1,16 @@
 import re
 
 from opentelemetry import trace
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app import telemetry
+from app.core.config import Settings
 
 SESSION = "11111111-2222-3333-4444-555555555555"
+
+
+def _settings(**overrides):
+    return Settings(_env_file=None, **overrides)
 
 
 def test_session_ref_is_stable_opaque_and_bounded():
@@ -68,3 +74,74 @@ def test_disabled_span_is_non_recording():
         # `get_current_span` takes a Context, not a SpanContext (SDK 1.45.1),
         # so the span is placed in a context first to preserve the assertion.
         assert trace.get_current_span(trace.set_span_in_context(span)) is not None
+
+
+def test_configure_once_and_flush():
+    telemetry.reset_telemetry_for_tests()
+    exporter = InMemorySpanExporter()
+    kwargs = dict(
+        service_name="oneone-api",
+        environment="test",
+        version="0.1",
+        instance_id="pid-1",
+        settings=_settings(),
+        span_exporter=exporter,
+    )
+    assert telemetry.configure_telemetry(**kwargs) is True
+    assert telemetry.configure_telemetry(**kwargs) is False
+    with telemetry.span("voice.test"):
+        pass
+    telemetry.shutdown_telemetry(timeout_seconds=1)
+    assert [s.name for s in exporter.get_finished_spans()] == ["voice.test"]
+
+
+def test_export_disabled_without_endpoint(monkeypatch):
+    telemetry.reset_telemetry_for_tests()
+    called = {"exporter": False}
+
+    def fake_exporter(*args, **kwargs):
+        called["exporter"] = True
+
+    monkeypatch.setattr("app.telemetry.OTLPSpanExporter", fake_exporter)
+    assert (
+        telemetry.configure_telemetry(
+            service_name="oneone-api",
+            environment="test",
+            version="0.1",
+            instance_id="pid-1",
+            settings=_settings(otel_endpoint=""),
+        )
+        is True
+    )
+    assert called["exporter"] is False
+
+
+def test_parallel_spans_keep_separate_trace_ids():
+    import asyncio
+
+    telemetry.reset_telemetry_for_tests()
+    exporter = InMemorySpanExporter()
+    telemetry.configure_telemetry(
+        service_name="oneone-api",
+        environment="test",
+        version="0.1",
+        instance_id="pid-1",
+        settings=_settings(),
+        span_exporter=exporter,
+    )
+
+    async def work():
+        with telemetry.span("voice.parallel"):
+            await asyncio.sleep(0)
+
+    async def main():
+        # NOTE: the brief wrote `asyncio.run(asyncio.gather(work(), work()))`,
+        # but `asyncio.gather` returns a Future and `asyncio.run` requires a
+        # coroutine, so gather is awaited inside a coroutine instead. The
+        # assertion (two parallel spans keep distinct trace ids) is unchanged.
+        await asyncio.gather(work(), work())
+
+    asyncio.run(main())
+    telemetry.shutdown_telemetry(timeout_seconds=1)
+    trace_ids = {s.get_span_context().trace_id for s in exporter.get_finished_spans()}
+    assert len(trace_ids) == 2

@@ -16,7 +16,7 @@ import hashlib
 import hmac
 import logging
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -38,10 +38,12 @@ try:  # pragma: no cover - import guard for SDK-less deployments
         TraceIdRatioBased,
     )
     from opentelemetry.trace import Link, Span
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 except ImportError:  # pragma: no cover - SDK absent, keep telemetry a no-op
     metrics = None  # type: ignore[assignment]
     trace = None  # type: ignore[assignment]
     Context = Any  # type: ignore[misc,assignment]
+    TraceContextTextMapPropagator = None  # type: ignore[misc,assignment]
     Link = Any  # type: ignore[misc,assignment]
     Span = Any  # type: ignore[misc,assignment]
     MeterProvider = None  # type: ignore[assignment,misc]
@@ -203,6 +205,12 @@ class _NullMeter:
 
 
 _NULL_METER = _NullMeter()
+
+#: W3C trace-context propagator for inject/extract. Only this propagator is
+#: used: baggage is deliberately never injected or extracted.
+_TRACE_CONTEXT_PROPAGATOR: Any = (
+    TraceContextTextMapPropagator() if TraceContextTextMapPropagator is not None else None
+)
 
 #: Sampler names accepted by ``settings.otel_traces_sampler``, keyed lowercase.
 _SAMPLER_FACTORIES = {
@@ -458,3 +466,33 @@ def log_event(event: str, *, severity: str = "INFO", **fields: object) -> None:
     """
     level = _SEVERITY_LEVELS.get(severity.upper(), logging.INFO)
     _logger.log(level, event, extra={"telemetry": allowed_attributes(**fields)})
+
+
+def _propagator() -> Any:
+    """Return the trace-context propagator, or raise when the API is absent."""
+    if _TRACE_CONTEXT_PROPAGATOR is None:  # pragma: no cover - propagation API absent
+        raise RuntimeError("OpenTelemetry propagation API is not installed")
+    return _TRACE_CONTEXT_PROPAGATOR
+
+
+def inject_trace_headers(
+    headers: dict[str, str], *, context: Context | None = None
+) -> dict[str, str]:
+    """Inject W3C trace context into ``headers`` and return the same mapping.
+
+    Only :class:`~opentelemetry.trace.propagation.tracecontext.TraceContextTextMapPropagator`
+    is used, so the sole key written is lowercase ``traceparent``; baggage is
+    never injected. ``context`` defaults to the current active context.
+    """
+    _propagator().inject(headers, context=context)
+    return headers
+
+
+def extract_trace_context(headers: Mapping[str, str]) -> Context:
+    """Extract a W3C trace context from ``headers``.
+
+    Only the trace-context propagator is used, so ``baggage`` is ignored. A
+    missing, unknown, or malformed ``traceparent`` yields a context whose span
+    is invalid rather than raising.
+    """
+    return _propagator().extract(carrier=headers)

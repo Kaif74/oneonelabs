@@ -8,6 +8,10 @@ from app.core.config import Settings
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 
+TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
+SPAN_ID = "b7ad6b7169203331"
+TRACEPARENT = f"00-{TRACE_ID}-{SPAN_ID}-01"
+
 
 def _settings(**overrides):
     return Settings(_env_file=None, **overrides)
@@ -145,3 +149,16 @@ def test_parallel_spans_keep_separate_trace_ids():
     telemetry.shutdown_telemetry(timeout_seconds=1)
     trace_ids = {s.get_span_context().trace_id for s in exporter.get_finished_spans()}
     assert len(trace_ids) == 2
+
+
+def test_inject_extract_round_trip_excludes_baggage():
+    ctx = telemetry.extract_trace_context({"traceparent": TRACEPARENT, "baggage": "k=v"})
+    headers = telemetry.inject_trace_headers({}, context=ctx)
+    assert headers["traceparent"] == TRACEPARENT
+    assert "baggage" not in headers
+
+
+def test_malformed_traceparent_is_ignored():
+    ctx = telemetry.extract_trace_context({"traceparent": "garbage"})
+    span_context = trace.get_current_span(ctx).get_span_context()
+    assert span_context.is_valid is False

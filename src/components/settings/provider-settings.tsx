@@ -305,7 +305,7 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
               disabled={catalogBusy} maxLength={4096} onChange={(e) => {
                 setSecret(e.target.value);
                 setCatalog(null);
-                if (provider !== "custom") { setModel(""); setVoice(""); }
+                if (modelCatalogProvider) { setModel(""); setVoice(""); }
               }} />
           </label>
           {modelCatalogProvider && <>

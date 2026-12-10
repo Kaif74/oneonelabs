@@ -97,9 +97,12 @@ async def turn_events(
                 put({"type": "assistant.completed", **reply.model_dump(mode="json")})
         except (TurnCancelled, VoiceOwnershipLost):
             pass
-        except Exception:
+        except Exception as exc:
             if not cancelled.is_set():
-                logger.exception("Agent turn failed session=%s", session_id)
+                # Provider errors can include request headers or response bodies.
+                logger.error(
+                    "Agent turn failed session=%s error_type=%s", session_id, type(exc).__name__
+                )
                 put({"type": "error", "detail": "Agent turn failed; check provider connections"})
         finally:
             voice_llm_request.reset(token)

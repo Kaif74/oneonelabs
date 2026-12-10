@@ -88,7 +88,7 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
     _known("xai", "xAI", "https://api.x.ai/v1", models=("grok-4",)),
     _known("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
     _known("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1"),
-    _known("perplexity", "Perplexity", "https://api.perplexity.ai"),
+    _known("perplexity", "Perplexity", "https://api.perplexity.ai/orchestrator/v1"),
     _known("sambanova", "SambaNova", "https://api.sambanova.ai/v1"),
     _known("novita", "Novita AI", "https://api.novita.ai/v3/openai"),
     _known("hyperbolic", "Hyperbolic", "https://api.hyperbolic.xyz/v1"),
@@ -130,16 +130,14 @@ def _generic_entry(host: str) -> dict[str, object]:
 
 def catalog_for(settings: Settings) -> list[dict[str, object]]:
     """Return the provider entries the deployment offers, in a stable order."""
-    # Compare hosts case-insensitively so an operator's mixed-case allowlist
-    # entry still matches the registry's canonical host.
-    allowed = {host.lower() for host in settings.provider_allowed_hosts}
+    allowed = set(settings.provider_allowed_hosts)
     allow_any = settings.provider_allow_any_host
     entries = [
         _entry(provider)
         for provider in KNOWN_PROVIDERS
-        if allow_any or provider.host.lower() in allowed
+        if allow_any or provider.host in allowed
     ]
     if not allow_any:
-        known_hosts = {provider.host.lower() for provider in KNOWN_PROVIDERS}
+        known_hosts = {provider.host for provider in KNOWN_PROVIDERS}
         entries.extend(_generic_entry(host) for host in sorted(allowed - known_hosts))
     return entries

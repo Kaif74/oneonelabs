@@ -98,7 +98,8 @@ Create `backend/app/provider_catalog.py` with the dataclass, the registry, and `
 `deepseek` → `https://api.deepseek.com/v1`; `mistral` → `https://api.mistral.ai/v1`;
 `together` → `https://api.together.xyz/v1`; `xai` → `https://api.x.ai/v1`;
 `cerebras` → `https://api.cerebras.ai/v1`; `fireworks` → `https://api.fireworks.ai/inference/v1`;
-`perplexity` → `https://api.perplexity.ai`; `sambanova` → `https://api.sambanova.ai/v1`;
+`perplexity` → `https://api.perplexity.ai/orchestrator/v1`;
+`sambanova` → `https://api.sambanova.ai/v1`;
 `novita` → `https://api.novita.ai/v3/openai`; `hyperbolic` → `https://api.hyperbolic.xyz/v1`;
 `moonshot` → `https://api.moonshot.cn/v1`; `cohere` → `https://api.cohere.ai/compatibility/v1`;
 `deepgram` → `https://api.deepgram.com` (`kind="speech"`, models `("nova-3",)`).

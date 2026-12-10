@@ -34,20 +34,44 @@ def test_generic_entries_have_unique_ids():
     assert len(ids) == len(set(ids)) == 2
 
 
-def test_cohere_entry_matches_the_default_allowlist_host():
+@pytest.mark.parametrize(
+    ("provider_id", "host", "endpoint"),
+    [
+        ("cohere", "api.cohere.com", "https://api.cohere.com/compatibility/v1"),
+        ("perplexity", "api.perplexity.ai", "https://api.perplexity.ai/orchestrator/v1"),
+    ],
+)
+def test_catalog_entries_use_the_openai_compatible_base_url(provider_id, host, endpoint):
     settings = Settings(
-        provider_allowed_hosts=["api.cohere.com"], provider_allow_any_host=False
+        provider_allowed_hosts=[host], provider_allow_any_host=False
     )
-    entries = [e for e in catalog_for(settings) if e["id"] == "cohere"]
-    assert entries and entries[0]["endpoint"] == "https://api.cohere.com/compatibility/v1"
+    entries = catalog_for(settings)
+    assert [entry["id"] for entry in entries] == [provider_id]
+    assert entries[0]["endpoint"] == endpoint
 
 
-def test_allowlist_matching_is_case_insensitive():
+def test_allowlist_matching_is_case_insensitive_when_saving_a_catalog_provider(client, monkeypatch):
     settings = Settings(
         provider_allowed_hosts=["API.OpenAI.com"], provider_allow_any_host=False
     )
-    ids = {entry["id"] for entry in catalog_for(settings)}
-    assert ids == {"openai"}
+    monkeypatch.setattr("app.provider_connections.get_settings", lambda: settings)
+    monkeypatch.setattr("app.provider_connections.public_address", lambda _host: "93.184.216.34")
+    response = client.get("/api/v1/provider-connections/catalog")
+    assert response.status_code == 200
+    [provider] = response.json()["providers"]
+    assert provider["id"] == "openai"
+
+    created = client.post(
+        "/api/v1/provider-connections",
+        json={
+            "name": provider["label"],
+            "kind": provider["kind"],
+            "endpoint": provider["endpoint"],
+            "model": provider["models"][0],
+            "api_key": "test-provider-key",
+        },
+    )
+    assert created.status_code == 201, created.text
 
 
 def test_allow_any_host_offers_every_known_provider():

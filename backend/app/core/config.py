@@ -336,6 +336,11 @@ class Settings(BaseSettings):
     def _normalize_license_admin_emails(cls, value: list[str]) -> list[str]:
         return sorted({email.strip().lower() for email in (value or []) if email and email.strip()})
 
+    @field_validator("provider_allowed_hosts")
+    @classmethod
+    def _normalize_provider_allowed_hosts(cls, value: list[str]) -> list[str]:
+        return [host.lower() for host in value]
+
     @field_validator("environment")
     @classmethod
     def _normalize_environment(cls, value: str) -> str:

@@ -10,12 +10,37 @@ from __future__ import annotations
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import httpx
 
 from app import runtime
 from app.runtime_stream import turn_events
+
+
+def test_turn_failure_logs_error_type_without_provider_exception_details(monkeypatch, caplog):
+    monkeypatch.setattr("app.runtime_stream.TenantSession", lambda *_, **_kwargs: nullcontext())
+    monkeypatch.setattr(
+        "app.runtime_stream.resolve_runtime", lambda *_: SimpleNamespace(agent_id="agent")
+    )
+    monkeypatch.setattr("app.runtime_stream.resolve_agent", lambda *_: object())
+
+    def fail(*_args, **_kwargs):
+        cause = ValueError("synthetic-sensitive-cause")
+        raise httpx.LocalProtocolError("synthetic-sensitive-header") from cause
+
+    monkeypatch.setattr("app.runtime_stream.process_message", fail)
+
+    async def run():
+        return [event async for event in turn_events(None, "session", "workspace", "hello")]
+
+    assert asyncio.run(run()) == [
+        {"type": "error", "detail": "Agent turn failed; check provider connections"}
+    ]
+    assert "error_type=LocalProtocolError" in caplog.text
+    assert "synthetic-sensitive" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_cancelled_turn_does_not_commit_or_repeat_a_tool(monkeypatch):

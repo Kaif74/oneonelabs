@@ -9,6 +9,7 @@ from sqlmodel import Session, select
 from app.core.config import get_settings
 from app.core.db import get_engine
 from app.models import RuntimeSession, utcnow
+from app.telemetry import log_event, session_ref
 from app.voice_ownership import finish_assignment
 from app.voice_registry import VoiceRegistryUnavailable, release_voice_session
 
@@ -51,10 +52,11 @@ def recover_voice_sessions(engine=None, *, now=None):
         except VoiceRegistryUnavailable:
             break  # Ownership cannot be established during a Redis outage.
         except Exception:  # noqa: BLE001 - one bad row must not abort the batch
-            logger.exception(
-                "voice recovery failed session_id=%s workspace_id=%s",
-                session_id,
-                workspace_id,
+            log_event(
+                "voice.recovery.failed",
+                severity="ERROR",
+                reason="unexpected",
+                session_ref=session_ref(session_id),
             )
     return recovered
 

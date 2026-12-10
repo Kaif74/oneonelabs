@@ -7,7 +7,12 @@ from app.core.config import get_settings
 from app.logging_setup import configure_logging
 from app.voice_gateway import relay_voice_session
 
-VOICE_MODULES = ("app/voice_gateway.py", "app/voice_worker.py", "app/runtime_stream.py")
+VOICE_MODULES = (
+    "app/voice_gateway.py",
+    "app/voice_worker.py",
+    "app/runtime_stream.py",
+    "app/voice_recovery.py",
+)
 
 
 def test_voice_modules_emit_no_raw_identifier_or_exception_text():

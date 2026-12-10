@@ -36,6 +36,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
+from app import telemetry, voice_playback_metrics
 from app.carrier import CarrierAuthenticationError
 from app.core.config import Settings, get_settings
 from app.core.db import TenantSession
@@ -44,8 +45,7 @@ from app.limits import acquire_socket, release_socket
 from app.models import Call, Conversation, PhoneNumber, RuntimeSession, utcnow
 from app.publication import AgentRelease
 from app.session_lifecycle import as_utc, session_deadline_expired
-from app.telemetry import session_ref, span
-from app import telemetry, voice_playback_metrics
+from app.telemetry import session_ref
 from app.telephony_media import (
     TWILIO_CHUNK_BYTES,
     TWILIO_SAMPLE_RATE,

@@ -152,7 +152,9 @@ async def _stop(task):
     await asyncio.gather(task, return_exceptions=True)
 
 
-async def _ready(browser, worker, admission, *, feedback: bool, summary: bool = False, session_id="session"):
+async def _ready(
+    browser, worker, admission, *, feedback: bool, summary: bool = False, session_id="session"
+):
     worker.push(
         AudioReady(
             generation=admission.generation,

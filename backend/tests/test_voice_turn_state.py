@@ -16,6 +16,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from app import telemetry, voice_playback_metrics
+from app.core.config import get_settings
 from app.deepgram_audio import (
     _accept_played_samples,
     _reply_outstanding,
@@ -23,8 +25,6 @@ from app.deepgram_audio import (
     _transcript_is_echo,
     stream_deepgram,
 )
-from app import telemetry, voice_playback_metrics
-from app.core.config import get_settings
 from app.voice_protocol import End, PlaybackSummary, UserMessage
 from app.voice_worker import InternalVoiceIO
 

@@ -25,6 +25,7 @@ from anyio import CancelScope
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
+from app import voice_playback_metrics
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
@@ -38,7 +39,6 @@ from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
 from app.telemetry import session_ref
 from app.voice_barge_in import delivery_note
-from app import voice_playback_metrics
 from app.voice_protocol import VoiceProtocolError, playback_summary_from_command
 from app.voice_readiness import preview_readiness
 from app.voice_turns import VoiceTurnQueue

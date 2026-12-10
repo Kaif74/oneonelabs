@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
-from app import carrier_media
+from app import carrier_media, telemetry
 from app.call_control import VerifiedInboundNumber, create_inbound_call
 from app.carrier import TwilioCredentials
 from app.carrier_media import (
@@ -45,7 +45,6 @@ from app.models import (
 from app.publication import AgentPublication, AgentRelease, capture_config
 from app.security import encrypt_secret
 from app.session_lifecycle import as_utc
-from app import telemetry
 
 try:
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader

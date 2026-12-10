@@ -78,3 +78,16 @@ def test_traffic_sensitive_alerts_require_minimum_traffic():
         assert "voice_turn_attempts_total" in rules[name]["expr"]
     assert "voice_worker_active" in rules["VoiceWorkerSaturation"]["expr"]
     assert "otelcol_exporter" in rules["VoiceTelemetryDropped"]["expr"]
+
+
+def test_grafana_provisioning_uses_prometheus_and_folder():
+    ds = yaml.safe_load(
+        (ROOT / "deploy/dashboards/grafana/provisioning/datasources/prometheus.yml").read_text()
+    )["datasources"]
+    assert ds[0]["type"] == "prometheus"
+    assert ds[0]["url"] == "http://prometheus:9090"
+    assert ds[0]["isDefault"] is True
+    provider = yaml.safe_load(
+        (ROOT / "deploy/dashboards/grafana/provisioning/dashboards/dashboards.yml").read_text()
+    )["providers"]
+    assert provider[0]["options"]["path"] == "/var/lib/grafana/dashboards"

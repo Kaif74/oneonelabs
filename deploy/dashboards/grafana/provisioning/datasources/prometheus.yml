@@ -1,0 +1,16 @@
+# Grafana datasource provisioning for the `dashboards` profile.
+#
+# Loaded by grafana/grafana from /etc/grafana/provisioning/datasources. The URL
+# is the compose service name for the pinned Prometheus instance; both the voice
+# metrics (voice-collector job) and the app request metrics (oneone-app job) are
+# queried through this single datasource.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

@@ -60,7 +60,10 @@ processors:
       - attempt
       - service.name
       - deployment.environment
-    summary: info
+    # ``silent`` suppresses the processor's own audit attributes. Without it the
+    # redaction summary would be stamped onto every metric datapoint as extra
+    # labels; traces keep the same allowlist-only behavior either way.
+    summary: silent
 
   batch:
     send_batch_size: 512
@@ -107,5 +110,7 @@ service:
       exporters: [otlp/jaeger, debug]
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      # Same allowlist/redaction chain as traces so metric attributes cannot
+      # leak unknown or forbidden keys through the collector.
+      processors: [memory_limiter, attributes, redaction, batch]
       exporters: [prometheus, debug]

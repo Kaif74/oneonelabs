@@ -20,6 +20,17 @@ def test_collector_config_has_resilience_and_redaction():
     assert config["service"]["telemetry"]["metrics"]["address"] == ":8888"
 
 
+def test_collector_metrics_pipeline_redacts_and_stays_silent():
+    config = yaml.safe_load((ROOT / "deploy/otel/collector-config.yaml").read_text())
+    expected = ["memory_limiter", "attributes", "redaction", "batch"]
+    assert config["service"]["pipelines"]["traces"]["processors"] == expected
+    # Metrics must run through the same allowlist/redaction chain as traces.
+    assert config["service"]["pipelines"]["metrics"]["processors"] == expected
+    # ``silent`` keeps the redaction processor's own audit attributes from
+    # becoming metric labels.
+    assert config["processors"]["redaction"]["summary"] == "silent"
+
+
 def test_compose_profile_is_opt_in():
     compose = yaml.safe_load((ROOT / "docker-compose.observability.yml").read_text())
     services = compose["services"]

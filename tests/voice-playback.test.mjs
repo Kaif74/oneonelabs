@@ -305,3 +305,17 @@ test("device-rate float chunks report source samples", () => {
   // 3 s of device-rate audio at 16 kHz source == 48000 source samples.
   assert.ok(Math.abs(drained.playedSamples - 48000) <= 2, `played ${drained.playedSamples}`);
 });
+
+test("a delivery stall reports underrun count and duration", () => {
+  const result = runFixture({ delayMs: 150 });
+  const underruns = result.messages.filter((m) => m.type === "underrun");
+  assert.ok(underruns.length >= 1, "expected an underrun report");
+  assert.ok(underruns[0].underrunMs > 0);
+  assert.equal(underruns[0].playbackId, "reply-1");
+});
+
+test("the terminal drain reports the queue depth at drain", () => {
+  const result = runFixture({ delayMs: 0 });
+  const drained = result.messages.find((m) => m.state === "drained");
+  assert.equal(drained.queueDepthSamples, 0);
+});

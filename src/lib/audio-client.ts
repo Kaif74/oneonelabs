@@ -851,6 +851,52 @@ export function createPcmPlayer(
 
 export const STALE_AUDIO_BUFFER_MS = 1500;
 
+/** The wire frame for a browser `playback.summary` (snake_case, bounded). */
+export interface PlaybackSummaryFrame {
+  type: "playback.summary";
+  playback_id: string;
+  turn_id?: string;
+  status: "drained" | "stopped";
+  engine: "worklet" | "buffer";
+  sample_rate: number;
+  first_render_ms: number;
+  engine_seconds: number;
+  underruns: number;
+  underrun_ms: number;
+  dropped_samples: number;
+  queue_depth_samples: number;
+  timing_source: PlaybackTimingSource;
+  capture_end_ms?: number;
+}
+
+/**
+ * Build the bounded wire frame for one summary. Counts are clamped to
+ * non-negative integers; `turn_id` and `capture_end_ms` are omitted when absent
+ * so an unsupported or unknown field never reaches the strict server parser.
+ */
+export function buildPlaybackSummaryFrame(summary: PlaybackSummary): PlaybackSummaryFrame {
+  const clampCount = (value: number) => Math.max(0, Math.round(value));
+  const frame: PlaybackSummaryFrame = {
+    type: "playback.summary",
+    playback_id: summary.playbackId,
+    status: summary.status,
+    engine: summary.engine,
+    sample_rate: summary.sampleRate,
+    first_render_ms: summary.firstRenderMs,
+    engine_seconds: summary.engineSeconds,
+    underruns: clampCount(summary.underruns),
+    underrun_ms: clampCount(summary.underrunMs),
+    dropped_samples: clampCount(summary.droppedSamples),
+    queue_depth_samples: clampCount(summary.queueDepthSamples),
+    timing_source: summary.timingSource,
+  };
+  if (summary.turnId) frame.turn_id = summary.turnId;
+  if (summary.captureEndMs !== null && Number.isFinite(summary.captureEndMs)) {
+    frame.capture_end_ms = summary.captureEndMs;
+  }
+  return frame;
+}
+
 /** Convert queued outgoing audio bytes into playback time. */
 export function bufferedAudioMs(socket: WebSocket): number {
   return socket.bufferedAmount / 32;

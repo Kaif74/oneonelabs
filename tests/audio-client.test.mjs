@@ -99,7 +99,9 @@ FakeAudioWorkletNode.instances = [];
 globalThis.AudioContext = FakeAudioContext;
 globalThis.AudioWorkletNode = FakeAudioWorkletNode;
 
-const { createPcmPlayer, ResamplerBridge } = await import("../src/lib/audio-client.ts");
+const { createPcmPlayer, ResamplerBridge, buildPlaybackSummaryFrame } = await import(
+  "../src/lib/audio-client.ts"
+);
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -480,4 +482,36 @@ test("a manual stop emits a stopped summary and never a drain summary", async ()
   assert.equal(summaries[0].status, "stopped");
   assert.equal(summaries[0].turnId, "t4");
   player.close();
+});
+
+// --- playback summary wire frame ---
+
+test("summary frame is snake_case, bounded and omits absent capture_end_ms", () => {
+  const frame = buildPlaybackSummaryFrame({
+    playbackId: "reply-1", turnId: "t3", status: "drained", engine: "worklet",
+    sampleRate: 48000, firstRenderMs: 128.4, engineSeconds: 4.21, underruns: 2,
+    underrunMs: 140, droppedSamples: 0, queueDepthSamples: 0,
+    timingSource: "aligned", captureEndMs: null,
+  });
+  assert.deepEqual(frame, {
+    type: "playback.summary", playback_id: "reply-1", turn_id: "t3",
+    status: "drained", engine: "worklet", sample_rate: 48000,
+    first_render_ms: 128.4, engine_seconds: 4.21, underruns: 2, underrun_ms: 140,
+    dropped_samples: 0, queue_depth_samples: 0, timing_source: "aligned",
+  });
+  assert.equal("capture_end_ms" in frame, false);
+});
+
+test("summary frame clamps counts to non-negative integers", () => {
+  const frame = buildPlaybackSummaryFrame({
+    playbackId: "reply-1", turnId: null, status: "stopped", engine: "buffer",
+    sampleRate: 16000, firstRenderMs: 0, engineSeconds: 0, underruns: -5,
+    underrunMs: -1, droppedSamples: 1.6, queueDepthSamples: -2,
+    timingSource: "proxy", captureEndMs: null,
+  });
+  assert.equal(frame.underruns, 0);
+  assert.equal(frame.underrun_ms, 0);
+  assert.equal(frame.dropped_samples, 2);
+  assert.equal(frame.queue_depth_samples, 0);
+  assert.equal("turn_id" in frame, false);
 });

@@ -30,11 +30,13 @@ import {
 import {
   createPcmPlayer,
   bufferedAudioMs,
+  buildPlaybackSummaryFrame,
   STALE_AUDIO_BUFFER_MS,
   startMicrophone,
   type MicrophoneCapture,
   type PcmPlayer,
 } from "@/lib/audio-client";
+import { recordPlaybackSummary } from "@/lib/voice-timeline";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -123,6 +125,8 @@ export function AgentPreviewProvider({
   // Browser feedback is opt-in: only send after the server advertises support.
   const [staleAudio, setStaleAudio] = React.useState(false);
   const playbackFeedbackRef = React.useRef(false);
+  // Playback summaries are capability-gated just like render feedback.
+  const playbackSummarySupportedRef = React.useRef(false);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -257,6 +261,7 @@ export function AgentPreviewProvider({
         audioReadyRef.current = true;
         liveAudioRef.current = false;
         playbackFeedbackRef.current = payload.playback_feedback === true;
+        playbackSummarySupportedRef.current = payload.playback_summary === true;
         setVoiceEngine({
           stt: payload.stt_provider,
           tts: payload.tts_provider,
@@ -302,7 +307,7 @@ export function AgentPreviewProvider({
         const rate = payload.sample_rate ?? 16000;
         const id = payload.playback_id ?? null;
         playerRef.current?.setSampleRate(rate);
-        playerRef.current?.beginReply(id);
+        playerRef.current?.beginReply(id, payload.turn_id ?? null);
         const diag = playerRef.current?.diagnostics();
         setVoiceEngine((engine) =>
           engine
@@ -361,6 +366,7 @@ export function AgentPreviewProvider({
       pendingStopRef.current = null;
       audioReadyRef.current = false;
       playbackFeedbackRef.current = false;
+      playbackSummarySupportedRef.current = false;
       if (voice) stopMicrophone();
       setSpeaking(false);
       setCallState((current) => current === "connecting" || current === "live" ? "ended" : current);
@@ -446,6 +452,15 @@ export function AgentPreviewProvider({
         if (playerRef.current !== player) return;
         stopPlayback();
         toast.error("Playback could not keep up. Please ask the agent to repeat its reply.");
+      };
+      // One bounded, advisory summary per reply: recorded locally and, only
+      // when the server advertised support, sent on the existing socket.
+      player.onSummary = (summary) => {
+        recordPlaybackSummary(summary);
+        if (!playbackSummarySupportedRef.current) return;
+        const socket = socketRef.current;
+        if (socket?.readyState !== WebSocket.OPEN) return;
+        socket.send(JSON.stringify(buildPlaybackSummaryFrame(summary)));
       };
       playerRef.current = player;
       try {

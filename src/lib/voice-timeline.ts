@@ -18,14 +18,14 @@ export interface VoiceTimelineEntry {
 }
 
 /** Bounded, enumerated fields recorded for one `playback.summary`. */
-export interface PlaybackSummaryDetail {
+export type PlaybackSummaryDetail = {
   engine: string;
   status: string;
   timingSource: string;
   underruns: number;
   underrunMs: number;
   queueDepthSamples: number;
-}
+};
 
 const MAX_ENTRIES = 512;
 const entries: VoiceTimelineEntry[] = [];

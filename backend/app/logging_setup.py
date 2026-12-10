@@ -308,6 +308,7 @@ def configure_logging(
             _close_quietly(existing)
         root.addHandler(handler)
         root.setLevel(_resolve_level(level))
+        _reenable_application_loggers()
         _configured = True
     _install_loguru_bridge(level)
 
@@ -315,6 +316,28 @@ def configure_logging(
 def is_configured() -> bool:
     """Return whether :func:`configure_logging` has run in this process."""
     return _configured
+
+
+def _reenable_application_loggers() -> None:
+    """Re-enable the root and ``oneone`` logger tree.
+
+    Some libraries (notably Alembic's ``fileConfig`` with its default
+    ``disable_existing_loggers=True``) set ``disabled = True`` on loggers that
+    already exist. A disabled logger drops every record before it reaches the
+    root handler, so a later ``configure_logging`` would appear to work while
+    capturing nothing. Re-enable the application's own loggers as a cheap,
+    idempotent safety net.
+
+    ``logging.root.manager.loggerDict`` holds either :class:`logging.Logger`
+    instances or :class:`logging.PlaceHolder` markers, so placeholders are
+    skipped.
+    """
+    logging.getLogger().disabled = False
+    for name, logger in list(logging.root.manager.loggerDict.items()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        if name == "oneone" or name.startswith("oneone."):
+            logger.disabled = False
 
 
 def _close_quietly(handler: logging.Handler) -> None:

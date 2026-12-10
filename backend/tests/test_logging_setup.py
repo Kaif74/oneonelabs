@@ -96,6 +96,23 @@ def test_loguru_bridge_installs_one_sink_and_emits_message():
     assert record["trace_id"]
 
 
+def test_configure_logging_reenables_disabled_application_logger():
+    # Simulate the alembic ``fileConfig`` default (``disable_existing_loggers=True``):
+    # an already-created application logger is marked disabled and would drop
+    # every record before it reaches the root handler.
+    logging.getLogger("oneone.telemetry").disabled = True
+
+    stream = io.StringIO()
+    configure_logging(service_name="oneone-api", level="INFO",
+                      environment="test", version="1", stream=stream)
+    telemetry.log_event("voice.turn.started", turn_id="t1")
+
+    records = [r for r in _records(stream) if r["event"] == "voice.turn.started"]
+    assert records, "disabled application logger dropped the structured event"
+    assert records[-1]["turn_id"] == "t1"
+    assert logging.getLogger("oneone.telemetry").disabled is False
+
+
 def test_loguru_bridge_preserves_real_trace_id():
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 

@@ -382,3 +382,55 @@ test("without a resampler the worklet resamples internally", async () => {
   assert.equal(pcm16[0].message.rate, 16000);
   player.close();
 });
+
+// --- player diagnostics: clock offset, underruns, drain queue depth ---
+
+test("diagnostics expose a stable clock offset, underruns and drain queue depth", async () => {
+  const clock = { perf: 1000 };
+  const player = createPcmPlayer(16000, {
+    workletLoadBoundMs: 1000,
+    now: () => clock.perf,
+    audioClock: () => lastContext().currentTime,
+  });
+  await tick();
+  // performance.now() and the audio clock advance together: a stable offset.
+  clock.perf = 1500;
+  lastContext().currentTime = 0.5;
+  player.beginReply("reply-1");
+  player.play(chunk(480));
+  player.finish();
+  // The worklet owns the terminal drain; report it on the worklet port.
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: {
+      type: "progress",
+      state: "drained",
+      playbackId: "reply-1",
+      playedSamples: 480,
+      first: false,
+      revision: 1,
+      queueDepthSamples: 0,
+    },
+  });
+  const diag = player.diagnostics();
+  assert.equal(diag.timingSource, "aligned");
+  assert.equal(typeof diag.clockOffsetMs, "number");
+  assert.equal(diag.underruns, 0);
+  assert.equal(diag.underrunMs, 0);
+  assert.equal(diag.queueDepthSamples, 0);
+  player.close();
+});
+
+test("an unusable audio clock reports a proxy timing source", async () => {
+  const player = createPcmPlayer(16000, {
+    workletLoadBoundMs: 1000,
+    now: () => 0,
+    audioClock: () => null,
+  });
+  await tick();
+  player.beginReply("reply-1");
+  player.play(chunk(480));
+  const diag = player.diagnostics();
+  assert.equal(diag.timingSource, "proxy");
+  assert.equal(diag.clockOffsetMs, null);
+  player.close();
+});

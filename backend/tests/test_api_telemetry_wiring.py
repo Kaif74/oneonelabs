@@ -40,3 +40,30 @@ def test_lifespan_shuts_down_telemetry(monkeypatch):
     assert shutdown_calls == [
         {"timeout_seconds": get_settings().otel_export_timeout_seconds}
     ]
+
+
+def test_api_server_disables_uvicorn_logging_and_access_log(monkeypatch):
+    import uvicorn
+
+    from app import api_server
+
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, config):
+            captured["config"] = config
+
+        def run(self):
+            captured["ran"] = True
+
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+    api_server.main()
+
+    config = captured["config"]
+    # Uvicorn's access line (raw request line + query) and its own plain-text
+    # logs must stay inside the JSON logging/redaction pipeline.
+    assert config.access_log is False
+    assert config.log_config is None
+    # ``--proxy-headers`` behavior is preserved.
+    assert config.proxy_headers is True
+    assert captured["ran"] is True

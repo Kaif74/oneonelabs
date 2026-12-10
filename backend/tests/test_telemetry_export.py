@@ -32,8 +32,11 @@ def test_forbidden_values_never_reach_exporter():
 
 
 def test_unauthorized_collector_is_bounded():
+    received: list[str] = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            received.append(self.path)
             self.send_response(401)
             self.end_headers()
             self.wfile.write(b"unauthorized")
@@ -56,6 +59,10 @@ def test_unauthorized_collector_is_bounded():
         with telemetry.span("voice.turn", session_ref="abc"):
             pass
         telemetry.shutdown_telemetry(timeout_seconds=1)
+        # Prove the 401 path was exercised: the exporter reached the collector
+        # and the collector answered unauthorized, rather than the connection
+        # being refused or the endpoint being mis-set.
+        assert any(path.endswith("/v1/traces") for path in received), received
         assert time.monotonic() - started < 5
     finally:
         server.shutdown()
@@ -70,8 +77,12 @@ def test_unreachable_collector_does_not_stall(monkeypatch):
             "otel_endpoint": "http://127.0.0.1:1", "otel_export_timeout_seconds": 0.5,
         }),
     )
-    with telemetry.span("voice.turn", session_ref="abc"):
-        pass
+    with telemetry.span("voice.turn", session_ref="abc") as span:
+        recording = span.is_recording()
     telemetry.shutdown_telemetry(timeout_seconds=1)
     assert time.monotonic() - started < 5
-    assert callable(lambda: "audio still flows")
+    # The app kept working despite the dead collector: the OTLP span exporter is
+    # pointed at a refused port, yet a real, recording span was still produced
+    # rather than the tracer degrading to a no-op or the cycle aborting.
+    assert recording is True
+    assert span.get_span_context().is_valid

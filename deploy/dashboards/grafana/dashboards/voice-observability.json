@@ -1,0 +1,371 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["voice", "observability"],
+  "time": {"from": "now-6h", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Voice Observability",
+  "uid": "voice-observability",
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "channel",
+        "label": "Channel",
+        "type": "custom",
+        "query": "browser,worker_preview,carrier",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"text": "All", "value": "$__all"},
+        "options": []
+      },
+      {
+        "name": "execution_mode",
+        "label": "Execution mode",
+        "type": "custom",
+        "query": "local,worker",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"text": "All", "value": "$__all"},
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Turn latency p50 (server proxy)",
+      "description": "Server-side PROXY: provider end-of-turn -> first audio sent. Not the client/acoustic 1,200 ms release gate.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 0},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum(rate(voice_turn_provider_eos_to_first_audio_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "p50",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Turn latency p95 (server proxy)",
+      "description": "Server-side PROXY: provider end-of-turn -> first audio sent. Not the client/acoustic 1,200 ms release gate.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 0},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_turn_provider_eos_to_first_audio_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "p95",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Turn latency p99 (server proxy)",
+      "description": "Server-side PROXY: provider end-of-turn -> first audio sent. Not the client/acoustic 1,200 ms release gate.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 0},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum(rate(voice_turn_provider_eos_to_first_audio_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "p99",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Turn completion rate",
+      "description": "Completions / attempts. A cancelled reply is never counted as completed.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(voice_turn_completions_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) / clamp_min(sum(rate(voice_turn_attempts_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])), 1)",
+          "legendFormat": "completion rate",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Turn sample count (attempts, 5m)",
+      "description": "Attempts in the window. p95 is only meaningful when paired with this sample count.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(voice_turn_attempts_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m]))",
+          "legendFormat": "attempts (5m)",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Stage latency p95 (STT / LLM / TTS / media / bridge)",
+      "description": "Per-stage p95. voice_stt_endpoint_duration_seconds is last word -> final; voice_stt_utterance_end_delay_seconds is provider EOS -> admit. Stages are kept distinct; none is the acoustic gate.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 9, "w": 24, "x": 0, "y": 16},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_stt_connect_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "stt.connect",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_stt_endpoint_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "stt.endpoint",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_stt_utterance_end_delay_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "stt.utterance_end_delay",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_llm_first_delta_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "llm.first_delta",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_llm_complete_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "llm.complete",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "F",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_tts_first_pcm_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "tts.first_pcm",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "G",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_media_first_send_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "media.first_send",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "H",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_pipecat_bridge_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) by (le))",
+          "legendFormat": "pipecat.bridge",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Browser reports received / missing",
+      "description": "Playback summaries by status. status=missing is recorded after a bounded wait when no summary arrives.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 25},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(voice_playback_summaries_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "legendFormat": "{{status}}",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Playback underruns (rate + p95 duration)",
+      "description": "Underrun count rate and the p95 underrun duration reported by the browser summary.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 25},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(voice_playback_underruns_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "legendFormat": "underruns/s",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_playback_underrun_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval])) by (le))",
+          "legendFormat": "underrun duration p95",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Playback overruns (rate)",
+      "description": "Overrun count rate reported by the browser summary.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(voice_playback_overruns_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "legendFormat": "overruns/s",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Echo suppression rate",
+      "description": "Counters for audio suppressed by echo handling; used to confirm echo does not inflate interruptions.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(voice_echo_suppressed_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "legendFormat": "echo suppressed/s",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Interruption decisions",
+      "description": "Interruption-to-silence proxy: interruptions grouped by the decision that produced them. No dedicated interrupted-to-silence counter exists yet (see plan ambiguity).",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (decision) (rate(voice_interruptions_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "legendFormat": "{{decision}}",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Provider errors by provider and stage",
+      "description": "Error counters from STT/LLM/TTS and relay boundaries, by provider and stage.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 41},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, stage) (rate(voice_provider_errors_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "legendFormat": "{{provider}} / {{stage}}",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Worker queue pressure (active / capacity) and queue wait p95",
+      "description": "Fleet saturation plus the admit -> get queue wait p95.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 41},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(voice_worker_active) / clamp_min(sum(voice_worker_capacity), 1)",
+          "legendFormat": "active / capacity",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_turn_queue_wait_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval])) by (le))",
+          "legendFormat": "queue wait p95",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Local vs worker turn latency p95 (server proxy)",
+      "description": "Same server proxy split by execution_mode so local and worker turns can be compared directly.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 49},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_turn_provider_eos_to_first_audio_duration_seconds_bucket{channel=~\"$channel\"}[5m])) by (le, execution_mode))",
+          "legendFormat": "{{execution_mode}}",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "App request rate by route",
+      "description": "Request-only API metrics. Voice metrics are not duplicated here; they come from the collector scrape.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 49},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route) (rate(oneone_http_requests_total[$__rate_interval]))",
+          "legendFormat": "{{route}}",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Dropped telemetry (collector)",
+      "description": "Collector export failures and queue depth. otelcol_* names are collector-version-dependent (contrib 0.166.0); live-scrape confirmation is pending.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 57},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(otelcol_exporter_send_failed_metric_points_total[$__rate_interval])",
+          "legendFormat": "failed metric points/s",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "refId": "B",
+          "expr": "otelcol_exporter_queue_size",
+          "legendFormat": "exporter queue size",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Release target: 1,200 ms end-of-caller-speech to first audible (client/acoustic harness)",
+      "type": "text",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 5, "w": 24, "x": 0, "y": 65},
+      "options": {
+        "mode": "markdown",
+        "content": "## Release target\n\nThe **1,200 ms** gate is measured by the **client/acoustic harness** — `scripts/benchmark_voice.py` (speech end set at the end of the caller WAV) and the offline replay loopback (`scripts/replay_voice.mjs`). It is **not** a server histogram and cannot be read from Prometheus.\n\nEvery panel above labelled **\"server proxy\"** shows `voice_turn_provider_eos_to_first_audio_duration_seconds` (provider end-of-turn -> first audio). That proxy runs **later** than the acoustic gate by at least the endpointing window (`ONEONE_VOICE_ENDPOINTING_MS`, default 300 ms), so a green proxy is not proof of the gate. The live gate value lives only in `docs/superpowers/reports/2026-12-10-voice-observability-pr4-canary-report.md` and is **pending** until a live canary runs.\n\nThis panel states which is which deliberately: **client/acoustic = the gate; server histograms = proxies.**"
+      }
+    }
+  ]
+}

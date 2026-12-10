@@ -9,6 +9,8 @@ daemon or a live call is recorded as pending in the canary gate report.
 
 from pathlib import Path
 
+import json
+
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,3 +93,24 @@ def test_grafana_provisioning_uses_prometheus_and_folder():
         (ROOT / "deploy/dashboards/grafana/provisioning/dashboards/dashboards.yml").read_text()
     )["providers"]
     assert provider[0]["options"]["path"] == "/var/lib/grafana/dashboards"
+
+
+def _dashboard():
+    return json.loads(
+        (ROOT / "deploy/dashboards/grafana/dashboards/voice-observability.json").read_text()
+    )
+
+
+def test_dashboard_has_filters_and_required_panels():
+    dash = _dashboard()
+    variables = {item["name"]: item for item in dash["templating"]["list"]}
+    assert set(variables) >= {"channel", "execution_mode"}
+    assert "carrier" in variables["channel"]["query"]
+    assert "worker" in variables["execution_mode"]["query"]
+    titles = " ".join(panel["title"].lower() for panel in dash["panels"])
+    for required in (
+        "p50", "p95", "p99", "completion", "sample", "stage latency",
+        "browser", "underrun", "overrun", "echo", "interruption",
+        "provider error", "queue pressure", "local vs worker",
+    ):
+        assert required in titles, required

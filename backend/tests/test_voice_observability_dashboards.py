@@ -216,3 +216,16 @@ def test_no_high_cardinality_labels_in_queries():
 def test_voice_metrics_are_not_duplicated_into_app_metrics():
     source = (ROOT / "backend/app/observability.py").read_text()
     assert "voice_" not in source and "voice." not in source
+
+
+def test_dashboards_profile_is_opt_in_and_loopback_only():
+    compose = yaml.safe_load((ROOT / "docker-compose.observability.yml").read_text())
+    services = compose["services"]
+    assert services["prometheus"]["profiles"] == ["dashboards"]
+    assert services["grafana"]["profiles"] == ["dashboards"]
+    assert set(services["otel-collector"]["profiles"]) == {"observability", "dashboards"}
+    assert "127.0.0.1:9090:9090" in services["prometheus"]["ports"]
+    assert "127.0.0.1:3001:3000" in services["grafana"]["ports"]
+    for name in ("prometheus", "grafana", "otel-collector"):
+        assert ":latest" not in services[name]["image"]
+    assert "${GRAFANA_ADMIN_PASSWORD" in str(services["grafana"]["environment"])

@@ -1,10 +1,18 @@
-# Opt-in observability overlay: OpenTelemetry Collector + Jaeger.
+# Opt-in observability overlay: OpenTelemetry Collector + Jaeger, plus an
+# optional Prometheus + Grafana `dashboards` layer.
 #
-# Nothing here starts on a plain `docker compose up`. Enable the profile and
-# merge this file explicitly:
+# Nothing here starts on a plain `docker compose up`. Enable a profile and merge
+# this file explicitly. For the full verification stack (traces + dashboards):
 #
 #   docker compose -f docker-compose.yml -f docker-compose.observability.yml \
-#     --profile observability up -d
+#     --profile observability --profile dashboards up -d
+#
+# The `dashboards` profile can also run alone (`--profile dashboards`); the
+# shared `otel-collector` belongs to both profiles so voice metrics still reach
+# Prometheus. Even alone, the Collector keeps trying to export traces to Jaeger:
+# with the `observability` profile down, that exporter retries and eventually
+# drops spans. The retry/queue is bounded and non-fatal (see the collector
+# config), so a metrics-only run is acceptable.
 #
 # The app services below only receive the OTLP endpoint; it is set here rather
 # than in the base compose file so an ordinary `docker compose up` stays
@@ -16,7 +24,9 @@ services:
   otel-collector:
     # Contrib distribution: the `redaction` and `prometheus` components live here.
     image: otel/opentelemetry-collector-contrib:0.166.0
-    profiles: ["observability"]
+    # Belongs to both profiles: the dashboards layer needs the Collector's
+    # metrics pipeline, and the observability layer needs its trace pipeline.
+    profiles: ["observability", "dashboards"]
     restart: unless-stopped
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     volumes:
@@ -28,7 +38,12 @@ services:
       - "127.0.0.1:8889:8889" # prometheus exporter scrape
       - "127.0.0.1:13133:13133" # health_check extension
     depends_on:
-      - jaeger
+      # Jaeger is only present under the `observability` profile. Mark it
+      # optional so a `--profile dashboards`-only run is a valid project; the
+      # collector's Jaeger exporter retries (bounded, non-fatal) until it is up.
+      jaeger:
+        condition: service_started
+        required: false
     healthcheck:
       test:
         [
@@ -50,6 +65,42 @@ services:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
       - "127.0.0.1:16686:16686" # Jaeger UI
+
+  # Prometheus scrapes the Collector's voice metrics exporter (:8889), the
+  # Collector's own service telemetry (:8888), and the app's request-only
+  # /metrics (:8000). Alert rules load from the mounted /etc/prometheus.
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    profiles: ["dashboards"]
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}"
+      - "--web.listen-address=0.0.0.0:9090"
+    volumes:
+      - ./deploy/dashboards/prometheus:/etc/prometheus:ro
+    ports:
+      - "127.0.0.1:9090:9090" # Prometheus UI + API (loopback only)
+    depends_on:
+      - otel-collector
+
+  # Grafana loads the provisioned Prometheus datasource and the voice dashboard
+  # JSON. The admin password is required and fails closed when unset.
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: ["dashboards"]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/dashboards/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./deploy/dashboards/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./deploy/dashboards/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3001:3000" # Grafana UI (loopback; avoids a host :3000 clash)
+    depends_on:
+      - prometheus
 
   # Export endpoints for the traced services. Values are pinned to the compose
   # network name above; the merge keeps every other base environment entry.

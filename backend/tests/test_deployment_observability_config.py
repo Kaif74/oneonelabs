@@ -34,7 +34,7 @@ def test_collector_metrics_pipeline_redacts_and_stays_silent():
 def test_compose_profile_is_opt_in():
     compose = yaml.safe_load((ROOT / "docker-compose.observability.yml").read_text())
     services = compose["services"]
-    assert services["otel-collector"]["profiles"] == ["observability"]
+    assert services["otel-collector"]["profiles"] == ["observability", "dashboards"]
     assert services["jaeger"]["profiles"] == ["observability"]
     backend_env = services["backend"]["environment"]
     assert "ONEONE_OTEL_ENDPOINT" in backend_env

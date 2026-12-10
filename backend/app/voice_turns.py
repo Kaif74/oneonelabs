@@ -13,6 +13,8 @@ import asyncio
 import time
 from collections import deque
 
+from app import voice_metrics
+
 QUEUED = "queued"
 MERGED = "merged"
 DUPLICATE = "duplicate"
@@ -100,6 +102,9 @@ class VoiceTurnQueue:
             await self._ready.wait()
         text, admitted_at = self._turns.popleft()
         self.last_wait_seconds = max(0.0, time.monotonic() - admitted_at)
+        # Reuse the existing measurement: one record per dispatched turn, no
+        # second timer and no labels (the queue is provider- and channel-agnostic).
+        voice_metrics.record_duration("voice.turn.queue_wait.duration", self.last_wait_seconds)
         if not self._turns:
             self._ready.clear()
         return text

@@ -1,10 +1,23 @@
 import asyncio
 import io
 import json
+import pathlib
 
 from app.core.config import get_settings
 from app.logging_setup import configure_logging
 from app.voice_gateway import relay_voice_session
+
+VOICE_MODULES = ("app/voice_gateway.py", "app/voice_worker.py", "app/runtime_stream.py")
+
+
+def test_voice_modules_emit_no_raw_identifier_or_exception_text():
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for name in VOICE_MODULES:
+        text = (root / name).read_text(encoding="utf-8")
+        assert "logger.exception" not in text, name
+        assert "session_id=%s" not in text, name
+        assert "workspace_id=%s" not in text, name
+        assert "logger.warning(\"voice worker" not in text, name
 
 
 class FakeBrowser:

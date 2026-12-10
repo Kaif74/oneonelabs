@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import time
 from contextlib import ExitStack
 from typing import Any
@@ -42,8 +41,6 @@ from app.voice_registry import (
     release_voice_session,
     verify_voice_session,
 )
-
-logger = logging.getLogger("oneone.voice_gateway")
 
 _ADMISSION_MESSAGES = {
     "already_owned": "This voice session is already connected",
@@ -310,13 +307,14 @@ async def relay_voice_session(
                     ConnectionClosed,
                     VoiceProtocolError,
                     _WorkerHandshakeRejected,
-                ) as exc:
+                ):
                     last_error = "Voice worker is unavailable"
-                    logger.warning(
-                        "voice worker connect failed worker_id=%s session_id=%s error=%s",
-                        admission.worker_id,
-                        session_id,
-                        type(exc).__name__,
+                    log_event(
+                        "voice.gateway.connect.failed",
+                        severity="WARNING",
+                        reason="connect_error",
+                        session_ref=session_ref(session_id),
+                        worker_id=admission.worker_id,
                     )
                     if handshake_done:
                         await _end_if_owned(
@@ -382,10 +380,12 @@ async def _end_if_owned(
             finish_assignment, engine, session_id, workspace_id, worker_id, generation, outcome
         )
     except Exception:  # noqa: BLE001 - cleanup is best effort
-        logger.exception(
-            "voice gateway finalization failed session_id=%s worker_id=%s",
-            session_id,
-            worker_id,
+        log_event(
+            "voice.gateway.finalization.failed",
+            severity="ERROR",
+            reason="unexpected",
+            session_ref=session_ref(session_id),
+            worker_id=worker_id,
         )
     finally:
         try:
@@ -781,14 +781,9 @@ async def _relay_connected(
         await asyncio.to_thread(release_voice_session, session_id, worker_id, generation)
     except VoiceRegistryUnavailable:
         pass
-    logger.info(
-        "voice session relay closed session_id=%s worker_id=%s generation=%s reason=%s "
-        "feedback_enabled=%s feedback_forwarded=%s feedback_rejected=%s",
-        session_id,
-        worker_id,
-        generation,
-        reason,
-        feedback_enabled,
-        feedback_forwarded,
-        feedback_rejected,
+    log_event(
+        "voice.session.closed",
+        session_ref=session_ref(session_id),
+        worker_id=worker_id,
+        outcome=reason,
     )

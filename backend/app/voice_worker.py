@@ -73,6 +73,13 @@ from app.voice_registry import (
 
 logger = logging.getLogger("oneone.voice_worker")
 
+#: Maps the free-text failure reason passed to ``_fail_active`` onto the bounded
+#: code carried by the ``voice.worker.session.cancelled`` event.
+_CANCEL_REASONS = {
+    "registry unavailable": "registry_unavailable",
+    "heartbeat failed": "heartbeat_failed",
+}
+
 
 class OwnershipGuard:
     """Local lease + Redis ownership check used before events, audio and commits.
@@ -280,17 +287,23 @@ class VoiceWorkerState:
                 await self._register()
             except VoiceRegistryUnavailable as exc:
                 self.registry_error = str(exc)
-                logger.error(
-                    "voice worker registry unavailable worker_id=%s error=%s",
-                    self.worker_id,
-                    exc,
+                log_event(
+                    "voice.worker.registry.unavailable",
+                    severity="ERROR",
+                    reason="registry_unavailable",
+                    worker_id=self.worker_id,
                 )
                 # Fail closed: without a renewable registry lease, stale output
                 # and stale commits are no longer safe.
                 self._fail_active("registry unavailable")
             except Exception:  # noqa: BLE001 - heartbeat must not kill the worker
                 self.registry_error = "heartbeat failed"
-                logger.exception("voice worker heartbeat failed worker_id=%s", self.worker_id)
+                log_event(
+                    "voice.worker.heartbeat.failed",
+                    severity="ERROR",
+                    reason="unexpected",
+                    worker_id=self.worker_id,
+                )
                 self._fail_active("heartbeat failed")
             else:
                 # The registry is healthy; a failure renewing one session must
@@ -320,10 +333,12 @@ class VoiceWorkerState:
                     self.lease_seconds,
                 )
         except Exception:  # noqa: BLE001 - isolate one session from the rest
-            logger.exception(
-                "voice worker session renewal failed session_id=%s worker_id=%s",
-                item.session_id,
-                self.worker_id,
+            log_event(
+                "voice.worker.renewal.failed",
+                severity="ERROR",
+                reason="unexpected",
+                session_ref=session_ref(item.session_id),
+                worker_id=self.worker_id,
             )
             renewed = False
         if renewed:
@@ -334,12 +349,13 @@ class VoiceWorkerState:
             item.task.cancel()
 
     def _fail_active(self, reason: str) -> None:
+        code = _CANCEL_REASONS.get(reason, "unexpected")
         for item in list(self.active.values()):
-            logger.warning(
-                "voice worker cancelling session session_id=%s worker_id=%s reason=%s",
-                item.session_id,
-                self.worker_id,
-                reason,
+            log_event(
+                "voice.worker.session.cancelled",
+                reason=code,
+                session_ref=session_ref(item.session_id),
+                worker_id=self.worker_id,
             )
             item.guard.mark_lost()
             if item.task and not item.task.done():
@@ -689,10 +705,12 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             final_outcome = "Voice worker cancelled"
         raise
     except Exception:  # noqa: BLE001 - keep the worker alive
-        logger.exception(
-            "voice worker session failed worker_id=%s session_id=%s",
-            state.worker_id,
-            active.session_id if active else "unknown",
+        log_event(
+            "voice.worker.session.failed",
+            severity="ERROR",
+            reason="unexpected",
+            session_ref=session_ref(active.session_id) if active is not None else None,
+            worker_id=state.worker_id,
         )
         final_outcome = "Voice worker failed"
     finally:
@@ -722,10 +740,12 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                     if payload is not None and io is not None:
                         await io.send_json({"type": "session.ended", "session": payload})
                 except Exception:  # noqa: BLE001 - cleanup is best effort
-                    logger.exception(
-                        "voice worker finalization failed worker_id=%s session_id=%s",
-                        state.worker_id,
-                        active.session_id,
+                    log_event(
+                        "voice.worker.finalization.failed",
+                        severity="ERROR",
+                        reason="unexpected",
+                        session_ref=session_ref(active.session_id),
+                        worker_id=state.worker_id,
                     )
             try:
                 await asyncio.to_thread(

@@ -36,7 +36,10 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
+from app.telemetry import session_ref
 from app.voice_barge_in import delivery_note
+from app import voice_playback_metrics
+from app.voice_protocol import VoiceProtocolError, playback_summary_from_command
 from app.voice_readiness import preview_readiness
 from app.voice_turns import VoiceTurnQueue
 
@@ -96,6 +99,9 @@ _CALLER_LEAD_SECONDS = 0.15
 # audio finishes within its own duration plus this margin.
 _PLAYBACK_TAIL_MARGIN_SECONDS = 0.75
 _PLAYBACK_ACK_TIMEOUT_SECONDS = 5.0
+#: Bounded wait for a terminal reply's summary before recording it as missing.
+#: Must stay under the playback-ack timeout so teardown is never delayed longer.
+_PLAYBACK_SUMMARY_WAIT_SECONDS = 4.0
 _STT_CLOCK_TOLERANCE_SECONDS = 0.000001
 # Acknowledged counts may not regress and may not grow faster than this multiple
 # of real time; impossible counts are dropped instead of corrupting turn state.
@@ -141,6 +147,10 @@ class _ReplyState:
     drained: bool = False
     stopped: bool = False
     spoken_text: str = ""
+    # A browser playback.summary is accepted once for a known reply.
+    summary_recorded: bool = False
+    summary_status: str | None = None
+    summary_turn_id: str | None = None
 
     def note_speech_started(self, now: float) -> None:
         if self.started_at is None:
@@ -393,6 +403,7 @@ async def stream_deepgram(
     terminal_flush_sent = asyncio.Event()
     audio_drained = asyncio.Event()
     terminal_playback_done = asyncio.Event()
+    summary_recorded_event = asyncio.Event()
     expects_playback_ack = getattr(io, "expects_playback_ack", False)
     interrupted_reply: _ReplyState | None = None
     interruption_time = 0.0
@@ -581,6 +592,8 @@ async def stream_deepgram(
                 # speaker echo from a deliberate interruption. Older clients
                 # simply ignore the flag and fall back to time estimates.
                 "playback_feedback": True,
+                # The reply path can consume a bounded playback.summary.
+                "playback_summary": True,
             }
             if worker_id is not None:
                 ready_event["worker_id"] = worker_id
@@ -725,6 +738,36 @@ async def stream_deepgram(
                     if terminal_reply.is_set() and reply is current_reply:
                         terminal_playback_done.set()
 
+            async def handle_playback_summary(command: dict) -> None:
+                """Consume the browser's bounded terminal summary for one reply.
+
+                Validated in-process; unknown, duplicate and turn-mismatched
+                summaries are ignored so a malfunctioning or older client cannot
+                corrupt turn ownership. A valid summary is recorded exactly once.
+                """
+                try:
+                    summary = playback_summary_from_command(
+                        command, generation=max(1, reply_generation)
+                    )
+                except VoiceProtocolError:
+                    return
+                reply = reply_for(summary.playback_id)
+                if reply is None or reply.summary_recorded:
+                    return
+                if (
+                    summary.turn_id is not None
+                    and reply.turn_id is not None
+                    and summary.turn_id != reply.turn_id
+                ):
+                    return
+                reply.summary_recorded = True
+                reply.summary_status = summary.status
+                reply.summary_turn_id = summary.turn_id
+                summary_recorded_event.set()
+                voice_playback_metrics.record_playback_summary(
+                    summary=summary, session_ref=session_ref(session_id)
+                )
+
             async def receive_browser():
                 nonlocal close_reason, end_outcome
                 audio_bytes = 0
@@ -782,6 +825,8 @@ async def stream_deepgram(
                         )
                     elif kind == "playback.progress":
                         await handle_playback_progress(command)
+                    elif kind == "playback.summary":
+                        await handle_playback_summary(command)
                     elif kind == "playback":
                         # Carrier marks and pre-progress browser clients report milliseconds.
                         status = command.get("status")
@@ -1163,6 +1208,25 @@ async def stream_deepgram(
                         )
                     except TimeoutError:
                         pass
+                # Record an absent summary exactly once, after a bounded wait
+                # that stays under the playback-ack timeout. A slow or missing
+                # summary never turns a completed reply into a failure.
+                terminal = current_reply
+                if terminal is not None and terminal.sent_samples and not terminal.summary_recorded:
+                    try:
+                        await asyncio.wait_for(
+                            summary_recorded_event.wait(),
+                            timeout=_PLAYBACK_SUMMARY_WAIT_SECONDS,
+                        )
+                    except TimeoutError:
+                        pass
+                    if not terminal.summary_recorded:
+                        terminal.summary_recorded = True
+                        voice_playback_metrics.record_missing_summary(
+                            playback_id=terminal.playback_id,
+                            turn_id=terminal.turn_id,
+                            session_ref=session_ref(session_id),
+                        )
                 close_reason = "ended"
 
             greeting = next((m["text"] for m in payload["transcript"] if m["role"] == "agent"), "")

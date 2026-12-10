@@ -27,7 +27,7 @@ import secrets
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
@@ -507,9 +507,24 @@ async def _await_start(websocket: WebSocket, *, timeout_seconds: float = 20.0) -
         )
 
 
+@dataclass(frozen=True)
+class _DrainMark:
+    """A carrier playback mark plus the send timestamp it measures from.
+
+    ``sent_at`` is the monotonic time of the final outbound PCM chunk the mark
+    follows; the echo latency is ``now - sent_at``. ``cleared`` distinguishes a
+    mark released by a clear (barge-in) from a normal drain.
+    """
+
+    name: str
+    playback_id: str | None
+    event: asyncio.Event
+    sent_at: float | None
+    cleared: bool = False
+
+
 class TwilioMediaStreamIO:
     """Presents the browser ``VoiceIO`` interface over a Twilio Media Stream."""
-
     expects_playback_ack = True
 
     def __init__(
@@ -550,12 +565,17 @@ class TwilioMediaStreamIO:
         # carrier reaches it; only then is it safe to close the media socket.
         # The mark carries the reply's playback id so a delayed echo cannot be
         # mistaken for a later reply.
-        self._drain_mark: tuple[str, str | None, asyncio.Event] | None = None
+        self._drain_mark: _DrainMark | None = None
         self._queued_audio_seconds = 0.0
         self._pending_playback_seconds = 0.0
         self._current_playback_id: str | None = None
         self._estimated_playback_end: float | None = None
         self._playback_finished_at: float | None = None
+        # Carrier mark evidence: the outcome and send-to-mark latency of the
+        # most recent drain (``drained`` | ``after_clear`` | ``timeout``).
+        self._last_outbound_at: float | None = None
+        self.last_mark_outcome: str | None = None
+        self.last_send_to_mark_ms: float | None = None
         # Browser-shaped playback acknowledgments generated from Twilio marks.
         # ``receive`` returns them to the gateway like a browser would.
         self._pending_acks: deque[dict[str, Any]] = deque()
@@ -679,6 +699,7 @@ class TwilioMediaStreamIO:
                 return
             duration = len(chunk) / TWILIO_SAMPLE_RATE
             now = time.monotonic()
+            self._last_outbound_at = now
             self._queued_audio_seconds += duration
             self._estimated_playback_end = max(now, self._estimated_playback_end or now) + duration
 
@@ -703,6 +724,10 @@ class TwilioMediaStreamIO:
             self._recognized_turn = False
             self._completed_reply = False
             self._pending_reply = False
+            # A clear releases a pending mark without a normal drain.
+            if self._drain_mark is not None:
+                self._drain_mark = replace(self._drain_mark, cleared=True)
+                self.last_mark_outcome = "after_clear"
             self._release_playback_mark()
             await self._send({"event": "clear", "streamSid": self.stream_sid})
             self._queue_ack(playback_id, "cleared", played_ms)
@@ -732,7 +757,12 @@ class TwilioMediaStreamIO:
             self._mark_counter += 1
             name = f"oneone.playback.{self._mark_counter}"
             playback_id = event.get("playback_id") or self._current_playback_id
-            self._drain_mark = (name, playback_id, asyncio.Event())
+            self._drain_mark = _DrainMark(
+                name=name,
+                playback_id=playback_id,
+                event=asyncio.Event(),
+                sent_at=self._last_outbound_at,
+            )
             await self._send(
                 {
                     "event": "mark",
@@ -778,14 +808,14 @@ class TwilioMediaStreamIO:
         pending = self._drain_mark
         total = (
             self._pending_playback_seconds
-            if pending is not None and pending[1] == self._current_playback_id
+            if pending is not None and pending.playback_id == self._current_playback_id
             else self._queued_audio_seconds
         )
         return round(max(0.0, total - remaining) * 1000)
 
     def _confirm_playback_mark(self, mark: dict[str, Any]) -> None:
         pending = self._drain_mark
-        if pending is None or str(mark.get("name", "")) != pending[0]:
+        if pending is None or str(mark.get("name", "")) != pending.name:
             return
         if self._pending_playback_seconds > 0 and self._pending_reply:
             self.confirmed_reply = True
@@ -793,21 +823,24 @@ class TwilioMediaStreamIO:
         self._drain_mark = None
         played_ms = round(self._pending_playback_seconds * 1000)
         self._pending_playback_seconds = 0.0
-        if pending[1] == self._current_playback_id:
+        self.last_mark_outcome = "drained"
+        if pending.sent_at is not None:
+            self.last_send_to_mark_ms = max(0.0, (time.monotonic() - pending.sent_at) * 1000)
+        if pending.playback_id == self._current_playback_id:
             self.playing = False
             self._playback_finished_at = time.monotonic()
             self.last_inbound_at = self._playback_finished_at
             self._current_playback_id = None
             self._estimated_playback_end = None
-        self._queue_ack(pending[1], "finished", played_ms)
-        pending[2].set()
+        self._queue_ack(pending.playback_id, "finished", played_ms)
+        pending.event.set()
 
     def _release_playback_mark(self) -> None:
         pending = self._drain_mark
         if pending is None:
             return
         self._drain_mark = None
-        pending[2].set()
+        pending.event.set()
 
     async def _await_playback_drain(self) -> None:
         pending = self._drain_mark
@@ -815,9 +848,10 @@ class TwilioMediaStreamIO:
             return
         try:
             await asyncio.wait_for(
-                pending[2].wait(), timeout=self.playback_drain_timeout_seconds
+                pending.event.wait(), timeout=self.playback_drain_timeout_seconds
             )
         except TimeoutError:
+            self.last_mark_outcome = "timeout"
             logger.info(
                 "Carrier playback drain timed out call=%s queued_ms=%s",
                 self.target.call_id,

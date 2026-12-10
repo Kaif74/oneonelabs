@@ -827,7 +827,7 @@ def test_carrier_mark_acknowledges_the_reply_id_that_finished():
         mark = socket.sent[-1]
         assert mark["event"] == "mark"
         assert io._drain_mark is not None
-        assert io._drain_mark[1] == "pb4"
+        assert io._drain_mark.playback_id == "pb4"
 
         reader = asyncio.create_task(io.receive())
         await socket.incoming.put(
@@ -967,7 +967,7 @@ def test_carrier_ignores_a_mark_for_an_unknown_reply():
         assert len(io._pending_acks) == 0
 
         pending = io._drain_mark
-        io._confirm_playback_mark({"name": pending[0]})
+        io._confirm_playback_mark({"name": pending.name})
         assert io._drain_mark is None
         assert io._pending_acks[-1]["playback_id"] == "pb6"
 
@@ -984,6 +984,57 @@ def test_playback_drain_timeout_tracks_queued_audio():
         await io.send_bytes(b"\x00\x10" * 32000)  # Two seconds at 16 kHz mono PCM16.
         await io.send_json({"type": "audio.completed"})
         assert io.playback_drain_timeout_seconds >= 7
+
+    asyncio.run(run())
+
+
+def test_carrier_records_send_to_mark_for_a_normal_drain():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb4"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb4"})
+        mark = socket.sent[-1]
+        io._confirm_playback_mark(mark["mark"])
+        assert io.last_mark_outcome == "drained"
+        assert io.last_send_to_mark_ms is not None and io.last_send_to_mark_ms >= 0
+
+    asyncio.run(run())
+
+
+def test_carrier_marks_a_post_clear_release_as_after_clear():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb5"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb5"})
+        await io.send_json({"type": "audio.interrupted", "playback_id": "pb5"})
+        assert io.last_mark_outcome == "after_clear"
+        assert io._drain_mark is None
+
+    asyncio.run(run())
+
+
+def test_carrier_marks_a_drain_timeout(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(carrier_media, "PLAYBACK_DRAIN_MARGIN_SECONDS", 0.1)
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb6"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb6"})
+        # No mark echo arrives: the bounded drain wait records a timeout.
+        await asyncio.wait_for(io._await_playback_drain(), timeout=2)
+        assert io.last_mark_outcome == "timeout"
 
     asyncio.run(run())
 

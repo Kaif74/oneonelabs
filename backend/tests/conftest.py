@@ -54,12 +54,18 @@ def isolated_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("ONEONE_EMBEDDING_LOCAL_MODEL_PATH", "")
     monkeypatch.setenv("ONEONE_KNOWLEDGE_STORAGE_DIR", str(tmp_path / "knowledge-storage"))
     get_settings.cache_clear()
+    from app import telemetry
     from app.embeddings import clear_embedding_cache
     from app.recording_storage import clear_recording_storage_cache
     from app.runtime import clear_llm_clients
     from app.storage import clear_storage_cache
     from app.voice_registry import reset_local_voice_registry
 
+    # Telemetry providers and the shared log rate limiter are process-wide; reset
+    # both so one test cannot leak suppression counts or a shut-down provider
+    # into the next (for example caplog assertions in the licensing suite).
+    telemetry.reset_telemetry_for_tests()
+    telemetry.reset_rate_limiter_for_tests()
     clear_embedding_cache()
     clear_storage_cache()
     clear_recording_storage_cache()
@@ -79,6 +85,8 @@ def isolated_settings(monkeypatch, tmp_path):
     clear_recording_storage_cache()
     clear_llm_clients()
     reset_local_voice_registry()
+    telemetry.reset_telemetry_for_tests()
+    telemetry.reset_rate_limiter_for_tests()
     get_settings.cache_clear()
 
 

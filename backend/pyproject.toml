@@ -25,6 +25,8 @@ dependencies = [
     "tokenizers>=0.20,<1",
     "boto3>=1.35,<2",
     "numpy>=1.26,<3",
+    "opentelemetry-sdk==1.45.1",
+    "opentelemetry-exporter-otlp-proto-http==1.45.1",
 ]
 
 [project.optional-dependencies]

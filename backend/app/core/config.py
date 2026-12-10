@@ -20,6 +20,19 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     metrics_token: str = ""
 
+    # OpenTelemetry export. An empty ``otel_endpoint`` disables export entirely,
+    # so telemetry stays off unless an operator opts in. ``otel_auth_token`` is
+    # sent only as an authorization header and is never logged.
+    otel_endpoint: str = ""
+    otel_service_name: str = ""
+    otel_auth_token: str = ""
+    otel_traces_sampler: str = "parentbased_always_on"
+    otel_export_timeout_seconds: float = 5
+    otel_trace_schedule_delay_ms: int = 5000
+    otel_metric_interval_seconds: int = 30
+    otel_console_export: bool = False
+    voice_playback_summary_sample_rate: float = 1.0
+
     # Bootstrap: creates the first owner when the users table is empty.
     bootstrap_email: str = ""
     bootstrap_password: str = ""

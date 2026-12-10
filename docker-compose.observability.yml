@@ -1,0 +1,72 @@
+# Opt-in observability overlay: OpenTelemetry Collector + Jaeger.
+#
+# Nothing here starts on a plain `docker compose up`. Enable the profile and
+# merge this file explicitly:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml \
+#     --profile observability up -d
+#
+# The app services below only receive the OTLP endpoint; it is set here rather
+# than in the base compose file so an ordinary `docker compose up` stays
+# telemetry-free. Set ONEONE_OTEL_ENDPOINT to the same value in .env when
+# running without the profile, or leave it empty to disable export entirely
+# (see .env.example).
+
+services:
+  otel-collector:
+    # Contrib distribution: the `redaction` and `prometheus` components live here.
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./deploy/otel/collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317" # OTLP gRPC
+      - "127.0.0.1:4318:4318" # OTLP HTTP
+      - "127.0.0.1:8888:8888" # collector internal metrics
+      - "127.0.0.1:8889:8889" # prometheus exporter scrape
+      - "127.0.0.1:13133:13133" # health_check extension
+    depends_on:
+      - jaeger
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/otelcol-contrib",
+          "validate",
+          "--config=/etc/otelcol-contrib/config.yaml",
+        ]
+      interval: 30s
+      timeout: 10s
+      start_period: 10s
+      retries: 3
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.76.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686" # Jaeger UI
+
+  # Export endpoints for the traced services. Values are pinned to the compose
+  # network name above; the merge keeps every other base environment entry.
+  backend:
+    environment:
+      ONEONE_OTEL_ENDPOINT: http://otel-collector:4318
+      ONEONE_OTEL_AUTH_TOKEN: ${ONEONE_OTEL_AUTH_TOKEN:-}
+      ONEONE_OTEL_TRACES_SAMPLER: ${ONEONE_OTEL_TRACES_SAMPLER:-parentbased_always_on}
+
+  voice-worker-a:
+    environment:
+      ONEONE_OTEL_ENDPOINT: http://otel-collector:4318
+      ONEONE_OTEL_AUTH_TOKEN: ${ONEONE_OTEL_AUTH_TOKEN:-}
+      ONEONE_OTEL_TRACES_SAMPLER: ${ONEONE_OTEL_TRACES_SAMPLER:-parentbased_always_on}
+
+  voice-worker-b:
+    environment:
+      ONEONE_OTEL_ENDPOINT: http://otel-collector:4318
+      ONEONE_OTEL_AUTH_TOKEN: ${ONEONE_OTEL_AUTH_TOKEN:-}
+      ONEONE_OTEL_TRACES_SAMPLER: ${ONEONE_OTEL_TRACES_SAMPLER:-parentbased_always_on}

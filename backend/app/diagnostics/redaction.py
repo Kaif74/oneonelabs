@@ -21,6 +21,7 @@ _SECRET_SETTING_FIELDS = (
     "secret_key",
     "voice_worker_secret",
     "metrics_token",
+    "otel_auth_token",
     "llm_api_key",
     "embedding_api_key",
     "twilio_auth_token",

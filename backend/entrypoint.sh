@@ -8,8 +8,9 @@ if [ "${ONEONE_RUN_MIGRATIONS:-true}" = "true" ]; then
   alembic upgrade head
 fi
 
-exec uvicorn app.main:app \
-  --host 0.0.0.0 \
-  --port 8000 \
-  --proxy-headers \
-  --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-*}"
+# ``app.api_server`` runs uvicorn with ``log_config=None`` and
+# ``access_log=False`` so uvicorn's own logs — including the access line that
+# carries the raw request line and query string — stay inside the JSON logging
+# pipeline (and its redaction) instead of being written as plain text. It also
+# sets ``proxy_headers``/``forwarded_allow_ips`` for the reverse proxy.
+exec python -m app.api_server

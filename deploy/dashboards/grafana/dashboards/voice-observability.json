@@ -337,7 +337,7 @@
     {
       "id": 16,
       "title": "Dropped telemetry (collector)",
-      "description": "Collector export failures and queue depth. otelcol_* names are collector-version-dependent (contrib 0.166.0); live-scrape confirmation is pending.",
+      "description": "Collector export failures and queue depth, scraped from the collector's own telemetry at otel-collector:8888. The counter's `_total` suffix comes from the declarative pull reader in deploy/otel/collector-config.yaml (without_type_suffix: false); live-scrape confirmation is pending.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 24, "x": 0, "y": 57},

@@ -17,7 +17,25 @@ def test_collector_config_has_resilience_and_redaction():
     assert "metrics" in config["service"]["pipelines"]
     assert config["exporters"]["prometheus"]["endpoint"].endswith(":8889")
     assert "health_check" in config["extensions"]
-    assert config["service"]["telemetry"]["metrics"]["address"] == ":8888"
+    telemetry_metrics = config["service"]["telemetry"]["metrics"]
+    # The pinned contrib 0.166.0 build ignores the legacy `address` key, which
+    # left internal telemetry bound to localhost. The declarative pull reader
+    # binds all interfaces and keeps the type/unit suffixes.
+    assert "address" not in telemetry_metrics
+    assert telemetry_metrics["readers"] == [
+        {
+            "pull": {
+                "exporter": {
+                    "prometheus": {
+                        "host": "0.0.0.0",
+                        "port": 8888,
+                        "without_type_suffix": False,
+                        "without_units": False,
+                    }
+                }
+            }
+        }
+    ]
 
 
 def test_collector_metrics_pipeline_redacts_and_stays_silent():

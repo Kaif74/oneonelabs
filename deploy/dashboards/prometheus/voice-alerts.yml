@@ -7,9 +7,10 @@
 #
 #     sum(rate(voice_turn_attempts_total[10m])) >= 0.1
 #
-# i.e. roughly six turns in ten minutes. The metric names are the OTel ->
-# Prometheus conversions of the spec contract (voice.* -> voice_*); the mapping
-# is pinned by backend/tests/test_voice_observability_dashboards.py.
+# i.e. at least 0.1 turns/second, roughly sixty turns in ten minutes (the rate
+# is per-second: 0.1/s * 600 s = 60 turns; it is not six). The metric names are
+# the OTel -> Prometheus conversions of the spec contract (voice.* -> voice_*);
+# the mapping is pinned by backend/tests/test_voice_observability_dashboards.py.
 #
 # Low-cardinality labels only: no session_ref/turn_id/playback_id/voice/model
 # label is ever grouped by here.
@@ -90,5 +91,9 @@ groups:
             5m: the Collector cannot deliver metrics. Voice panels and this
             alert suite may be under-reporting. Check the exporter queue and
             downstream Prometheus/Jaeger reachability.
-          # NOTE: otelcol_* names are Collector-version-dependent (contrib
-          # 0.166.0); confirm against a live scrape (pending, see Task 10).
+          # NOTE: `otelcol_exporter_send_failed_metric_points_total` gets its
+          # `_total` suffix from the declarative pull reader in
+          # deploy/otel/collector-config.yaml (`without_type_suffix: false`).
+          # The legacy `address: ":8888"` form left the suffix off, so this
+          # alert would never match. Confirm the exact name against a live
+          # scrape of otel-collector:8888 (pending, see Task 10).

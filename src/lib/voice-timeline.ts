@@ -17,6 +17,16 @@ export interface VoiceTimelineEntry {
   detail?: Record<string, unknown>;
 }
 
+/** Bounded, enumerated fields recorded for one `playback.summary`. */
+export interface PlaybackSummaryDetail {
+  engine: string;
+  status: string;
+  timingSource: string;
+  underruns: number;
+  underrunMs: number;
+  queueDepthSamples: number;
+}
+
 const MAX_ENTRIES = 512;
 const entries: VoiceTimelineEntry[] = [];
 
@@ -37,6 +47,35 @@ export function recordVoiceEvent(
 
 export function voiceTimeline(): readonly VoiceTimelineEntry[] {
   return entries;
+}
+
+/**
+ * Record one playback summary, copying only the enumerated fields. The caller's
+ * object is never spread, so hostile extra keys can never reach the timeline.
+ */
+export function recordPlaybackSummary(summary: {
+  playbackId: string;
+  turnId: string | null;
+  timingSource: string;
+  engine: string;
+  status: string;
+  underruns: number;
+  underrunMs: number;
+  queueDepthSamples: number;
+}): void {
+  const detail: PlaybackSummaryDetail = {
+    engine: summary.engine,
+    status: summary.status,
+    timingSource: summary.timingSource,
+    underruns: summary.underruns,
+    underrunMs: summary.underrunMs,
+    queueDepthSamples: summary.queueDepthSamples,
+  };
+  recordVoiceEvent("playback.summary", {
+    playbackId: summary.playbackId,
+    turnId: summary.turnId ?? undefined,
+    detail,
+  });
 }
 
 export function clearVoiceTimeline() {

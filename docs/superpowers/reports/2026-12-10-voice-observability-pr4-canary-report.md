@@ -54,10 +54,19 @@ run in this environment.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| PR 4 structural suite | `.venv\Scripts\python.exe -m pytest tests/test_voice_observability_dashboards.py -q` | pending |
-| PR 1 deployment regression | `.venv\Scripts\python.exe -m pytest tests/test_deployment_observability_config.py tests/test_telemetry.py -q` | pending |
-| Compose config (both profiles) | `docker compose ... --profile observability --profile dashboards config` | pending |
-| Compose config (dashboards only) | `docker compose ... --profile dashboards config` | pending |
-| `promtool check rules` | `promtool check rules deploy/dashboards/prometheus/voice-alerts.yml` | pending |
-| Live scrape of `otelcol_*` names | scrape `otel-collector:8888` and confirm names | pending |
-| Grafana/Prometheus image tags exist | pull `grafana/grafana:11.3.0`, `prom/prometheus:v2.55.0` | pending |
+| PR 4 structural suite | `.venv\Scripts\python.exe -m pytest tests/test_voice_observability_dashboards.py -q` | **passed** (15 passed) |
+| PR 1 deployment regression | `.venv\Scripts\python.exe -m pytest tests/test_deployment_observability_config.py tests/test_telemetry.py -q` | **passed** (13 passed) |
+| Compose config (both profiles) | `docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile observability --profile dashboards config` | **passed** (exit 0) |
+| Compose config (dashboards only) | `docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile dashboards config` | **passed** (exit 0) |
+| `promtool check rules` | `promtool check rules deploy/dashboards/prometheus/voice-alerts.yml` | pending — `promtool` is not installed in this environment |
+| Live scrape of `otelcol_*` names | scrape `otel-collector:8888` and confirm names | pending — Docker daemon stopped |
+| Grafana/Prometheus image tags exist | `docker pull grafana/grafana:11.3.0`, `docker pull prom/prometheus:v2.55.0` | pending — Docker daemon stopped |
+
+Notes:
+- The two `docker compose config` checks required dummy values for the base
+  compose's required variables (`ONEONE_APP_DB_PASSWORD`, `ONEONE_SECRET_KEY`,
+  `ONEONE_VOICE_WORKER_SECRET`, `GRAFANA_ADMIN_PASSWORD`) because no `.env`
+  exists in the tree; interpolation and merge validated cleanly (exit 0).
+- `promtool` and image-tag confirmation remain pending; they must be run where
+  those tools/daemon exist.
+

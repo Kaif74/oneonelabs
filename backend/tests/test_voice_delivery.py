@@ -151,7 +151,7 @@ async def _stop(task):
     await asyncio.gather(task, return_exceptions=True)
 
 
-async def _ready(browser, worker, admission, *, feedback: bool, session_id="session"):
+async def _ready(browser, worker, admission, *, feedback: bool, summary: bool = False, session_id="session"):
     worker.push(
         AudioReady(
             generation=admission.generation,
@@ -162,9 +162,37 @@ async def _ready(browser, worker, admission, *, feedback: bool, session_id="sess
             worker_id=admission.worker_id,
             worker_pid=1,
             playback_feedback=feedback,
+            playback_summary=summary,
         )
     )
     await asyncio.wait_for(browser.ready.wait(), timeout=3)
+
+
+def _summary_command(playback_id: str, turn_id: str | None = "t1") -> dict:
+    command = {
+        "type": "playback.summary",
+        "playback_id": playback_id,
+        "status": "drained",
+        "engine": "worklet",
+        "sample_rate": 48000,
+        "first_render_ms": 128.4,
+        "engine_seconds": 4.21,
+        "underruns": 2,
+        "underrun_ms": 140,
+        "dropped_samples": 0,
+        "queue_depth_samples": 0,
+        "timing_source": "aligned",
+    }
+    if turn_id is not None:
+        command["turn_id"] = turn_id
+    return command
+
+
+def _forwarded(worker, kind: str, key: str | None = None) -> list[dict]:
+    items = [item for item in worker.forwarded() if item.get("type") == kind]
+    if key is not None:
+        return [item for item in items if key in item]
+    return items
 
 
 def test_playback_identity_round_trips_and_progress_validation():
@@ -462,6 +490,96 @@ def test_progress_flood_is_bounded_and_does_not_block_interrupt():
                     for item in worker.sent
                 )
             )
+            assert not task.done()
+        finally:
+            await _stop(task)
+
+    asyncio.run(run())
+
+
+def test_relay_forwards_one_summary_only_with_capability_and_known_id():
+    async def run():
+        browser, worker = FeedBrowser(), FeedWorker()
+        admission = _admission()
+        task = await _start_relay(browser, worker, admission)
+        try:
+            await _ready(browser, worker, admission, feedback=True, summary=True)
+            worker.push(
+                AudioStarted(
+                    generation=admission.generation, sample_rate=48000, playback_id="reply-1"
+                )
+            )
+            await _wait_for(
+                lambda: any(event.get("playback_id") == "reply-1" for event in browser.events)
+            )
+            browser.push(_summary_command("reply-1"))
+            await _wait_for(lambda: _forwarded(worker, "playback.summary"))
+            browser.push(_summary_command("reply-1"))          # duplicate id: dropped
+            browser.push(_summary_command("unknown-reply"))    # unknown id: dropped
+            await asyncio.sleep(0.05)
+            forwarded = _forwarded(worker, "playback.summary")
+            assert len(forwarded) == 1 and forwarded[0]["playback_id"] == "reply-1"
+            assert not task.done()
+        finally:
+            await _stop(task)
+
+    asyncio.run(run())
+
+
+def test_relay_drops_summary_for_older_worker_without_capability():
+    async def run():
+        browser, worker = FeedBrowser(), FeedWorker()
+        admission = _admission()
+        task = await _start_relay(browser, worker, admission)
+        try:
+            await _ready(browser, worker, admission, feedback=True, summary=False)
+            worker.push(
+                AudioStarted(
+                    generation=admission.generation, sample_rate=48000, playback_id="reply-1"
+                )
+            )
+            await _wait_for(
+                lambda: any(event.get("playback_id") == "reply-1" for event in browser.events)
+            )
+            browser.push(_summary_command("reply-1"))
+            await asyncio.sleep(0.05)
+            assert not _forwarded(worker, "playback.summary")
+            assert not task.done()
+        finally:
+            await _stop(task)
+
+    asyncio.run(run())
+
+
+def test_summary_flood_does_not_block_a_following_interrupt():
+    async def run():
+        browser, worker = FeedBrowser(), FeedWorker()
+        admission = _admission()
+        task = await _start_relay(
+            browser, worker, admission, settings=_settings(voice_worker_queue_size=2)
+        )
+        try:
+            await _ready(browser, worker, admission, feedback=True, summary=True)
+            worker.push(
+                AudioStarted(
+                    generation=admission.generation, sample_rate=48000, playback_id="reply-1"
+                )
+            )
+            await _wait_for(
+                lambda: any(event.get("playback_id") == "reply-1" for event in browser.events)
+            )
+
+            # A stalled worker send fills the small queue; advisory summaries
+            # must be dropped, never converted into call-ending backpressure.
+            worker.gate.clear()
+            for _ in range(20):
+                browser.push(_summary_command("reply-1"))
+            browser.push({"type": "interrupt", "request_id": "stop"})
+            await asyncio.sleep(0.1)
+            assert not task.done()
+
+            worker.gate.set()
+            await _wait_for(lambda: _forwarded(worker, "interrupt", key="request_id"))
             assert not task.done()
         finally:
             await _stop(task)

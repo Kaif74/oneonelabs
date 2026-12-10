@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.telemetry import inject_trace_headers, log_event, session_ref, span
 from app.voice_auth import VoiceAuthError, sign_assignment
 from app.voice_ownership import bind_assignment, finish_assignment, generation_floor
+from app import voice_playback_metrics
 from app.voice_protocol import (
     VOICE_PROTOCOL,
     End,
@@ -32,6 +33,7 @@ from app.voice_protocol import (
     message_to_event,
     parse_message,
     playback_progress_from_command,
+    playback_summary_from_command,
 )
 from app.voice_registry import (
     VoiceAdmissionError,
@@ -50,6 +52,10 @@ _ADMISSION_MESSAGES = {
     "no_workers": "No voice worker capacity is available",
     "registry_unavailable": "Voice capacity service is unavailable",
 }
+
+#: How long a completed reply id stays in the gateway's summary id window so a
+#: genuinely late drain still attaches to the reply that produced it.
+PLAYBACK_SUMMARY_GRACE_SECONDS = 5.0
 
 
 class VoiceBackpressure(RuntimeError):
@@ -436,9 +442,44 @@ async def _relay_connected(
     known_playback_ids: dict[str, None] = {}
     feedback_forwarded = 0
     feedback_rejected = 0
+    # Playback summaries are a second, independently gated capability. The known
+    # id window is widened to 3 (the 2 current ids plus one grace entry) and
+    # evicted by age so a genuinely late drain is not lost, but an id is never
+    # reassigned to a later reply.
+    summary_enabled = False
+    known_summary_ids: dict[str, float] = {}
+    summary_accepted: dict[str, None] = {}
+    summary_last_at = 0.0
+    summary_forwarded = 0
+    summary_rejected = 0
+
+    def _prune_summary_window(now: float) -> None:
+        for stale in [
+            key
+            for key, seen_at in known_summary_ids.items()
+            if now - seen_at > PLAYBACK_SUMMARY_GRACE_SECONDS
+        ]:
+            del known_summary_ids[stale]
+        while len(known_summary_ids) > 3:
+            del known_summary_ids[next(iter(known_summary_ids))]
+
+    def _remember_summary_id(playback_id: str, now: float) -> None:
+        # Refresh recency so the newest reply is retained last.
+        known_summary_ids.pop(playback_id, None)
+        known_summary_ids[playback_id] = now
+        _prune_summary_window(now)
+
+    def _accept_summary_once(playback_id: str) -> bool:
+        if playback_id in summary_accepted:
+            return False
+        summary_accepted[playback_id] = None
+        while len(summary_accepted) > 3:
+            del summary_accepted[next(iter(summary_accepted))]
+        return True
 
     async def browser_reader() -> str:
         nonlocal browser_outcome, feedback_enabled, feedback_forwarded, feedback_rejected
+        nonlocal summary_enabled, summary_last_at, summary_forwarded, summary_rejected
         try:
             while True:
                 try:
@@ -548,6 +589,43 @@ async def _relay_connected(
                             continue
                         feedback_forwarded += 1
                         continue
+                    elif kind == "playback.summary":
+                        # A bounded, advisory terminal summary. Dropped (and
+                        # counted) for older workers, unknown/stale/duplicate
+                        # ids, a rate-limit hit, a malformed frame or a full
+                        # queue. It must never displace control or audio.
+                        if not summary_enabled:
+                            summary_rejected += 1
+                            continue
+                        try:
+                            summary = playback_summary_from_command(
+                                command, generation=generation
+                            )
+                        except VoiceProtocolError:
+                            summary_rejected += 1
+                            continue
+                        now = time.monotonic()
+                        _prune_summary_window(now)
+                        if summary.playback_id not in known_summary_ids:
+                            summary_rejected += 1
+                            continue
+                        if now - summary_last_at < 1.0:
+                            summary_rejected += 1
+                            continue
+                        if not _accept_summary_once(summary.playback_id):
+                            summary_rejected += 1
+                            continue
+                        try:
+                            to_worker.put_nowait(("json", summary.model_dump_json()))
+                        except asyncio.QueueFull:
+                            summary_rejected += 1
+                            continue
+                        summary_last_at = now
+                        summary_forwarded += 1
+                        voice_playback_metrics.record_playback_summary(
+                            summary=summary, session_ref=session_ref(session_id)
+                        )
+                        continue
                     else:
                         await _queue_json(
                             to_browser,
@@ -623,7 +701,7 @@ async def _relay_connected(
             return "send_error"
 
     async def worker_reader() -> str:
-        nonlocal ended_payload, feedback_enabled
+        nonlocal ended_payload, feedback_enabled, summary_enabled
         try:
             while True:
                 try:
@@ -661,6 +739,8 @@ async def _relay_connected(
                 if event["type"] == "audio.ready":
                     if getattr(message, "playback_feedback", False):
                         feedback_enabled = True
+                    if getattr(message, "playback_summary", False):
+                        summary_enabled = True
                 elif event["type"] == "audio.started" and event.get("playback_id"):
                     response_id = event["playback_id"]
                     # The browser can drain the previous reply after receiving
@@ -668,6 +748,9 @@ async def _relay_connected(
                     known_playback_ids[response_id] = None
                     if len(known_playback_ids) > 2:
                         del known_playback_ids[next(iter(known_playback_ids))]
+                    # Widen the summary window by one grace entry (3 total),
+                    # evicted by age in the reader.
+                    _remember_summary_id(response_id, time.monotonic())
                 try:
                     to_browser.put_nowait(("json", event))
                 except asyncio.QueueFull as exc:

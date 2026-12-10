@@ -434,3 +434,50 @@ test("an unusable audio clock reports a proxy timing source", async () => {
   assert.equal(diag.clockOffsetMs, null);
   player.close();
 });
+
+// --- one bounded playback summary per reply ---
+
+test("a completed reply emits exactly one bounded playback summary", async () => {
+  const player = createPcmPlayer(16000, { workletLoadBoundMs: 1000 });
+  const summaries = [];
+  player.onSummary = (value) => summaries.push(value);
+  await tick();
+  player.beginReply("reply-1", "t3");
+  player.play(chunk(480));
+  player.finish();
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: {
+      type: "progress",
+      state: "drained",
+      playbackId: "reply-1",
+      playedSamples: 480,
+      first: false,
+      revision: 1,
+      queueDepthSamples: 0,
+    },
+  });
+  await tick();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].playbackId, "reply-1");
+  assert.equal(summaries[0].turnId, "t3");
+  assert.equal(summaries[0].engine, "worklet");
+  assert.equal(summaries[0].status, "drained");
+  assert.equal(summaries[0].sampleRate, 16000);
+  assert.equal(summaries[0].captureEndMs, null);
+  player.close();
+});
+
+test("a manual stop emits a stopped summary and never a drain summary", async () => {
+  const player = createPcmPlayer(16000, { workletLoadBoundMs: 1000 });
+  const summaries = [];
+  player.onSummary = (value) => summaries.push(value);
+  await tick();
+  player.beginReply("reply-2", "t4");
+  player.play(chunk(480));
+  player.stop();
+  await tick();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].status, "stopped");
+  assert.equal(summaries[0].turnId, "t4");
+  player.close();
+});

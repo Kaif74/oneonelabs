@@ -165,6 +165,28 @@ export interface PlaybackDiagnostics {
   timingSource: PlaybackTimingSource;
 }
 
+/**
+ * One bounded, terminal summary per spoken reply. It carries only enumerated
+ * values, IDs and counts - never browser text - and is advisory: a slow or
+ * absent summary must never block teardown.
+ */
+export interface PlaybackSummary {
+  playbackId: string;
+  turnId: string | null;
+  status: "drained" | "stopped";
+  engine: "worklet" | "buffer";
+  sampleRate: number;
+  firstRenderMs: number;
+  engineSeconds: number;
+  underruns: number;
+  underrunMs: number;
+  droppedSamples: number;
+  queueDepthSamples: number;
+  timingSource: PlaybackTimingSource;
+  /** Always null until a validated local speech-end reference exists. */
+  captureEndMs: number | null;
+}
+
 export interface PcmPlayer {
   setSampleRate: (rate: number) => void;
   play: (chunk: ArrayBuffer) => void;
@@ -175,10 +197,11 @@ export interface PcmPlayer {
   /** Resolves when every scheduled chunk has played or been stopped. */
   drained: () => Promise<void>;
   /** Open a new spoken reply so progress is reported against its playback id. */
-  beginReply: (playbackId: string | null) => void;
+  beginReply: (playbackId: string | null, turnId?: string | null) => void;
   diagnostics: () => PlaybackDiagnostics;
   onProgress?: (progress: PlaybackProgress) => void;
   onOverrun?: (overrun: PlaybackOverrun) => void;
+  onSummary?: (summary: PlaybackSummary) => void;
 }
 
 /** F's resampler contract from public/voice-resampler.js. */
@@ -392,10 +415,17 @@ export function createPcmPlayer(
   // A stable `performance.now()`↔audio-clock offset needs two close samples.
   let offsetAtCreate: number | null = measureClockOffset();
   let offsetAtFirstRender: number | null = null;
+  // Terminal summary bookkeeping for the current reply.
+  let replyTurnId: string | null = null;
+  let replyStartedAtMs: number | null = null;
+  let replyFirstRenderAtMs: number | null = null;
+  let replyDroppedSamples = 0;
+  let replySummarySent = false;
 
   const player: PcmPlayer = {
     onProgress: undefined,
     onOverrun: undefined,
+    onSummary: undefined,
     setSampleRate(rate) {
       sampleRate = rate;
     },
@@ -448,6 +478,7 @@ export function createPcmPlayer(
 
   function emitOverrun(droppedSamples: number, queuedSeconds: number) {
     overruns += 1;
+    replyDroppedSamples += Math.max(0, droppedSamples);
     player.onOverrun?.({ playbackId, droppedSamples, queuedSeconds });
   }
 
@@ -462,9 +493,34 @@ export function createPcmPlayer(
   // Sample the clock offset once when this reply first produces audio.
   function noteFirstRender() {
     if (offsetAtFirstRender === null) offsetAtFirstRender = measureClockOffset();
+    if (replyFirstRenderAtMs === null) replyFirstRenderAtMs = nowFn();
   }
 
-  function beginReply(id: string | null) {
+  // Build and emit the reply's single terminal summary. Idempotent per reply.
+  function emitSummary(status: "drained" | "stopped") {
+    if (replySummarySent || replyStartedAtMs === null) return;
+    replySummarySent = true;
+    const diag = player.diagnostics();
+    const summary: PlaybackSummary = {
+      playbackId: playbackId ?? "",
+      turnId: replyTurnId,
+      status,
+      engine: mode === "worklet" ? "worklet" : "buffer",
+      sampleRate,
+      firstRenderMs:
+        replyFirstRenderAtMs !== null ? Math.max(0, replyFirstRenderAtMs - replyStartedAtMs) : 0,
+      engineSeconds: Math.max(0, nowFn() - replyStartedAtMs) / 1000,
+      underruns: replyUnderruns,
+      underrunMs: replyUnderrunMs,
+      droppedSamples: replyDroppedSamples,
+      queueDepthSamples: replyQueueDepthSamples,
+      timingSource: diag.timingSource,
+      captureEndMs: null,
+    };
+    player.onSummary?.(summary);
+  }
+
+  function beginReply(id: string | null, turnId: string | null = null) {
     playbackId = id;
     finished = false;
     replyActive = true;
@@ -476,6 +532,11 @@ export function createPcmPlayer(
     replyUnderrunMs = 0;
     replyQueueDepthSamples = 0;
     offsetAtFirstRender = null;
+    replyTurnId = turnId;
+    replyStartedAtMs = nowFn();
+    replyFirstRenderAtMs = null;
+    replyDroppedSamples = 0;
+    replySummarySent = false;
     bridge?.reset();
     pending.length = 0;
     pendingSamples = 0;
@@ -606,6 +667,7 @@ export function createPcmPlayer(
           playedSamples: replyScheduledSamples,
           first: false,
         });
+        emitSummary("drained");
       }
     };
   }
@@ -625,6 +687,10 @@ export function createPcmPlayer(
           workletPending = false;
           replyActive = false;
           settleDrain();
+          // Gate the summary on this reply's own id, never the current one.
+          if (message.playbackId == null || message.playbackId === playbackId) {
+            emitSummary("drained");
+          }
         }
       }
       if (message.state) {
@@ -721,6 +787,8 @@ export function createPcmPlayer(
         first: false,
       });
     }
+    // A manual stop is the reply's terminal event: report it once.
+    emitSummary("stopped");
     replyActive = false;
     bridge?.reset();
     settleDrain();
@@ -752,6 +820,7 @@ export function createPcmPlayer(
         playedSamples: replyScheduledSamples,
         first: false,
       });
+      emitSummary("drained");
     }
   }
 

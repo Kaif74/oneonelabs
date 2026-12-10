@@ -44,6 +44,8 @@ from app.limits import acquire_socket, release_socket
 from app.models import Call, Conversation, PhoneNumber, RuntimeSession, utcnow
 from app.publication import AgentRelease
 from app.session_lifecycle import as_utc, session_deadline_expired
+from app.telemetry import session_ref, span
+from app import telemetry, voice_playback_metrics
 from app.telephony_media import (
     TWILIO_CHUNK_BYTES,
     TWILIO_SAMPLE_RATE,
@@ -728,6 +730,12 @@ class TwilioMediaStreamIO:
             if self._drain_mark is not None:
                 self._drain_mark = replace(self._drain_mark, cleared=True)
                 self.last_mark_outcome = "after_clear"
+                voice_playback_metrics.record_carrier_mark(
+                    outcome="after_clear",
+                    send_to_mark_ms=0.0,
+                    playback_id=self._drain_mark.playback_id,
+                    session_ref=session_ref(self.target.session_id),
+                )
             self._release_playback_mark()
             await self._send({"event": "clear", "streamSid": self.stream_sid})
             self._queue_ack(playback_id, "cleared", played_ms)
@@ -833,6 +841,12 @@ class TwilioMediaStreamIO:
             self._current_playback_id = None
             self._estimated_playback_end = None
         self._queue_ack(pending.playback_id, "finished", played_ms)
+        voice_playback_metrics.record_carrier_mark(
+            outcome="drained",
+            send_to_mark_ms=self.last_send_to_mark_ms or 0.0,
+            playback_id=pending.playback_id,
+            session_ref=session_ref(self.target.session_id),
+        )
         pending.event.set()
 
     def _release_playback_mark(self) -> None:
@@ -846,20 +860,32 @@ class TwilioMediaStreamIO:
         pending = self._drain_mark
         if pending is None:
             return
-        try:
-            await asyncio.wait_for(
-                pending.event.wait(), timeout=self.playback_drain_timeout_seconds
-            )
-        except TimeoutError:
-            self.last_mark_outcome = "timeout"
-            logger.info(
-                "Carrier playback drain timed out call=%s queued_ms=%s",
-                self.target.call_id,
-                round(self._pending_playback_seconds * 1000),
-            )
-        finally:
-            if self._drain_mark is pending:
-                self._drain_mark = None
+        with telemetry.span(
+            "voice.carrier.playback",
+            playback_id=pending.playback_id,
+            session_ref=session_ref(self.target.session_id),
+        ) as carrier_span:
+            try:
+                await asyncio.wait_for(
+                    pending.event.wait(), timeout=self.playback_drain_timeout_seconds
+                )
+            except TimeoutError:
+                self.last_mark_outcome = "timeout"
+                voice_playback_metrics.record_carrier_mark(
+                    outcome="timeout",
+                    send_to_mark_ms=0.0,
+                    playback_id=pending.playback_id,
+                    session_ref=session_ref(self.target.session_id),
+                )
+                logger.info(
+                    "Carrier playback drain timed out call=%s queued_ms=%s",
+                    self.target.call_id,
+                    round(self._pending_playback_seconds * 1000),
+                )
+            finally:
+                if self._drain_mark is pending:
+                    self._drain_mark = None
+            carrier_span.set_attribute("outcome", self.last_mark_outcome or "unknown")
 
     async def _pump_playback_marks(self) -> None:
         """Read mark echoes when no other relay reader owns the socket."""

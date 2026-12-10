@@ -196,6 +196,16 @@ class _RateLimiter:
             self._events.pop(oldest, None)
             self._suppressed.pop(oldest, None)
 
+    def reset(self) -> None:
+        """Clear all tracked windows and suppression counts.
+
+        Used by :func:`reset_rate_limiter_for_tests` so one test cannot leak a
+        consumed rate-limit window into the next.
+        """
+        with self._lock:
+            self._events.clear()
+            self._suppressed.clear()
+
 
 _rate_limiter = _RateLimiter()
 
@@ -460,6 +470,11 @@ def reset_telemetry_for_tests() -> None:
     """
     _state.provider = None
     _state.meter_provider = None
+
+
+def reset_rate_limiter_for_tests() -> None:
+    """Clear the log-event rate limiter so tests do not share its state."""
+    _rate_limiter.reset()
 
 
 def allowed_attributes(**fields: object) -> dict[str, object]:

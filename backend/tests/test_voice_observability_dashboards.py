@@ -244,3 +244,26 @@ def test_runbook_has_saved_searches_and_operations():
     assert "ONEONE_OTEL_ENDPOINT=" in text  # disable export
     assert "ONEONE_METRICS_TOKEN" in text  # token-protected scrape note
     assert "filelog" in text.lower()  # documented single-route option
+
+
+def test_canary_procedure_reuses_scripts_and_marks_infra():
+    text = (ROOT / "docs/VOICE_OBSERVABILITY_CANARY.md").read_text()
+    for script in ("benchmark_voice.py", "smoke_voice_workers.py", "replay_voice.mjs"):
+        assert script in text
+    assert "infra" in text.lower()
+
+
+def test_gate_report_numbers_are_pending():
+    text = (
+        ROOT / "docs/superpowers/reports/2026-12-10-voice-observability-pr4-canary-report.md"
+    ).read_text()
+    for gate in ("p95", "25 ms", "underrun", "completion"):
+        assert gate in text
+    assert text.count("pending") >= 5
+    assert "cannot be produced in this environment" in text
+
+
+def test_env_example_documents_dashboards_settings():
+    text = (ROOT / ".env.example").read_text()
+    assert "GRAFANA_ADMIN_PASSWORD=" in text
+    assert "PROMETHEUS_RETENTION" in text

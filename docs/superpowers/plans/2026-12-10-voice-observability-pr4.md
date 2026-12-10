@@ -216,7 +216,7 @@ Expected: FAIL with `FileNotFoundError: deploy/dashboards/prometheus/voice-alert
 
 - [ ] **Step 3: Write the rules with explicit minimum-traffic guards**
 
-Create `deploy/dashboards/prometheus/voice-alerts.yml`. Every traffic-sensitive expression ANDs a guard of the form `and sum(rate(voice_turn_attempts_total[10m])) >= 0.1` (≈6 turns/10m); define the threshold once as a `# minimum traffic` comment. Use these exprs:
+Create `deploy/dashboards/prometheus/voice-alerts.yml`. Every traffic-sensitive expression ANDs a guard of the form `and sum(rate(voice_turn_attempts_total[10m])) >= 0.1` (≈60 turns/10m: the rate is per-second, so 0.1/s × 600 s); define the threshold once as a `# minimum traffic` comment. Use these exprs:
 
 - `VoiceTurnLatencyHigh`: `histogram_quantile(0.95, sum(rate(voice_turn_provider_eos_to_first_audio_duration_seconds_bucket[5m])) by (le)) > 1.2` guarded as above, `for: 10m`, `severity: warning`.
 - `VoiceCompletionRateDrop`: `sum(rate(voice_turn_completions_total[10m])) / clamp_min(sum(rate(voice_turn_attempts_total[10m])), 1) < 0.9` guarded, `for: 10m`, `severity: critical`.

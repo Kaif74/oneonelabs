@@ -48,7 +48,8 @@ Loopback URLs (all ports bind to `127.0.0.1`):
 | Grafana | http://127.0.0.1:3001 |
 | Prometheus | http://127.0.0.1:9090 |
 | Jaeger UI | http://127.0.0.1:16686 |
-| Collector internal metrics | http://127.0.0.1:8888/metrics |
+| Collector internal metrics (host) | http://127.0.0.1:8888/metrics |
+| Collector internal metrics (in-network) | http://otel-collector:8888/metrics |
 | Collector voice-metrics (Prometheus exporter) | http://127.0.0.1:8889/metrics |
 
 The Grafana dashboard UID is `voice-observability` (folder **Voice
@@ -166,4 +167,8 @@ silently leaves the HTTP panels blank. Two options:
 - **No traces in Jaeger:** confirm the `observability` profile is up and
   `ONEONE_OTEL_ENDPOINT` points at `http://otel-collector:4318`.
 - **`otelcol_*` names missing:** Collector-internal metric names are
-  version-dependent; confirm against a live scrape of `:8888`.
+  version-dependent; confirm against a live scrape of the collector's internal
+  telemetry. From the host that is `http://127.0.0.1:8888/metrics`; from another
+  Compose container (for example the Prometheus container) it is
+  `http://otel-collector:8888/metrics`. The exporter binds `0.0.0.0:8888` so the
+  in-network URL is reachable.

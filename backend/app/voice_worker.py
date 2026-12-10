@@ -655,6 +655,7 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 await websocket.close(code=4403)
                 return
 
+            admission.set_attribute("outcome", "admitted")
             await websocket.send_text(
                 SessionAccepted(
                     generation=generation,
@@ -663,7 +664,6 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                     active=len(state.active),
                 ).model_dump_json()
             )
-            admission.set_attribute("outcome", "admitted")
         io = InternalVoiceIO(
             websocket,
             generation=generation,

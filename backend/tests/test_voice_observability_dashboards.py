@@ -229,3 +229,18 @@ def test_dashboards_profile_is_opt_in_and_loopback_only():
     for name in ("prometheus", "grafana", "otel-collector"):
         assert ":latest" not in services[name]["image"]
     assert "${GRAFANA_ADMIN_PASSWORD" in str(services["grafana"]["environment"])
+
+
+def _runbook() -> str:
+    return (ROOT / "docs/VOICE_OBSERVABILITY_RUNBOOK.md").read_text()
+
+
+def test_runbook_has_saved_searches_and_operations():
+    text = _runbook()
+    assert "--profile observability --profile dashboards" in text
+    for key in ("session_ref", "turn_id", "trace_id"):
+        assert key in text
+    assert "jaeger" in text.lower() and "/trace/" in text
+    assert "ONEONE_OTEL_ENDPOINT=" in text  # disable export
+    assert "ONEONE_METRICS_TOKEN" in text  # token-protected scrape note
+    assert "filelog" in text.lower()  # documented single-route option

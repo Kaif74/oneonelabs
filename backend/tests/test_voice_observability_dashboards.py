@@ -127,10 +127,27 @@ def test_dashboard_has_filters_and_required_panels():
 #
 # NOTE: `otelcol_*` names (dropped-telemetry alert/panel) are
 # collector-version-dependent (contrib 0.166.0) and are confirmed only by a
-# live scrape; that confirmation is PENDING (see Task 10).
+# live scrape; that confirmation is PENDING (see Task 10). The `_total` suffix
+# on `otelcol_exporter_send_failed_metric_points_total` is pinned by the
+# declarative pull reader in deploy/otel/collector-config.yaml
+# (`without_type_suffix: false`).
 
 COLLECTOR_PREFIXES = ("otelcol_",)
 APP_PREFIXES = ("oneone_",)
+
+#: Explicit expected names for the non-voice metrics the dashboard and alerts
+#: reference. These are written out rather than derived from `prom_name` so the
+#: contract test can catch a wrong name instead of re-deriving the bug it is
+#: meant to guard. `oneone_http_requests_total` comes from the app's
+#: request-only /metrics; the `otelcol_*` names come from the collector's own
+#: service telemetry at otel-collector:8888.
+APP_METRICS: frozenset[str] = frozenset({"oneone_http_requests_total"})
+COLLECTOR_METRICS: frozenset[str] = frozenset(
+    {
+        "otelcol_exporter_send_failed_metric_points_total",
+        "otelcol_exporter_queue_size",
+    }
+)
 
 
 def _contract_names() -> set[str]:
@@ -202,6 +219,52 @@ def test_every_referenced_metric_is_in_the_contract():
         for ident in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", expr):
             if ident.startswith("voice_"):
                 assert ident in allowed, ident
+            elif ident.startswith(APP_PREFIXES):
+                # Guards the app-metric names independently of `prom_name`.
+                assert ident in APP_METRICS, ident
+            elif ident.startswith(COLLECTOR_PREFIXES):
+                # Guards the collector-internal names (the `_total` suffix is
+                # pinned by the pull-reader config, not by `prom_name`).
+                assert ident in COLLECTOR_METRICS, ident
+
+
+_BY_RE = re.compile(r"\bby\s*\(([^)]*)\)")
+#: A label matcher inside a `{...}` selector, e.g. `channel=~"$channel"`.
+_MATCHER_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=~?\s*"')
+
+
+def _voice_query_labels() -> set[str]:
+    """Labels a voice-metric query groups by (`by (...)`) or matches (`{...}`).
+
+    Only expressions that reference a `voice_*` metric are considered, because
+    those are the metrics that traverse the Collector's `redaction` processor.
+    `le` is Prometheus's histogram bucket label (not an OTel attribute) and the
+    `oneone_*`/`otelcol_*` metrics are scraped directly, never redacted, so both
+    are intentionally out of scope.
+    """
+    labels: set[str] = set()
+    for expr in _exprs():
+        if "voice_" not in expr:
+            continue
+        for clause in _BY_RE.findall(expr):
+            labels.update(part.strip() for part in clause.split(",") if part.strip())
+        labels.update(_MATCHER_RE.findall(expr))
+    labels.discard("le")
+    return labels
+
+
+def test_voice_query_labels_are_redaction_allowlisted():
+    """Every label used in a dashboard/alert voice query survives redaction.
+
+    Regression guard for `status`/`decision`, which the dashboard grouped by but
+    which were missing from `redaction.allowed_keys`, so the exporter dropped
+    them and the panels collapsed to empty labels.
+    """
+    allowed = set(_collector()["processors"]["redaction"]["allowed_keys"])
+    labels = _voice_query_labels()
+    assert {"status", "decision"} <= labels
+    for label in sorted(labels):
+        assert label in allowed, label
 
 
 def test_no_high_cardinality_labels_in_queries():

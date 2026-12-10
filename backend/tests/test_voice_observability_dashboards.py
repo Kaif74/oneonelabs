@@ -30,3 +30,18 @@ def test_single_log_ingestion_route():
     config = _collector()
     assert "filelog" not in config["receivers"]
     assert "logs" not in config["service"]["pipelines"]
+
+
+def _prometheus():
+    return yaml.safe_load((ROOT / "deploy/dashboards/prometheus/prometheus.yml").read_text())
+
+
+def test_prometheus_scrapes_voice_app_and_collector():
+    config = _prometheus()
+    jobs = {job["job_name"]: job for job in config["scrape_configs"]}
+    assert "otel-collector:8889" in str(jobs["voice-collector"]["static_configs"])
+    assert "otel-collector:8888" in str(jobs["otel-collector-internal"]["static_configs"])
+    app = jobs["oneone-app"]
+    assert "backend:8000" in str(app["static_configs"])
+    assert app["metrics_path"] == "/metrics"
+    assert config["rule_files"] == ["/etc/prometheus/voice-alerts.yml"]

@@ -45,3 +45,36 @@ def test_prometheus_scrapes_voice_app_and_collector():
     assert "backend:8000" in str(app["static_configs"])
     assert app["metrics_path"] == "/metrics"
     assert config["rule_files"] == ["/etc/prometheus/voice-alerts.yml"]
+
+
+def _alerts():
+    return yaml.safe_load((ROOT / "deploy/dashboards/prometheus/voice-alerts.yml").read_text())
+
+
+def _rules():
+    return {rule["alert"]: rule for group in _alerts()["groups"] for rule in group["rules"]}
+
+
+def test_alert_rules_have_guards_and_metadata():
+    rules = _rules()
+    expected = {
+        "VoiceTurnLatencyHigh",
+        "VoiceCompletionRateDrop",
+        "VoicePlaybackProblemsRising",
+        "VoiceWorkerSaturation",
+        "VoiceTelemetryDropped",
+    }
+    assert set(rules) == expected
+    for rule in rules.values():
+        assert rule["for"]
+        assert rule["labels"]["severity"] in {"warning", "critical"}
+        assert rule["annotations"]["summary"]
+        assert rule["expr"]
+
+
+def test_traffic_sensitive_alerts_require_minimum_traffic():
+    rules = _rules()
+    for name in ("VoiceTurnLatencyHigh", "VoiceCompletionRateDrop", "VoicePlaybackProblemsRising"):
+        assert "voice_turn_attempts_total" in rules[name]["expr"]
+    assert "voice_worker_active" in rules["VoiceWorkerSaturation"]["expr"]
+    assert "otelcol_exporter" in rules["VoiceTelemetryDropped"]["expr"]

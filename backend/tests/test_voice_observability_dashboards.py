@@ -10,6 +10,7 @@ daemon or a live call is recorded as pending in the canary gate report.
 from pathlib import Path
 
 import json
+import re
 
 import yaml
 
@@ -114,3 +115,104 @@ def test_dashboard_has_filters_and_required_panels():
         "provider error", "queue pressure", "local vs worker",
     ):
         assert required in titles, required
+
+
+# --- OTel -> Prometheus name contract (spec section 4) ---------------------
+#
+# The collector `prometheus` exporter converts OTel dotted instrument names to
+# Prometheus underscore names and appends the unit suffix; counters gain `_total`
+# and histograms gain `_bucket`/`_sum`/`_count`. This maps the spec section 4
+# instruments to the names the dashboard and alerts may reference. If PR 2/PR 3
+# rename an instrument, update this list (do not rename it to match a typo).
+#
+# NOTE: `otelcol_*` names (dropped-telemetry alert/panel) are
+# collector-version-dependent (contrib 0.166.0) and are confirmed only by a
+# live scrape; that confirmation is PENDING (see Task 10).
+
+COLLECTOR_PREFIXES = ("otelcol_",)
+APP_PREFIXES = ("oneone_",)
+
+
+def _contract_names() -> set[str]:
+    histograms = [
+        "voice.stt.connect.duration",
+        "voice.stt.endpoint.duration",
+        "voice.stt.utterance_end.delay",
+        "voice.turn.queue_wait.duration",
+        "voice.llm.first_delta.duration",
+        "voice.llm.complete.duration",
+        "voice.tts.first_pcm.duration",
+        "voice.media.first_send.duration",
+        "voice.turn.provider_eos_to_first_audio.duration",
+        "voice.turn.start_to_first_audio.duration",
+        "voice.pipecat.bridge.duration",
+        "voice.playback.duration",
+        "voice.playback.underrun.duration",
+        "voice.carrier.mark.duration",
+    ]
+    counters = [
+        "voice.turn.attempts", "voice.turn.completions", "voice.turn.cancellations",
+        "voice.turn.timeouts", "voice.turn.failures", "voice.worker.admissions",
+        "voice.ownership.losses", "voice.relay.reconnects", "voice.echo.suppressed",
+        "voice.interruptions", "voice.stale_audio.discarded", "voice.playback.summaries",
+        "voice.playback.underruns", "voice.playback.overruns", "voice.carrier.marks",
+        "voice.provider.errors",
+    ]
+    gauges = ["voice.sessions.active", "voice.worker.active", "voice.worker.capacity"]
+    names: set[str] = set()
+    for name in counters:
+        names.add(prom_name(name, "counter", ""))
+    for name in gauges:
+        names.add(prom_name(name, "gauge", ""))
+    for name in histograms:
+        base = prom_name(name, "histogram", "s")
+        names |= {base, f"{base}_bucket", f"{base}_sum", f"{base}_count"}
+    return names
+
+
+UNIT_SUFFIX = {"": "", "1": "", "s": "seconds", "ms": "milliseconds", "By": "bytes"}
+
+
+def prom_name(otel_name: str, kind: str, unit: str) -> str:
+    name = re.sub(r"[^a-zA-Z0-9_:]", "_", otel_name)
+    suffix = UNIT_SUFFIX[unit]
+    if suffix and not name.endswith(f"_{suffix}"):
+        name = f"{name}_{suffix}"
+    if kind == "counter" and not name.endswith("_total"):
+        name = f"{name}_total"
+    return name
+
+
+def _exprs():
+    dash = json.loads(
+        (ROOT / "deploy/dashboards/grafana/dashboards/voice-observability.json").read_text()
+    )
+    for panel in dash["panels"]:
+        for target in panel.get("targets", []):
+            yield target.get("expr", "")
+    alerts = yaml.safe_load((ROOT / "deploy/dashboards/prometheus/voice-alerts.yml").read_text())
+    for group in alerts["groups"]:
+        for rule in group["rules"]:
+            yield rule["expr"]
+
+
+def test_every_referenced_metric_is_in_the_contract():
+    allowed = _contract_names()
+    for expr in _exprs():
+        for ident in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", expr):
+            if ident.startswith("voice_"):
+                assert ident in allowed, ident
+
+
+def test_no_high_cardinality_labels_in_queries():
+    forbidden = ("session_ref", "turn_id", "playback_id", "voice_name", "model")
+    for expr in _exprs():
+        group_by = re.findall(r"by\s*\(([^)]*)\)", expr)
+        for clause in group_by:
+            for label in forbidden:
+                assert label not in clause, (expr, label)
+
+
+def test_voice_metrics_are_not_duplicated_into_app_metrics():
+    source = (ROOT / "backend/app/observability.py").read_text()
+    assert "voice_" not in source and "voice." not in source

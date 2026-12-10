@@ -17,6 +17,7 @@ from app.voice_protocol import (
     AudioReady,
     AudioStarted,
     PlaybackProgress,
+    PlaybackSummary,
     VoiceProtocolError,
     command_payload,
     event_to_message,
@@ -336,6 +337,61 @@ def test_internal_io_accepts_progress_without_breaking_strict_parser():
     asyncio.run(run())
 
 
+def test_internal_io_accepts_summary_without_breaking_strict_parser():
+    admission = _admission()
+
+    class Socket:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def receive(self):
+            return {"type": "websocket.receive", "text": self.payload}
+
+    def summary_payload(generation):
+        return PlaybackSummary(
+            generation=generation,
+            playback_id="reply-1",
+            turn_id="t1",
+            status="drained",
+            engine="worklet",
+            sample_rate=48000,
+            first_render_ms=128.4,
+            engine_seconds=4.21,
+            underruns=2,
+            underrun_ms=140,
+            dropped_samples=0,
+            queue_depth_samples=0,
+            timing_source="aligned",
+        ).model_dump_json()
+
+    async def run():
+        io = InternalVoiceIO(
+            Socket(summary_payload(admission.generation)),
+            generation=admission.generation,
+            guard=OwnershipGuard(
+                admission.lease_until, "session", admission.worker_id, admission.generation
+            ),
+        )
+        message = await io.receive()
+        command = json.loads(message["text"])
+        assert command["type"] == "playback.summary"
+        assert command["playback_id"] == "reply-1"
+        assert command["status"] == "drained"
+        assert command["underruns"] == 2
+
+        stale = InternalVoiceIO(
+            Socket(summary_payload(admission.generation + 1)),
+            generation=admission.generation,
+            guard=OwnershipGuard(
+                admission.lease_until, "session", admission.worker_id, admission.generation
+            ),
+        )
+        with pytest.raises(VoiceProtocolError):
+            await stale.receive()
+
+    asyncio.run(run())
+
+
 def test_relay_forwards_progress_only_after_capability_and_ownership():
     async def run():
         admission = _admission()
@@ -520,6 +576,38 @@ def test_relay_forwards_one_summary_only_with_capability_and_known_id():
             forwarded = _forwarded(worker, "playback.summary")
             assert len(forwarded) == 1 and forwarded[0]["playback_id"] == "reply-1"
             assert not task.done()
+        finally:
+            await _stop(task)
+
+    asyncio.run(run())
+
+
+def test_relay_never_records_a_summary_it_relays(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "app.voice_playback_metrics.record_playback_summary",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    async def run():
+        browser, worker = FeedBrowser(), FeedWorker()
+        admission = _admission()
+        task = await _start_relay(browser, worker, admission)
+        try:
+            await _ready(browser, worker, admission, feedback=True, summary=True)
+            worker.push(
+                AudioStarted(
+                    generation=admission.generation, sample_rate=48000, playback_id="reply-1"
+                )
+            )
+            await _wait_for(
+                lambda: any(event.get("playback_id") == "reply-1" for event in browser.events)
+            )
+            browser.push(_summary_command("reply-1"))
+            await _wait_for(lambda: _forwarded(worker, "playback.summary"))
+            await asyncio.sleep(0.05)
+            # The worker owns recording so the observation is counted once.
+            assert calls == []
         finally:
             await _stop(task)
 

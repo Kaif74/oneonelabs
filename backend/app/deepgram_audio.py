@@ -151,6 +151,10 @@ class _ReplyState:
     summary_recorded: bool = False
     summary_status: str | None = None
     summary_turn_id: str | None = None
+    # A per-reply event so a terminal reply's bounded summary wait is
+    # request-scoped: an earlier reply's summary must never satisfy it. Created
+    # in ``begin_reply``.
+    summary_event: asyncio.Event | None = None
 
     def note_speech_started(self, now: float) -> None:
         if self.started_at is None:
@@ -403,7 +407,6 @@ async def stream_deepgram(
     terminal_flush_sent = asyncio.Event()
     audio_drained = asyncio.Event()
     terminal_playback_done = asyncio.Event()
-    summary_recorded_event = asyncio.Event()
     expects_playback_ack = getattr(io, "expects_playback_ack", False)
     interrupted_reply: _ReplyState | None = None
     interruption_time = 0.0
@@ -464,6 +467,7 @@ async def stream_deepgram(
             generation=reply_generation,
             created_at=time.monotonic(),
             turn_id=turn_id,
+            summary_event=asyncio.Event(),
         )
         return current_reply
 
@@ -763,7 +767,8 @@ async def stream_deepgram(
                 reply.summary_recorded = True
                 reply.summary_status = summary.status
                 reply.summary_turn_id = summary.turn_id
-                summary_recorded_event.set()
+                if reply.summary_event is not None:
+                    reply.summary_event.set()
                 voice_playback_metrics.record_playback_summary(
                     summary=summary, session_ref=session_ref(session_id)
                 )
@@ -1213,13 +1218,15 @@ async def stream_deepgram(
                 # summary never turns a completed reply into a failure.
                 terminal = current_reply
                 if terminal is not None and terminal.sent_samples and not terminal.summary_recorded:
-                    try:
-                        await asyncio.wait_for(
-                            summary_recorded_event.wait(),
-                            timeout=_PLAYBACK_SUMMARY_WAIT_SECONDS,
-                        )
-                    except TimeoutError:
-                        pass
+                    event = terminal.summary_event
+                    if event is not None:
+                        try:
+                            await asyncio.wait_for(
+                                event.wait(),
+                                timeout=_PLAYBACK_SUMMARY_WAIT_SECONDS,
+                            )
+                        except TimeoutError:
+                            pass
                     if not terminal.summary_recorded:
                         terminal.summary_recorded = True
                         voice_playback_metrics.record_missing_summary(

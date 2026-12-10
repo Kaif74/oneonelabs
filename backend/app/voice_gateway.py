@@ -16,7 +16,6 @@ from app.core.config import get_settings
 from app.telemetry import inject_trace_headers, log_event, session_ref, span
 from app.voice_auth import VoiceAuthError, sign_assignment
 from app.voice_ownership import bind_assignment, finish_assignment, generation_floor
-from app import voice_playback_metrics
 from app.voice_protocol import (
     VOICE_PROTOCOL,
     End,
@@ -469,13 +468,10 @@ async def _relay_connected(
         known_summary_ids[playback_id] = now
         _prune_summary_window(now)
 
-    def _accept_summary_once(playback_id: str) -> bool:
-        if playback_id in summary_accepted:
-            return False
+    def _remember_accepted_summary(playback_id: str) -> None:
         summary_accepted[playback_id] = None
         while len(summary_accepted) > 3:
             del summary_accepted[next(iter(summary_accepted))]
-        return True
 
     async def browser_reader() -> str:
         nonlocal browser_outcome, feedback_enabled, feedback_forwarded, feedback_rejected
@@ -612,7 +608,7 @@ async def _relay_connected(
                         if now - summary_last_at < 1.0:
                             summary_rejected += 1
                             continue
-                        if not _accept_summary_once(summary.playback_id):
+                        if summary.playback_id in summary_accepted:
                             summary_rejected += 1
                             continue
                         try:
@@ -620,11 +616,14 @@ async def _relay_connected(
                         except asyncio.QueueFull:
                             summary_rejected += 1
                             continue
+                        # The gateway only relays. The worker owns recording the
+                        # summary (and the missing case) so one observation is
+                        # counted exactly once across both hops. Mark the id
+                        # accepted only after the enqueue succeeded so a full
+                        # queue does not consume the accept-once token.
+                        _remember_accepted_summary(summary.playback_id)
                         summary_last_at = now
                         summary_forwarded += 1
-                        voice_playback_metrics.record_playback_summary(
-                            summary=summary, session_ref=session_ref(session_id)
-                        )
                         continue
                     else:
                         await _queue_json(
@@ -633,7 +632,9 @@ async def _relay_connected(
                                 "type": "error",
                                 "detail": (
                                     "Unknown audio message type. Send PCM16 bytes, "
-                                    "'user_message', 'interrupt', 'playback', 'end', or 'ping'."
+                                    "'user_message', 'interrupt', 'playback', "
+                                    "'playback.progress', 'playback.summary', 'end', "
+                                    "or 'ping'."
                                 ),
                             },
                         )

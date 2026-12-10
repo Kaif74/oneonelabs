@@ -50,6 +50,7 @@ from app.voice_protocol import (
     Ping,
     PlaybackAck,
     PlaybackProgress,
+    PlaybackSummary,
     SessionAccepted,
     SessionStart,
     UserMessage,
@@ -216,7 +217,16 @@ class InternalVoiceIO:
                 self.guard.note_stale_generation()
                 raise VoiceProtocolError("Stale control generation")
             if isinstance(
-                parsed, (UserMessage, Interrupt, End, Ping, PlaybackAck, PlaybackProgress)
+                parsed,
+                (
+                    UserMessage,
+                    Interrupt,
+                    End,
+                    Ping,
+                    PlaybackAck,
+                    PlaybackProgress,
+                    PlaybackSummary,
+                ),
             ):
                 return {"type": "websocket.receive", "text": command_payload(parsed)}
             raise VoiceProtocolError("Unexpected worker control message")

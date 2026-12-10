@@ -728,11 +728,19 @@ class TwilioMediaStreamIO:
             self._pending_reply = False
             # A clear releases a pending mark without a normal drain.
             if self._drain_mark is not None:
+                now = time.monotonic()
                 self._drain_mark = replace(self._drain_mark, cleared=True)
                 self.last_mark_outcome = "after_clear"
+                # The clear still measures real elapsed time from the final
+                # outbound chunk, so the duration histogram is not fed a
+                # misleading zero.
+                sent_at = self._drain_mark.sent_at
+                self.last_send_to_mark_ms = (
+                    max(0.0, (now - sent_at) * 1000) if sent_at is not None else None
+                )
                 voice_playback_metrics.record_carrier_mark(
                     outcome="after_clear",
-                    send_to_mark_ms=0.0,
+                    send_to_mark_ms=self.last_send_to_mark_ms,
                     playback_id=self._drain_mark.playback_id,
                     session_ref=session_ref(self.target.session_id),
                 )
@@ -832,8 +840,12 @@ class TwilioMediaStreamIO:
         played_ms = round(self._pending_playback_seconds * 1000)
         self._pending_playback_seconds = 0.0
         self.last_mark_outcome = "drained"
-        if pending.sent_at is not None:
-            self.last_send_to_mark_ms = max(0.0, (time.monotonic() - pending.sent_at) * 1000)
+        latency_ms = (
+            max(0.0, (time.monotonic() - pending.sent_at) * 1000)
+            if pending.sent_at is not None
+            else None
+        )
+        self.last_send_to_mark_ms = latency_ms
         if pending.playback_id == self._current_playback_id:
             self.playing = False
             self._playback_finished_at = time.monotonic()
@@ -843,7 +855,7 @@ class TwilioMediaStreamIO:
         self._queue_ack(pending.playback_id, "finished", played_ms)
         voice_playback_metrics.record_carrier_mark(
             outcome="drained",
-            send_to_mark_ms=self.last_send_to_mark_ms or 0.0,
+            send_to_mark_ms=latency_ms,
             playback_id=pending.playback_id,
             session_ref=session_ref(self.target.session_id),
         )
@@ -871,9 +883,12 @@ class TwilioMediaStreamIO:
                 )
             except TimeoutError:
                 self.last_mark_outcome = "timeout"
+                # No mark echo means no meaningful send-to-mark latency; skip
+                # the duration histogram rather than recording a false zero.
+                self.last_send_to_mark_ms = None
                 voice_playback_metrics.record_carrier_mark(
                     outcome="timeout",
-                    send_to_mark_ms=0.0,
+                    send_to_mark_ms=None,
                     playback_id=pending.playback_id,
                     session_ref=session_ref(self.target.session_id),
                 )

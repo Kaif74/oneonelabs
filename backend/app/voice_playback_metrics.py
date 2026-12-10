@@ -123,16 +123,22 @@ def record_missing_summary(
 def record_carrier_mark(
     *,
     outcome: str,
-    send_to_mark_ms: float,
+    send_to_mark_ms: float | None,
     playback_id: str | None = None,
     session_ref: str | None = None,
 ) -> None:
-    """Record one carrier mark outcome (counter, duration histogram, span)."""
+    """Record one carrier mark outcome (counter, optional duration, span).
+
+    ``send_to_mark_ms`` is ``None`` when no mark latency exists (for example a
+    drain timeout), in which case the duration histogram is skipped rather than
+    recording a misleading zero.
+    """
     instruments = _instruments()
     instruments["carrier_marks"].add(1, {"outcome": outcome})
-    instruments["carrier_mark_duration"].record(
-        max(0.0, send_to_mark_ms) / 1000.0, {"outcome": outcome}
-    )
+    if send_to_mark_ms is not None:
+        instruments["carrier_mark_duration"].record(
+            max(0.0, send_to_mark_ms) / 1000.0, {"outcome": outcome}
+        )
     with telemetry.span(
         "voice.carrier.playback",
         session_ref=session_ref,

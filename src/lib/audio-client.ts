@@ -702,8 +702,12 @@ export function createPcmPlayer(
         });
       }
     } else if (message.type === "underrun") {
-      replyUnderruns += 1;
-      replyUnderrunMs += Math.max(0, message.underrunMs ?? 0);
+      // Gate the count on this reply's own id, never the current one, so a
+      // stale worklet message cannot inflate a later reply's diagnostics.
+      if (message.playbackId == null || message.playbackId === playbackId) {
+        replyUnderruns += 1;
+        replyUnderrunMs += Math.max(0, message.underrunMs ?? 0);
+      }
     } else if (message.type === "overrun") {
       overruns += 1;
       player.onOverrun?.({

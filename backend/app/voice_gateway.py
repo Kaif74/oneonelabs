@@ -14,7 +14,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from app.core.config import get_settings
-from app.telemetry import inject_trace_headers, session_ref, span
+from app.telemetry import inject_trace_headers, log_event, session_ref, span
 from app.voice_auth import VoiceAuthError, sign_assignment
 from app.voice_ownership import bind_assignment, finish_assignment, generation_floor
 from app.voice_protocol import (
@@ -160,6 +160,12 @@ async def relay_voice_session(
                 )
             except VoiceAdmissionError as exc:
                 admission_span.set_attribute("outcome", exc.reason)
+                log_event(
+                    "voice.gateway.admission.failed",
+                    severity="WARNING",
+                    reason=exc.reason,
+                    session_ref=session_ref(session_id),
+                )
                 await _browser_error(
                     websocket,
                     _admission_message(exc.reason),
@@ -172,7 +178,26 @@ async def relay_voice_session(
                 return
             except VoiceRegistryUnavailable:
                 admission_span.set_attribute("outcome", "registry_unavailable")
+                log_event(
+                    "voice.gateway.admission.failed",
+                    severity="WARNING",
+                    reason="registry_unavailable",
+                    session_ref=session_ref(session_id),
+                )
                 await _browser_error(websocket, "Voice capacity service is unavailable", code=1013)
+                return
+            except Exception:  # noqa: BLE001 - never leak raw failure text to the browser
+                # An unexpected failure escaping admission (for example a
+                # RuntimeError) must not tear the socket down without a bounded
+                # response: emit a redacted event and send the bounded error.
+                admission_span.set_attribute("outcome", "error")
+                log_event(
+                    "voice.gateway.admission.failed",
+                    severity="WARNING",
+                    reason="unexpected",
+                    session_ref=session_ref(session_id),
+                )
+                await _browser_error(websocket, _admission_message("unexpected"), code=1011)
                 return
 
             try:
@@ -314,10 +339,12 @@ async def relay_voice_session(
                     exclude.add(admission.worker_id)
                 except Exception:  # noqa: BLE001 - no replay after a started session
                     last_error = "Voice worker is unavailable"
-                    logger.exception(
-                        "voice worker relay failed worker_id=%s session_id=%s",
-                        admission.worker_id,
-                        session_id,
+                    log_event(
+                        "voice.gateway.relay.failed",
+                        severity="ERROR",
+                        reason="unexpected",
+                        session_ref=session_ref(session_id),
+                        worker_id=admission.worker_id,
                     )
                     if handshake_done:
                         await _end_if_owned(

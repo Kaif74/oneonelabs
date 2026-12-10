@@ -36,6 +36,7 @@ from app.runtime_stream import TurnCancelled
 from app.telemetry import (
     configure_telemetry,
     extract_trace_context,
+    log_event,
     session_ref,
     shutdown_telemetry,
     span,
@@ -499,6 +500,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 or claims.generation != start.generation
             ):
                 admission.set_attribute("outcome", "invalid_proof")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="invalid_proof",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await websocket.close(code=4403)
                 return
             generation = claims.generation
@@ -517,14 +523,29 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             except VoiceRegistryUnavailable:
                 admission.set_attribute("outcome", "stale_assignment")
                 admission.set_attribute("reason", "registry_unavailable")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="registry_unavailable",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await websocket.close(code=1013)
                 return
             if not consumed:
                 admission.set_attribute("outcome", "proof_replayed")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="proof_replayed",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await websocket.close(code=4403)
                 return
             if not owned:
                 admission.set_attribute("outcome", "stale_assignment")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="stale_assignment",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await websocket.close(code=4403)
                 return
             try:
@@ -538,6 +559,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 )
             except LookupError:
                 admission.set_attribute("outcome", "stale_assignment")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="stale_assignment",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await asyncio.to_thread(
                     release_voice_session,
                     claims.session_id,
@@ -562,6 +588,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             )
             if not await state.admit(active):
                 admission.set_attribute("outcome", "worker_capacity")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="worker_capacity",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await asyncio.to_thread(
                     release_voice_session,
                     claims.session_id,
@@ -587,6 +618,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                 config = None
             if config is None:
                 admission.set_attribute("outcome", "speech_config_unavailable")
+                log_event(
+                    "voice.worker.admission.rejected",
+                    reason="speech_config_unavailable",
+                    session_ref=session_ref(claims.session_id),
+                )
                 await asyncio.to_thread(
                     release_voice_session,
                     claims.session_id,

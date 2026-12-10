@@ -111,6 +111,14 @@ service:
     metrics:
       receivers: [otlp]
       # Same allowlist/redaction chain as traces so metric attributes cannot
-      # leak unknown or forbidden keys through the collector.
+      # leak unknown or forbidden keys through the collector: `attributes`
+      # deletes known-bad keys and `redaction` keeps only allowlisted ones, so
+      # the low-cardinality metric labels (channel, execution_mode, outcome,
+      # provider, stage, reason, codec, status, decision) and the `service.name`
+      # resource attribute the alerts group by survive, and nothing else leaves
+      # the process. There is deliberately no sampler here: metrics are
+      # independent of trace sampling (no probabilistic/tail sampler processor).
+      # There is exactly one log ingestion route: JSON on stdout, collected by
+      # the deployment agent. No `filelog` receiver and no `logs` pipeline.
       processors: [memory_limiter, attributes, redaction, batch]
       exporters: [prometheus, debug]

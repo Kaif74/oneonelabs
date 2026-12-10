@@ -551,6 +551,47 @@ def test_relay_drops_summary_for_older_worker_without_capability():
     asyncio.run(run())
 
 
+def test_relay_summary_never_reassigns_a_stale_id_to_the_next_reply():
+    async def run():
+        browser, worker = FeedBrowser(), FeedWorker()
+        admission = _admission()
+        task = await _start_relay(browser, worker, admission)
+        try:
+            await _ready(browser, worker, admission, feedback=True, summary=True)
+            worker.push(
+                AudioStarted(
+                    generation=admission.generation, sample_rate=48000, playback_id="reply-1"
+                )
+            )
+            await _wait_for(
+                lambda: any(event.get("playback_id") == "reply-1" for event in browser.events)
+            )
+            # reply-1 completed; the next reply starts.
+            worker.push(
+                AudioStarted(
+                    generation=admission.generation, sample_rate=48000, playback_id="reply-2"
+                )
+            )
+            await _wait_for(
+                lambda: any(event.get("playback_id") == "reply-2" for event in browser.events)
+            )
+            # A genuinely late reply-1 drain keeps its own id.
+            browser.push(_summary_command("reply-1"))
+            await _wait_for(lambda: _forwarded(worker, "playback.summary"))
+            forwarded = _forwarded(worker, "playback.summary")
+            assert [item["playback_id"] for item in forwarded] == ["reply-1"]
+            # The rate limit and dedupe keep a following reply-2 summary out.
+            browser.push(_summary_command("reply-2"))
+            await asyncio.sleep(0.05)
+            forwarded = _forwarded(worker, "playback.summary")
+            assert all(item["playback_id"] != "reply-2" for item in forwarded)
+            assert not task.done()
+        finally:
+            await _stop(task)
+
+    asyncio.run(run())
+
+
 def test_summary_flood_does_not_block_a_following_interrupt():
     async def run():
         browser, worker = FeedBrowser(), FeedWorker()

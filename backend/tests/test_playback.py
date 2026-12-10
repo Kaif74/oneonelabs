@@ -234,3 +234,14 @@ def test_audio_ready_advertises_playback_summary_without_breaking_legacy():
         tts_provider="t", worker_id="w", worker_pid=1,
     )
     assert "playback_summary" not in message_to_event(parse_message(legacy.model_dump_json()))
+
+
+def test_playback_summary_rejects_bool_and_nonfinite_numbers():
+    for bad in (
+        {"underruns": True},
+        {"sample_rate": True},
+        {"first_render_ms": float("nan")},
+        {"engine_seconds": float("inf")},
+    ):
+        with pytest.raises(VoiceProtocolError):
+            playback_summary_from_command({**_SUMMARY, **bad}, generation=1)

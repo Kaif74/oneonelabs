@@ -515,3 +515,29 @@ test("summary frame clamps counts to non-negative integers", () => {
   assert.equal(frame.queue_depth_samples, 0);
   assert.equal("turn_id" in frame, false);
 });
+
+test("a stale drain after the next beginReply never emits a second summary", async () => {
+  const player = createPcmPlayer(16000, { workletLoadBoundMs: 1000 });
+  const summaries = [];
+  player.onSummary = (value) => summaries.push(value);
+  await tick();
+  player.beginReply("reply-1", "t1");
+  player.play(chunk(480));
+  player.finish();
+  player.beginReply("reply-2", "t2");
+  player.play(chunk(480));
+  // A late drain for reply-1 must not emit a summary for reply-2.
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: {
+      type: "progress",
+      state: "drained",
+      playbackId: "reply-1",
+      playedSamples: 480,
+      first: false,
+      revision: 1,
+    },
+  });
+  await tick();
+  assert.equal(summaries.length, 0);
+  player.close();
+});

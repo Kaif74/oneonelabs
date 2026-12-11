@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import time
 from typing import Annotated
 
 from anyio import CancelScope
@@ -11,6 +12,7 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
 
+from app import voice_metrics
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
 from app.audio import audio_status
 from app.core.config import get_settings
@@ -40,6 +42,7 @@ from app.schemas import (
     RuntimeStatus,
 )
 from app.session_access import PROTOCOL, TicketRead, authorize_socket, issue_ticket
+from app.telemetry import span
 
 router = APIRouter(tags=["runtime"], prefix="/runtime")
 logger = logging.getLogger(__name__)
@@ -490,7 +493,13 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
             return
         config["output_rate"] = output_rate
         close = await stream_deepgram(
-            BrowserVoiceIO(websocket), engine, session_id, workspace_id, config
+            BrowserVoiceIO(websocket),
+            engine,
+            session_id,
+            workspace_id,
+            config,
+            channel="browser",
+            execution_mode="local",
         )
         try:
             await run_in_threadpool(finish_audio, engine, session_id, workspace_id, close.outcome)
@@ -530,9 +539,27 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
         emit=emit,
         send_audio=send_audio,
     )
+
+    # Boundary proxies: ffmpeg-whisper/flite work happens inside
+    # ``LocalAudioPipeline``, so these spans carry the shared stage names and
+    # wall time without claiming exact provider internals.
+    async def _stage(name: str, awaitable) -> None:
+        with span(name):
+            await awaitable
+
+    async def _stt(audio: bytes) -> None:
+        await _stage("voice.stt", pipeline.push_audio(audio))
+
+    async def _llm(text: str) -> None:
+        await _stage("voice.llm", pipeline.push_text(text))
+
+    async def _tts(text: str) -> None:
+        await _stage("voice.tts", pipeline.say(text))
+
     try:
         await pipeline.start()
     except Exception as exc:  # noqa: BLE001 - startup failures are reported to the client
+        voice_metrics.increment("voice.provider.errors", provider="local", stage="stt")
         await emit({"type": "error", "detail": f"Audio pipeline failed to start: {exc}"})
         await _close_browser_socket(websocket, 1011)
         return
@@ -555,7 +582,7 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
         "",
     )
     if payload["turn_count"] == 0 and greeting:
-        await pipeline.say(greeting)
+        await _tts(greeting)
 
     try:
         while True:
@@ -568,7 +595,7 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
                 if len(audio) % 2:
                     audio = audio[:-1]
                 if audio:
-                    await pipeline.push_audio(audio)
+                    await _stt(audio)
                 continue
 
             raw = message.get("text") or ""
@@ -589,7 +616,7 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
                 elif len(text) > 4000:
                     await emit({"type": "error", "detail": "Message exceeds 4000 characters"})
                 else:
-                    await pipeline.push_text(text)
+                    await _llm(text)
             elif command_type == "ping":
                 await emit({"type": "pong"})
             elif command_type == "interrupt":

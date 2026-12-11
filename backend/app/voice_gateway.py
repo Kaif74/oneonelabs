@@ -12,6 +12,7 @@ from fastapi import WebSocket
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from app import voice_metrics
 from app.core.config import get_settings
 from app.telemetry import inject_trace_headers, log_event, session_ref, span
 from app.voice_auth import VoiceAuthError, sign_assignment
@@ -71,6 +72,30 @@ def _admission_message(reason: str) -> str:
 
 _OWNERSHIP_PROBE_SECONDS = 1.0
 
+#: Spec channel enum; bounded so a misconfigured caller cannot add labels.
+_CHANNELS = frozenset({"browser", "worker_preview", "carrier"})
+
+
+def _bounded_channel(value: str | None) -> str:
+    return value if value in _CHANNELS else "worker_preview"
+
+
+def _relay_channel(voice_io: Any) -> str:
+    """Carrier media sockets are distinct from a relayed browser preview."""
+    if getattr(voice_io, "expects_playback_ack", False) and getattr(
+        voice_io, "stream_sid", None
+    ):
+        return "carrier"
+    return "worker_preview"
+
+
+def _reconnect_outcome(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, (VoiceProtocolError, _WorkerHandshakeRejected)):
+        return "handshake_rejected"
+    return "connect_failed"
+
 
 def _still_owner(session_id: str, worker_id: str, generation: int) -> bool:
     try:
@@ -87,6 +112,7 @@ def _handshake_headers(
     proof: str,
     output_rate: int,
     context: Any = None,
+    channel: str = "worker_preview",
 ) -> dict[str, str]:
     """Build the private worker handshake headers and inject trace context.
 
@@ -99,6 +125,7 @@ def _handshake_headers(
         "X-OneOne-Voice-Proof": proof,
         "X-OneOne-Output-Rate": str(output_rate),
         "X-OneOne-Playback-Feedback": "1",
+        "X-OneOne-Channel": _bounded_channel(channel),
     }
     return inject_trace_headers(headers, context=context)
 
@@ -122,6 +149,8 @@ async def relay_voice_session(
         await _browser_error(websocket, "Voice workers are not configured", code=1011)
         return
     exclude: set[str] = set()
+    channel = _relay_channel(websocket)
+    admission_counted = False
     last_error = "Voice worker is unavailable"
     # The browser boundary is untrusted: a browser-supplied ``traceparent`` is
     # never extracted, so the admission span always starts a fresh trace.
@@ -162,6 +191,7 @@ async def relay_voice_session(
                 )
             except VoiceAdmissionError as exc:
                 admission_span.set_attribute("outcome", exc.reason)
+                voice_metrics.increment("voice.worker.admissions", outcome=exc.reason)
                 log_event(
                     "voice.gateway.admission.failed",
                     severity="WARNING",
@@ -180,6 +210,9 @@ async def relay_voice_session(
                 return
             except VoiceRegistryUnavailable:
                 admission_span.set_attribute("outcome", "registry_unavailable")
+                voice_metrics.increment(
+                    "voice.worker.admissions", outcome="registry_unavailable"
+                )
                 log_event(
                     "voice.gateway.admission.failed",
                     severity="WARNING",
@@ -193,6 +226,7 @@ async def relay_voice_session(
                 # RuntimeError) must not tear the socket down without a bounded
                 # response: emit a redacted event and send the bounded error.
                 admission_span.set_attribute("outcome", "error")
+                voice_metrics.increment("voice.worker.admissions", outcome="error")
                 log_event(
                     "voice.gateway.admission.failed",
                     severity="WARNING",
@@ -201,6 +235,12 @@ async def relay_voice_session(
                 )
                 await _browser_error(websocket, _admission_message("unexpected"), code=1011)
                 return
+
+            if not admission_counted:
+                # Admission itself succeeded; a later connect failure is a
+                # reconnect, not a second admission.
+                voice_metrics.increment("voice.worker.admissions", outcome="admitted")
+                admission_counted = True
 
             try:
                 proof = sign_assignment(
@@ -225,7 +265,11 @@ async def relay_voice_session(
             # Built while the admission span is current so the worker session
             # span is its child whichever candidate attempt succeeds.
             headers = _handshake_headers(
-                settings, proof=proof, output_rate=output_rate, context=None
+                settings,
+                proof=proof,
+                output_rate=output_rate,
+                context=None,
+                channel=channel,
             )
             handshake_done = False
             with ExitStack() as attempt_scope:
@@ -312,7 +356,7 @@ async def relay_voice_session(
                     ConnectionClosed,
                     VoiceProtocolError,
                     _WorkerHandshakeRejected,
-                ):
+                ) as exc:
                     last_error = "Voice worker is unavailable"
                     log_event(
                         "voice.gateway.connect.failed",
@@ -332,6 +376,9 @@ async def relay_voice_session(
                         )
                         await _browser_error(websocket, "Voice worker disconnected", code=1013)
                         return
+                    voice_metrics.increment(
+                        "voice.relay.reconnects", outcome=_reconnect_outcome(exc)
+                    )
                     attempt_span.set_attribute("outcome", "unavailable")
                     await asyncio.to_thread(
                         release_voice_session,
@@ -360,6 +407,9 @@ async def relay_voice_session(
                         )
                         await _browser_error(websocket, "Voice gateway failed", code=1013)
                         return
+                    voice_metrics.increment(
+                        "voice.relay.reconnects", outcome="connect_failed"
+                    )
                     attempt_span.set_attribute("outcome", "error")
                     await asyncio.to_thread(
                         release_voice_session,

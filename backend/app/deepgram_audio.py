@@ -446,6 +446,9 @@ async def stream_deepgram(
     interruption_feedback = asyncio.Event()
     turn_counter = 0
     active_turn_id: str | None = None
+    # Set when an STT/TTS socket reports an error or disconnects while a turn is
+    # running; the cancellation that follows is a failure, not a barge-in.
+    provider_failure = False
     last_provider_eos_at: float | None = None
     session_ref_value = telemetry.session_ref(session_id)
     # Every stage metric carries the transport it came from, so the dashboard's
@@ -974,6 +977,7 @@ async def stream_deepgram(
                         turns.admit(text, new_utterance=True)
 
             async def receive_stt():
+                nonlocal provider_failure
                 segments: list[str] = []
                 previous_words: list[str] = []
                 interim_barge_in = False
@@ -1033,6 +1037,7 @@ async def stream_deepgram(
                                 stage="stt",
                                 **metric_labels,
                             )
+                            provider_failure = True
                             raise RuntimeError("Speech recognition failed")
                         if kind == "TurnInfo":
                             text = event.get("transcript")
@@ -1118,11 +1123,14 @@ async def stream_deepgram(
                             stage="stt",
                             **metric_labels,
                         )
+                        provider_failure = True
                         raise RuntimeError("Speech recognition failed")
+                provider_failure = True
                 raise RuntimeError("Speech recognition disconnected")
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
+                nonlocal provider_failure
                 partial_sample = b""
                 async for raw in tts:
                     if isinstance(raw, bytes):
@@ -1223,13 +1231,16 @@ async def stream_deepgram(
                             stage="tts",
                             **metric_labels,
                         )
+                        provider_failure = True
                         raise RuntimeError("Speech synthesis failed")
                     elif kind == "Warning" and aura and "flush" in raw.lower():
                         raise RuntimeError("Speech synthesis flush rejected")
+                provider_failure = True
                 raise RuntimeError("Speech synthesis disconnected")
 
             async def run_turn_body(text):
                 nonlocal turn_started_at, turn_counter, interrupted_reply, active_turn_id
+                nonlocal provider_failure
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 note = None
                 if interrupted_reply is not None:
@@ -1254,6 +1265,7 @@ async def stream_deepgram(
                 turn_counter += 1
                 turn_id = f"t{turn_counter}"
                 active_turn_id = turn_id
+                provider_failure = False
                 begin_reply(turn_id)
                 started_at = time.monotonic()
                 turn_started_at = started_at
@@ -1404,7 +1416,9 @@ async def stream_deepgram(
                         else:
                             outcome = "completion"
                     except (asyncio.CancelledError, TurnCancelled):
-                        outcome = "cancellation"
+                        # A provider socket failure cancels the turn too; that is
+                        # a failed turn, not a caller barge-in.
+                        outcome = "failure" if provider_failure else "cancellation"
                         raise
                     except TimeoutError:
                         outcome = "timeout"

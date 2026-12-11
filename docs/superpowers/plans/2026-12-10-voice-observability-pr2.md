@@ -1231,6 +1231,9 @@ git commit -m "test: inject stt, llm, tts and relay faults and assert one outcom
   `playback_id` is never reassigned to the next turn (Tasks 5, 15).
 - Local preview, worker preview, and carrier produce the same stage names (`voice.stt`, `voice.llm`,
   `voice.tts`, `voice.media.send`, `voice.turn`), verified by the cross-transport test (Tasks 11–13, 15).
+- Local fallback parity: the Pipecat/ffmpeg local path emits `voice.stt`, `voice.llm`, and
+  `voice.tts` only; `voice.media.send` and `voice.turn` are owned by the shared Deepgram transport,
+  so the cross-transport test asserts each path's own set (Task 11 covers boundary proxies).
 - Histograms are in seconds with the 1.2 s bucket, metric labels are low cardinality only, and all
   durations are single-process monotonic deltas (Tasks 1–8).
 - The three PR 1 INFO logs, `voice_turns.py:102` queue wait, and `runtime.py:996` `took_ms` are reused

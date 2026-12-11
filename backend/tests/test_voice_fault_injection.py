@@ -51,8 +51,17 @@ def test_injected_stt_failure_exposes_stage_and_fails_the_turn(monkeypatch):
 
     async def run():
         async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: io.typed("assistant.started"), label="turn started"
+            )
             fake.push_stt({"type": "Error"})
-            # The STT socket error closes the transport as a provider failure.
+            # A provider error cancels the in-flight turn; it is a failure, never
+            # a barge-in cancellation or a completion.
+            await io.wait_until(
+                lambda: counter_value(reader, "voice.turn.failures") == 1,
+                label="turn failure",
+            )
             await _drain_transport(io)
 
     asyncio.run(run())
@@ -60,6 +69,8 @@ def test_injected_stt_failure_exposes_stage_and_fails_the_turn(monkeypatch):
         counter_value(reader, "voice.provider.errors", provider="deepgram", stage="stt")
         >= 1
     )
+    assert counter_value(reader, "voice.turn.completions") == 0
+    assert counter_value(reader, "voice.turn.cancellations") == 0
     telemetry.shutdown_telemetry(timeout_seconds=1)
     assert all(s.end_time is not None for s in exporter.get_finished_spans())
 

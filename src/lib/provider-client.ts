@@ -28,9 +28,27 @@ export interface ProviderModelCatalog {
   tts: ModelOption[];
 }
 
+export interface ProviderCatalogEntry {
+  id: string;
+  label: string;
+  kind: "llm" | "speech";
+  endpoint: string;
+  models: string[];
+  docs_url: string | null;
+  // False for generic allowlisted hosts whose endpoint may need a path prefix.
+  known: boolean;
+}
+
+export interface ProviderCatalog {
+  providers: ProviderCatalogEntry[];
+  allow_custom: boolean;
+}
+
 export const GROQ_ENDPOINT = "https://api.groq.com/openai/v1";
 export const DEEPGRAM_ENDPOINT = "https://api.deepgram.com";
 const base = "/provider-connections";
+export const getProviderCatalog = () =>
+  request<ProviderCatalog>(`${base}/catalog`);
 export const previewProviderModels = (provider: "deepgram" | "groq", api_key: string) =>
   request<ProviderModelCatalog>(`${base}/model-catalog`, {
     method: "POST",

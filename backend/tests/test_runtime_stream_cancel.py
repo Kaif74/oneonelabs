@@ -8,14 +8,48 @@ starts and commits, then closes the generator mid-turn.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import httpx
 
 from app import runtime
 from app.runtime_stream import turn_events
+from app.telemetry import session_ref
+
+
+def test_turn_failure_logs_structured_event_without_provider_exception_details(monkeypatch, caplog):
+    logger = logging.getLogger("oneone.telemetry")
+    # Application logging setup can replace the root handlers during the suite.
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    caplog.set_level(logging.ERROR, logger=logger.name)
+    monkeypatch.setattr("app.runtime_stream.TenantSession", lambda *_, **_kwargs: nullcontext())
+    monkeypatch.setattr(
+        "app.runtime_stream.resolve_runtime", lambda *_: SimpleNamespace(agent_id="agent")
+    )
+    monkeypatch.setattr("app.runtime_stream.resolve_agent", lambda *_: object())
+
+    def fail(*_args, **_kwargs):
+        cause = ValueError("synthetic-sensitive-cause")
+        raise httpx.LocalProtocolError("synthetic-sensitive-header") from cause
+
+    monkeypatch.setattr("app.runtime_stream.process_message", fail)
+
+    async def run():
+        return [event async for event in turn_events(None, "session", "workspace", "hello")]
+
+    assert asyncio.run(run()) == [
+        {"type": "error", "detail": "Agent turn failed; check provider connections"}
+    ]
+    [record] = [record for record in caplog.records if record.name == logger.name]
+    assert record.getMessage() == "voice.turn.failed"
+    assert record.telemetry == {"reason": "unexpected", "session_ref": session_ref("session")}
+    assert record.exc_info is None
+    assert "synthetic-sensitive" not in caplog.text
 
 
 def test_cancelled_turn_does_not_commit_or_repeat_a_tool(monkeypatch):

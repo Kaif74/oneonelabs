@@ -16,6 +16,7 @@ from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.core.config import get_settings
 from app.execution_config import current_config
 from app.models import Agent, AgentConnection, ProviderConnection, ProviderEvent, utcnow
+from app.provider_catalog import catalog_for
 from app.provider_models import (
     DEEPGRAM_ENDPOINT,
     DEEPGRAM_STT_MODELS,
@@ -81,6 +82,22 @@ class ProviderEventRead(BaseModel):
     created_at: datetime
 
 
+class ProviderCatalogEntry(BaseModel):
+    id: str
+    label: str
+    kind: Literal["llm", "speech"]
+    endpoint: str
+    models: tuple[str, ...] = ()
+    docs_url: str | None = None
+    # False for generic allowlisted hosts whose endpoint may need a path prefix.
+    known: bool
+
+
+class ProviderCatalogRead(BaseModel):
+    providers: list[ProviderCatalogEntry]
+    allow_custom: bool
+
+
 def validate_endpoint(endpoint: str, kind: str) -> str:
     parsed = urlsplit(endpoint)
     if (
@@ -97,8 +114,11 @@ def validate_endpoint(endpoint: str, kind: str) -> str:
         )
     if kind == "speech" and endpoint.rstrip("/") != DEEPGRAM_ENDPOINT:
         raise ValueError(f"Speech connections require {DEEPGRAM_ENDPOINT}")
-    allowed = get_settings().provider_allowed_hosts
-    if parsed.hostname.lower() not in allowed:
+    settings = get_settings()
+    if (
+        not settings.provider_allow_any_host
+        and parsed.hostname.lower() not in settings.provider_allowed_hosts
+    ):
         raise ValueError("Provider host must be enabled by the deployment administrator")
     public_address(parsed.hostname)
     return endpoint.rstrip("/")
@@ -167,6 +187,15 @@ def list_events(session: WorkspaceSessionDep, admin: AdminDep):
             select(ProviderEvent).order_by(ProviderEvent.created_at.desc()).limit(100),
         ).all()
     ]
+
+
+@router.get("/catalog", response_model=ProviderCatalogRead)
+def provider_catalog(session: WorkspaceSessionDep) -> ProviderCatalogRead:
+    settings = get_settings()
+    return ProviderCatalogRead(
+        providers=[ProviderCatalogEntry(**entry) for entry in catalog_for(settings)],
+        allow_custom=settings.provider_allow_any_host,
+    )
 
 
 @router.post("", response_model=ConnectionRead, status_code=201)

@@ -163,6 +163,11 @@ class Settings(BaseSettings):
         "generativelanguage.googleapis.com",
         "api.deepgram.com",
     ]
+    # Self-hosted/dev escape hatch: accept any public HTTPS provider host instead
+    # of requiring an allowlist entry. The host must still resolve to a public
+    # address and be reached over HTTPS/443, which keeps SSRF protections in
+    # place. Keep this false for managed deployments.
+    provider_allow_any_host: bool = False
     allow_installation_llm: bool = False
     allow_unpublished_agents: bool = False
     # Absolute lifetime of a runtime session, applied to every continuation path
@@ -343,6 +348,11 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_license_admin_emails(cls, value: list[str]) -> list[str]:
         return sorted({email.strip().lower() for email in (value or []) if email and email.strip()})
+
+    @field_validator("provider_allowed_hosts")
+    @classmethod
+    def _normalize_provider_allowed_hosts(cls, value: list[str]) -> list[str]:
+        return [host.lower() for host in value]
 
     @field_validator("environment")
     @classmethod

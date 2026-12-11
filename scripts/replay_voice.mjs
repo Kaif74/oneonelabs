@@ -716,6 +716,16 @@ function interruptionScenarios() {
   ];
 }
 
+function loopbackScenarios() {
+  return [
+    runScenario("loopback-post-tts-gap", {
+      startIndex: 0,
+      stalls: [{ atIndex: 30, ms: 200 }],
+      notes: "healthy timings then a 200 ms post-TTS delivery gap",
+    }),
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -796,12 +806,15 @@ function selectScenarios(args) {
     jitter: jitterScenarios,
     fidelity: fidelityScenarios,
     interruption: interruptionScenarios,
+    loopback: loopbackScenarios,
   };
   if (args.scenario === "all") {
     return Object.values(all).flatMap((factory) => factory());
   }
   if (!all[args.scenario]) {
-    throw new Error(`Unknown scenario: ${args.scenario} (baseline|stalls|jitter|fidelity|interruption|all)`);
+    throw new Error(
+      `Unknown scenario: ${args.scenario} (baseline|stalls|jitter|fidelity|interruption|loopback|all)`,
+    );
   }
   return all[args.scenario]();
 }
@@ -861,7 +874,7 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(
-      "Usage: node scripts/replay_voice.mjs [--scenario all|baseline|stalls|jitter|fidelity|interruption]\n" +
+      "Usage: node scripts/replay_voice.mjs [--scenario all|baseline|stalls|jitter|fidelity|interruption|loopback]\n" +
         "       [--delay MS] [--source-rate HZ] [--device-rate HZ] [--render-block FRAMES]\n" +
         "       [--emit-audio DIR] [--json] [--out PATH]\n",
     );
@@ -892,4 +905,4 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   await main();
 }
 
-export { runScenario, buildReport, simulate, analyze, makeSignal, buildSchedule, idealRender, WORKLET_SHA256 };
+export { runScenario, buildReport, simulate, analyze, makeSignal, buildSchedule, idealRender, WORKLET_SHA256, loopbackScenarios };

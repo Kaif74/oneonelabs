@@ -26,6 +26,10 @@ MAX_PLAYBACK_ID_CHARS = 64
 # A single reply longer than one hour of 48 kHz mono PCM16 is implausible; a
 # larger count is a malformed or hostile frame rather than real playback.
 MAX_PLAYBACK_SAMPLES = 48_000 * 3600
+# Bounds for the browser playback summary's duration and count fields.
+MAX_SUMMARY_MS = 86_400_000
+MAX_SUMMARY_SECONDS = 3600.0
+MAX_SUMMARY_UNDERRUNS = 1_000_000
 
 
 def _clean_playback_id(value: Any) -> str | None:
@@ -100,6 +104,9 @@ class AudioReady(VoiceMessage):
     # Server capability advertisement: the reply path can consume
     # ``playback.progress``. Absent on older workers means feedback is disabled.
     playback_feedback: bool = Field(default=False, exclude_if=lambda value: not value)
+    # The reply path can also consume a bounded ``playback.summary``. Absent on
+    # older workers means the message is never relayed.
+    playback_summary: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class TranscriptUser(VoiceMessage):
@@ -182,6 +189,34 @@ class PlaybackProgress(VoiceMessage):
     played_samples: int = Field(ge=0, le=MAX_PLAYBACK_SAMPLES)
 
 
+class PlaybackSummary(VoiceMessage):
+    """One bounded, terminal summary of browser playback for a single reply.
+
+    Advisory only: it carries enumerated values, bounded ids and counts - never
+    browser text - and can never displace a control message or audio. Unknown,
+    stale and duplicate ids are dropped by the relay and never reassigned.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    type: Literal["playback.summary"] = "playback.summary"
+    playback_id: str = Field(min_length=1, max_length=MAX_PLAYBACK_ID_CHARS)
+    turn_id: str | None = Field(default=None, min_length=1, max_length=64)
+    status: Literal["drained", "stopped"]
+    engine: Literal["worklet", "buffer"]
+    sample_rate: int = Field(ge=8000, le=96000)
+    first_render_ms: float = Field(ge=0, le=MAX_SUMMARY_MS, allow_inf_nan=False)
+    engine_seconds: float = Field(ge=0, le=MAX_SUMMARY_SECONDS, allow_inf_nan=False)
+    underruns: int = Field(ge=0, le=MAX_SUMMARY_UNDERRUNS)
+    underrun_ms: float = Field(ge=0, le=MAX_SUMMARY_MS, allow_inf_nan=False)
+    dropped_samples: int = Field(ge=0, le=MAX_PLAYBACK_SAMPLES)
+    queue_depth_samples: int = Field(ge=0, le=MAX_PLAYBACK_SAMPLES)
+    timing_source: Literal["aligned", "proxy"]
+    capture_end_ms: float | None = Field(
+        default=None, ge=0, le=MAX_SUMMARY_MS, allow_inf_nan=False
+    )
+
+
 class PlaybackAck(VoiceMessage):
     """Browser playback acknowledgment for one spoken reply.
 
@@ -231,6 +266,7 @@ VoiceMessageUnion = Annotated[
         | AudioCompleted
         | AudioInterrupted
         | PlaybackProgress
+        | PlaybackSummary
         | PlaybackAck
         | SessionEnded
         | VoiceError
@@ -271,6 +307,21 @@ def playback_progress_from_command(
         raise VoiceProtocolError("Invalid playback progress") from None
 
 
+def playback_summary_from_command(
+    command: dict[str, Any], *, generation: int
+) -> PlaybackSummary:
+    """Validate a browser ``playback.summary`` object for the private hop.
+
+    Enforces size, enum, count and range bounds and rejects unknown keys. The
+    relay still checks ownership (whether the id is a known reply) and the worker
+    re-validates, so an observation is recorded exactly once.
+    """
+    try:
+        return PlaybackSummary.model_validate({**command, "generation": generation})
+    except ValidationError:
+        raise VoiceProtocolError("Invalid playback summary") from None
+
+
 def encode_audio(generation: int, pcm: bytes) -> bytes:
     if generation < 1:
         raise VoiceProtocolError("Invalid audio generation")
@@ -307,6 +358,7 @@ def event_to_message(event: dict[str, Any], *, generation: int) -> VoiceMessage:
             worker_id=str(event["worker_id"]),
             worker_pid=int(event["worker_pid"]),
             playback_feedback=bool(event.get("playback_feedback", False)),
+            playback_summary=bool(event.get("playback_summary", False)),
         )
     if kind == "transcript.user":
         return TranscriptUser(
@@ -378,6 +430,8 @@ def message_to_event(message: VoiceMessage) -> dict[str, Any] | None:
         }
         if message.playback_feedback:
             event["playback_feedback"] = True
+        if message.playback_summary:
+            event["playback_summary"] = True
         return event
     if isinstance(message, TranscriptUser):
         event = {"type": "transcript.user", "text": message.text, "final": message.final}
@@ -452,6 +506,26 @@ def command_payload(message: VoiceMessage) -> str:
                 "played_samples": message.played_samples,
             }
         )
+    if isinstance(message, PlaybackSummary):
+        command = {
+            "type": "playback.summary",
+            "playback_id": message.playback_id,
+            "status": message.status,
+            "engine": message.engine,
+            "sample_rate": message.sample_rate,
+            "first_render_ms": message.first_render_ms,
+            "engine_seconds": message.engine_seconds,
+            "underruns": message.underruns,
+            "underrun_ms": message.underrun_ms,
+            "dropped_samples": message.dropped_samples,
+            "queue_depth_samples": message.queue_depth_samples,
+            "timing_source": message.timing_source,
+        }
+        if message.turn_id is not None:
+            command["turn_id"] = message.turn_id
+        if message.capture_end_ms is not None:
+            command["capture_end_ms"] = message.capture_end_ms
+        return json.dumps(command)
     if isinstance(message, PlaybackAck):
         command = {
             "type": "playback",

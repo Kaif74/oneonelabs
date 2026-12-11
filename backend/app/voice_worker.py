@@ -50,6 +50,7 @@ from app.voice_protocol import (
     Ping,
     PlaybackAck,
     PlaybackProgress,
+    PlaybackSummary,
     SessionAccepted,
     SessionStart,
     UserMessage,
@@ -164,6 +165,9 @@ class InternalVoiceIO:
 
     # The browser behind the gateway reports terminal playback acknowledgments.
     expects_playback_ack = True
+    # ...and relays the browser's bounded playback.summary, so the worker may
+    # wait for one before it closes an ended session.
+    expects_playback_summary = True
 
     def __init__(
         self,
@@ -216,7 +220,16 @@ class InternalVoiceIO:
                 self.guard.note_stale_generation()
                 raise VoiceProtocolError("Stale control generation")
             if isinstance(
-                parsed, (UserMessage, Interrupt, End, Ping, PlaybackAck, PlaybackProgress)
+                parsed,
+                (
+                    UserMessage,
+                    Interrupt,
+                    End,
+                    Ping,
+                    PlaybackAck,
+                    PlaybackProgress,
+                    PlaybackSummary,
+                ),
             ):
                 return {"type": "websocket.receive", "text": command_payload(parsed)}
             raise VoiceProtocolError("Unexpected worker control message")

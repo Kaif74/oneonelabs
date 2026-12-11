@@ -35,7 +35,6 @@ HISTOGRAM_NAMES: frozenset[str] = frozenset(
         "voice.turn.provider_eos_to_first_audio.duration",
         "voice.turn.start_to_first_audio",
         "voice.pipecat.bridge.duration",
-        "voice.carrier.mark.duration",
     }
 )
 
@@ -53,7 +52,6 @@ COUNTER_NAMES: frozenset[str] = frozenset(
         "voice.echo.suppressed",
         "voice.interruptions",
         "voice.stale_audio.discarded",
-        "voice.carrier.marks",
         "voice.provider.errors",
     }
 )

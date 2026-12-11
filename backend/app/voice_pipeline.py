@@ -29,7 +29,15 @@ class RuntimeEventFrame(Frame):
 
 class RuntimeTurnProcessor(FrameProcessor):
     def __init__(
-        self, engine, session_id, workspace_id, guard, on_done, delivery_note=None
+        self,
+        engine,
+        session_id,
+        workspace_id,
+        guard,
+        on_done,
+        delivery_note=None,
+        channel=None,
+        execution_mode=None,
     ):
         super().__init__()
         self.engine = engine
@@ -38,6 +46,8 @@ class RuntimeTurnProcessor(FrameProcessor):
         self.guard = guard
         self.on_done = on_done
         self.delivery_note = delivery_note
+        self.channel = channel
+        self.execution_mode = execution_mode
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -54,6 +64,8 @@ class RuntimeTurnProcessor(FrameProcessor):
                     guard=self.guard,
                     cancellable_llm=True,
                     delivery_note=self.delivery_note,
+                    channel=self.channel,
+                    execution_mode=self.execution_mode,
                 )
             ) as events:
                 async for event in events:
@@ -100,6 +112,8 @@ async def pipecat_turn_events(
                     guard,
                     lambda: worker.stop_when_done(),
                     delivery_note=delivery_note,
+                    channel=channel,
+                    execution_mode=execution_mode,
                 ),
                 RuntimeEventSink(queue),
             ]

@@ -15,6 +15,7 @@ import re
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from functools import partial
@@ -37,13 +38,30 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
-from app.telemetry import session_ref
+from app import telemetry, voice_metrics
+from app.telemetry import Context, Link, session_ref
 from app.voice_barge_in import delivery_note, interruption_decision_label
+from app.voice_ownership import VoiceOwnershipLost
 from app.voice_protocol import VoiceProtocolError, playback_summary_from_command
 from app.voice_readiness import preview_readiness
 from app.voice_turns import VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
+
+#: Terminal outcome -> counter suffix and structured event suffix. Exactly one
+#: is recorded per turn, in ``finally``.
+_OUTCOME_COUNTER = {
+    "completion": "completions",
+    "cancellation": "cancellations",
+    "timeout": "timeouts",
+    "failure": "failures",
+}
+_OUTCOME_EVENT = {
+    "completion": "completed",
+    "cancellation": "cancelled",
+    "timeout": "timeout",
+    "failure": "failed",
+}
 _AURA_FLUSH_LIMIT = 20
 _AURA_FLUSH_WINDOW_SECONDS = 60
 
@@ -387,6 +405,9 @@ async def stream_deepgram(
     worker_id: str | None = None,
     turn_runner=None,
     idle_timeout_seconds: float | None = None,
+    channel: str = "browser",
+    execution_mode: str = "local",
+    admission_links: Sequence[Link] | None = None,
 ) -> VoiceClose:
     """Run one Deepgram speech session.
 
@@ -420,6 +441,8 @@ async def stream_deepgram(
     interruption_time = 0.0
     interruption_feedback = asyncio.Event()
     turn_counter = 0
+    active_turn_id: str | None = None
+    session_ref_value = telemetry.session_ref(session_id)
     run_events = turn_runner or partial(turn_events, cancellable_llm=True)
     # Replies are tagged with a generation so a client can drop packets from a
     # stopped reply; the counter advances on every interruption. Every spoken
@@ -599,7 +622,12 @@ async def stream_deepgram(
             # STT and TTS sockets open in parallel, so this is an STT-first proxy
             # for the combined connect stage (spec lists it under the shared open).
             connect_started = time.monotonic()
-            with telemetry.span("voice.stt", session_ref=telemetry.session_ref(session_id)):
+            with telemetry.span(
+                "voice.stt",
+                session_ref=session_ref_value,
+                channel=channel,
+                execution_mode=execution_mode,
+            ):
                 async with asyncio.TaskGroup() as setup:
                     recognition = setup.create_task(open_socket(stt_url))
                     synthesis = setup.create_task(open_socket(tts_url))
@@ -1084,8 +1112,8 @@ async def stream_deepgram(
                         raise RuntimeError("Speech synthesis flush rejected")
                 raise RuntimeError("Speech synthesis disconnected")
 
-            async def run_turn(text):
-                nonlocal turn_started_at, turn_counter, interrupted_reply
+            async def run_turn_body(text):
+                nonlocal turn_started_at, turn_counter, interrupted_reply, active_turn_id
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
                 note = None
                 if interrupted_reply is not None:
@@ -1109,6 +1137,7 @@ async def stream_deepgram(
                     interrupted_reply = None
                 turn_counter += 1
                 turn_id = f"t{turn_counter}"
+                active_turn_id = turn_id
                 begin_reply(turn_id)
                 started_at = time.monotonic()
                 turn_started_at = started_at
@@ -1201,6 +1230,48 @@ async def stream_deepgram(
                         if not pending.done():
                             pending.cancel()
                         await asyncio.gather(pending, return_exceptions=True)
+                return turn_id
+
+            async def run_turn(text):
+                # One root trace per turn, linked to the gateway admission
+                # context; ``playback_id`` stays on the reply it was created for.
+                with telemetry.span(
+                    "voice.turn",
+                    context=Context(),
+                    links=admission_links,
+                    session_ref=session_ref_value,
+                    channel=channel,
+                    execution_mode=execution_mode,
+                ) as turn_span:
+                    voice_metrics.increment("voice.turn.attempts")
+                    outcome = None
+                    try:
+                        await run_turn_body(text)
+                        outcome = "completion"
+                    except (asyncio.CancelledError, TurnCancelled):
+                        outcome = "cancellation"
+                        raise
+                    except TimeoutError:
+                        outcome = "timeout"
+                        raise
+                    except VoiceOwnershipLost:
+                        outcome = "cancellation"
+                        raise
+                    except Exception:
+                        outcome = "failure"
+                        raise
+                    finally:
+                        outcome = outcome or "failure"
+                        turn_span.set_attribute("turn_id", active_turn_id)
+                        turn_span.set_attribute("outcome", outcome)
+                        voice_metrics.increment(f"voice.turn.{_OUTCOME_COUNTER[outcome]}")
+                        telemetry.log_event(
+                            f"voice.turn.{_OUTCOME_EVENT[outcome]}",
+                            turn_id=active_turn_id,
+                            session_ref=session_ref_value,
+                            channel=channel,
+                            execution_mode=execution_mode,
+                        )
 
             async def dispatch():
                 nonlocal turn_task

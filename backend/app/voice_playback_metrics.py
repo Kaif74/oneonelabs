@@ -1,9 +1,11 @@
 """Shared playback and carrier instruments, recorded once per observation.
 
-Both the gateway (worker path) and ``stream_deepgram`` (local path) own a
-socket and must record each playback summary exactly once, using one
-instrument definition. Keeping the instruments here (rather than importing
-playback concerns into PR 2's stage modules) is what guarantees that.
+Both the worker path and the local path parse summaries inside
+``stream_deepgram`` (via ``InternalVoiceIO`` and ``BrowserVoiceIO``), so that
+one function is the single recorder for every accepted or missing summary. The
+gateway only relays what the browser sent; recording there too would double
+count. Keeping the instruments here (rather than importing playback concerns
+into PR 2's stage modules) is what guarantees one definition per observation.
 
 Only enumerated values and bounded ids cross into telemetry: counters and
 histograms carry low-cardinality labels (``status``, ``engine``,

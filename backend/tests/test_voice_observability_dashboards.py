@@ -7,10 +7,9 @@ a live Prometheus, or produce canary numbers. Anything that needs a running
 daemon or a live call is recorded as pending in the canary gate report.
 """
 
-from pathlib import Path
-
 import json
 import re
+from pathlib import Path
 
 import yaml
 

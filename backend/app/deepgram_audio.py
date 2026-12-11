@@ -173,6 +173,10 @@ class _ReplyState:
     # request-scoped: an earlier reply's summary must never satisfy it. Created
     # in ``begin_reply``.
     summary_event: asyncio.Event | None = None
+    tts_request_at: float | None = None
+    first_pcm_at: float | None = None
+    first_pcm_recorded: bool = False
+    first_send_at: float | None = None
 
     def note_speech_started(self, now: float) -> None:
         if self.started_at is None:
@@ -557,7 +561,22 @@ async def stream_deepgram(
                         + len(data) / (2 * output_rate)
                     )
                     current_reply.sent_samples += len(data) // 2
-                await asyncio.wait_for(io.send_bytes(data), timeout=5)
+                reply = current_reply
+                first_send = reply is not None and reply.first_send_at is None
+                sent_at = time.monotonic()
+                # Open the span once per reply, not once per 32 KB chunk.
+                if first_send:
+                    with telemetry.span("voice.media.send", playback_id=reply.playback_id):
+                        await asyncio.wait_for(io.send_bytes(data), timeout=5)
+                else:
+                    await asyncio.wait_for(io.send_bytes(data), timeout=5)
+                if first_send:
+                    reply.first_send_at = sent_at
+                    if reply.first_pcm_at is not None:
+                        voice_metrics.record_duration(
+                            "voice.media.first_send.duration",
+                            sent_at - reply.first_pcm_at,
+                        )
 
     headers = {"Authorization": f"Token {config['key']}"}
     stt_parameters = {"model": stt_model, "encoding": "linear16", "sample_rate": 16000}
@@ -1044,14 +1063,26 @@ async def stream_deepgram(
                                 # A stopped reply's trailing packets must never
                                 # reopen playback or look like a new turn.
                                 continue
+                            if not current_reply.first_pcm_recorded:
+                                first_pcm_at = time.monotonic()
+                                if current_reply.tts_request_at is not None:
+                                    voice_metrics.record_duration(
+                                        "voice.tts.first_pcm.duration",
+                                        first_pcm_at - current_reply.tts_request_at,
+                                    )
+                                current_reply.first_pcm_at = first_pcm_at
+                                current_reply.first_pcm_recorded = True
                             if not speaking:
                                 speaking = True
                                 current_reply.note_speech_started(time.monotonic())
                                 if turn_started_at is not None:
-                                    logger.info(
-                                        "voice tts first audio ms=%.0f session=%s",
-                                        (time.monotonic() - turn_started_at) * 1000,
-                                        session_id,
+                                    start_seconds = time.monotonic() - turn_started_at
+                                    telemetry.log_event(
+                                        "voice.turn.start_to_first_audio",
+                                        duration_ms=round(start_seconds * 1000),
+                                    )
+                                    voice_metrics.record_duration(
+                                        "voice.turn.start_to_first_audio", start_seconds
                                     )
                                 started = {
                                     "type": "audio.started",
@@ -1150,6 +1181,9 @@ async def stream_deepgram(
                         await check_provider_access()
                         note_spoken(piece)
                         unflushed_tts = True
+                        if current_reply is not None and current_reply.tts_request_at is None:
+                            # First ``Speak`` marks the synthesis request boundary.
+                            current_reply.tts_request_at = time.monotonic()
                         await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
 
                 await emit({

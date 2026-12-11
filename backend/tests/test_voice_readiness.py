@@ -143,7 +143,7 @@ def test_installation_llm_passes_preflight_and_socket_admission(client, monkeypa
     speech = create_connection(client, "speech")
     _bind(client, speech=speech["id"])
 
-    async def stream(io, *_args):
+    async def stream(io, *_args, **_kwargs):
         await io.send_json({"type": "audio.ready"})
         return VoiceClose(reason="ended")
 

@@ -123,7 +123,7 @@
     {
       "id": 6,
       "title": "Stage latency p95 (STT / LLM / TTS / media / bridge)",
-      "description": "Per-stage p95. voice_stt_endpoint_duration_seconds is last word -> final; voice_stt_utterance_end_delay_seconds is provider EOS -> admit. Stages are kept distinct; none is the acoustic gate.",
+      "description": "Per-stage p95. voice_stt_connect_duration_seconds is the combined STT/TTS/payload open proxy (STT-first, not STT only); voice_stt_endpoint_duration_seconds is last word -> final; voice_stt_utterance_end_delay_seconds is provider EOS -> admit. Stages are kept distinct; none is the acoustic gate.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 9, "w": 24, "x": 0, "y": 16},
@@ -181,14 +181,14 @@
     {
       "id": 7,
       "title": "Browser reports received / missing",
-      "description": "Playback summaries by status. status=missing is recorded after a bounded wait when no summary arrives.",
+      "description": "Playback summaries by status. status=missing is recorded after a bounded wait when no summary arrives. Playback summaries are recorded by the transport, so this panel is not channel-filtered.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 25},
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status) (rate(voice_playback_summaries_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "expr": "sum by (status) (rate(voice_playback_summaries_total[$__rate_interval]))",
           "legendFormat": "{{status}}",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }
@@ -204,13 +204,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(voice_playback_underruns_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "expr": "sum(rate(voice_playback_underruns_total[$__rate_interval]))",
           "legendFormat": "underruns/s",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum(rate(voice_playback_underrun_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_playback_underrun_duration_seconds_bucket[$__rate_interval])) by (le))",
           "legendFormat": "underrun duration p95",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }
@@ -226,7 +226,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(voice_playback_overruns_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval]))",
+          "expr": "sum(rate(voice_playback_overruns_total[$__rate_interval]))",
           "legendFormat": "overruns/s",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }
@@ -283,7 +283,7 @@
     {
       "id": 13,
       "title": "Worker queue pressure (active / capacity) and queue wait p95",
-      "description": "Fleet saturation plus the admit -> get queue wait p95.",
+      "description": "Fleet saturation plus the admit -> get queue wait p95. Queue wait is provider- and channel-agnostic by design, so its target is not filtered by the channel variables.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 41},
@@ -296,7 +296,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum(rate(voice_turn_queue_wait_duration_seconds_bucket{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(voice_turn_queue_wait_duration_seconds_bucket[$__rate_interval])) by (le))",
           "legendFormat": "queue wait p95",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }

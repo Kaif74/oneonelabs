@@ -10,7 +10,10 @@
 # app.telemetry.ALLOWED_ATTRIBUTES plus the two resource attributes the
 # OpenTelemetry SDK always attaches (`service.name`, `deployment.environment`),
 # plus the voice-metric-only labels the dashboard and alerts group by that are
-# NOT span attributes in the app (currently `status` and `decision`). Keep the
+# NOT span attributes in the app (currently `status` and `decision`).
+# `service.instance.id` is the worker id: the Prometheus exporter turns it into
+# the `instance` label, so without it every worker's series would collide and
+# fleet saturation would be wrong. Keep the
 # lists aligned when either changes: a label missing here is dropped by the
 # exporter and the matching `sum by (...)` panel goes blank.
 
@@ -69,6 +72,7 @@ processors:
       - queue_depth
       - attempt
       - service.name
+      - service.instance.id
       - deployment.environment
     # ``silent`` suppresses the processor's own audit attributes. Without it the
     # redaction summary would be stamped onto every metric datapoint as extra

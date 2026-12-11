@@ -292,6 +292,9 @@ class VoiceWorkerState:
 
         await self._register()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        # Publish the denominator even while the worker is idle, so the
+        # saturation alert can evaluate before the first admission.
+        self._publish_saturation()
         logger.info(
             "voice worker started worker_id=%s capacity=%s advertise=%s",
             self.worker_id,
@@ -450,11 +453,24 @@ class VoiceWorkerState:
             if len(self.active) >= self.capacity:
                 return False
             self.active[item.session_id] = item
+            self._publish_saturation()
             return True
 
     async def finish(self, session_id: str) -> None:
         async with self._lock:
             self.active.pop(session_id, None)
+            self._publish_saturation()
+
+    def _publish_saturation(self) -> None:
+        """Publish the aggregate gauge values this worker is authoritative for.
+
+        Called only under ``self._lock`` after ``self.active`` changes, so a
+        scrape never sees a count that disagrees with capacity.
+        """
+        active = len(self.active)
+        voice_metrics.set_gauge("voice.worker.active", active)
+        voice_metrics.set_gauge("voice.sessions.active", active)
+        voice_metrics.set_gauge("voice.worker.capacity", self.capacity)
 
     def capacity_payload(self) -> dict[str, Any]:
         return {

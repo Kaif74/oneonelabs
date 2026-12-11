@@ -58,6 +58,15 @@ COUNTER_NAMES: frozenset[str] = frozenset(
     }
 )
 
+#: The only gauge names this module will set; anything else is dropped.
+GAUGE_NAMES: frozenset[str] = frozenset(
+    {
+        "voice.worker.active",
+        "voice.worker.capacity",
+        "voice.sessions.active",
+    }
+)
+
 #: The allowlist of metric label keys. ``status`` and ``decision`` are included
 #: because the PR 4 dashboard groups by them.
 METRIC_LABELS: frozenset[str] = frozenset(
@@ -78,6 +87,7 @@ METRIC_LABELS: frozenset[str] = frozenset(
 _meter: object | None = None
 _histograms: dict[str, object] = {}
 _counters: dict[str, object] = {}
+_gauges: dict[str, object] = {}
 
 
 def reset_voice_metrics_for_tests() -> None:
@@ -86,6 +96,7 @@ def reset_voice_metrics_for_tests() -> None:
     _meter = None
     _histograms.clear()
     _counters.clear()
+    _gauges.clear()
 
 
 def _current_meter() -> object:
@@ -96,6 +107,7 @@ def _current_meter() -> object:
         _meter = meter
         _histograms.clear()
         _counters.clear()
+        _gauges.clear()
     return meter
 
 
@@ -148,6 +160,35 @@ def record_duration(name: str, seconds: float, **label_fields: str) -> None:
         return
 
 
+def _gauge(name: str) -> object | None:
+    instrument = _gauges.get(name)
+    if instrument is None:
+        try:
+            instrument = _current_meter().create_gauge(name)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - telemetry must never break audio
+            return None
+        _gauges[name] = instrument
+    return instrument
+
+
+def set_gauge(name: str, value: float, **label_fields: str) -> None:
+    """Set gauge ``name`` to an absolute ``value``; unknown names are dropped.
+
+    Gauges are aggregate state (active workers, capacity), never per-session, so
+    a caller can set the current number on every authoritative change instead of
+    reading a store at scrape time.
+    """
+    if name not in GAUGE_NAMES:
+        return
+    instrument = _gauge(name)
+    if instrument is None:
+        return
+    try:
+        instrument.set(float(value), attributes=labels(**label_fields))  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - telemetry must never break audio
+        return
+
+
 def increment(name: str, amount: int = 1, **label_fields: str) -> None:
     """Add ``amount`` to counter ``name``; unknown names are dropped."""
     if name not in COUNTER_NAMES:
@@ -163,6 +204,7 @@ def increment(name: str, amount: int = 1, **label_fields: str) -> None:
 
 __all__ = [
     "COUNTER_NAMES",
+    "GAUGE_NAMES",
     "HISTOGRAM_NAMES",
     "METRIC_LABELS",
     "SECONDS_BUCKETS",
@@ -170,4 +212,5 @@ __all__ = [
     "labels",
     "record_duration",
     "reset_voice_metrics_for_tests",
+    "set_gauge",
 ]

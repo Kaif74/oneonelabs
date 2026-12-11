@@ -72,6 +72,15 @@ def histogram_sum(reader, name: str, **labels: str) -> float:
     return total
 
 
+def gauge_value(reader, name: str, **labels: str) -> float:
+    """Return the absolute gauge value for ``name`` matching ``labels``."""
+    total = 0.0
+    for point in _data_points(reader, name):
+        if _point_matches(point, labels):
+            total += float(point.value)
+    return total
+
+
 def counter_value(reader, name: str, **labels: str) -> int:
     """Return the total counter value for ``name`` matching ``labels``."""
     total = 0

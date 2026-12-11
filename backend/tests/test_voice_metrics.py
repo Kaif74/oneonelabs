@@ -1,7 +1,10 @@
+import asyncio
+
 import pytest
 from voice_metrics_fixture import (
     counter_value,
     enable_voice_telemetry,
+    gauge_value,
     histogram_count,
     histogram_sum,
 )
@@ -43,3 +46,58 @@ def test_disabled_telemetry_is_a_noop():
     voice_metrics.reset_voice_metrics_for_tests()
     voice_metrics.record_duration("voice.tts.first_pcm.duration", 0.5)  # must not raise
     voice_metrics.increment("voice.turn.completions")
+    voice_metrics.set_gauge("voice.worker.active", 3)  # must not raise
+
+
+def test_saturation_gauges_use_the_exact_dashboard_names():
+    assert voice_metrics.GAUGE_NAMES == {
+        "voice.worker.active",
+        "voice.worker.capacity",
+        "voice.sessions.active",
+    }
+
+
+def test_set_gauge_records_an_absolute_value():
+    _exporter, reader = enable_voice_telemetry()
+    voice_metrics.set_gauge("voice.worker.active", 2)
+    assert gauge_value(reader, "voice.worker.active") == 2
+    voice_metrics.set_gauge("voice.worker.active", 0)
+    assert gauge_value(reader, "voice.worker.active") == 0
+
+
+def test_unknown_gauge_name_is_dropped():
+    _exporter, reader = enable_voice_telemetry()
+    voice_metrics.set_gauge("voice.worker.sessions", 5)
+    data = reader.get_metrics_data()
+    names = {
+        metric.name
+        for rm in (data.resource_metrics if data else [])
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+    assert "voice.worker.sessions" not in names
+
+
+def test_worker_publishes_active_and_capacity_gauges(monkeypatch):
+    _exporter, reader = enable_voice_telemetry()
+    from app.voice_worker import ActiveVoice, VoiceWorkerState
+
+    state = VoiceWorkerState(engine=None)
+    state.capacity = 2
+    state._publish_saturation()
+    assert gauge_value(reader, "voice.worker.capacity") == 2
+
+    async def run():
+        admitted = await state.admit(
+            ActiveVoice(
+                session_id="s1", workspace_id="w1", generation=1, guard=lambda: None
+            )
+        )
+        assert admitted
+        assert gauge_value(reader, "voice.worker.active") == 1
+        assert gauge_value(reader, "voice.sessions.active") == 1
+        await state.finish("s1")
+
+    asyncio.run(run())
+    assert gauge_value(reader, "voice.worker.active") == 0
+    assert gauge_value(reader, "voice.sessions.active") == 0

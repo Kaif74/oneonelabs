@@ -47,6 +47,9 @@ def test_collector_metrics_pipeline_redacts_and_stays_silent():
     # ``silent`` keeps the redaction processor's own audit attributes from
     # becoming metric labels.
     assert config["processors"]["redaction"]["summary"] == "silent"
+    # The worker id is the Prometheus `instance` label; dropping it merges all
+    # workers into one series and makes fleet saturation wrong.
+    assert "service.instance.id" in config["processors"]["redaction"]["allowed_keys"]
 
 
 def test_compose_profile_is_opt_in():

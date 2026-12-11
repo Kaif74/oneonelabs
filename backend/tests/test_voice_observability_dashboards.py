@@ -116,6 +116,27 @@ def test_dashboard_has_filters_and_required_panels():
         assert required in titles, required
 
 
+def test_unlabelled_series_are_not_filtered_by_channel_variables():
+    dash = _dashboard()
+    panels = {panel["title"]: panel for panel in dash["panels"]}
+
+    def expr_text(title):
+        return " ".join(target.get("expr", "") for target in panels[title]["targets"])
+
+    # Playback summaries are recorded by the transport and carry no
+    # channel/execution_mode label, so a filtered query would go blank.
+    for title in (
+        "Browser reports received / missing",
+        "Playback underruns (rate + p95 duration)",
+        "Playback overruns (rate)",
+    ):
+        assert "channel" not in expr_text(title), title
+    # Queue wait is provider- and channel-agnostic by design.
+    queue_title = "Worker queue pressure (active / capacity) and queue wait p95"
+    assert "voice_turn_queue_wait_duration_seconds" in expr_text(queue_title)
+    assert "channel" not in expr_text(queue_title)
+
+
 # --- OTel -> Prometheus name contract (spec section 4) ---------------------
 #
 # The collector `prometheus` exporter converts OTel dotted instrument names to

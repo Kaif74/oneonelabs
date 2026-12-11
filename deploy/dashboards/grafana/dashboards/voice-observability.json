@@ -197,7 +197,7 @@
     {
       "id": 8,
       "title": "Playback underruns (rate + p95 duration)",
-      "description": "Underrun count rate and the p95 underrun duration reported by the browser summary.",
+      "description": "Underrun count rate and the p95 underrun duration reported by the browser summary. Recorded by the transport, so this panel is not channel-filtered.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 25},
@@ -219,7 +219,7 @@
     {
       "id": 9,
       "title": "Playback overruns (rate)",
-      "description": "Overrun count rate reported by the browser summary.",
+      "description": "Overrun count rate reported by the browser summary. Recorded by the transport, so this panel is not channel-filtered.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},

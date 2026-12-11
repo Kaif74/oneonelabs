@@ -6,6 +6,7 @@ processors and shared application runtime, including cancellation and fencing.
 """
 
 import asyncio
+import time
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from pipecat.pipeline.runner import WorkerRunner
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from app import telemetry, voice_metrics
 from app.runtime_stream import turn_events
 
 
@@ -100,36 +102,46 @@ async def pipecat_turn_events(
         enable_turn_tracking=False,
     )
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
-    await runner.add_workers(worker)
-    task = asyncio.create_task(runner.run())
-    pending = None
-    try:
-        await worker.queue_frame(
-            TranscriptionFrame(
-                text=text,
-                user_id="caller",
-                timestamp=datetime.now(UTC).isoformat(),
-                finalized=True,
+    bridge_started = time.monotonic()
+    # Manual bridge span only: Pipecat's native tracing is never enabled.
+    with telemetry.span("voice.pipecat.bridge"):
+        task = None
+        pending = None
+        try:
+            await runner.add_workers(worker)
+            task = asyncio.create_task(runner.run())
+            await worker.queue_frame(
+                TranscriptionFrame(
+                    text=text,
+                    user_id="caller",
+                    timestamp=datetime.now(UTC).isoformat(),
+                    finalized=True,
+                )
             )
-        )
-        async with asyncio.timeout(120):
-            while True:
-                pending = asyncio.create_task(queue.get())
-                done, _ = await asyncio.wait({pending, task}, return_when=asyncio.FIRST_COMPLETED)
-                if pending in done:
-                    yield pending.result()
-                else:
-                    pending.cancel()
-                    if queue.empty():
+            async with asyncio.timeout(120):
+                while True:
+                    pending = asyncio.create_task(queue.get())
+                    done, _ = await asyncio.wait(
+                        {pending, task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if pending in done:
+                        yield pending.result()
+                    else:
+                        pending.cancel()
+                        if queue.empty():
+                            await task
+                            break
+                    if task.done() and queue.empty():
                         await task
                         break
-                if task.done() and queue.empty():
-                    await task
-                    break
-    finally:
-        if pending and not pending.done():
-            pending.cancel()
-        if not task.done():
-            await worker.cancel(reason="Voice turn cancelled")
-        await asyncio.gather(task, return_exceptions=True)
-        await runner.cleanup()
+        finally:
+            if pending and not pending.done():
+                pending.cancel()
+            if task is not None and not task.done():
+                await worker.cancel(reason="Voice turn cancelled")
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+            await runner.cleanup()
+            voice_metrics.record_duration(
+                "voice.pipecat.bridge.duration", time.monotonic() - bridge_started
+            )

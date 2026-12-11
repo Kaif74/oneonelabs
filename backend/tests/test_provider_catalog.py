@@ -93,8 +93,8 @@ def test_catalog_keeps_presets_while_removing_retired_model_suggestions():
     )
     entries = {entry["id"]: entry["models"] for entry in catalog_for(settings)}
     assert entries == {
-        "anthropic": ["claude-sonnet-5-5", "claude-haiku-5-5"],
-        "gemini": ["gemini-4-hydrogen"],
+        "anthropic": [],
+        "gemini": [],
         "deepseek": [],
         "xai": ["grok-4.7"],
     }

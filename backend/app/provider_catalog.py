@@ -48,17 +48,11 @@ def _known(
 # is derived from the endpoint so the allowlist check stays in one place.
 KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
     _known("openai", "OpenAI", "https://api.openai.com/v1", models=("gpt-4o", "gpt-4o-mini")),
-    _known(
-        "anthropic",
-        "Anthropic",
-        "https://api.anthropic.com/v1",
-        models=("claude-sonnet-5-5", "claude-haiku-5-5"),
-    ),
+    _known("anthropic", "Anthropic", "https://api.anthropic.com/v1"),
     _known(
         "gemini",
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
-        models=("gemini-4-hydrogen",),
     ),
     _known(
         "groq",

@@ -75,6 +75,35 @@ def test_injected_stt_failure_exposes_stage_and_fails_the_turn(monkeypatch):
     assert all(s.end_time is not None for s in exporter.get_finished_spans())
 
 
+def test_injected_tts_flush_warning_fails_the_turn(monkeypatch):
+    exporter, reader = enable_voice_telemetry()
+
+    async def run():
+        async with voice_session(monkeypatch, voice="aura-2-asteria-en") as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: io.typed("assistant.started"), label="turn started"
+            )
+            # Aura rejects a flush with a Warning; that is a TTS provider
+            # failure mid-turn, not a caller barge-in.
+            fake.push_tts_event({"type": "Warning", "description": "Flush failed"})
+            await io.wait_until(
+                lambda: counter_value(reader, "voice.turn.failures") == 1,
+                label="turn failure",
+            )
+            await _drain_transport(io)
+
+    asyncio.run(run())
+    assert (
+        counter_value(reader, "voice.provider.errors", provider="deepgram", stage="tts")
+        >= 1
+    )
+    assert counter_value(reader, "voice.turn.completions") == 0
+    assert counter_value(reader, "voice.turn.cancellations") == 0
+    telemetry.shutdown_telemetry(timeout_seconds=1)
+    assert all(s.end_time is not None for s in exporter.get_finished_spans())
+
+
 def test_injected_llm_delay_shows_in_the_llm_stage(monkeypatch):
     _exporter, reader = enable_voice_telemetry()
 
@@ -305,5 +334,6 @@ def test_stage_metrics_carry_the_transport_labels(monkeypatch):
     labeled = {"channel": "worker_preview", "execution_mode": "worker"}
     assert histogram_count(reader, "voice.media.first_send.duration", **labeled) == 1
     assert counter_value(reader, "voice.turn.completions", **labeled) == 1
-    # No unlabeled series leaks into the same instrument.
+    # The instrument has exactly one series; this guards against a second,
+    # differently labeled recording rather than proving the label values.
     assert histogram_count(reader, "voice.media.first_send.duration") == 1

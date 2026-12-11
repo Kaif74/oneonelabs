@@ -1234,6 +1234,13 @@ async def stream_deepgram(
                         provider_failure = True
                         raise RuntimeError("Speech synthesis failed")
                     elif kind == "Warning" and aura and "flush" in raw.lower():
+                        voice_metrics.increment(
+                            "voice.provider.errors",
+                            provider="deepgram",
+                            stage="tts",
+                            **metric_labels,
+                        )
+                        provider_failure = True
                         raise RuntimeError("Speech synthesis flush rejected")
                 provider_failure = True
                 raise RuntimeError("Speech synthesis disconnected")
@@ -1288,7 +1295,11 @@ async def stream_deepgram(
                 })
                 await emit({"type": "assistant.started", "turn_id": turn_id})
                 with telemetry.span(
-                    "voice.llm", session_ref=session_ref_value, turn_id=turn_id
+                    "voice.llm",
+                    session_ref=session_ref_value,
+                    turn_id=turn_id,
+                    channel=channel,
+                    execution_mode=execution_mode,
                 ):
                     async with aclosing(
                         run_events(

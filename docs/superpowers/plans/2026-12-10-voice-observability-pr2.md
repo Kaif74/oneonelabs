@@ -49,7 +49,7 @@ PR 2 also reads (does not change) `telemetry.reset_telemetry_for_tests`, `teleme
 - **Cancelled ≠ completed.** Interrupting a turn mid-reply must increment `voice.turn.cancellations` and never `voice.turn.completions`; the cancelled reply's `playback_id` must differ from the next turn's. (Tasks 5, 15)
 - **Metric cardinality.** A hostile or noisy turn must not create unbounded label values; unknown labels are dropped by the allowlist, not passed through. (Task 1)
 - **Worker channel detection.** The worker cannot see whether the gateway relayed a browser or a carrier socket; a bounded handshake header provides it. An older gateway that omits the header must degrade to `worker_preview`, never crash. (Tasks 12, 13)
-- **Local divergence.** `stream_deepgram` is the shared path; the ffmpeg-whisper/flite `LocalAudioPipeline` is the only divergent path and must be mapped with the same stage names without importing Pipecat into the core image. (Task 11)
+- **Local divergence.** `stream_deepgram` is the shared path; the ffmpeg-whisper/flite `LocalAudioPipeline` is the only divergent path and must emit the same audio stage names (`voice.stt`/`voice.llm`/`voice.tts`) without importing Pipecat into the core image. The transport-owned `voice.media.send`/`voice.turn` spans do not apply to it. (Task 11)
 - **Pipecat absent.** `voice_pipeline.py` imports Pipecat, so its span only exists where Pipecat is installed; nothing in `deepgram_audio.py` may depend on it. (Task 10)
 - **Disabled telemetry.** Every new call site must be a no-op when no provider is installed and must not raise. (All tasks; asserted in Task 1.)
 
@@ -1125,7 +1125,7 @@ git commit -m "feat: measure carrier playback mark duration and outcome"
 
 **Interfaces:**
 - Consumes: the metric names from Tasks 1–14; `FakeSpeech`/`voice_session` from `test_voice_turn_state.py`; `FeedBrowser`/`FeedWorker`/`_admission`/`_start_relay`/`_ready` from `test_voice_delivery.py`; `_MarkSocket`/`_media_io` from `test_carrier_media.py`.
-- Produces: four independent fault tests (STT, LLM, TTS, relay) that each assert one affected stage, one terminal outcome (never a completion for cancellation), and that the opened span closed; plus a cross-transport test asserting the same stage names on the local and worker paths.
+- Produces: four independent fault tests (STT, LLM, TTS, relay) that each assert one affected stage, one terminal outcome (never a completion for cancellation), and that the opened span closed; plus a cross-transport test asserting each path's own stage set.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1193,7 +1193,7 @@ def test_injected_relay_failure_shows_in_gateway_stage(monkeypatch):
 
 Plus:
 - `test_cancelled_reply_is_not_completed_and_keeps_its_playback_id` — interrupt mid-reply, assert `voice.turn.cancellations == 1`, `voice.turn.completions == 0`, and the interrupted `playback_id` differs from the next turn's `audio.started` id.
-- `test_stage_names_match_across_local_and_worker_paths` — run the local path (`_stream_audio` local branch, Task 11) and the worker path (`stream_deepgram(..., execution_mode="worker")`), and assert the union of exported stage names equals `{"voice.stt", "voice.llm", "voice.tts", "voice.media.send", "voice.turn"}` for both.
+- `test_stage_names_match_across_local_and_worker_paths` — run the local path (`_stream_audio` local branch, Task 11) and the worker path (`stream_deepgram(..., execution_mode="worker")`), and assert each path's own set: the local fallback emits `voice.stt`/`voice.llm`/`voice.tts`, while the worker path adds `voice.media.send` and `voice.turn`.
 
 `_drain_transport` and `_completed` are tiny local helpers (the latter mirrors `test_voice_turn_state._completed`).
 
@@ -1229,8 +1229,9 @@ git commit -m "test: inject stt, llm, tts and relay faults and assert one outcom
   terminal outcome, and leaves every opened span closed (Tasks 4–15).
 - A cancelled reply increments `voice.turn.cancellations`, never `voice.turn.completions`, and its
   `playback_id` is never reassigned to the next turn (Tasks 5, 15).
-- Local preview, worker preview, and carrier produce the same stage names (`voice.stt`, `voice.llm`,
-  `voice.tts`, `voice.media.send`, `voice.turn`), verified by the cross-transport test (Tasks 11–13, 15).
+- Local preview, worker preview, and carrier share the `voice.stt`/`voice.llm`/`voice.tts` stage names;
+  the shared transport additionally emits `voice.media.send` and `voice.turn`, and the cross-transport
+  test asserts each path's set rather than a union (Tasks 11–13, 15).
 - Local fallback parity: the Pipecat/ffmpeg local path emits `voice.stt`, `voice.llm`, and
   `voice.tts` only; `voice.media.send` and `voice.turn` are owned by the shared Deepgram transport,
   so the cross-transport test asserts each path's own set (Task 11 covers boundary proxies).

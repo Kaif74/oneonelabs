@@ -20,12 +20,14 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from app import voice_metrics
 from app.core.config import get_settings
 from app.core.db import TenantSession, get_engine
 from app.deepgram_audio import speech_config, stream_deepgram
@@ -34,6 +36,7 @@ from app.logging_setup import configure_logging
 from app.runtime import resolve_agent, resolve_runtime
 from app.runtime_stream import TurnCancelled
 from app.telemetry import (
+    Link,
     configure_telemetry,
     extract_trace_context,
     log_event,
@@ -80,6 +83,14 @@ _CANCEL_REASONS = {
     "registry unavailable": "registry_unavailable",
     "heartbeat failed": "heartbeat_failed",
 }
+
+#: Spec channel enum. The gateway-supplied header is untrusted input, so any
+#: other value falls back to the preview channel instead of a new label.
+_CHANNELS = frozenset({"browser", "worker_preview", "carrier"})
+
+
+def _bounded_channel(value: str | None) -> str:
+    return value if value in _CHANNELS else "worker_preview"
 
 
 class OwnershipGuard:
@@ -212,12 +223,18 @@ class InternalVoiceIO:
                 generation, pcm = decode_audio(message["bytes"])
                 if generation != self.generation:
                     self.guard.note_stale_generation()
+                    voice_metrics.increment(
+                        "voice.stale_audio.discarded", reason="stale_generation"
+                    )
                     raise VoiceProtocolError("Stale audio generation")
                 return {"type": "websocket.receive", "bytes": pcm}
             raw = message.get("text") or ""
             parsed = parse_message(raw)
             if parsed.generation != self.generation:
                 self.guard.note_stale_generation()
+                voice_metrics.increment(
+                    "voice.stale_audio.discarded", reason="stale_generation"
+                )
                 raise VoiceProtocolError("Stale control generation")
             if isinstance(
                 parsed,
@@ -276,6 +293,9 @@ class VoiceWorkerState:
 
         await self._register()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        # Publish the denominator even while the worker is idle, so the
+        # saturation alert can evaluate before the first admission.
+        self._publish_saturation()
         logger.info(
             "voice worker started worker_id=%s capacity=%s advertise=%s",
             self.worker_id,
@@ -434,11 +454,24 @@ class VoiceWorkerState:
             if len(self.active) >= self.capacity:
                 return False
             self.active[item.session_id] = item
+            self._publish_saturation()
             return True
 
     async def finish(self, session_id: str) -> None:
         async with self._lock:
             self.active.pop(session_id, None)
+            self._publish_saturation()
+
+    def _publish_saturation(self) -> None:
+        """Publish the aggregate gauge values this worker is authoritative for.
+
+        Called only under ``self._lock`` after ``self.active`` changes, so a
+        scrape never sees a count that disagrees with capacity.
+        """
+        active = len(self.active)
+        voice_metrics.set_gauge("voice.worker.active", active)
+        voice_metrics.set_gauge("voice.sessions.active", active)
+        voice_metrics.set_gauge("voice.worker.capacity", self.capacity)
 
     def capacity_payload(self) -> dict[str, Any]:
         return {
@@ -492,6 +525,8 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
     guard: OwnershipGuard | None = None
     active: ActiveVoice | None = None
     io: InternalVoiceIO | None = None
+    admission_link: Link | None = None
+    channel = _bounded_channel(websocket.headers.get("x-oneone-channel"))
     final_outcome = "Voice preview ended"
     try:
         try:
@@ -523,6 +558,9 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             worker_id=state.worker_id,
             session_ref=session_ref(claims.session_id),
         ) as admission:
+            # The admission span closes before ``stream_deepgram`` runs, so the
+            # turn trace carries this link instead of a parent relationship.
+            admission_link = Link(admission.get_span_context())
             if (
                 claims.session_id != start.session_id
                 or claims.workspace_id != start.workspace_id
@@ -696,8 +734,15 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             config,
             guard=guard,
             worker_id=state.worker_id,
-            turn_runner=pipecat_turn_events,
+            turn_runner=partial(
+                pipecat_turn_events,
+                channel=channel,
+                execution_mode="worker",
+            ),
             idle_timeout_seconds=settings.voice_worker_idle_timeout_seconds,
+            channel=channel,
+            execution_mode="worker",
+            admission_links=[admission_link] if admission_link is not None else None,
         )
         if close.reason == "ended":
             final_outcome = close.outcome or "Voice preview ended"
@@ -770,6 +815,8 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             except VoiceRegistryUnavailable:
                 pass
             await state.finish(active.session_id)
+            if guard is not None and guard.lost:
+                voice_metrics.increment("voice.ownership.losses")
         if io is not None:
             await io.close()
         else:

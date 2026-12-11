@@ -249,6 +249,9 @@ class FakeSpeech:
     def push_tts(self, data: bytes) -> None:
         self.tts.put_nowait(data)
 
+    def push_tts_event(self, payload: dict) -> None:
+        self.tts.put_nowait(json.dumps(payload))
+
     def speak_texts(self) -> list[str]:
         return [c["text"] for c in self.commands if c.get("type") == "Speak"]
 

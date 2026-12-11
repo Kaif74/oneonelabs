@@ -1121,7 +1121,12 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
                     "Speech provider is not configured", close_code=CLOSE_FORBIDDEN
                 )
             close = await stream_deepgram(
-                io, engine, target.session_id, target.workspace_id, config
+                io,
+                engine,
+                target.session_id,
+                target.workspace_id,
+                config,
+                channel="carrier",
             )
             if close and close.reason == "error":
                 io.outcome = "error"

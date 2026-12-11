@@ -406,7 +406,7 @@ latency is a documented procedure, measured separately from browser playback.
 | PR | Deliverable | Acceptance |
 | --- | --- | --- |
 | 1 | `telemetry.py`, `logging_setup.py`, settings, deps/lock, Compose profile + Collector config, redaction tests, admission span + handshake propagation | One provider set per process; failed admission shows both traces + searchable structured error; disabled/unreachable telemetry leaves calls usable |
-| 2 | Server stage spans/histograms/counters, Pipecat bridge span, outcome-once, comparable stage names, fault-injection tests | Injected STT/LLM/TTS/relay delay or failure exposes the stage, records one terminal outcome, closes spans; local/worker/carrier names match |
+| 2 | Server stage spans/histograms/counters, Pipecat bridge span, outcome-once, comparable stage names, fault-injection tests | Injected STT/LLM/TTS/relay delay or failure exposes the stage, records one terminal outcome, closes spans; shared-transport stage names match across local/worker/carrier and the ffmpeg fallback emits the three audio stage spans |
 | 3 | Browser summary message + player metrics + `turn_id` binding, carrier send-to-mark, replay/loopback tests | Injected post-TTS audio gap shows as delivery failure/underrun; valid interruption correlates to clear/stop; echo doesn't inflate interruptions; reports identify timing source |
 | 4 | Dashboard JSON + PromQL, alerts, runbook, dashboards profile, canary procedure | Dashboard covers p50/p95/p99, completion rate, stage latency, summaries received/missing, under/overruns, echo, interruption-to-silence, provider errors, queue pressure; alerts have minimum-traffic guards; runbook has saved-search queries by `session_ref`/`turn_id`/`trace_id` |
 

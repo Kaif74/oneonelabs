@@ -434,7 +434,8 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
     def fake_speech_config(*_args, **_kwargs):
         return {"key": "k", "voice": "v"}
 
-    async def fake_stream(io, _engine, _session_id, _workspace_id, _config):
+    async def fake_stream(io, _engine, _session_id, _workspace_id, _config, **kwargs):
+        captured["channel"] = kwargs.get("channel")
         message = await io.receive()
         captured["inbound"] = message.get("bytes")
         await io.send_json({"type": "audio.ready", "format": "pcm16", "sample_rate": 16000})
@@ -463,6 +464,7 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
                 break
 
     assert captured.get("inbound"), outbound
+    assert captured["channel"] == "carrier"
     events = [item.get("event") for item in outbound]
     assert "media" in events
     assert "clear" in events
@@ -497,7 +499,7 @@ def test_diagnostic_requires_a_carrier_acknowledged_reply(
     call_sid = "CA_diagnostic_media"
     result, token = _create_bound_call(engine, twilio_number, call_sid=call_sid)
 
-    async def fake_stream(io, _engine, session_id, workspace_id, _config):
+    async def fake_stream(io, _engine, session_id, workspace_id, _config, **kwargs):
         assert (await io.receive())["bytes"]
         with TenantSession(engine, workspace_id=workspace_id) as session:
             runtime = session.get(RuntimeSession, session_id)
@@ -576,7 +578,7 @@ def test_carrier_stream_replay_is_rejected(
     def fake_speech_config(*_args, **_kwargs):
         return {"key": "k", "voice": "v"}
 
-    async def fake_stream(io, _engine, _session_id, _workspace_id, _config):
+    async def fake_stream(io, _engine, _session_id, _workspace_id, _config, **kwargs):
         await io.send_json({"type": "session.ended", "session": {"status": "ended"}})
 
     monkeypatch.setattr(carrier_media, "speech_config", fake_speech_config)
@@ -1208,7 +1210,7 @@ def test_media_connection_does_not_create_a_session(
     def fake_speech_config(*_args, **_kwargs):
         return {"key": "k", "voice": "v"}
 
-    async def fake_stream(io, _engine, _session_id, _workspace_id, _config):
+    async def fake_stream(io, _engine, _session_id, _workspace_id, _config, **kwargs):
         await io.receive()
         await io.send_json({"type": "session.ended", "session": {"status": "ended"}})
 

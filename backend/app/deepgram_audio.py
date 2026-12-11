@@ -596,13 +596,24 @@ async def stream_deepgram(
                     )
                 )
 
-            async with asyncio.TaskGroup() as setup:
-                recognition = setup.create_task(open_socket(stt_url))
-                synthesis = setup.create_task(open_socket(tts_url))
-                session_data = setup.create_task(
-                    asyncio.to_thread(load_payload, engine, session_id, workspace_id)
+            # STT and TTS sockets open in parallel, so this is an STT-first proxy
+            # for the combined connect stage (spec lists it under the shared open).
+            connect_started = time.monotonic()
+            with telemetry.span("voice.stt", session_ref=telemetry.session_ref(session_id)):
+                async with asyncio.TaskGroup() as setup:
+                    recognition = setup.create_task(open_socket(stt_url))
+                    synthesis = setup.create_task(open_socket(tts_url))
+                    session_data = setup.create_task(
+                        asyncio.to_thread(load_payload, engine, session_id, workspace_id)
+                    )
+                stt, tts, payload = (
+                    recognition.result(),
+                    synthesis.result(),
+                    session_data.result(),
                 )
-            stt, tts, payload = recognition.result(), synthesis.result(), session_data.result()
+                voice_metrics.record_duration(
+                    "voice.stt.connect.duration", time.monotonic() - connect_started
+                )
             ready_event = {
                 "type": "audio.ready",
                 "protocol": "oneone.runtime.v1",

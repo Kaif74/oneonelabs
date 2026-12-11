@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
-from app import carrier_media
+from app import carrier_media, telemetry
 from app.call_control import VerifiedInboundNumber, create_inbound_call
 from app.carrier import TwilioCredentials
 from app.carrier_media import (
@@ -46,8 +46,26 @@ from app.publication import AgentPublication, AgentRelease, capture_config
 from app.security import encrypt_secret
 from app.session_lifecycle import as_utc
 
+try:
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+except ImportError:  # pragma: no cover - SDK absent
+    InMemoryMetricReader = None  # type: ignore[assignment,misc]
+
 WORKSPACE_ID = "ws_demo"
 AGENT_ID = "hotel-reservation-agent"
+
+
+def _metrics_by_name(reader) -> dict:
+    metrics: dict = {}
+    data = reader.get_metrics_data()
+    if data is None:
+        return metrics
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                if metric.data is not None:
+                    metrics[metric.name] = metric.data
+    return metrics
 ACCOUNT_SID = "AC" + "0" * 32
 AUTH_TOKEN = "carrier-media-auth-token"
 BASE_URL = "https://gateway.example.com"
@@ -827,7 +845,7 @@ def test_carrier_mark_acknowledges_the_reply_id_that_finished():
         mark = socket.sent[-1]
         assert mark["event"] == "mark"
         assert io._drain_mark is not None
-        assert io._drain_mark[1] == "pb4"
+        assert io._drain_mark.playback_id == "pb4"
 
         reader = asyncio.create_task(io.receive())
         await socket.incoming.put(
@@ -967,7 +985,7 @@ def test_carrier_ignores_a_mark_for_an_unknown_reply():
         assert len(io._pending_acks) == 0
 
         pending = io._drain_mark
-        io._confirm_playback_mark({"name": pending[0]})
+        io._confirm_playback_mark({"name": pending.name})
         assert io._drain_mark is None
         assert io._pending_acks[-1]["playback_id"] == "pb6"
 
@@ -986,6 +1004,93 @@ def test_playback_drain_timeout_tracks_queued_audio():
         assert io.playback_drain_timeout_seconds >= 7
 
     asyncio.run(run())
+
+
+def test_carrier_records_send_to_mark_for_a_normal_drain():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb4"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb4"})
+        mark = socket.sent[-1]
+        io._confirm_playback_mark(mark["mark"])
+        assert io.last_mark_outcome == "drained"
+        assert io.last_send_to_mark_ms is not None and io.last_send_to_mark_ms >= 0
+
+    asyncio.run(run())
+
+
+def test_carrier_marks_a_post_clear_release_as_after_clear():
+    import asyncio
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb5"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb5"})
+        await io.send_json({"type": "audio.interrupted", "playback_id": "pb5"})
+        assert io.last_mark_outcome == "after_clear"
+        assert io._drain_mark is None
+
+    asyncio.run(run())
+
+
+def test_carrier_marks_a_drain_timeout(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(carrier_media, "PLAYBACK_DRAIN_MARGIN_SECONDS", 0.1)
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb6"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb6"})
+        # No mark echo arrives: the bounded drain wait records a timeout.
+        await asyncio.wait_for(io._await_playback_drain(), timeout=2)
+        assert io.last_mark_outcome == "timeout"
+
+    asyncio.run(run())
+
+
+def test_carrier_mark_records_outcome_counter_and_duration():
+    import asyncio
+
+    from app import voice_playback_metrics
+
+    reader = InMemoryMetricReader()
+    telemetry.reset_telemetry_for_tests()
+    telemetry.configure_telemetry(
+        service_name="oneone-api",
+        environment="test",
+        version="1",
+        instance_id="pid-1",
+        settings=get_settings(),
+        metric_reader=reader,
+    )
+    voice_playback_metrics._reset_for_tests()
+
+    async def run():
+        socket = _MarkSocket()
+        io = _media_io(socket)
+        await io.send_json({"type": "audio.started", "playback_id": "pb7"})
+        await io.send_bytes(b"\x00\x10" * 1600)
+        await io.send_json({"type": "audio.completed", "playback_id": "pb7"})
+        mark = socket.sent[-1]
+        io._confirm_playback_mark(mark["mark"])
+
+    asyncio.run(run())
+
+    metrics = _metrics_by_name(reader)
+    marks = metrics["voice.carrier.marks"]
+    mark_outcomes = {dict(point.attributes).get("outcome") for point in marks.data_points}
+    assert "drained" in mark_outcomes
+    duration = metrics["voice.carrier.mark.duration"]
+    assert duration.data_points[0].sum >= 0
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,10 @@ from license_service.models import metadata
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # ``disable_existing_loggers=False`` keeps Alembic from disabling the
+    # service's already-created loggers, which would otherwise silently drop
+    # every structured log event for the rest of the process.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 _configured_url = config.get_main_option("sqlalchemy.url")
 config.set_main_option(

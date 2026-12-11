@@ -82,7 +82,7 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
         models=("mistral-large-latest",),
     ),
     _known("together", "Together AI", "https://api.together.xyz/v1"),
-    _known("xai", "xAI", "https://api.x.ai/v1", models=("grok-4",)),
+    _known("xai", "xAI", "https://api.x.ai/v1", models=("grok-4.7",)),
     _known("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
     _known("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1"),
     _known("perplexity", "Perplexity", "https://api.perplexity.ai/orchestrator/v1"),

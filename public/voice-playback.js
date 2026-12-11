@@ -13,7 +13,8 @@
 //   {type:"stop"}                                  drop queued audio immediately
 // Messages out:
 //   {type:"progress", playbackId, state:"playing", first, playedSamples}
-//   {type:"progress", playbackId, state:"drained"|"stopped", first:false, playedSamples, revision}
+//   {type:"progress", playbackId, state:"drained"|"stopped", first:false, playedSamples, revision, queueDepthSamples}
+//   {type:"underrun", playbackId, underrunMs}      one report per render stall
 //   {type:"overrun", playbackId, droppedSamples, queuedSeconds}
 
 const STARTUP_SECONDS = 0.07;
@@ -49,6 +50,8 @@ class VoicePlayback extends AudioWorkletProcessor {
     this.playbackId = null;
     this.sourceRate = sampleRate;
     this.halted = false;
+    this.pendingUnderrunFrames = 0;
+    this.underrunFrames = 0;
   }
 
   handle(data) {
@@ -117,8 +120,23 @@ class VoicePlayback extends AudioWorkletProcessor {
     });
   }
 
+  // One report per render stall, emitted when playback resumes or the reply ends.
+  flushUnderrun() {
+    if (this.pendingUnderrunFrames <= 0) return;
+    this.underrunFrames += this.pendingUnderrunFrames;
+    this.port.postMessage({
+      type: "underrun",
+      playbackId: this.playbackId,
+      underrunMs: (this.pendingUnderrunFrames / sampleRate) * 1000,
+    });
+    this.pendingUnderrunFrames = 0;
+  }
+
   terminate(state) {
-    if (this.firstReported || this.played > 0) this.report(state, { revision: this.revision });
+    this.flushUnderrun();
+    if (this.firstReported || this.played > 0) {
+      this.report(state, { revision: this.revision, queueDepthSamples: this.available });
+    }
     this.reset();
   }
 
@@ -136,6 +154,8 @@ class VoicePlayback extends AudioWorkletProcessor {
       if (!this.playing) {
         const lead = (this.started ? RECOVERY_SECONDS : STARTUP_SECONDS) * sampleRate;
         if (!this.finished && this.available < lead) break;
+        // Resuming after a stall ends the stall; report it once.
+        this.flushUnderrun();
         this.playing = true;
         // Fade only when resuming after a discontinuity, not on the first start.
         this.fadeRemaining = this.started ? this.fadeFrames : 0;
@@ -195,6 +215,11 @@ class VoicePlayback extends AudioWorkletProcessor {
     if (this.finished && !this.available && (this.firstReported || this.played > 0)) {
       // End of input reached and rendered: report the terminal drain once.
       this.terminate("drained");
+    }
+    // A started reply that ran out of data mid-stream is a render stall; count
+    // the device frames it left silent this quantum.
+    if (this.started && !this.finished && !this.available && index < frames) {
+      this.pendingUnderrunFrames += frames - index;
     }
     if (!this.available && this.following.length) {
       // Open the next reply only after the old reply's drain was reported.

@@ -16,6 +16,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from app import telemetry, voice_playback_metrics
+from app.core.config import get_settings
 from app.deepgram_audio import (
     _accept_played_samples,
     _reply_outstanding,
@@ -23,8 +25,80 @@ from app.deepgram_audio import (
     _transcript_is_echo,
     stream_deepgram,
 )
+from app.voice_protocol import End, PlaybackSummary, UserMessage
+from app.voice_worker import InternalVoiceIO
+
+try:
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+except ImportError:  # pragma: no cover - SDK absent
+    InMemoryMetricReader = None  # type: ignore[assignment,misc]
 
 SAMPLE_RATE = 16000
+
+_METRIC_READER = None
+
+
+def _install_metrics(monkeypatch):
+    reader = InMemoryMetricReader()
+    telemetry.reset_telemetry_for_tests()
+    telemetry.configure_telemetry(
+        service_name="oneone-api",
+        environment="test",
+        version="1",
+        instance_id="pid-1",
+        settings=get_settings(),
+        metric_reader=reader,
+    )
+    voice_playback_metrics._reset_for_tests()
+    global _METRIC_READER
+    _METRIC_READER = reader
+    return reader
+
+
+def _summary_status_counts() -> dict:
+    counts: dict = {}
+    if _METRIC_READER is None:
+        return counts
+    data = _METRIC_READER.get_metrics_data()
+    if data is None:
+        return counts
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                if metric.name != "voice.playback.summaries":
+                    continue
+                for point in metric.data.data_points:
+                    status = dict(point.attributes).get("status")
+                    counts[status] = counts.get(status, 0) + int(point.value)
+    return counts
+
+
+def _recorded_summaries() -> dict:
+    return _summary_status_counts()
+
+
+def _recorded_summary_count() -> int:
+    return sum(_summary_status_counts().values())
+
+
+def _summary_command(playback_id: str, turn_id: str | None = "t1") -> dict:
+    command = {
+        "type": "playback.summary",
+        "playback_id": playback_id,
+        "status": "drained",
+        "engine": "worklet",
+        "sample_rate": SAMPLE_RATE,
+        "first_render_ms": 128.4,
+        "engine_seconds": 4.21,
+        "underruns": 2,
+        "underrun_ms": 140,
+        "dropped_samples": 0,
+        "queue_depth_samples": 0,
+        "timing_source": "aligned",
+    }
+    if turn_id is not None:
+        command["turn_id"] = turn_id
+    return command
 
 
 # --- pure helpers -----------------------------------------------------------
@@ -180,6 +254,10 @@ class FakeSpeech:
 
 
 class IO:
+    # Models the browser player transport: it renders audio and can report a
+    # bounded playback.summary for a terminal reply.
+    expects_playback_summary = True
+
     def __init__(self) -> None:
         self.incoming: asyncio.Queue = asyncio.Queue()
         self.events: list[dict] = []
@@ -218,6 +296,10 @@ class IO:
                 await asyncio.wait_for(self._changed.wait(), timeout=min(remaining, 0.02))
             except TimeoutError:
                 pass
+
+
+class LegacyIO(IO):
+    expects_playback_summary = False
 
 
 def _completed(text: str, session_status: str = "active") -> dict:
@@ -262,11 +344,12 @@ async def voice_session(
     turn_count: int = 0,
     auto_audio: bool = True,
     chunk: bytes = b"\x00\x01" * 512,
+    io_class: type[IO] = IO,
 ):
     aura = voice.startswith("aura-")
     flux = stt_model.startswith("flux-")
     fake = FakeSpeech(aura=aura, chunk=chunk, auto_audio=auto_audio)
-    io = IO()
+    io = io_class()
     monkeypatch.setattr("app.deepgram_audio.connect", fake.connect)
     monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
     monkeypatch.setattr(
@@ -282,6 +365,9 @@ async def voice_session(
     transport = asyncio.create_task(
         stream_deepgram(io, None, "ses_test", "ws_demo", config, turn_runner=runner)
     )
+    # Tests that need to observe the session's own close (rather than the
+    # fixture's teardown `end`) read the task from the io object.
+    io.transport = transport
     try:
         await io.wait_until(lambda: io.typed("audio.ready"), label="audio.ready")
         yield fake, io
@@ -756,5 +842,294 @@ def test_stopped_reply_audio_is_discarded_and_never_reopens(monkeypatch):
             await asyncio.sleep(0.1)
             assert len(io.audio) == before
             assert len(io.typed("audio.started")) == 1
+
+    asyncio.run(run())
+
+
+# --- playback.summary consumption -------------------------------------------
+
+
+def test_local_path_records_one_summary_and_rejects_duplicates(monkeypatch):
+    _install_metrics(monkeypatch)
+
+    async def run():
+        async with voice_session(monkeypatch, auto_audio=False) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands], label="synthesis flush"
+            )
+            fake.push_tts(b"\x01\x02" * 500)
+            started = await io.wait_until(lambda: io.typed("audio.started"), label="audio.started")
+            reply_id = started[0]["playback_id"]
+
+            io.send_control(_summary_command(reply_id, "t1"))
+            await io.wait_until(
+                lambda: _recorded_summaries().get("drained") == 1, label="summary"
+            )
+            io.send_control(_summary_command(reply_id, "t1"))  # duplicate: ignored
+            await asyncio.sleep(0.05)
+            assert _recorded_summary_count() == 1
+
+    asyncio.run(run())
+
+
+def test_missing_summary_is_recorded_once_after_a_bounded_wait(monkeypatch):
+    monkeypatch.setattr("app.deepgram_audio._PLAYBACK_SUMMARY_WAIT_SECONDS", 0.2)
+    _install_metrics(monkeypatch)
+    runner = _reply_events("The pool closes at ten in the evening.", session_status="ended")
+
+    async def run():
+        async with voice_session(
+            monkeypatch, auto_audio=False, turn_runner=runner
+        ) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands], label="synthesis flush"
+            )
+            fake.push_tts(b"\x01\x02" * 500)
+            await io.wait_until(lambda: io.typed("audio.started"), label="audio.started")
+            # Complete synthesis so the terminal reply can drain. Wait for the
+            # terminal Flush before echoing it so pending_flushes is armed.
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands], label="terminal flush"
+            )
+            fake.tts.put_nowait(json.dumps({"type": "Flushed"}))
+            # No playback.summary is sent: the terminal reply records it missing.
+            await io.wait_until(
+                lambda: _recorded_summaries().get("missing") == 1, label="missing summary"
+            )
+            await asyncio.sleep(0.05)
+            assert _recorded_summaries().get("missing") == 1
+
+    asyncio.run(run())
+
+
+def test_legacy_transport_never_waits_for_or_records_a_missing_summary(monkeypatch):
+    """A transport that cannot render a summary must not pay the grace window.
+
+    Regression: the terminal-reply wait used to run for every transport, so an
+    older client (or a carrier hop) delayed close by the whole summary grace and
+    had a perfectly normal reply counted as `missing`.
+    """
+    monkeypatch.setattr("app.deepgram_audio._PLAYBACK_SUMMARY_WAIT_SECONDS", 3.0)
+    _install_metrics(monkeypatch)
+    runner = _reply_events("The pool closes at ten in the evening.", session_status="ended")
+
+    async def run():
+        async with voice_session(
+            monkeypatch,
+            auto_audio=False,
+            turn_runner=runner,
+            io_class=LegacyIO,
+        ) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands],
+                label="synthesis flush",
+            )
+            fake.push_tts(b"\x01\x02" * 500)
+            await io.wait_until(lambda: io.typed("audio.started"), label="audio.started")
+            # Complete synthesis so the terminal reply can drain.
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands],
+                label="terminal flush",
+            )
+            fake.tts.put_nowait(json.dumps({"type": "Flushed"}))
+            await io.wait_until(lambda: io.typed("audio.completed"), label="audio.completed")
+            # No `end` is sent: the terminal reply itself must close the session.
+            # With a 3 s summary grace, a transport that cannot report a summary
+            # would hold the close open and be counted as `missing` (pre-fix).
+            await asyncio.wait_for(io.transport, timeout=1.0)
+            assert _recorded_summaries().get("missing") in (None, 0)
+
+    asyncio.run(run())
+
+
+def test_worker_path_records_one_summary_per_accepted_summary(monkeypatch):
+    """The worker hop is the single recorder for a relayed summary.
+
+    A summary forwarded across the private hop is parsed by ``InternalVoiceIO``
+    and recorded exactly once; a duplicate id is dropped without a second point.
+    """
+    monkeypatch.setattr("app.deepgram_audio._PLAYBACK_SUMMARY_WAIT_SECONDS", 0.3)
+    _install_metrics(monkeypatch)
+
+    runner = _reply_events("The pool closes at ten in the evening.")
+
+    async def run():
+        fake = FakeSpeech(aura=True, chunk=b"\x00\x01" * 512, auto_audio=False)
+        monkeypatch.setattr("app.deepgram_audio.connect", fake.connect)
+        monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
+        monkeypatch.setattr("app.deepgram_audio.build_silero_gate", lambda: _Gate())
+        monkeypatch.setattr(
+            "app.deepgram_audio.load_payload",
+            lambda *_args: {"transcript": [], "turn_count": 0},
+        )
+
+        incoming: asyncio.Queue = asyncio.Queue()
+        sent: list[str] = []
+        changed = asyncio.Event()
+
+        class Socket:
+            async def receive(self):
+                return await incoming.get()
+
+            async def send_text(self, payload):
+                sent.append(payload)
+                changed.set()
+
+            async def send_bytes(self, payload):
+                pass
+
+            async def close(self):
+                pass
+
+        def typed(kind: str) -> list[dict]:
+            found = []
+            for payload in sent:
+                try:
+                    item = json.loads(payload)
+                except ValueError:
+                    continue
+                if item.get("type") == kind:
+                    found.append(item)
+            return found
+
+        async def wait_until(predicate, *, label: str, timeout: float = 3.0):
+            deadline = time.monotonic() + timeout
+            while not predicate():
+                if time.monotonic() > deadline:
+                    raise AssertionError(f"Timed out waiting for {label}")
+                changed.clear()
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=0.05)
+                except TimeoutError:
+                    pass
+
+        def summary_message(playback_id: str) -> str:
+            return PlaybackSummary(
+                generation=1,
+                playback_id=playback_id,
+                turn_id="t1",
+                status="drained",
+                engine="worklet",
+                sample_rate=SAMPLE_RATE,
+                first_render_ms=10.0,
+                engine_seconds=1.0,
+                underruns=1,
+                underrun_ms=20.0,
+                dropped_samples=0,
+                queue_depth_samples=0,
+                timing_source="aligned",
+            ).model_dump_json()
+
+        io = InternalVoiceIO(Socket(), generation=1, guard=lambda: None)
+        config = {
+            "key": "test", "voice": "aura-2-asteria-en", "model": "nova-3",
+            "output_rate": SAMPLE_RATE,
+        }
+        transport = asyncio.create_task(
+            stream_deepgram(
+                io, None, "ses_test", "ws_demo", config, worker_id="w", turn_runner=runner
+            )
+        )
+        try:
+            await wait_until(lambda: typed("audio.ready"), label="audio.ready")
+            incoming.put_nowait(
+                {
+                    "type": "websocket.receive",
+                    "text": UserMessage(
+                        generation=1, text="When does the pool close?"
+                    ).model_dump_json(),
+                }
+            )
+            await wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands],
+                label="synthesis flush",
+            )
+            fake.push_tts(b"\x01\x02" * 500)
+            await wait_until(lambda: typed("audio.started"), label="audio.started")
+            reply_id = typed("audio.started")[0]["playback_id"]
+
+            incoming.put_nowait(
+                {"type": "websocket.receive", "text": summary_message(reply_id)}
+            )
+            await wait_until(
+                lambda: _recorded_summaries().get("drained") == 1,
+                label="worker summary recorded",
+            )
+            # The same relayed id again must not produce a second data point.
+            incoming.put_nowait(
+                {"type": "websocket.receive", "text": summary_message(reply_id)}
+            )
+            await asyncio.sleep(0.1)
+            assert _recorded_summary_count() == 1
+        finally:
+            incoming.put_nowait(
+                {"type": "websocket.receive", "text": End(generation=1).model_dump_json()}
+            )
+            try:
+                await asyncio.wait_for(transport, timeout=5)
+            except (TimeoutError, asyncio.CancelledError):
+                transport.cancel()
+                await asyncio.gather(transport, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_early_summary_does_not_mark_a_later_terminal_reply_missing(monkeypatch):
+    """A non-terminal reply's summary must not satisfy the terminal wait.
+
+    Regression: a single session-wide event was set by any earlier summary, so
+    the terminal reply's bounded wait returned immediately and recorded a
+    missing summary even though its own summary was still in flight.
+    """
+    monkeypatch.setattr("app.deepgram_audio._PLAYBACK_SUMMARY_WAIT_SECONDS", 1.0)
+    _install_metrics(monkeypatch)
+
+    turns = {"n": 0}
+
+    async def runner(_engine, _session_id, _workspace_id, _text, **_options):
+        turns["n"] += 1
+        status = "active" if turns["n"] == 1 else "ended"
+        yield {"type": "assistant.delta", "text": "The pool closes at ten in the evening."}
+        yield _completed("The pool closes at ten in the evening.", status)
+
+    def flush_count(fake: FakeSpeech) -> int:
+        return sum(1 for command in fake.commands if command.get("type") == "Flush")
+
+    async def run():
+        async with voice_session(
+            monkeypatch, auto_audio=False, turn_runner=runner
+        ) as (fake, io):
+            # Turn 1: complete synthesis, then deliver its own summary.
+            await _start_turn(io)
+            await io.wait_until(lambda: flush_count(fake) >= 1, label="turn 1 flush")
+            fake.push_tts(b"\x01\x02" * 500)
+            started = await io.wait_until(
+                lambda: io.typed("audio.started"), label="turn 1 audio"
+            )
+            fake.tts.put_nowait(json.dumps({"type": "Flushed"}))
+            io.send_control(_summary_command(started[0]["playback_id"], "t1"))
+            await io.wait_until(
+                lambda: _recorded_summaries().get("drained") == 1, label="turn 1 summary"
+            )
+
+            # Turn 2 is terminal; its summary arrives inside the grace window.
+            await _start_turn(io)
+            await io.wait_until(lambda: flush_count(fake) >= 2, label="terminal flush")
+            fake.push_tts(b"\x01\x02" * 500)
+            await io.wait_until(
+                lambda: len(io.typed("audio.started")) >= 2, label="turn 2 audio"
+            )
+            terminal_id = io.typed("audio.started")[1]["playback_id"]
+            fake.tts.put_nowait(json.dumps({"type": "Flushed"}))
+            await asyncio.sleep(0.2)
+            io.send_control(_summary_command(terminal_id, "t2"))
+            await io.wait_until(
+                lambda: _recorded_summaries().get("drained") == 2,
+                label="terminal summary recorded",
+            )
+            assert _recorded_summaries().get("missing") in (None, 0)
 
     asyncio.run(run())

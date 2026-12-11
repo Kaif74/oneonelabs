@@ -115,6 +115,8 @@ export type RuntimeEvent =
       worker_pid?: number;
       /** Present and true when the server accepts `playback.progress`. */
       playback_feedback?: boolean;
+      /** Present and true when the server accepts `playback.summary`. */
+      playback_summary?: boolean;
     }
   | { type: "transcript.user"; text: string; final: boolean; turn_id?: string }
   | { type: "assistant.started"; turn_id?: string }

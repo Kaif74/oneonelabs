@@ -99,7 +99,9 @@ FakeAudioWorkletNode.instances = [];
 globalThis.AudioContext = FakeAudioContext;
 globalThis.AudioWorkletNode = FakeAudioWorkletNode;
 
-const { createPcmPlayer, ResamplerBridge } = await import("../src/lib/audio-client.ts");
+const { createPcmPlayer, ResamplerBridge, buildPlaybackSummaryFrame } = await import(
+  "../src/lib/audio-client.ts"
+);
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -380,5 +382,162 @@ test("without a resampler the worklet resamples internally", async () => {
   );
   assert.equal(pcm16.length, 1);
   assert.equal(pcm16[0].message.rate, 16000);
+  player.close();
+});
+
+// --- player diagnostics: clock offset, underruns, drain queue depth ---
+
+test("diagnostics expose a stable clock offset, underruns and drain queue depth", async () => {
+  const clock = { perf: 1000 };
+  const player = createPcmPlayer(16000, {
+    workletLoadBoundMs: 1000,
+    now: () => clock.perf,
+    audioClock: () => lastContext().currentTime,
+  });
+  await tick();
+  // performance.now() and the audio clock advance together: a stable offset.
+  clock.perf = 1500;
+  lastContext().currentTime = 0.5;
+  player.beginReply("reply-1");
+  player.play(chunk(480));
+  player.finish();
+  // The worklet owns the terminal drain; report it on the worklet port.
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: {
+      type: "progress",
+      state: "drained",
+      playbackId: "reply-1",
+      playedSamples: 480,
+      first: false,
+      revision: 1,
+      queueDepthSamples: 0,
+    },
+  });
+  const diag = player.diagnostics();
+  assert.equal(diag.timingSource, "aligned");
+  assert.equal(typeof diag.clockOffsetMs, "number");
+  assert.equal(diag.underruns, 0);
+  assert.equal(diag.underrunMs, 0);
+  assert.equal(diag.queueDepthSamples, 0);
+  player.close();
+});
+
+test("an unusable audio clock reports a proxy timing source", async () => {
+  const player = createPcmPlayer(16000, {
+    workletLoadBoundMs: 1000,
+    now: () => 0,
+    audioClock: () => null,
+  });
+  await tick();
+  player.beginReply("reply-1");
+  player.play(chunk(480));
+  const diag = player.diagnostics();
+  assert.equal(diag.timingSource, "proxy");
+  assert.equal(diag.clockOffsetMs, null);
+  player.close();
+});
+
+// --- one bounded playback summary per reply ---
+
+test("a completed reply emits exactly one bounded playback summary", async () => {
+  const player = createPcmPlayer(16000, { workletLoadBoundMs: 1000 });
+  const summaries = [];
+  player.onSummary = (value) => summaries.push(value);
+  await tick();
+  player.beginReply("reply-1", "t3");
+  player.play(chunk(480));
+  player.finish();
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: {
+      type: "progress",
+      state: "drained",
+      playbackId: "reply-1",
+      playedSamples: 480,
+      first: false,
+      revision: 1,
+      queueDepthSamples: 0,
+    },
+  });
+  await tick();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].playbackId, "reply-1");
+  assert.equal(summaries[0].turnId, "t3");
+  assert.equal(summaries[0].engine, "worklet");
+  assert.equal(summaries[0].status, "drained");
+  assert.equal(summaries[0].sampleRate, 16000);
+  assert.equal(summaries[0].captureEndMs, null);
+  player.close();
+});
+
+test("a manual stop emits a stopped summary and never a drain summary", async () => {
+  const player = createPcmPlayer(16000, { workletLoadBoundMs: 1000 });
+  const summaries = [];
+  player.onSummary = (value) => summaries.push(value);
+  await tick();
+  player.beginReply("reply-2", "t4");
+  player.play(chunk(480));
+  player.stop();
+  await tick();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].status, "stopped");
+  assert.equal(summaries[0].turnId, "t4");
+  player.close();
+});
+
+// --- playback summary wire frame ---
+
+test("summary frame is snake_case, bounded and omits absent capture_end_ms", () => {
+  const frame = buildPlaybackSummaryFrame({
+    playbackId: "reply-1", turnId: "t3", status: "drained", engine: "worklet",
+    sampleRate: 48000, firstRenderMs: 128.4, engineSeconds: 4.21, underruns: 2,
+    underrunMs: 140, droppedSamples: 0, queueDepthSamples: 0,
+    timingSource: "aligned", captureEndMs: null,
+  });
+  assert.deepEqual(frame, {
+    type: "playback.summary", playback_id: "reply-1", turn_id: "t3",
+    status: "drained", engine: "worklet", sample_rate: 48000,
+    first_render_ms: 128.4, engine_seconds: 4.21, underruns: 2, underrun_ms: 140,
+    dropped_samples: 0, queue_depth_samples: 0, timing_source: "aligned",
+  });
+  assert.equal("capture_end_ms" in frame, false);
+});
+
+test("summary frame clamps counts to non-negative integers", () => {
+  const frame = buildPlaybackSummaryFrame({
+    playbackId: "reply-1", turnId: null, status: "stopped", engine: "buffer",
+    sampleRate: 16000, firstRenderMs: 0, engineSeconds: 0, underruns: -5,
+    underrunMs: -1, droppedSamples: 1.6, queueDepthSamples: -2,
+    timingSource: "proxy", captureEndMs: null,
+  });
+  assert.equal(frame.underruns, 0);
+  assert.equal(frame.underrun_ms, 0);
+  assert.equal(frame.dropped_samples, 2);
+  assert.equal(frame.queue_depth_samples, 0);
+  assert.equal("turn_id" in frame, false);
+});
+
+test("a stale drain after the next beginReply never emits a second summary", async () => {
+  const player = createPcmPlayer(16000, { workletLoadBoundMs: 1000 });
+  const summaries = [];
+  player.onSummary = (value) => summaries.push(value);
+  await tick();
+  player.beginReply("reply-1", "t1");
+  player.play(chunk(480));
+  player.finish();
+  player.beginReply("reply-2", "t2");
+  player.play(chunk(480));
+  // A late drain for reply-1 must not emit a summary for reply-2.
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: {
+      type: "progress",
+      state: "drained",
+      playbackId: "reply-1",
+      playedSamples: 480,
+      first: false,
+      revision: 1,
+    },
+  });
+  await tick();
+  assert.equal(summaries.length, 0);
   player.close();
 });

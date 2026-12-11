@@ -2,16 +2,14 @@
 
 import asyncio
 import concurrent.futures
-import logging
 import threading
 from collections.abc import AsyncIterator
 from contextvars import copy_context
 
 from app.core.db import TenantSession
 from app.runtime import process_message, resolve_agent, resolve_runtime, voice_llm_request
+from app.telemetry import log_event, session_ref
 from app.voice_ownership import VoiceOwnershipLost
-
-logger = logging.getLogger("oneone.runtime_stream")
 
 _voice_turn_executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="voice-turn")
 
@@ -97,11 +95,13 @@ async def turn_events(
                 put({"type": "assistant.completed", **reply.model_dump(mode="json")})
         except (TurnCancelled, VoiceOwnershipLost):
             pass
-        except Exception as exc:
+        except Exception:
             if not cancelled.is_set():
-                # Provider errors can include request headers or response bodies.
-                logger.error(
-                    "Agent turn failed session=%s error_type=%s", session_id, type(exc).__name__
+                log_event(
+                    "voice.turn.failed",
+                    severity="ERROR",
+                    reason="unexpected",
+                    session_ref=session_ref(session_id),
                 )
                 put({"type": "error", "detail": "Agent turn failed; check provider connections"})
         finally:

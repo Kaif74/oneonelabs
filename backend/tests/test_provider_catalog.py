@@ -84,7 +84,10 @@ def test_allow_any_host_offers_every_known_provider():
 def test_catalog_keeps_presets_while_removing_retired_model_suggestions():
     settings = Settings(
         provider_allowed_hosts=[
-            "api.anthropic.com", "generativelanguage.googleapis.com", "api.deepseek.com",
+            "api.anthropic.com",
+            "generativelanguage.googleapis.com",
+            "api.deepseek.com",
+            "api.x.ai",
         ],
         provider_allow_any_host=False,
     )
@@ -93,6 +96,7 @@ def test_catalog_keeps_presets_while_removing_retired_model_suggestions():
         "anthropic": ["claude-sonnet-5-5", "claude-haiku-5-5"],
         "gemini": ["gemini-4-hydrogen"],
         "deepseek": [],
+        "xai": ["grok-4.7"],
     }
 
 

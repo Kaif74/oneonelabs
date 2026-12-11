@@ -17,6 +17,32 @@ ACKNOWLEDGE = "acknowledge"
 HOLD = "hold"
 INTERRUPT = "interrupt"
 
+#: Bounded set of interruption decision labels. These are the only values ever
+#: recorded on ``voice.interruptions``; an unexpected source degrades to
+#: ``explicit_request`` so the label set stays finite.
+INTERRUPTION_DECISIONS: frozenset[str] = frozenset(
+    {"explicit_request", "caller_interim", "caller_final", "user_message", "ownership_loss"}
+)
+
+_SOURCE_TO_DECISION: dict[str, str] = {
+    "interrupt_request": "explicit_request",
+    "caller_interim": "caller_interim",
+    "caller_final": "caller_final",
+    "user_message": "user_message",
+    "ownership_loss": "ownership_loss",
+}
+
+
+def interruption_decision_label(source: str | None) -> str:
+    """Map an internal interrupt source to a bounded decision label.
+
+    Unknown values (including ``None``) fall back to ``explicit_request`` so a
+    hostile or future caller can never widen the metric's label cardinality.
+    """
+
+    return _SOURCE_TO_DECISION.get((source or "").strip().lower(), "explicit_request")
+
+
 # "stop" and "wait" are commands even when they are short.
 _STOP_PHRASES = frozenset(
     {
@@ -405,10 +431,12 @@ __all__ = [
     "HOLD",
     "IGNORE",
     "INTERRUPT",
+    "INTERRUPTION_DECISIONS",
     "CallerSpeechPolicy",
     "SpeechDecision",
     "delivery_note",
     "heard_prefix",
+    "interruption_decision_label",
     "is_deliberate_interim",
     "is_stop_request",
     "reply_is_question",

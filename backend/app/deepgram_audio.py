@@ -25,7 +25,7 @@ from anyio import CancelScope
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
-from app import voice_playback_metrics
+from app import voice_metrics, voice_playback_metrics
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
@@ -38,7 +38,7 @@ from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
 from app.telemetry import session_ref
-from app.voice_barge_in import delivery_note
+from app.voice_barge_in import delivery_note, interruption_decision_label
 from app.voice_protocol import VoiceProtocolError, playback_summary_from_command
 from app.voice_readiness import preview_readiness
 from app.voice_turns import VoiceTurnQueue
@@ -512,6 +512,18 @@ async def stream_deepgram(
             speech_started_at=speech_started_at,
         )
 
+    def suppress_echo(text: str) -> bool:
+        """Count the suppression when ``text`` is the agent's own audio.
+
+        One bounded ``reason`` label keeps the echoy transcript out of the
+        interruption counters without widening the metric vocabulary.
+        """
+
+        if transcript_is_echo(text):
+            voice_metrics.increment("voice.echo.suppressed", reason="reply_echo")
+            return True
+        return False
+
     async def send_audio(data: bytes):
         async with lock:
             if not suppress_audio and not terminal_playback_stopped:
@@ -647,7 +659,7 @@ async def stream_deepgram(
                 if terminal:
                     terminal_flush_sent.set()
 
-            async def interrupt(request_id: str | None = None) -> bool:
+            async def interrupt(request_id: str | None = None, *, source: str | None = None) -> bool:
                 nonlocal suppress_audio, speaking, reply_generation
                 nonlocal terminal_playback_stopped
                 nonlocal interrupted_reply, interruption_time
@@ -709,6 +721,11 @@ async def stream_deepgram(
                 await emit(event)
                 if synthesizing:
                     await send_provider(tts, json.dumps(interrupt_message))
+                if source is not None:
+                    voice_metrics.increment(
+                        "voice.interruptions",
+                        decision=interruption_decision_label(source),
+                    )
                 return True
 
             async def handle_playback_progress(
@@ -834,7 +851,8 @@ async def stream_deepgram(
                         await interrupt(
                             request_id
                             if isinstance(request_id, str) and len(request_id) <= 64
-                            else None
+                            else None,
+                            source="interrupt_request",
                         )
                     elif kind == "playback.progress":
                         await handle_playback_progress(command)
@@ -860,7 +878,7 @@ async def stream_deepgram(
                         text = command.get("text", "")
                         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                             raise ValueError("Invalid caller text")
-                        await interrupt()
+                        await interrupt(source="user_message")
                         turns.admit(text, new_utterance=True)
 
             async def receive_stt():
@@ -878,7 +896,7 @@ async def stream_deepgram(
                     if not text or turns.is_duplicate(text, new_utterance=new_utterance):
                         return
                     if not interim_barge_in:
-                        await interrupt()
+                        await interrupt(source="caller_final")
                     turns.admit(text, new_utterance=new_utterance)
 
                 async def finish_nova_utterance() -> None:
@@ -904,10 +922,10 @@ async def stream_deepgram(
                             if event.get("event") == "StartOfTurn":
                                 note_speech_start()
                                 interim_barge_in = False
-                                if text and not transcript_is_echo(text):
-                                    interim_barge_in = await interrupt()
+                                if text and not suppress_echo(text):
+                                    interim_barge_in = await interrupt(source="caller_interim")
                             elif event.get("event") == "EndOfTurn":
-                                await admit_final(text if not transcript_is_echo(text) else "")
+                                await admit_final(text if not suppress_echo(text) else "")
                                 interim_barge_in = False
                         continue
                     if kind == "SpeechStarted":
@@ -939,9 +957,9 @@ async def stream_deepgram(
                                 and previous_words
                                 and words[: len(previous_words)] == previous_words
                                 and _is_deliberate_interim(" ".join(previous_words))
-                                and not transcript_is_echo(" ".join(previous_words))
+                                and not suppress_echo(" ".join(previous_words))
                             ):
-                                interim_barge_in = await interrupt()
+                                interim_barge_in = await interrupt(source="caller_interim")
                             previous_words = words
                             continue
                         if text and result_end is not None and result_end <= nova_pending_end:
@@ -949,7 +967,7 @@ async def stream_deepgram(
                         if result_end is not None:
                             nova_pending_end = max(nova_pending_end, result_end)
                         previous_words = []
-                        if text and not transcript_is_echo(text):
+                        if text and not suppress_echo(text):
                             segments.append(text)
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")

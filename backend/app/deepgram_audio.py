@@ -177,6 +177,7 @@ class _ReplyState:
     first_pcm_at: float | None = None
     first_pcm_recorded: bool = False
     first_send_at: float | None = None
+    provider_eos_at: float | None = None
 
     def note_speech_started(self, now: float) -> None:
         if self.started_at is None:
@@ -446,6 +447,7 @@ async def stream_deepgram(
     interruption_feedback = asyncio.Event()
     turn_counter = 0
     active_turn_id: str | None = None
+    last_provider_eos_at: float | None = None
     session_ref_value = telemetry.session_ref(session_id)
     run_events = turn_runner or partial(turn_events, cancellable_llm=True)
     # Replies are tagged with a generation so a client can drop packets from a
@@ -494,7 +496,7 @@ async def stream_deepgram(
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
     def begin_reply(turn_id: str | None = None) -> _ReplyState:
-        nonlocal current_reply, previous_reply
+        nonlocal current_reply, previous_reply, last_provider_eos_at
         if current_reply is not None and not current_reply.stopped:
             previous_reply = current_reply
         current_reply = _ReplyState(
@@ -503,7 +505,10 @@ async def stream_deepgram(
             created_at=time.monotonic(),
             turn_id=turn_id,
             summary_event=asyncio.Event(),
+            provider_eos_at=last_provider_eos_at,
         )
+        # Each reply owns the EOS cue that admitted its turn, never a stale one.
+        last_provider_eos_at = None
         return current_reply
 
     def note_spoken(text: str) -> None:
@@ -576,6 +581,14 @@ async def stream_deepgram(
                         voice_metrics.record_duration(
                             "voice.media.first_send.duration",
                             sent_at - reply.first_pcm_at,
+                        )
+                    if reply.provider_eos_at is not None:
+                        # Proxy: provider end-of-turn -> first audio sent. Its
+                        # offset from the acoustic gate is documented on the
+                        # dashboard; it is never the 1,200 ms release gate.
+                        voice_metrics.record_duration(
+                            "voice.turn.provider_eos_to_first_audio.duration",
+                            sent_at - reply.provider_eos_at,
                         )
 
     headers = {"Authorization": f"Token {config['key']}"}
@@ -946,22 +959,42 @@ async def stream_deepgram(
                 nova_onset = -1.0
                 nova_pending_end = -1.0
                 nova_closed_end = -1.0
+                last_word_seen_at: float | None = None
 
-                async def admit_final(text: str) -> None:
+                async def admit_final(
+                    text: str, *, eos_event_at: float | None = None
+                ) -> None:
+                    nonlocal last_provider_eos_at, last_word_seen_at
+                    word_seen_at = last_word_seen_at
+                    last_word_seen_at = None
                     new_utterance = speech_active
                     note_speech_end()
                     # Provider replays must have no playback side effects.
                     if not text or turns.is_duplicate(text, new_utterance=new_utterance):
                         return
+                    admitted_at = time.monotonic()
+                    if eos_event_at is not None:
+                        last_provider_eos_at = eos_event_at
+                        if word_seen_at is not None:
+                            # Proxy: last locally observed word -> final transcript.
+                            voice_metrics.record_duration(
+                                "voice.stt.endpoint.duration",
+                                admitted_at - word_seen_at,
+                            )
+                        # Proxy: provider end-of-turn event -> turn admitted.
+                        voice_metrics.record_duration(
+                            "voice.stt.utterance_end.delay",
+                            admitted_at - eos_event_at,
+                        )
                     if not interim_barge_in:
                         await interrupt(source="caller_final")
                     turns.admit(text, new_utterance=new_utterance)
 
-                async def finish_nova_utterance() -> None:
+                async def finish_nova_utterance(*, eos_event_at: float | None = None) -> None:
                     nonlocal nova_pending_end, nova_closed_end, interim_barge_in
                     nova_closed_end = max(nova_closed_end, nova_pending_end)
                     nova_pending_end = -1.0
-                    await admit_final(" ".join(segments))
+                    await admit_final(" ".join(segments), eos_event_at=eos_event_at)
                     segments.clear()
                     previous_words.clear()
                     interim_barge_in = False
@@ -981,9 +1014,13 @@ async def stream_deepgram(
                                 note_speech_start()
                                 interim_barge_in = False
                                 if text and not suppress_echo(text):
+                                    last_word_seen_at = time.monotonic()
                                     interim_barge_in = await interrupt(source="caller_interim")
                             elif event.get("event") == "EndOfTurn":
-                                await admit_final(text if not suppress_echo(text) else "")
+                                await admit_final(
+                                    text if not suppress_echo(text) else "",
+                                    eos_event_at=time.monotonic(),
+                                )
                                 interim_barge_in = False
                         continue
                     if kind == "SpeechStarted":
@@ -1006,6 +1043,10 @@ async def stream_deepgram(
                             # A delayed result belongs to earlier audio even if
                             # the browser has already detected new speech.
                             continue
+                        if text and speech_active and not event.get("is_final"):
+                            # The last locally observed word before the final
+                            # transcript is the endpoint-duration boundary.
+                            last_word_seen_at = time.monotonic()
                         if not event.get("is_final"):
                             words = text.lower().strip(".!?,").split()
                             if (
@@ -1030,7 +1071,7 @@ async def stream_deepgram(
                         if sum(map(len, segments)) > 4000:
                             raise ValueError("Caller utterance too large")
                         if event.get("speech_final") or event.get("from_finalize"):
-                            await finish_nova_utterance()
+                            await finish_nova_utterance(eos_event_at=time.monotonic())
                     elif kind == "UtteranceEnd":
                         last_word_end = event.get("last_word_end")
                         if isinstance(last_word_end, (int, float)) and last_word_end <= max(
@@ -1040,7 +1081,7 @@ async def stream_deepgram(
                         ):
                             continue
                         if segments or nova_pending_end >= 0:
-                            await finish_nova_utterance()
+                            await finish_nova_utterance(eos_event_at=time.monotonic())
                     elif kind == "Error":
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")

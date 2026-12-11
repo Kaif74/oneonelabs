@@ -311,6 +311,9 @@ class VoiceClose:
 
 class BrowserVoiceIO:
     expects_playback_ack = True
+    # The same-origin browser player reports render evidence, so a terminal
+    # reply may legitimately own a bounded playback.summary.
+    expects_playback_summary = True
 
     """Adapter for the public same-origin browser WebSocket."""
 
@@ -408,6 +411,11 @@ async def stream_deepgram(
     audio_drained = asyncio.Event()
     terminal_playback_done = asyncio.Event()
     expects_playback_ack = getattr(io, "expects_playback_ack", False)
+    # Only a transport that renders audio in a player (browser, or a worker
+    # forwarding a browser's player) can ever produce a playback.summary. A
+    # carrier stream or a legacy client cannot, so waiting for one there would
+    # delay every close and mislabel the reply as `missing`.
+    expects_playback_summary = getattr(io, "expects_playback_summary", False)
     interrupted_reply: _ReplyState | None = None
     interruption_time = 0.0
     interruption_feedback = asyncio.Event()
@@ -1215,9 +1223,17 @@ async def stream_deepgram(
                         pass
                 # Record an absent summary exactly once, after a bounded wait
                 # that stays under the playback-ack timeout. A slow or missing
-                # summary never turns a completed reply into a failure.
+                # summary never turns a completed reply into a failure. Only a
+                # player-backed transport expects a summary at all, so a carrier
+                # or legacy client closes without a wait and records nothing.
                 terminal = current_reply
-                if terminal is not None and terminal.sent_samples and not terminal.summary_recorded:
+                if (
+                    expects_playback_summary
+                    and terminal is not None
+                    and terminal.playback_id
+                    and terminal.sent_samples
+                    and not terminal.summary_recorded
+                ):
                     event = terminal.summary_event
                     if event is not None:
                         try:

@@ -254,6 +254,10 @@ class FakeSpeech:
 
 
 class IO:
+    # Models the browser player transport: it renders audio and can report a
+    # bounded playback.summary for a terminal reply.
+    expects_playback_summary = True
+
     def __init__(self) -> None:
         self.incoming: asyncio.Queue = asyncio.Queue()
         self.events: list[dict] = []
@@ -292,6 +296,10 @@ class IO:
                 await asyncio.wait_for(self._changed.wait(), timeout=min(remaining, 0.02))
             except TimeoutError:
                 pass
+
+
+class LegacyIO(IO):
+    expects_playback_summary = False
 
 
 def _completed(text: str, session_status: str = "active") -> dict:
@@ -336,11 +344,12 @@ async def voice_session(
     turn_count: int = 0,
     auto_audio: bool = True,
     chunk: bytes = b"\x00\x01" * 512,
+    io_class: type[IO] = IO,
 ):
     aura = voice.startswith("aura-")
     flux = stt_model.startswith("flux-")
     fake = FakeSpeech(aura=aura, chunk=chunk, auto_audio=auto_audio)
-    io = IO()
+    io = io_class()
     monkeypatch.setattr("app.deepgram_audio.connect", fake.connect)
     monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
     monkeypatch.setattr(
@@ -356,6 +365,9 @@ async def voice_session(
     transport = asyncio.create_task(
         stream_deepgram(io, None, "ses_test", "ws_demo", config, turn_runner=runner)
     )
+    # Tests that need to observe the session's own close (rather than the
+    # fixture's teardown `end`) read the task from the io object.
+    io.transport = transport
     try:
         await io.wait_until(lambda: io.typed("audio.ready"), label="audio.ready")
         yield fake, io
@@ -888,6 +900,47 @@ def test_missing_summary_is_recorded_once_after_a_bounded_wait(monkeypatch):
             )
             await asyncio.sleep(0.05)
             assert _recorded_summaries().get("missing") == 1
+
+    asyncio.run(run())
+
+
+def test_legacy_transport_never_waits_for_or_records_a_missing_summary(monkeypatch):
+    """A transport that cannot render a summary must not pay the grace window.
+
+    Regression: the terminal-reply wait used to run for every transport, so an
+    older client (or a carrier hop) delayed close by the whole summary grace and
+    had a perfectly normal reply counted as `missing`.
+    """
+    monkeypatch.setattr("app.deepgram_audio._PLAYBACK_SUMMARY_WAIT_SECONDS", 3.0)
+    _install_metrics(monkeypatch)
+    runner = _reply_events("The pool closes at ten in the evening.", session_status="ended")
+
+    async def run():
+        async with voice_session(
+            monkeypatch,
+            auto_audio=False,
+            turn_runner=runner,
+            io_class=LegacyIO,
+        ) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands],
+                label="synthesis flush",
+            )
+            fake.push_tts(b"\x01\x02" * 500)
+            await io.wait_until(lambda: io.typed("audio.started"), label="audio.started")
+            # Complete synthesis so the terminal reply can drain.
+            await io.wait_until(
+                lambda: "Flush" in [c.get("type") for c in fake.commands],
+                label="terminal flush",
+            )
+            fake.tts.put_nowait(json.dumps({"type": "Flushed"}))
+            await io.wait_until(lambda: io.typed("audio.completed"), label="audio.completed")
+            # No `end` is sent: the terminal reply itself must close the session.
+            # With a 3 s summary grace, a transport that cannot report a summary
+            # would hold the close open and be counted as `missing` (pre-fix).
+            await asyncio.wait_for(io.transport, timeout=1.0)
+            assert _recorded_summaries().get("missing") in (None, 0)
 
     asyncio.run(run())
 

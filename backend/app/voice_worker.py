@@ -165,6 +165,9 @@ class InternalVoiceIO:
 
     # The browser behind the gateway reports terminal playback acknowledgments.
     expects_playback_ack = True
+    # ...and relays the browser's bounded playback.summary, so the worker may
+    # wait for one before it closes an ended session.
+    expects_playback_summary = True
 
     def __init__(
         self,

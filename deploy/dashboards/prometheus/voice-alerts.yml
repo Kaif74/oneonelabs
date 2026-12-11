@@ -1,0 +1,99 @@
+# Prometheus alert rules for the voice pipeline (opt-in `dashboards` profile).
+#
+# Loaded by prometheus.yml (rule_files: /etc/prometheus/voice-alerts.yml).
+#
+# MINIMUM TRAFFIC: a single quiet turn must not fire an alert. Every
+# traffic-sensitive expression is ANDed with the guard
+#
+#     sum(rate(voice_turn_attempts_total[10m])) >= 0.1
+#
+# i.e. at least 0.1 turns/second, roughly sixty turns in ten minutes (the rate
+# is per-second: 0.1/s * 600 s = 60 turns; it is not six). The metric names are
+# the OTel -> Prometheus conversions of the spec contract (voice.* -> voice_*);
+# the mapping is pinned by backend/tests/test_voice_observability_dashboards.py.
+#
+# Low-cardinality labels only: no session_ref/turn_id/playback_id/voice/model
+# label is ever grouped by here.
+
+groups:
+  - name: voice
+    rules:
+      # Server-side PROXY for caller-perceived latency: provider end-of-turn ->
+      # first audio sent. This is NOT the 1,200 ms acoustic release gate, which
+      # is measured client-side (scripts/benchmark_voice.py / replay loopback)
+      # and lives only in docs/VOICE_OBSERVABILITY_CANARY.md. The 1.2 s
+      # threshold here is a deliberate proxy for that gate.
+      - alert: VoiceTurnLatencyHigh
+        expr: >-
+          histogram_quantile(0.95, sum(rate(voice_turn_provider_eos_to_first_audio_duration_seconds_bucket[5m])) by (le)) > 1.2
+          and sum(rate(voice_turn_attempts_total[10m])) >= 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Voice turn p95 server-side proxy latency is above 1.2 s.
+          description: >-
+            Provider end-of-turn -> first audio (server proxy, not the acoustic
+            gate) p95 > 1.2 s for 10m with real traffic. Check STT endpointing,
+            LLM first delta, and TTS first PCM stages.
+
+      - alert: VoiceCompletionRateDrop
+        expr: >-
+          (sum(rate(voice_turn_completions_total[10m])) / clamp_min(sum(rate(voice_turn_attempts_total[10m])), 1) < 0.9)
+          and sum(rate(voice_turn_attempts_total[10m])) >= 0.1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: Voice turn completion rate is below 90%.
+          description: >-
+            Completions / attempts < 0.9 for 10m with real traffic. Inspect
+            cancellations, timeouts, failures, and provider errors.
+
+      - alert: VoicePlaybackProblemsRising
+        expr: >-
+          sum(rate(voice_playback_underruns_total[5m])) > 0.5
+          and sum(rate(voice_turn_attempts_total[10m])) >= 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Playback underruns are rising.
+          description: >-
+            Browser playback underrun rate > 0.5/s for 10m with real traffic.
+            Check delivery gaps, queue pressure, and worker/relay health.
+
+      # Guarded on capacity > 0 so an idle/unprovisioned fleet does not divide
+      # by zero or report saturation for a single worker.
+      - alert: VoiceWorkerSaturation
+        expr: >-
+          (max(sum(voice_worker_active) / clamp_min(sum(voice_worker_capacity), 1)) > 0.9)
+          and sum(voice_worker_capacity) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: Voice worker fleet is saturated (>90% active/capacity).
+          description: >-
+            Active sessions / capacity > 0.9 for 10m. Scale workers or shed
+            load; new admissions may start failing.
+
+      - alert: VoiceTelemetryDropped
+        expr: >-
+          sum(rate(otelcol_exporter_send_failed_metric_points_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The Collector is dropping exported metric points.
+          description: >-
+            otelcol_exporter_send_failed_metric_points_total is increasing for
+            5m: the Collector cannot deliver metrics. Voice panels and this
+            alert suite may be under-reporting. Check the exporter queue and
+            downstream Prometheus/Jaeger reachability.
+          # NOTE: `otelcol_exporter_send_failed_metric_points_total` gets its
+          # `_total` suffix from the declarative pull reader in
+          # deploy/otel/collector-config.yaml (`without_type_suffix: false`).
+          # The legacy `address: ":8888"` form left the suffix off, so this
+          # alert would never match. Confirm the exact name against a live
+          # scrape of otel-collector:8888 (pending, see Task 10).

@@ -1,0 +1,53 @@
+# Prometheus scrape configuration for the opt-in `dashboards` compose profile.
+#
+# This file is mounted read-only at /etc/prometheus/prometheus.yml by the
+# `prometheus` service in docker-compose.observability.yml. It scrapes three
+# targets on the compose network:
+#
+#   * voice-collector          - the OpenTelemetry Collector `prometheus`
+#                                 exporter (:8889): the voice histograms and
+#                                 counters (the only voice-metric path).
+#   * otel-collector-internal  - the Collector's own service telemetry (:8888):
+#                                 export queue/health, used by the dropped
+#                                 telemetry alert and panel.
+#   * oneone-app               - the API's request-only /metrics (:8000): HTTP
+#                                 requests and latency. It does NOT carry voice
+#                                 metrics (they are never duplicated here).
+#
+# Alert rules live in the sibling voice-alerts.yml, loaded via rule_files.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - "/etc/prometheus/voice-alerts.yml"
+
+scrape_configs:
+  # Voice metrics produced by the Collector's metrics pipeline (otlp ->
+  # attributes -> redaction -> batch -> prometheus exporter at :8889).
+  - job_name: voice-collector
+    static_configs:
+      - targets: ["otel-collector:8889"]
+
+  # Collector-internal service telemetry (:8888): exporter queue depth and
+  # send-failure counters used by VoiceTelemetryDropped and the dashboard.
+  - job_name: otel-collector-internal
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  # App request-only metrics. When ONEONE_METRICS_TOKEN is set on the API, this
+  # scrape is rejected with 401 until the operator supplies a token file. Do not
+  # hardcode a token here; either leave ONEONE_METRICS_TOKEN unset (default:
+  # unauthenticated) or add, under this job:
+  #
+  #   authorization:
+  #     type: Bearer
+  #     credentials_file: /etc/prometheus/metrics-token
+  #
+  # and mount that file read-only into the prometheus service. This is also
+  # documented in docs/VOICE_OBSERVABILITY_RUNBOOK.md.
+  - job_name: oneone-app
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]

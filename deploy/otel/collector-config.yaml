@@ -8,8 +8,14 @@
 #
 # The `redaction.allowed_keys` list is kept in sync with
 # app.telemetry.ALLOWED_ATTRIBUTES plus the two resource attributes the
-# OpenTelemetry SDK always attaches (`service.name`, `deployment.environment`).
-# Keep the two lists aligned when either changes.
+# OpenTelemetry SDK always attaches (`service.name`, `deployment.environment`),
+# plus the voice-metric-only labels the dashboard and alerts group by that are
+# NOT span attributes in the app (currently `status` and `decision`).
+# `service.instance.id` is the worker id: the Prometheus exporter turns it into
+# the `instance` label, so without it every worker's series would collide and
+# fleet saturation would be wrong. Keep the
+# lists aligned when either changes: a label missing here is dropped by the
+# exporter and the matching `sum by (...)` panel goes blank.
 
 receivers:
   otlp:
@@ -40,6 +46,11 @@ processors:
 
   # Allowlist-only redaction: every attribute not listed here is removed, so
   # transcript text, credentials, and unknown keys can never leave the process.
+  # This list governs BOTH spans and metrics. Every label the dashboard/alerts
+  # group by (`by (status)`, `by (decision)`, `by (provider, stage)`, ...) or
+  # match on (`channel`, `execution_mode`) must appear here or the exporter
+  # strips it, so `status` and `decision` are listed explicitly even though they
+  # are metric-only labels rather than span attributes.
   redaction:
     allow_all_keys: false
     allowed_keys:
@@ -54,11 +65,14 @@ processors:
       - voice
       - codec
       - outcome
+      - status
+      - decision
       - reason
       - duration_ms
       - queue_depth
       - attempt
       - service.name
+      - service.instance.id
       - deployment.environment
     # ``silent`` suppresses the processor's own audit attributes. Without it the
     # redaction summary would be stamped onto every metric datapoint as extra
@@ -100,9 +114,23 @@ service:
   extensions: [health_check]
   telemetry:
     metrics:
-      # The collector's own internal metrics (distinct from the scrape endpoint
-      # above), exposed at :8888 for local inspection.
-      address: ":8888"
+      # Collector-internal service telemetry (distinct from the voice-metrics
+      # `prometheus` exporter at :8889 above). The legacy `address: ":8888"`
+      # key is silently ignored by the pinned contrib 0.166.0 build, which then
+      # binds `localhost:8888` only and is unreachable from the Prometheus
+      # container. Use the declarative pull reader so the exporter listens on all
+      # interfaces. `without_type_suffix: false` keeps the exporter's type suffix
+      # so the send-failure counter is exposed as
+      # `otelcol_exporter_send_failed_metric_points_total` (the name the alert
+      # and dashboard reference); `without_units: false` keeps unit suffixes.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: "0.0.0.0"
+                port: 8888
+                without_type_suffix: false
+                without_units: false
   pipelines:
     traces:
       receivers: [otlp]
@@ -110,7 +138,18 @@ service:
       exporters: [otlp/jaeger, debug]
     metrics:
       receivers: [otlp]
-      # Same allowlist/redaction chain as traces so metric attributes cannot
-      # leak unknown or forbidden keys through the collector.
+      # Voice metrics pass through the same `attributes` + `redaction`
+      # processors as spans: `attributes` deletes known-bad keys and `redaction`
+      # keeps only the allowlisted ones above. The low-cardinality metric labels
+      # the panels and alerts group by (channel, execution_mode, outcome,
+      # provider, stage, reason, codec, status, decision) and the `service.name`
+      # resource attribute therefore survive ONLY because they are in
+      # `redaction.allowed_keys`; `status` and `decision` are metric-only labels
+      # (not span attributes) and would otherwise be dropped, collapsing every
+      # `sum by (status)` / `sum by (decision)` series into one. Nothing else
+      # leaves the process. There is deliberately no sampler here: metrics are
+      # independent of trace sampling (no probabilistic/tail sampler processor).
+      # There is exactly one log ingestion route: JSON on stdout, collected by
+      # the deployment agent. No `filelog` receiver and no `logs` pipeline.
       processors: [memory_limiter, attributes, redaction, batch]
       exporters: [prometheus, debug]

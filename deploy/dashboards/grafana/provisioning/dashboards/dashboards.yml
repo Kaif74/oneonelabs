@@ -1,0 +1,19 @@
+# Grafana dashboard provider for the `dashboards` profile.
+#
+# Points Grafana at the directory where the voice-observability dashboard JSON
+# is mounted (read-only). Deletion is disabled so the provisioned dashboard
+# cannot be removed from the UI; edits are reapplied from the mounted file on
+# restart.
+
+apiVersion: 1
+
+providers:
+  - name: voice-observability
+    orgId: 1
+    folder: Voice Observability
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

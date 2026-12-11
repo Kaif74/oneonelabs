@@ -324,10 +324,13 @@ Validation mirrors `PlaybackProgress`: `playback_id` 1–64, `turn_id` optional 
 when the capability is advertised and the id belongs to the active or recently completed reply (its
 known-id window is widened by one with a bounded grace so a genuinely late drain is not lost); at
 most one terminal summary per id and ≤1/s per connection; unknown/stale/duplicate ids are dropped and
-counted, never reassigned to the next reply. Ownership: the process that owns the socket records the
-summary — the gateway for the worker path, `stream_deepgram`/`BrowserVoiceIO` for the local path — so
-an observation is recorded once. Absent summary is recorded as missing data
-(`voice.playback.summaries{status="missing"}` after a bounded wait) by the same owner.
+counted, never reassigned to the next reply. Ownership: everything that arrives at the socket is parsed
+and recorded by `stream_deepgram` (through `InternalVoiceIO` on the worker path and `BrowserVoiceIO`
+on the local path), so an observation is recorded once; the gateway relays only and records nothing.
+Absent summary is recorded as missing data (`voice.playback.summaries{status="missing"}` after a
+bounded wait) by that same recorder. That wait runs only for a player-backed transport (the browser,
+or the worker hop relaying it); a carrier stream or a legacy client has no summary to report, so it
+closes without a wait and records nothing as missing.
 
 Player changes: count underruns (count + duration) on both worklet and buffer paths; record queue
 depth at drain; measure the `performance.now()`↔`AudioContext.currentTime` offset at start and set
@@ -419,7 +422,7 @@ latency is a documented procedure, measured separately from browser playback.
 | Metrics transport to the PR 4 dashboard | The Collector's metrics pipeline gets a `prometheus`/`prometheusremotewrite` exporter in the `dashboards` profile; Prometheus scrapes it. App `/metrics` stays request-only. Metrics are not duplicated. |
 | JSON logging blast radius | **Decided: root-wide JSON** with exception type only and migrated voice call sites. |
 | What `find_spec("pipecat")` gates | Only Pipecat bridge/pipeline spans. `stream_deepgram` stage spans are unconditional (it does not import Pipecat). |
-| Who records playback summaries, and does a late summary survive the gateway id window? | The socket-owning process records (gateway for worker path, `stream_deepgram`/`BrowserVoiceIO` for local). The gateway known-id window is widened by one with a bounded grace; late summaries attach to the active/recently completed reply and are never reassigned. |
+| Who records playback summaries, and does a late summary survive the gateway id window? | `stream_deepgram` records every accepted or missing summary on both paths (`InternalVoiceIO` for the worker hop, `BrowserVoiceIO` locally); the gateway only relays, so nothing is double counted. The gateway known-id window is widened by one with a bounded grace; late summaries attach to the active/recently completed reply and are never reassigned. |
 | Admission retries | One parent `voice.gateway.admission` span; one child attempt span per candidate with `attempt`; the admission context is injected on every attempt; terminal session outcome counted once, reconnect attempts counted separately. |
 
 ## What is left to the builder

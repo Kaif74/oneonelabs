@@ -448,7 +448,15 @@ async def stream_deepgram(
     active_turn_id: str | None = None
     last_provider_eos_at: float | None = None
     session_ref_value = telemetry.session_ref(session_id)
-    run_events = turn_runner or partial(turn_events, cancellable_llm=True)
+    # Every stage metric carries the transport it came from, so the dashboard's
+    # channel/execution_mode selectors can slice one transport at a time.
+    metric_labels = {"channel": channel, "execution_mode": execution_mode}
+    run_events = turn_runner or partial(
+        turn_events,
+        cancellable_llm=True,
+        channel=channel,
+        execution_mode=execution_mode,
+    )
     # Replies are tagged with a generation so a client can drop packets from a
     # stopped reply; the counter advances on every interruption. Every spoken
     # reply (including the greeting) also owns an opaque playback_id used to
@@ -551,7 +559,9 @@ async def stream_deepgram(
         """
 
         if transcript_is_echo(text):
-            voice_metrics.increment("voice.echo.suppressed", reason="reply_echo")
+            voice_metrics.increment(
+                "voice.echo.suppressed", reason="reply_echo", **metric_labels
+            )
             return True
         return False
 
@@ -570,7 +580,12 @@ async def stream_deepgram(
                 sent_at = time.monotonic()
                 # Open the span once per reply, not once per 32 KB chunk.
                 if first_send:
-                    with telemetry.span("voice.media.send", playback_id=reply.playback_id):
+                    with telemetry.span(
+                        "voice.media.send",
+                        playback_id=reply.playback_id,
+                        channel=channel,
+                        execution_mode=execution_mode,
+                    ):
                         await asyncio.wait_for(io.send_bytes(data), timeout=5)
                 else:
                     await asyncio.wait_for(io.send_bytes(data), timeout=5)
@@ -580,6 +595,7 @@ async def stream_deepgram(
                         voice_metrics.record_duration(
                             "voice.media.first_send.duration",
                             sent_at - reply.first_pcm_at,
+                            **metric_labels,
                         )
                     if reply.provider_eos_at is not None:
                         # Proxy: provider end-of-turn -> first audio sent. Its
@@ -588,6 +604,7 @@ async def stream_deepgram(
                         voice_metrics.record_duration(
                             "voice.turn.provider_eos_to_first_audio.duration",
                             sent_at - reply.provider_eos_at,
+                            **metric_labels,
                         )
 
     headers = {"Authorization": f"Token {config['key']}"}
@@ -671,7 +688,9 @@ async def stream_deepgram(
                     session_data.result(),
                 )
                 voice_metrics.record_duration(
-                    "voice.stt.connect.duration", time.monotonic() - connect_started
+                    "voice.stt.connect.duration",
+                    time.monotonic() - connect_started,
+                    **metric_labels,
                 )
             ready_event = {
                 "type": "audio.ready",
@@ -797,6 +816,7 @@ async def stream_deepgram(
                     voice_metrics.increment(
                         "voice.interruptions",
                         decision=interruption_decision_label(source),
+                        **metric_labels,
                     )
                 return True
 
@@ -981,11 +1001,13 @@ async def stream_deepgram(
                             voice_metrics.record_duration(
                                 "voice.stt.endpoint.duration",
                                 admitted_at - word_seen_at,
+                                **metric_labels,
                             )
                         # Proxy: provider end-of-turn event -> turn admitted.
                         voice_metrics.record_duration(
                             "voice.stt.utterance_end.delay",
                             admitted_at - eos_event_at,
+                            **metric_labels,
                         )
                     if not interim_barge_in:
                         await interrupt(source="caller_final")
@@ -1006,7 +1028,10 @@ async def stream_deepgram(
                     if flux_stt:
                         if kind in {"Error", "FatalError"}:
                             voice_metrics.increment(
-                                "voice.provider.errors", provider="deepgram", stage="stt"
+                                "voice.provider.errors",
+                                provider="deepgram",
+                                stage="stt",
+                                **metric_labels,
                             )
                             raise RuntimeError("Speech recognition failed")
                         if kind == "TurnInfo":
@@ -1088,7 +1113,10 @@ async def stream_deepgram(
                             await finish_nova_utterance(eos_event_at=time.monotonic())
                     elif kind == "Error":
                         voice_metrics.increment(
-                            "voice.provider.errors", provider="deepgram", stage="stt"
+                            "voice.provider.errors",
+                            provider="deepgram",
+                            stage="stt",
+                            **metric_labels,
                         )
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")
@@ -1117,6 +1145,7 @@ async def stream_deepgram(
                                     voice_metrics.record_duration(
                                         "voice.tts.first_pcm.duration",
                                         first_pcm_at - current_reply.tts_request_at,
+                                        **metric_labels,
                                     )
                                 current_reply.first_pcm_at = first_pcm_at
                                 current_reply.first_pcm_recorded = True
@@ -1130,7 +1159,9 @@ async def stream_deepgram(
                                         duration_ms=round(start_seconds * 1000),
                                     )
                                     voice_metrics.record_duration(
-                                        "voice.turn.start_to_first_audio", start_seconds
+                                        "voice.turn.start_to_first_audio",
+                                        start_seconds,
+                                        **metric_labels,
                                     )
                                 started = {
                                     "type": "audio.started",
@@ -1187,7 +1218,10 @@ async def stream_deepgram(
                         interrupt_done.set()
                     elif kind == "Error":
                         voice_metrics.increment(
-                            "voice.provider.errors", provider="deepgram", stage="tts"
+                            "voice.provider.errors",
+                            provider="deepgram",
+                            stage="tts",
+                            **metric_labels,
                         )
                         raise RuntimeError("Speech synthesis failed")
                     elif kind == "Warning" and aura and "flush" in raw.lower():
@@ -1289,9 +1323,13 @@ async def stream_deepgram(
                                         telemetry.log_event(
                                             "voice.llm.first_delta",
                                             duration_ms=round(delta_seconds * 1000),
+                                            session_ref=session_ref_value,
+                                            turn_id=turn_id,
                                         )
                                         voice_metrics.record_duration(
-                                            "voice.llm.first_delta.duration", delta_seconds
+                                            "voice.llm.first_delta.duration",
+                                            delta_seconds,
+                                            **metric_labels,
                                         )
                                     await speak(spoken_reply.push(piece))
                                 terminal = (
@@ -1312,24 +1350,40 @@ async def stream_deepgram(
                                     telemetry.log_event(
                                         "voice.llm.complete",
                                         duration_ms=round(float(took_ms)),
+                                        session_ref=session_ref_value,
+                                        turn_id=turn_id,
                                     )
                                     voice_metrics.record_duration(
                                         "voice.llm.complete.duration",
                                         float(took_ms) / 1000.0,
+                                        **metric_labels,
                                     )
-                                    await flush_tts(terminal=terminal)
+                                    # One TTS stage span per reply: the flush
+                                    # covers the remaining synthesis and the
+                                    # terminal boundary, closing on every path.
+                                    with telemetry.span(
+                                        "voice.tts",
+                                        session_ref=session_ref_value,
+                                        turn_id=turn_id,
+                                        channel=channel,
+                                        execution_mode=execution_mode,
+                                    ):
+                                        await flush_tts(terminal=terminal)
                                     # The model stream is finished; end the turn now
                                     # so a later caller turn never sees it running.
                                     break
                                 if event["type"] == "error":
+                                    # The runtime bridge counts the provider
+                                    # error; the turn must not then be recorded
+                                    # as a completion.
                                     await interrupt()
-                                    break
+                                    return False
                                 pending = asyncio.ensure_future(stream.__anext__())
                         finally:
                             if not pending.done():
                                 pending.cancel()
                             await asyncio.gather(pending, return_exceptions=True)
-                return turn_id
+                return True
 
             async def run_turn(text):
                 # One root trace per turn, linked to the gateway admission
@@ -1342,11 +1396,13 @@ async def stream_deepgram(
                     channel=channel,
                     execution_mode=execution_mode,
                 ) as turn_span:
-                    voice_metrics.increment("voice.turn.attempts")
+                    voice_metrics.increment("voice.turn.attempts", **metric_labels)
                     outcome = None
                     try:
-                        await run_turn_body(text)
-                        outcome = "completion"
+                        if not await run_turn_body(text):
+                            outcome = "failure"
+                        else:
+                            outcome = "completion"
                     except (asyncio.CancelledError, TurnCancelled):
                         outcome = "cancellation"
                         raise
@@ -1363,7 +1419,9 @@ async def stream_deepgram(
                         outcome = outcome or "failure"
                         turn_span.set_attribute("turn_id", active_turn_id)
                         turn_span.set_attribute("outcome", outcome)
-                        voice_metrics.increment(f"voice.turn.{_OUTCOME_COUNTER[outcome]}")
+                        voice_metrics.increment(
+                            f"voice.turn.{_OUTCOME_COUNTER[outcome]}", **metric_labels
+                        )
                         telemetry.log_event(
                             f"voice.turn.{_OUTCOME_EVENT[outcome]}",
                             turn_id=active_turn_id,

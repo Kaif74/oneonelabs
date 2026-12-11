@@ -20,6 +20,7 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -733,7 +734,11 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
             config,
             guard=guard,
             worker_id=state.worker_id,
-            turn_runner=pipecat_turn_events,
+            turn_runner=partial(
+                pipecat_turn_events,
+                channel=channel,
+                execution_mode="worker",
+            ),
             idle_timeout_seconds=settings.voice_worker_idle_timeout_seconds,
             channel=channel,
             execution_mode="worker",

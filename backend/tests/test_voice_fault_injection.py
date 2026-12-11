@@ -11,6 +11,7 @@ from test_voice_turn_state import _finished_reply, _start_turn, voice_session
 from voice_metrics_fixture import (
     counter_value,
     enable_voice_telemetry,
+    histogram_count,
     histogram_sum,
 )
 
@@ -112,6 +113,25 @@ def test_injected_relay_failure_shows_in_gateway_stage(monkeypatch):
     )
     # Admission succeeded; the retries are not counted as extra admissions.
     assert counter_value(reader, "voice.worker.admissions", outcome="admitted") == 1
+
+
+def test_injected_llm_failure_is_a_failure_and_never_a_completion(monkeypatch):
+    _exporter, reader = enable_voice_telemetry()
+
+    async def failing(_engine, _session, _workspace, text, **_options):
+        yield {"type": "error", "detail": "provider down"}
+
+    async def run():
+        async with voice_session(monkeypatch, turn_runner=failing) as (fake, io):
+            await _start_turn(io)
+            await io.wait_until(
+                lambda: counter_value(reader, "voice.turn.failures") == 1,
+                label="turn failure",
+            )
+
+    asyncio.run(run())
+    assert counter_value(reader, "voice.turn.failures") == 1
+    assert counter_value(reader, "voice.turn.completions") == 0
 
 
 def test_cancelled_reply_is_not_completed_and_keeps_its_playback_id(monkeypatch):
@@ -242,10 +262,37 @@ def _worker_stage_names(monkeypatch) -> set[str]:
 def test_stage_names_match_across_local_and_worker_paths(monkeypatch):
     local = _local_stage_names(monkeypatch)
     worker = _worker_stage_names(monkeypatch)
-    assert local | worker == {
-        "voice.stt",
-        "voice.llm",
-        "voice.tts",
-        "voice.media.send",
-        "voice.turn",
-    }
+    shared_stages = {"voice.stt", "voice.llm", "voice.tts"}
+    # The fallback local pipeline owns the three audio stages only.
+    assert shared_stages <= local
+    # The shared Deepgram transport emits every stage that the acceptance
+    # criterion names, including the media send and the per-turn root span.
+    assert shared_stages | {"voice.media.send", "voice.turn"} <= worker
+
+
+def test_stage_metrics_carry_the_transport_labels(monkeypatch):
+    _exporter, reader = enable_voice_telemetry()
+
+    import test_voice_turn_state as turn_state
+
+    from app.deepgram_audio import stream_deepgram
+
+    monkeypatch.setattr(
+        turn_state,
+        "stream_deepgram",
+        functools.partial(
+            stream_deepgram, channel="worker_preview", execution_mode="worker"
+        ),
+    )
+
+    async def run():
+        async with voice_session(monkeypatch, stt_model="nova-3") as (fake, io):
+            await _start_turn(io)
+            await _finished_reply(io, 0)
+
+    asyncio.run(run())
+    labeled = {"channel": "worker_preview", "execution_mode": "worker"}
+    assert histogram_count(reader, "voice.media.first_send.duration", **labeled) == 1
+    assert counter_value(reader, "voice.turn.completions", **labeled) == 1
+    # No unlabeled series leaks into the same instrument.
+    assert histogram_count(reader, "voice.media.first_send.duration") == 1

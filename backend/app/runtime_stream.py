@@ -28,6 +28,8 @@ async def turn_events(
     guard=None,
     cancellable_llm: bool = False,
     delivery_note: str | None = None,
+    channel: str | None = None,
+    execution_mode: str | None = None,
 ) -> AsyncIterator[dict]:
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
@@ -75,6 +77,14 @@ async def turn_events(
 
     def run():
         token = voice_llm_request.set(request_completion if cancellable_llm else None)
+        transport_labels = {
+            key: value
+            for key, value in {
+                "channel": channel,
+                "execution_mode": execution_mode,
+            }.items()
+            if value is not None
+        }
         try:
             with TenantSession(engine, workspace_id=workspace_id) as session:
                 if cancellable_llm:
@@ -83,7 +93,11 @@ async def turn_events(
                     session.info["voice_delivery_note"] = delivery_note
                 if guard is not None:
                     session.info["voice_fence"] = guard
-                with span("voice.llm", session_ref=session_ref(session_id)):
+                with span(
+                    "voice.llm",
+                    session_ref=session_ref(session_id),
+                    **transport_labels,
+                ):
                     runtime = resolve_runtime(session, session_id)
                     agent = resolve_agent(session, runtime.agent_id)
                     reply = process_message(
@@ -99,7 +113,12 @@ async def turn_events(
             pass
         except Exception:
             if not cancelled.is_set():
-                voice_metrics.increment("voice.provider.errors", provider="llm", stage="llm")
+                voice_metrics.increment(
+                    "voice.provider.errors",
+                    provider="llm",
+                    stage="llm",
+                    **transport_labels,
+                )
                 log_event(
                     "voice.turn.failed",
                     severity="ERROR",

@@ -543,7 +543,11 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
     # ``LocalAudioPipeline``, so these spans carry the shared stage names and
     # wall time without claiming exact provider internals.
     async def _stage(name: str, awaitable) -> None:
-        with span(name):
+        with span(
+            name,
+            channel="browser",
+            execution_mode="local",
+        ):
             await awaitable
 
     async def _stt(audio: bytes) -> None:
@@ -558,7 +562,13 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
     try:
         await pipeline.start()
     except Exception as exc:  # noqa: BLE001 - startup failures are reported to the client
-        voice_metrics.increment("voice.provider.errors", provider="local", stage="stt")
+        voice_metrics.increment(
+            "voice.provider.errors",
+            provider="local",
+            stage="stt",
+            channel="browser",
+            execution_mode="local",
+        )
         await emit({"type": "error", "detail": f"Audio pipeline failed to start: {exc}"})
         await _close_browser_socket(websocket, 1011)
         return

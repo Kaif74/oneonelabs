@@ -79,7 +79,15 @@ class RuntimeEventSink(FrameProcessor):
 
 
 async def pipecat_turn_events(
-    engine, session_id, workspace_id, text, *, guard, delivery_note=None
+    engine,
+    session_id,
+    workspace_id,
+    text,
+    *,
+    guard,
+    delivery_note=None,
+    channel: str | None = None,
+    execution_mode: str | None = None,
 ):
     queue = asyncio.Queue(maxsize=32)
     worker = PipelineWorker(
@@ -103,8 +111,16 @@ async def pipecat_turn_events(
     )
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
     bridge_started = time.monotonic()
+    bridge_labels = {
+        key: value
+        for key, value in {
+            "channel": channel,
+            "execution_mode": execution_mode,
+        }.items()
+        if value is not None
+    }
     # Manual bridge span only: Pipecat's native tracing is never enabled.
-    with telemetry.span("voice.pipecat.bridge"):
+    with telemetry.span("voice.pipecat.bridge", **bridge_labels):
         task = None
         pending = None
         try:
@@ -143,5 +159,7 @@ async def pipecat_turn_events(
                 await asyncio.gather(task, return_exceptions=True)
             await runner.cleanup()
             voice_metrics.record_duration(
-                "voice.pipecat.bridge.duration", time.monotonic() - bridge_started
+                "voice.pipecat.bridge.duration",
+                time.monotonic() - bridge_started,
+                **bridge_labels,
             )

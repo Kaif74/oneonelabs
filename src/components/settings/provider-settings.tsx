@@ -104,6 +104,8 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
   const loading = !data && !loadFailed;
   const [bindingLoading, setBindingLoading] = React.useState(false);
   const [error, setError] = React.useState("");
+  const canAddConnection = providerCatalog &&
+    (providerCatalog.allow_custom || providerCatalog.providers.length > 0);
   const selectedEntry = providerCatalog?.providers.find((entry) => entry.id === provider);
   const modelCatalogProvider = modelCatalogProviderFor(selectedEntry);
   // Custom providers and generic allowlisted hosts need an editable endpoint;
@@ -136,7 +138,6 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
     void getProviderCatalog()
       .then((next) => {
         if (!current) return;
-        setProviderCatalog(next);
         // Without a custom option the "custom" default cannot render; fall back
         // to the first offered provider instead of leaving the select blank.
         const first = next.providers[0];
@@ -145,6 +146,7 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
           setKind(first.kind);
           setEndpoint(first.endpoint);
         }
+        setProviderCatalog(next);
       })
       .catch(() => { if (current) setProviderCatalog({ providers: [], allow_custom: true }); });
     return () => { current = false; };
@@ -264,7 +266,11 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
             <Button type="button" variant="outline" onClick={() => { setRotating(""); setRotationKey(""); }}>Cancel</Button>
           </form>}
         </div>)}
-        <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => {
+        {!providerCatalog && <p role="status" className="text-xs text-muted-foreground">Loading providers…</p>}
+        {providerCatalog && !canAddConnection && (
+          <p className="text-xs text-muted-foreground">No providers are enabled for this deployment.</p>
+        )}
+        {canAddConnection && <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => {
           e.preventDefault();
           if (!data) return;
           void perform(async () => {
@@ -276,14 +282,12 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
         }}>
           <label className="space-y-1 text-xs">Connection name<Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
           <label className="space-y-1 text-xs">Provider type
-            <select className={selectClass} value={provider} disabled={catalogBusy || !providerCatalog}
+            <select className={selectClass} value={provider} disabled={catalogBusy}
               onChange={(event) => selectProvider(event.target.value)}>
-              {providerCatalog ? <>
-                {providerCatalog.allow_custom && <option value="custom">Custom provider</option>}
-                {providerCatalog.providers.map((entry) => (
-                  <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind})</option>
-                ))}
-              </> : <option value={provider} disabled>Loading providers…</option>}
+              {providerCatalog.allow_custom && <option value="custom">Custom provider</option>}
+              {providerCatalog.providers.map((entry) => (
+                <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind})</option>
+              ))}
             </select>
           </label>
           {showEndpoint && (
@@ -329,11 +333,11 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
               onChange={setVoice} options={catalog?.tts ?? []} disabled={!catalog || catalogBusy} />}
           </>}
           <div className="sm:col-span-2">
-            <Button type="submit" disabled={busy || !data || !providerCatalog || catalogBusy || !model || (kind === "speech" && !voice)}>
+            <Button type="submit" disabled={busy || !data || catalogBusy || !model || (kind === "speech" && !voice)}>
               Save connection
             </Button>
           </div>
-        </form>
+        </form>}
         <p className="text-xs text-muted-foreground">An agent’s voice override takes precedence over the speech connection’s default. Model changes apply to new previews. Publish a new release to apply them to live agents.</p>
       </CardContent>
     </Card>

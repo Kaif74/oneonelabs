@@ -81,6 +81,21 @@ def test_allow_any_host_offers_every_known_provider():
     assert next(e for e in catalog_for(settings) if e["id"] == "deepgram")["kind"] == "speech"
 
 
+def test_catalog_keeps_presets_while_removing_retired_model_suggestions():
+    settings = Settings(
+        provider_allowed_hosts=[
+            "api.anthropic.com", "generativelanguage.googleapis.com", "api.deepseek.com",
+        ],
+        provider_allow_any_host=False,
+    )
+    entries = {entry["id"]: entry["models"] for entry in catalog_for(settings)}
+    assert entries == {
+        "anthropic": ["claude-sonnet-5-5", "claude-haiku-5-5"],
+        "gemini": ["gemini-4-hydrogen"],
+        "deepseek": [],
+    }
+
+
 def test_catalog_endpoint_shape(client, monkeypatch):
     response = client.get("/api/v1/provider-connections/catalog")
     assert response.status_code == 200

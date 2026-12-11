@@ -52,13 +52,13 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
         "anthropic",
         "Anthropic",
         "https://api.anthropic.com/v1",
-        models=("claude-sonnet-4-5", "claude-haiku-4-5"),
+        models=("claude-sonnet-5-5", "claude-haiku-5-5"),
     ),
     _known(
         "gemini",
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
-        models=("gemini-2.5-flash", "gemini-2.5-pro"),
+        models=("gemini-4-hydrogen",),
     ),
     _known(
         "groq",
@@ -72,12 +72,9 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
         "https://openrouter.ai/api/v1",
         models=("openai/gpt-4o-mini",),
     ),
-    _known(
-        "deepseek",
-        "DeepSeek",
-        "https://api.deepseek.com/v1",
-        models=("deepseek-chat", "deepseek-reasoner"),
-    ),
+    # Current DeepSeek models default to thinking mode, whose tool calls require
+    # reasoning content to be returned on follow-up requests.
+    _known("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
     _known(
         "mistral",
         "Mistral AI",

@@ -3,14 +3,14 @@
 import asyncio
 import functools
 
+import test_voice_turn_state as turn_state
 from opentelemetry import trace
 from opentelemetry.trace import Link
+from test_voice_turn_state import _finished_reply, _start_turn, voice_session
+from voice_metrics_fixture import counter_value, enable_voice_telemetry
 
-import test_voice_turn_state as turn_state
 from app import telemetry
 from app.deepgram_audio import stream_deepgram
-from test_voice_turn_state import _finished_reply, _start_turn, voice_session
-from voice_metrics_fixture import enable_voice_telemetry, counter_value
 
 
 def test_completed_turn_records_exactly_one_completion(monkeypatch):

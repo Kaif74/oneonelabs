@@ -2,8 +2,9 @@
 
 import asyncio
 
+from voice_metrics_fixture import counter_value, enable_voice_telemetry
+
 from app import telemetry
-from voice_metrics_fixture import enable_voice_telemetry, counter_value
 
 
 class _NullCtx:

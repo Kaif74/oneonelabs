@@ -1,7 +1,7 @@
 import asyncio
 
 from test_voice_turn_state import _finished_reply, _start_turn, voice_session
-from voice_metrics_fixture import enable_voice_telemetry, counter_value
+from voice_metrics_fixture import counter_value, enable_voice_telemetry
 
 
 def test_manual_stop_counts_an_explicit_request_interruption(monkeypatch):

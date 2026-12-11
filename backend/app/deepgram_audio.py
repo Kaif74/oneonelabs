@@ -26,7 +26,7 @@ from anyio import CancelScope
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
 
-from app import voice_metrics, voice_playback_metrics
+from app import telemetry, voice_metrics, voice_playback_metrics
 from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.execution_config import execution_config
@@ -38,7 +38,6 @@ from app.runtime_stream import TurnCancelled, turn_events
 from app.security import decrypt_secret
 from app.silero_vad import build_silero_gate
 from app.speech_text import StreamingSpeechText, speech_text
-from app import telemetry, voice_metrics
 from app.telemetry import Context, Link, session_ref
 from app.voice_barge_in import delivery_note, interruption_decision_label
 from app.voice_ownership import VoiceOwnershipLost
@@ -730,7 +729,9 @@ async def stream_deepgram(
                 if terminal:
                     terminal_flush_sent.set()
 
-            async def interrupt(request_id: str | None = None, *, source: str | None = None) -> bool:
+            async def interrupt(
+                request_id: str | None = None, *, source: str | None = None
+            ) -> bool:
                 nonlocal suppress_audio, speaking, reply_generation
                 nonlocal terminal_playback_stopped
                 nonlocal interrupted_reply, interruption_time
@@ -1004,6 +1005,9 @@ async def stream_deepgram(
                     kind = event.get("type")
                     if flux_stt:
                         if kind in {"Error", "FatalError"}:
+                            voice_metrics.increment(
+                                "voice.provider.errors", provider="deepgram", stage="stt"
+                            )
                             raise RuntimeError("Speech recognition failed")
                         if kind == "TurnInfo":
                             text = event.get("transcript")
@@ -1083,6 +1087,9 @@ async def stream_deepgram(
                         if segments or nova_pending_end >= 0:
                             await finish_nova_utterance(eos_event_at=time.monotonic())
                     elif kind == "Error":
+                        voice_metrics.increment(
+                            "voice.provider.errors", provider="deepgram", stage="stt"
+                        )
                         raise RuntimeError("Speech recognition failed")
                 raise RuntimeError("Speech recognition disconnected")
 
@@ -1179,6 +1186,9 @@ async def stream_deepgram(
                         await announce_audio_completed(cancelled=True)
                         interrupt_done.set()
                     elif kind == "Error":
+                        voice_metrics.increment(
+                            "voice.provider.errors", provider="deepgram", stage="tts"
+                        )
                         raise RuntimeError("Speech synthesis failed")
                     elif kind == "Warning" and aura and "flush" in raw.lower():
                         raise RuntimeError("Speech synthesis flush rejected")

@@ -4,9 +4,10 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-from app import telemetry
 from test_voice_admission_tracing import FakeSocket, _claims
 from voice_metrics_fixture import counter_value, enable_voice_telemetry
+
+from app import telemetry
 
 
 class _StaleSocket:

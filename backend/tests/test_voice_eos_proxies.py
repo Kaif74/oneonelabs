@@ -17,8 +17,16 @@ def test_injected_endpoint_and_eos_delays_are_exposed(monkeypatch):
             fake.push_stt({"type": "Results", "is_final": False,
                            "channel": {"alternatives": [{"transcript": "when does"}]}})
             await asyncio.sleep(0.05)
-            fake.push_stt({"type": "Results", "is_final": True, "speech_final": True,
-                           "channel": {"alternatives": [{"transcript": "when does the pool close"}]}})
+            fake.push_stt(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "speech_final": True,
+                    "channel": {
+                        "alternatives": [{"transcript": "when does the pool close"}]
+                    },
+                }
+            )
             await _finished_reply(io, 0)
 
     asyncio.run(run())

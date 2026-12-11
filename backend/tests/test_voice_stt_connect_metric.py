@@ -2,9 +2,10 @@
 
 import asyncio
 
-from app import telemetry
 from test_voice_turn_state import voice_session
 from voice_metrics_fixture import enable_voice_telemetry, histogram_count
+
+from app import telemetry
 
 
 def test_stt_connect_duration_is_recorded_and_the_span_closes(monkeypatch):

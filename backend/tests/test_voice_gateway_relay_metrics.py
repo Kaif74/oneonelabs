@@ -2,9 +2,10 @@
 
 import asyncio
 
-from app.core.config import get_settings
 from test_voice_gateway_tracing import FakeBrowser
 from voice_metrics_fixture import counter_value, enable_voice_telemetry
+
+from app.core.config import get_settings
 
 
 def test_handshake_header_carries_a_bounded_channel(monkeypatch):
@@ -45,11 +46,9 @@ class _Admission:
     url = "ws://unused"
 
 
-def test_retried_relay_attempts_count_reconnects(monkeypatch):
+def _install_failing_relay(monkeypatch):
     monkeypatch.setenv("ONEONE_VOICE_WORKER_SECRET", "test-voice-secret")
     get_settings.cache_clear()
-    _exporter, reader = enable_voice_telemetry()
-
     monkeypatch.setattr(
         "app.voice_gateway.list_workers", lambda **kw: [_Worker(), _Second()]
     )
@@ -66,9 +65,17 @@ def test_retried_relay_attempts_count_reconnects(monkeypatch):
 
     monkeypatch.setattr("app.voice_gateway.connect", connect)
 
+
+async def _drive_failing_relay(monkeypatch):
     from app.voice_gateway import relay_voice_session
 
-    asyncio.run(relay_voice_session(FakeBrowser(), None, "s1", "ws1"))
+    _install_failing_relay(monkeypatch)
+    await relay_voice_session(FakeBrowser(), None, "s1", "ws1")
+
+
+def test_retried_relay_attempts_count_reconnects(monkeypatch):
+    _exporter, reader = enable_voice_telemetry()
+    asyncio.run(_drive_failing_relay(monkeypatch))
     assert (
         counter_value(reader, "voice.relay.reconnects", outcome="connect_failed") >= 1
     )

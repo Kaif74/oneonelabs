@@ -3,9 +3,10 @@
 import asyncio
 import json
 
-from app import telemetry
 from test_voice_turn_state import _finished_reply, _start_turn, voice_session
 from voice_metrics_fixture import enable_voice_telemetry, histogram_count, histogram_sum
+
+from app import telemetry
 
 
 def test_tts_first_pcm_is_measured_from_the_speak_request(monkeypatch):

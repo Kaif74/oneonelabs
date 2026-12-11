@@ -3,10 +3,10 @@
 import asyncio
 
 import pytest
-
-from app import telemetry
 from test_voice_turn_state import _finished_reply, _start_turn, voice_session
 from voice_metrics_fixture import enable_voice_telemetry, histogram_count, histogram_sum
+
+from app import telemetry
 
 
 def test_llm_stage_records_first_delta_and_complete(monkeypatch):

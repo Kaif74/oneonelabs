@@ -3,9 +3,9 @@
 import asyncio
 
 import pytest
+from voice_metrics_fixture import enable_voice_telemetry, histogram_count
 
 from app import telemetry
-from voice_metrics_fixture import enable_voice_telemetry, histogram_count
 
 pytest.importorskip("pipecat")
 

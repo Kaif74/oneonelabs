@@ -1,8 +1,12 @@
 import pytest
+from voice_metrics_fixture import (
+    counter_value,
+    enable_voice_telemetry,
+    histogram_count,
+    histogram_sum,
+)
 
 from app import telemetry, voice_metrics
-from app.core.config import Settings
-from voice_metrics_fixture import enable_voice_telemetry, histogram_count, histogram_sum, counter_value
 
 
 def test_histograms_are_seconds_with_the_1_2_bucket():

@@ -1156,80 +1156,94 @@ async def stream_deepgram(
                     "type": "transcript.user", "text": text, "final": True, "turn_id": turn_id,
                 })
                 await emit({"type": "assistant.started", "turn_id": turn_id})
-                async with aclosing(
-                    run_events(
-                        engine,
-                        session_id,
-                        workspace_id,
-                        text,
-                        guard=guard,
-                        delivery_note=note,
-                    )
-                ) as events:
-                    # Keep exactly one model read pending. While the model stalls,
-                    # release safe phrases once Track D's deadline for the current
-                    # hold expires so the caller hears useful speech before the
-                    # reply completes. Request the next read only after processing
-                    # the current event so the loop matches ``async for`` timing.
-                    stream = events.__aiter__()
-                    pending = asyncio.ensure_future(stream.__anext__())
-                    try:
-                        while True:
-                            deadline = spoken_reply.deadline
-                            timeout = (
-                                None
-                                if deadline is None
-                                else max(0.0, deadline - time.monotonic())
-                            )
-                            done, _ = await asyncio.wait({pending}, timeout=timeout)
-                            if pending not in done:
-                                phrase = spoken_reply.release_due()
-                                if phrase:
-                                    await speak(phrase)
-                                continue
-                            try:
-                                event = pending.result()
-                            except StopAsyncIteration:
-                                break
-                            if event["type"] in {"assistant.delta", "assistant.completed"}:
-                                event = {**event, "turn_id": turn_id}
-                            if event["type"] == "assistant.delta" and not suppress_audio:
-                                piece = str(event.get("text", ""))
-                                if first_delta_at is None:
-                                    first_delta_at = time.monotonic()
-                                    logger.info(
-                                        "voice turn first delta ms=%.0f session=%s",
-                                        (first_delta_at - started_at) * 1000,
-                                        session_id,
-                                    )
-                                await speak(spoken_reply.push(piece))
-                            terminal = (
-                                event["type"] == "assistant.completed"
-                                and event.get("session_status") == "ended"
-                            )
-                            if terminal:
-                                terminal_reply.set()
-                            if event["type"] == "assistant.completed":
-                                await speak(spoken_reply.finish())
-                            await emit(event)
-                            if event["type"] == "assistant.completed":
-                                logger.info(
-                                    "voice turn llm complete ms=%.0f session=%s",
-                                    (time.monotonic() - started_at) * 1000,
-                                    session_id,
+                with telemetry.span(
+                    "voice.llm", session_ref=session_ref_value, turn_id=turn_id
+                ):
+                    async with aclosing(
+                        run_events(
+                            engine,
+                            session_id,
+                            workspace_id,
+                            text,
+                            guard=guard,
+                            delivery_note=note,
+                        )
+                    ) as events:
+                        # Keep exactly one model read pending. While the model stalls,
+                        # release safe phrases once Track D's deadline for the current
+                        # hold expires so the caller hears useful speech before the
+                        # reply completes. Request the next read only after processing
+                        # the current event so the loop matches ``async for`` timing.
+                        stream = events.__aiter__()
+                        pending = asyncio.ensure_future(stream.__anext__())
+                        try:
+                            while True:
+                                deadline = spoken_reply.deadline
+                                timeout = (
+                                    None
+                                    if deadline is None
+                                    else max(0.0, deadline - time.monotonic())
                                 )
-                                await flush_tts(terminal=terminal)
-                                # The model stream is finished; end the turn now so
-                                # a later caller turn never sees it as still running.
-                                break
-                            if event["type"] == "error":
-                                await interrupt()
-                                break
-                            pending = asyncio.ensure_future(stream.__anext__())
-                    finally:
-                        if not pending.done():
-                            pending.cancel()
-                        await asyncio.gather(pending, return_exceptions=True)
+                                done, _ = await asyncio.wait({pending}, timeout=timeout)
+                                if pending not in done:
+                                    phrase = spoken_reply.release_due()
+                                    if phrase:
+                                        await speak(phrase)
+                                    continue
+                                try:
+                                    event = pending.result()
+                                except StopAsyncIteration:
+                                    break
+                                if event["type"] in {"assistant.delta", "assistant.completed"}:
+                                    event = {**event, "turn_id": turn_id}
+                                if event["type"] == "assistant.delta" and not suppress_audio:
+                                    piece = str(event.get("text", ""))
+                                    if first_delta_at is None:
+                                        first_delta_at = time.monotonic()
+                                        delta_seconds = first_delta_at - started_at
+                                        telemetry.log_event(
+                                            "voice.llm.first_delta",
+                                            duration_ms=round(delta_seconds * 1000),
+                                        )
+                                        voice_metrics.record_duration(
+                                            "voice.llm.first_delta.duration", delta_seconds
+                                        )
+                                    await speak(spoken_reply.push(piece))
+                                terminal = (
+                                    event["type"] == "assistant.completed"
+                                    and event.get("session_status") == "ended"
+                                )
+                                if terminal:
+                                    terminal_reply.set()
+                                if event["type"] == "assistant.completed":
+                                    await speak(spoken_reply.finish())
+                                await emit(event)
+                                if event["type"] == "assistant.completed":
+                                    took_ms = event.get("took_ms")
+                                    if isinstance(took_ms, bool) or not isinstance(
+                                        took_ms, (int, float)
+                                    ):
+                                        took_ms = (time.monotonic() - started_at) * 1000
+                                    telemetry.log_event(
+                                        "voice.llm.complete",
+                                        duration_ms=round(float(took_ms)),
+                                    )
+                                    voice_metrics.record_duration(
+                                        "voice.llm.complete.duration",
+                                        float(took_ms) / 1000.0,
+                                    )
+                                    await flush_tts(terminal=terminal)
+                                    # The model stream is finished; end the turn now
+                                    # so a later caller turn never sees it running.
+                                    break
+                                if event["type"] == "error":
+                                    await interrupt()
+                                    break
+                                pending = asyncio.ensure_future(stream.__anext__())
+                        finally:
+                            if not pending.done():
+                                pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
                 return turn_id
 
             async def run_turn(text):

@@ -20,7 +20,7 @@ Spec: `docs/superpowers/specs/2026-12-09-voice-observability-design.md` sections
 | Telemetry overhead | **<= 25 ms** additional p95 vs the disabled arm | Same harness, enabled arm minus disabled arm. |
 | Playback underruns | no material increase | Browser `playback.summary` underrun counts (enabled vs disabled). |
 | Completion failures | no material increase | `voice.turn.failures` / timeouts / cancellations. |
-| Interruption-to-silence | no material increase | `voice_interruptions_total{decision}` (no dedicated counter yet). |
+| Interruption-to-silence | no material increase | Compare p95 milliseconds from caller interruption onset to the last audible assistant sample. |
 
 ## Method
 
@@ -29,6 +29,16 @@ Run both arms **at equal concurrency**, changing only telemetry:
 - **Disabled arm:** `ONEONE_OTEL_ENDPOINT=` (empty; export off, JSON logs on).
 - **Enabled arm:** `ONEONE_OTEL_ENDPOINT=http://otel-collector:4318` with the
   `observability` profile up (and `dashboards` if you want live panels).
+
+For each arm, set the endpoint in `.env`, then use the runbook's
+[recreation command](VOICE_OBSERVABILITY_RUNBOOK.md#disable-telemetry) for
+the API and both workers. Verify all three values with `printenv` before
+sampling. Keep the Collector running across arms.
+
+Replay matching interruptions during assistant speech in both arms. Timestamp
+caller onset and assistant output on the same client clock or synchronized
+acoustic channels. Record missed stops separately. Keep the gate pending if
+either arm lacks timing data. Decision counts alone cannot measure latency.
 
 Per arm, collect:
 
@@ -64,7 +74,7 @@ prerequisites exist; record it as pending otherwise.
    (headless) and the browser/replay loop; capture p50/p95/p99, completion,
    underruns, timeouts, failures, missing summaries. Keep cold/warm and
    retrieval/tool split.
-4. Restart with `ONEONE_OTEL_ENDPOINT` set and the Collector up; repeat step 3
+4. Recreate services with `ONEONE_OTEL_ENDPOINT` set and the Collector up; repeat step 3
    identically (same concurrency, same scripts, same WAVs).
 5. Compute deltas (enabled - disabled) for each gate and fill the gate report.
 6. If telemetry is implicated in a regression, **fall back**: clear
@@ -73,11 +83,8 @@ prerequisites exist; record it as pending otherwise.
 
 ## Fallback
 
-Disable export without changing code:
-
-```bash
-ONEONE_OTEL_ENDPOINT=
-```
+Repeat the disabled arm's endpoint change, service recreation and verification
+from the [runbook](VOICE_OBSERVABILITY_RUNBOOK.md#disable-telemetry).
 
 Structured JSON logs to stdout continue, so a failed turn is still findable by
 `session_ref` / `turn_id` / `trace_id` (see the runbook).

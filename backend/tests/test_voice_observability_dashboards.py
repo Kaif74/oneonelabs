@@ -82,6 +82,19 @@ def test_traffic_sensitive_alerts_require_minimum_traffic():
     assert "otelcol_exporter" in rules["VoiceTelemetryDropped"]["expr"]
 
 
+def test_completion_fraction_preserves_sub_hertz_rates():
+    alert = _rules()["VoiceCompletionRateDrop"]["expr"]
+    attempts = "sum(rate(voice_turn_attempts_total[10m]))"
+    assert f"/ {attempts} < 0.9" in alert
+    assert f"and {attempts} >= 0.1" in alert
+
+    panel = next(p for p in _dashboard()["panels"] if p["title"] == "Turn completion rate")
+    numerator, denominator = panel["targets"][0]["expr"].split(" / ")
+    assert "voice_turn_completions_total" in numerator
+    expected = numerator.replace("voice_turn_completions_total", "voice_turn_attempts_total")
+    assert denominator == f"({expected} > 0)"
+
+
 def test_grafana_provisioning_uses_prometheus_and_folder():
     ds = yaml.safe_load(
         (ROOT / "deploy/dashboards/grafana/provisioning/datasources/prometheus.yml").read_text()
@@ -311,7 +324,18 @@ def test_dashboards_profile_is_opt_in_and_loopback_only():
     assert "127.0.0.1:3001:3000" in services["grafana"]["ports"]
     for name in ("prometheus", "grafana", "otel-collector"):
         assert ":latest" not in services[name]["image"]
-    assert "${GRAFANA_ADMIN_PASSWORD" in str(services["grafana"]["environment"])
+    grafana = services["grafana"]
+    assert grafana["environment"]["GF_SECURITY_ADMIN_PASSWORD"] == "${GRAFANA_ADMIN_PASSWORD:-}"
+    shell, flags, startup = grafana["entrypoint"]
+    assert (shell, flags) == ("/bin/sh", "-ec")
+    assert startup.index("$${GF_SECURITY_ADMIN_PASSWORD:?") < startup.index("exec /run.sh")
+
+
+def test_overlay_honors_explicitly_empty_endpoint_for_every_exporter():
+    compose = yaml.safe_load((ROOT / "docker-compose.observability.yml").read_text())
+    for name in ("backend", "voice-worker-a", "voice-worker-b"):
+        endpoint = compose["services"][name]["environment"]["ONEONE_OTEL_ENDPOINT"]
+        assert endpoint == "${ONEONE_OTEL_ENDPOINT-http://otel-collector:4318}"
 
 
 def _runbook() -> str:
@@ -325,6 +349,9 @@ def test_runbook_has_saved_searches_and_operations():
         assert key in text
     assert "jaeger" in text.lower() and "/trace/" in text
     assert "ONEONE_OTEL_ENDPOINT=" in text  # disable export
+    assert "--force-recreate backend voice-worker-a voice-worker-b" in text
+    assert "stop grafana prometheus otel-collector jaeger" in text
+    assert "--profile dashboards down" not in text
     assert "ONEONE_METRICS_TOKEN" in text  # token-protected scrape note
     assert "filelog" in text.lower()  # documented single-route option
 

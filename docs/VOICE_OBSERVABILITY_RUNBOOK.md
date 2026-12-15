@@ -14,6 +14,11 @@ contract (`voice.*` -> `voice_*`).
 Nothing starts on a plain `docker compose up`; the Collector, Jaeger,
 Prometheus, and Grafana are all behind Compose profiles.
 
+Leave `ONEONE_OTEL_ENDPOINT` unset for the overlay default
+(`http://otel-collector:4318`). Remove any empty assignment in older
+`.env` files and unset shell overrides before enabling export. Set
+`GRAFANA_ADMIN_PASSWORD` for dashboards. Only Grafana checks it at startup.
+
 Full stack (traces **and** dashboards):
 
 ```bash
@@ -54,7 +59,7 @@ Loopback URLs (all ports bind to `127.0.0.1`):
 
 The Grafana dashboard UID is `voice-observability` (folder **Voice
 Observability**). Set `GRAFANA_ADMIN_PASSWORD` before starting the `dashboards`
-profile; it is required and the profile fails closed when unset.
+profile. Grafana refuses to start if the password is missing or empty.
 
 ## Saved searches by session_ref / turn_id / trace_id
 
@@ -108,20 +113,26 @@ fire it.
 
 ## Disable telemetry
 
-Telemetry must never make a call worse. To turn export off without stopping the
-stack, clear the endpoint so the app emits no OTLP traffic:
+Drain active calls before recreating the API and workers. Set
+`ONEONE_OTEL_ENDPOINT=` in the project `.env` and clear any shell override.
+Apply the change to all three exporters. Structured JSON logs continue.
 
 ```bash
-# in .env (or the service environment)
-ONEONE_OTEL_ENDPOINT=
+unset ONEONE_OTEL_ENDPOINT
+docker compose -f docker-compose.yml -f docker-compose.observability.yml \
+  up -d --no-deps --force-recreate backend voice-worker-a voice-worker-b
 ```
 
-An empty `ONEONE_OTEL_ENDPOINT=` disables export entirely; structured JSON logs
-to stdout continue. To stop the containers:
+Verify each service has an empty endpoint before stopping monitoring.
+Keep the application and database running.
 
 ```bash
+for service in backend voice-worker-a voice-worker-b; do
+  docker compose -f docker-compose.yml -f docker-compose.observability.yml \
+    exec -T "$service" printenv ONEONE_OTEL_ENDPOINT | grep -qx '' || exit 1
+done
 docker compose -f docker-compose.yml -f docker-compose.observability.yml \
-  --profile observability --profile dashboards down
+  --profile observability --profile dashboards stop grafana prometheus otel-collector jaeger
 ```
 
 ## Log route

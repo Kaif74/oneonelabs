@@ -90,8 +90,15 @@ services:
     image: grafana/grafana:11.3.0
     profiles: ["dashboards"]
     restart: unless-stopped
+    # Defer validation until Grafana starts so traces-only runs need no password.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        : "$${GF_SECURITY_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}"
+        exec /run.sh
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - ./deploy/dashboards/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
@@ -102,22 +109,22 @@ services:
     depends_on:
       - prometheus
 
-  # Export endpoints for the traced services. Values are pinned to the compose
-  # network name above; the merge keeps every other base environment entry.
+  # Export endpoints for the traced services. Default to the internal collector
+  # only when unset. An explicitly empty endpoint disables export.
   backend:
     environment:
-      ONEONE_OTEL_ENDPOINT: http://otel-collector:4318
+      ONEONE_OTEL_ENDPOINT: ${ONEONE_OTEL_ENDPOINT-http://otel-collector:4318}
       ONEONE_OTEL_AUTH_TOKEN: ${ONEONE_OTEL_AUTH_TOKEN:-}
       ONEONE_OTEL_TRACES_SAMPLER: ${ONEONE_OTEL_TRACES_SAMPLER:-parentbased_always_on}
 
   voice-worker-a:
     environment:
-      ONEONE_OTEL_ENDPOINT: http://otel-collector:4318
+      ONEONE_OTEL_ENDPOINT: ${ONEONE_OTEL_ENDPOINT-http://otel-collector:4318}
       ONEONE_OTEL_AUTH_TOKEN: ${ONEONE_OTEL_AUTH_TOKEN:-}
       ONEONE_OTEL_TRACES_SAMPLER: ${ONEONE_OTEL_TRACES_SAMPLER:-parentbased_always_on}
 
   voice-worker-b:
     environment:
-      ONEONE_OTEL_ENDPOINT: http://otel-collector:4318
+      ONEONE_OTEL_ENDPOINT: ${ONEONE_OTEL_ENDPOINT-http://otel-collector:4318}
       ONEONE_OTEL_AUTH_TOKEN: ${ONEONE_OTEL_AUTH_TOKEN:-}
       ONEONE_OTEL_TRACES_SAMPLER: ${ONEONE_OTEL_TRACES_SAMPLER:-parentbased_always_on}

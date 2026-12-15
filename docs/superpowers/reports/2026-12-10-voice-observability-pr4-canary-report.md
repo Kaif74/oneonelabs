@@ -23,7 +23,7 @@ client/acoustic measurement, not a server histogram.
 | Telemetry overhead (**p95** delta) | <= **25 ms** | n/a | n/a | pending |
 | Playback **underrun** rate | no material increase | pending | pending | pending |
 | Turn **completion** rate | no material decrease | pending | pending | pending |
-| Interruption-to-silence (`voice_interruptions_total{decision}`) | no material increase | pending | pending | pending |
+| Interruption-to-silence p95 (client or acoustic, ms) | no material increase | pending | pending | pending |
 | Timeouts / failures / missing summaries | no material increase | pending | pending | pending |
 
 ### p99 (exploratory)

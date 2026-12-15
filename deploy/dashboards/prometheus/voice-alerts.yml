@@ -39,7 +39,7 @@ groups:
 
       - alert: VoiceCompletionRateDrop
         expr: >-
-          (sum(rate(voice_turn_completions_total[10m])) / clamp_min(sum(rate(voice_turn_attempts_total[10m])), 1) < 0.9)
+          (sum(rate(voice_turn_completions_total[10m])) / sum(rate(voice_turn_attempts_total[10m])) < 0.9)
           and sum(rate(voice_turn_attempts_total[10m])) >= 0.1
         for: 10m
         labels:

@@ -98,7 +98,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(voice_turn_completions_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) / clamp_min(sum(rate(voice_turn_attempts_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])), 1)",
+          "expr": "sum(rate(voice_turn_completions_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) / (sum(rate(voice_turn_attempts_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) > 0)",
           "legendFormat": "completion rate",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }
@@ -251,7 +251,7 @@
     {
       "id": 11,
       "title": "Interruption decisions",
-      "description": "Interruption-to-silence proxy: interruptions grouped by the decision that produced them. No dedicated interrupted-to-silence counter exists yet (see plan ambiguity).",
+      "description": "Decision rates only. Measure time to silence separately with synchronized client or acoustic timestamps.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},

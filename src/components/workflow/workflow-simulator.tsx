@@ -402,4 +402,3 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
     </Sheet>
   );
 }
-

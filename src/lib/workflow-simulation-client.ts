@@ -222,4 +222,3 @@ export function simulationErrorMessage(error: unknown): string {
   }
   return "Could not run the routing simulation. Check your connection and try again.";
 }
-

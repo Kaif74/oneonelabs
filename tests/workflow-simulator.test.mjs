@@ -142,4 +142,3 @@ test("server and local errors are actionable without echoing untrusted text", ()
   assert.match(client.simulationErrorMessage(new ApiError("A fixture tool is not referenced by the selected workflow", 422)), /exact name/);
   assert.ok(!client.simulationErrorMessage(new ApiError(raw, 500)).includes(raw));
 });
-

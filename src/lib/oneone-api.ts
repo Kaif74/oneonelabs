@@ -74,6 +74,7 @@ import type {
   WorkflowValidationIssue,
   WorkspaceAnalytics,
 } from "./types";
+import type { CampaignCsvMapping, CampaignCsvPreview } from "./campaign-csv-preview";
 
 export const API_BASE = (
   typeof window === "undefined"
@@ -143,9 +144,13 @@ export async function request<T>(
     formData?: FormData;
     headers?: Record<string, string>;
     timeoutMs?: number;
+    signal?: AbortSignal;
   } = {}
 ): Promise<T> {
   const controller = new AbortController();
+  const stop = () => controller.abort();
+  if (options.signal?.aborted) stop();
+  else options.signal?.addEventListener("abort", stop, { once: true });
   const timeout = setTimeout(
     () => controller.abort(),
     options.timeoutMs ?? REQUEST_TIMEOUT_MS
@@ -188,6 +193,7 @@ export async function request<T>(
     return (await response.json()) as T;
   } finally {
     clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", stop);
   }
 }
 
@@ -3112,6 +3118,22 @@ export async function importCampaignContactsCsv(
     form
   );
   return mapCampaignContactImport(data);
+}
+
+export async function previewCampaignContactsCsv(
+  campaignId: string,
+  file: File,
+  mapping: CampaignCsvMapping,
+  signal?: AbortSignal
+): Promise<CampaignCsvPreview> {
+  const formData = new FormData();
+  // The endpoint does not use the original filename. Avoid sending that metadata.
+  formData.append("file", file, "contacts.csv");
+  formData.append("mapping", JSON.stringify(mapping));
+  return request<CampaignCsvPreview>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/preview`,
+    { method: "POST", formData, timeoutMs: 60_000, signal }
+  );
 }
 
 export async function listCampaignContacts(

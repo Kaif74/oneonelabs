@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from sqlmodel import select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
+from app.api.routes.workflow_simulations import router as simulation_router
 from app.models import Agent, AgentWorkflow, utcnow
 from app.schemas import AgentWorkflowRead, AgentWorkflowUpdate, WorkflowValidationIssueRead
 from app.workflow_engine import (
@@ -14,6 +15,7 @@ from app.workflow_engine import (
 )
 
 router = APIRouter(tags=["workflow"], prefix="/agents")
+router.include_router(simulation_router)
 
 
 def _agent_or_404(session: WorkspaceSessionDep, agent_id: str) -> Agent:

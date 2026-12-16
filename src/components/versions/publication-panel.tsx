@@ -8,6 +8,7 @@ import {
   listAgentReleases,
   onAgentReleasePublished,
   publishAgentRelease,
+  useAgentPublishing,
   type PublishedRelease,
 } from "@/lib/agent-publication";
 
@@ -18,7 +19,7 @@ type ReleaseHistory =
 
 export function PublicationPanel({ agentId }: { agentId: string }) {
   const [history, setHistory] = React.useState<ReleaseHistory>({ agentId, status: "loading" });
-  const [busy, setBusy] = React.useState(false);
+  const publishing = useAgentPublishing(agentId);
   const [publishError, setPublishError] = React.useState("");
   const refreshId = React.useRef(0);
   const refresh = React.useCallback(async () => {
@@ -35,7 +36,10 @@ export function PublicationPanel({ agentId }: { agentId: string }) {
     }
   }, [agentId]);
   React.useEffect(() => {
-    const unsubscribe = onAgentReleasePublished(agentId, () => void refresh());
+    const unsubscribe = onAgentReleasePublished(agentId, () => {
+      setPublishError("");
+      void refresh();
+    });
     void refresh();
     return () => {
       unsubscribe();
@@ -44,15 +48,14 @@ export function PublicationPanel({ agentId }: { agentId: string }) {
   }, [agentId, refresh]);
 
   async function publish() {
-    setBusy(true);
+    const pending = publishAgentRelease(agentId);
+    if (!pending) return;
     setPublishError("");
     try {
-      await publishAgentRelease(agentId);
+      await pending;
       toast.success("Release published. Active sessions retain their configuration.");
     } catch (cause) {
       setPublishError(cause instanceof Error ? cause.message : "Could not publish this agent");
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -74,7 +77,7 @@ export function PublicationPanel({ agentId }: { agentId: string }) {
       ) : <p className="text-xs text-muted-foreground">
         {releases[0] ? `Current release: ${releases[0].id} · ${new Date(releases[0].created_at).toLocaleString()}` : "No published release. Publish before accepting live sessions."}
       </p>}
-      <Button disabled={busy || current.status === "loading"} onClick={() => void publish()}>{busy ? "Publishing…" : "Publish current draft"}</Button>
+      <Button disabled={publishing || current.status === "loading"} onClick={() => void publish()}>{publishing ? "Publishing…" : "Publish current draft"}</Button>
       <p className="text-xs text-muted-foreground">Publication freezes prompts, provider selections, tools, procedures, guardrails, workflow and attached knowledge content. Keys remain encrypted connection references and can still be rotated or revoked. Restoring a draft snapshot requires publishing again to change live behavior.</p>
       {releases.length > 1 && <details className="text-xs"><summary>Release history ({releases.length})</summary>
         <ul className="mt-2 space-y-2">{releases.map((release) => <li key={release.id}>{release.label || release.id} · {release.digest.slice(0, 12)} · {new Date(release.created_at).toLocaleString()}</li>)}</ul>

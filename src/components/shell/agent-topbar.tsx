@@ -31,14 +31,15 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
-import { publishAgentRelease } from "@/lib/agent-publication";
+import { publishAgentRelease, useAgentPublishing } from "@/lib/agent-publication";
 import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 
 export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const publishing = React.useRef(false);
+  const publishing = useAgentPublishing(agent.id);
+  const controlsBusy = busy || publishing;
   const { openPreview } = useAgentPreview();
 
   function copyId() {
@@ -92,11 +93,11 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
   }
 
   async function publish() {
-    if (busy || publishing.current) return;
-    publishing.current = true;
-    setBusy(true);
+    if (controlsBusy) return;
+    const pending = publishAgentRelease(agent.id);
+    if (!pending) return;
     try {
-      await publishAgentRelease(agent.id);
+      await pending;
       toast.success("Release published", {
         description: agent.status === "paused"
           ? "The agent is still paused. Resume it separately to accept new calls."
@@ -107,9 +108,6 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
       toast.error("Could not publish the agent", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
-    } finally {
-      publishing.current = false;
-      setBusy(false);
     }
   }
 
@@ -173,7 +171,7 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             <DropdownMenuItem onSelect={copyId}>
               <Copy className="size-3.5" /> Copy agent ID
             </DropdownMenuItem>
-            <DropdownMenuItem disabled={busy} onSelect={() => void duplicate()}>
+            <DropdownMenuItem disabled={controlsBusy} onSelect={() => void duplicate()}>
               <Clipboard className="size-3.5" /> Duplicate agent
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={exportConfig}>
@@ -206,7 +204,7 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             variant="primary"
             size="sm"
             className="rounded-r-none pr-2.5"
-            disabled={busy}
+            disabled={controlsBusy}
             onClick={() => void publish()}
           >
             Publish
@@ -224,27 +222,27 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuLabel>Publish</DropdownMenuLabel>
               <DropdownMenuItem
-                disabled={busy}
+                disabled={controlsBusy}
                 onSelect={() => void publish()}
               >
                 Publish current draft
               </DropdownMenuItem>
               <DropdownMenuItem
-                disabled={busy || agent.status !== "active"}
+                disabled={controlsBusy || agent.status !== "active"}
                 onSelect={() => void setStatus("draft", "Status set to draft. Published release unchanged.")}
               >
                 Set status to draft
               </DropdownMenuItem>
               {agent.status === "paused" ? (
                 <DropdownMenuItem
-                  disabled={busy}
+                  disabled={controlsBusy}
                   onSelect={() => void setStatus("active", "Agent resumed")}
                 >
                   Resume agent
                 </DropdownMenuItem>
               ) : (
                 <DropdownMenuItem
-                  disabled={busy}
+                  disabled={controlsBusy}
                   onSelect={() => void setStatus("paused", "Agent paused")}
                 >
                   Pause agent

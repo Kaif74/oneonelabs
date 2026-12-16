@@ -26,7 +26,7 @@ function loadModule(source, stubs) {
   return exports;
 }
 
-function render(status, { rejection, listReleases = () => [] } = {}) {
+function render(status, { rejection, listReleases = () => [], publishResponse } = {}) {
   const calls = [];
   const refresh = () => calls.push(["refresh"]);
   const jsx = (type, props) => ({ type, props });
@@ -34,8 +34,9 @@ function render(status, { rejection, listReleases = () => [] } = {}) {
     request: async (...args) => {
       calls.push(["request", ...args]);
       if (args[0].endsWith("/releases")) return listReleases(args[0]);
-      if (rejection) throw new Error(rejection);
-      return { id: "rel_test" };
+      const error = typeof rejection === "function" ? rejection() : rejection;
+      if (error) throw new Error(error);
+      return publishResponse ? publishResponse() : { id: "rel_test" };
     },
     updateAgent: async (...args) => calls.push(["update", ...args]),
   };
@@ -43,6 +44,8 @@ function render(status, { rejection, listReleases = () => [] } = {}) {
     "react": {
       useState: (initial) => [initial, () => {}],
       useRef: (current) => ({ current }),
+      useCallback: (fn) => fn,
+      useSyncExternalStore: (_subscribe, read) => read(),
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "next/navigation": { useRouter: () => ({ refresh }) },
@@ -54,10 +57,12 @@ function render(status, { rejection, listReleases = () => [] } = {}) {
     },
     "@/components/agents/agent-preview": { useAgentPreview: () => ({}) },
     "@/lib/oneone-api": api,
-    "@/lib/agent-publication": loadModule(publication, { "./oneone-api": api }),
+    "@/lib/agent-publication": loadModule(publication, { "./oneone-api": api, react: {
+      useCallback: (fn) => fn,
+      useSyncExternalStore: (_subscribe, read) => read(),
+    } }),
   };
   const exports = loadModule(topbar, stubs);
-  const root = exports.AgentTopbar({ agent: { id: "agent #1", status }, session: {} });
   const elements = [];
   function collect(node) {
     if (!node || typeof node !== "object") return;
@@ -68,7 +73,6 @@ function render(status, { rejection, listReleases = () => [] } = {}) {
     elements.push(node);
     collect(node.props?.children);
   }
-  collect(root);
   return {
     calls,
     mountHistory(agentId = "agent #1") {
@@ -115,15 +119,20 @@ function render(status, { rejection, listReleases = () => [] } = {}) {
       draw();
       return {
         read: () => text(draw()),
-        click(label) {
+        control(label) {
           const item = find(draw(), label);
           assert.ok(item, "Missing publication panel control: " + label);
-          item.props.onClick();
+          return item.props;
+        },
+        click(label) {
+          this.control(label).onClick();
         },
         dispose: () => cleanup(),
       };
     },
     control(label) {
+      elements.length = 0;
+      collect(exports.AgentTopbar({ agent: { id: "agent #1", status }, session: {} }));
       const node = elements.find((element) =>
         [element.props?.children].flat().includes(label) &&
         (element.props.onClick || element.props.onSelect)
@@ -224,6 +233,63 @@ test("a failed post-publish history refresh hides stale data and offers retry", 
   result = "rel_new";
   history.click("Retry release history");
   await setImmediate();
+  assert.match(history.read(), /Current release: rel_new/);
+  history.dispose();
+});
+
+
+for (const first of ["header", "panel"]) {
+  test(`simultaneous ${first}-first publication claims one shared request and disables both controls`, async () => {
+    let complete;
+    let published = 0;
+    const held = new Promise((resolve) => { complete = resolve; });
+    const app = render("active", {
+      publishResponse: async () => {
+        await held;
+        return release("rel_" + ++published);
+      },
+      listReleases: () => published ? [release("rel_" + published)] : [],
+    });
+    const history = app.mountHistory();
+    await setImmediate();
+    // Capture both handlers from enabled renders, so the test cannot pass
+    // merely because React disabled the second button before its callback.
+    const headerClick = app.control("Publish").onClick;
+    const panelClick = history.control("Publish current draft").onClick;
+    const clicks = first === "header" ? [headerClick, panelClick] : [panelClick, headerClick];
+    clicks.forEach((click) => click());
+    assert.equal(app.control("Publish").disabled, true);
+    assert.equal(app.control("Publish current draft").disabled, true);
+    assert.equal(history.control("Publishing…").disabled, true);
+    assert.deepEqual(app.calls.filter((call) => call[1] === publish[1]), [publish]);
+
+    complete();
+    await setImmediate();
+    assert.equal(published, 1);
+    assert.match(history.read(), /Current release: rel_1/);
+    assert.equal(app.control("Publish").disabled, false);
+    assert.equal(history.control("Publish current draft").disabled, false);
+    assert.equal(app.calls.filter(([action]) => action === "success").length, 1);
+    history.dispose();
+  });
+}
+
+test("a successful header publication clears a stale Versions publish error", async () => {
+  let blocked = true;
+  const app = render("active", {
+    rejection: () => blocked ? "Choose an LLM before publishing" : null,
+    listReleases: () => blocked ? [] : [release("rel_new")],
+  });
+  const history = app.mountHistory();
+  await setImmediate();
+  history.click("Publish current draft");
+  await setImmediate();
+  assert.match(history.read(), /Choose an LLM before publishing/);
+
+  blocked = false;
+  app.control("Publish").onClick();
+  await setImmediate();
+  assert.doesNotMatch(history.read(), /Choose an LLM before publishing/);
   assert.match(history.read(), /Current release: rel_new/);
   history.dispose();
 });

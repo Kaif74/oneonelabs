@@ -3,10 +3,21 @@ import io
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Header, HTTPException, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
+from app.api.campaign_csv_limit import CsvPreviewBodyLimitRoute
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
 from app.campaign_dispatch import (
     CampaignDispatchError,
@@ -24,6 +35,12 @@ from app.campaign_dispatch import (
 )
 from app.campaign_dispatch import (
     resume_campaign as resume_campaign_dispatch,
+)
+from app.campaign_import_preview import (
+    MAX_CSV_BYTES,
+    CsvPreflightError,
+    CsvPreflightResult,
+    preview_campaign_csv,
 )
 from app.compliance import normalize_phone
 from app.models import (
@@ -376,6 +393,47 @@ async def import_contacts_csv(
             status_code=422, detail="Import at most 5000 contacts at a time"
         )
     return _import_contacts(session, campaign, rows)
+
+
+def preview_campaign_csv_import(
+    campaign_id: str,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+    response: Response,
+    file: Annotated[UploadFile, File()],
+    mapping: Annotated[str, Form()],
+) -> CsvPreflightResult:
+    """Inspect the CSV without importing contacts, changing consent or queuing work."""
+
+    headers = {"Cache-Control": "no-store"}
+    if principal.is_api_key:
+        # Scoped keys are default-denied by the Developer API classifier.
+        # This check also excludes legacy keys without classifying this POST
+        # as an automation write.
+        raise HTTPException(
+            status_code=403, detail="An interactive session is required", headers=headers,
+        )
+    campaign = get_campaign_or_404(session, campaign_id)
+    try:
+        raw = file.file.read(MAX_CSV_BYTES + 1)
+        result = preview_campaign_csv(session, campaign, raw, mapping)
+    except CsvPreflightError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=str(exc), headers=headers,
+        ) from exc
+    finally:
+        file.file.close()
+    response.headers.update(headers)
+    return result
+
+
+router.add_api_route(
+    "/{campaign_id}/contacts/import/preview",
+    preview_campaign_csv_import,
+    methods=["POST"],
+    response_model=CsvPreflightResult,
+    route_class_override=CsvPreviewBodyLimitRoute,
+)
 
 
 @router.get("/{campaign_id}/contacts", response_model=CampaignContactList)

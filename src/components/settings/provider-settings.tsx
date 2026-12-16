@@ -7,15 +7,26 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   createProviderConnection, DEEPGRAM_ENDPOINT, getAgentConnections, getProviderCatalog, GROQ_ENDPOINT,
-  listConnectionModels, listProviderConnections, previewProviderModels, rotateProviderConnection,
-  saveAgentConnections, saveConnectionModels, testProviderConnection,
+  isVerifiablePreset,
+  listConnectionModels, previewProviderModels, rotateProviderConnection,
+  saveAgentConnections, saveConnectionModels, testProviderConnection, verificationErrorMessage,
+  verifyAndConnectProvider,
   type AgentConnections, type ModelOption, type ProviderCatalog, type ProviderCatalogEntry,
   type ProviderConnection, type ProviderModelCatalog,
 } from "@/lib/provider-client";
+import { ApiError } from "@/lib/oneone-api";
 import type { AgentDirectoryEntry } from "@/lib/types";
 
 const selectClass = "h-9 w-full rounded-lg border border-border bg-surface px-3 text-xs";
 const emptyBinding: AgentConnections = { llm_connection_id: null, speech_connection_id: null };
+
+function connectionStatus(record: ProviderConnection): string {
+  if (record.status === "revoked") return "Revoked";
+  if (!record.has_credentials) return "No key saved";
+  if (record.status === "error") return "Configured · Access check failed";
+  if (record.status === "connected") return "Configured · Access checked";
+  return "Configured";
+}
 
 function ModelSelect({ label, value, options, onChange, disabled, allowCustom = false }: {
   label: string;
@@ -76,8 +87,9 @@ function modelCatalogProviderFor(entry: ProviderCatalogEntry | undefined): "groq
 
 export type ProviderSettingsData = { connections: ProviderConnection[]; agents: AgentDirectoryEntry[] };
 
-export function ProviderSettings({ data, reload, busy, runAction, updateConnection }: {
+export function ProviderSettings({ data, providerSetupAllowed, reload, busy, runAction, updateConnection }: {
   data: ProviderSettingsData | null;
+  providerSetupAllowed: boolean;
   reload: () => Promise<void>;
   busy: boolean;
   runAction: (action: () => Promise<void>) => Promise<void>;
@@ -90,28 +102,42 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
   const [provider, setProvider] = React.useState("custom");
   const [kind, setKind] = React.useState<"llm" | "speech">("llm");
   const [providerCatalog, setProviderCatalog] = React.useState<ProviderCatalog | null>(null);
+  const [catalogLoadFailed, setCatalogLoadFailed] = React.useState(false);
+  const [catalogAttempt, setCatalogAttempt] = React.useState(0);
   const [catalog, setCatalog] = React.useState<ProviderModelCatalog | null>(null);
   const [editing, setEditing] = React.useState<ModelEdit | null>(null);
   const [catalogBusy, setCatalogBusy] = React.useState(false);
+  const catalogPending = React.useRef(false);
   const [name, setName] = React.useState("");
   const [endpoint, setEndpoint] = React.useState("https://api.openai.com/v1");
   const [model, setModel] = React.useState("");
   const [voice, setVoice] = React.useState("");
-  const [secret, setSecret] = React.useState("");
+  const keyInput = React.useRef<HTMLInputElement>(null);
+  const [keyReady, setKeyReady] = React.useState(false);
   const [rotating, setRotating] = React.useState("");
-  const [rotationKey, setRotationKey] = React.useState("");
+  const rotationInput = React.useRef<HTMLInputElement>(null);
+  const [rotationReady, setRotationReady] = React.useState(false);
   const [loadFailed, setLoadFailed] = React.useState(false);
   const loading = !data && !loadFailed;
   const [bindingLoading, setBindingLoading] = React.useState(false);
   const [error, setError] = React.useState("");
-  const canAddConnection = providerCatalog &&
+  const [connectionError, setConnectionError] = React.useState("");
+  const focusKeyAfterFailure = React.useRef(false);
+  const [verifying, setVerifying] = React.useState(false);
+  const [verified, setVerified] = React.useState<{ label: string; model: string } | null>(null);
+  const hasAvailableProviders = providerCatalog &&
     (providerCatalog.allow_custom || providerCatalog.providers.length > 0);
+  const canAddConnection = providerSetupAllowed && hasAvailableProviders;
   const selectedEntry = providerCatalog?.providers.find((entry) => entry.id === provider);
-  const modelCatalogProvider = modelCatalogProviderFor(selectedEntry);
+  const verifiable = isVerifiablePreset(selectedEntry) ? selectedEntry : undefined;
+  const modelCatalogProvider = verifiable ? null : modelCatalogProviderFor(selectedEntry);
   // Custom providers and generic allowlisted hosts need an editable endpoint;
   // registry entries keep the hidden prefilled endpoint.
   const showEndpoint = provider === "custom" || selectedEntry?.known === false;
   const modelListId = React.useId();
+  const providerSelectId = React.useId();
+  const keyHintId = React.useId();
+  const connectionErrorId = React.useId();
 
   React.useEffect(() => {
     if (data || loadFailed) return;
@@ -134,34 +160,60 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
     return () => { current = false; };
   }, [agentId]);
   React.useEffect(() => {
+    if (!providerSetupAllowed) return;
     let current = true;
     void getProviderCatalog()
       .then((next) => {
         if (!current) return;
-        // Without a custom option the "custom" default cannot render; fall back
-        // to the first offered provider instead of leaving the select blank.
-        const first = next.providers[0];
-        if (!next.allow_custom && first) {
+        const preset = next.providers.find(isVerifiablePreset);
+        const first = preset ?? (!next.allow_custom ? next.providers[0] : undefined);
+        if (first) {
           setProvider(first.id);
           setKind(first.kind);
           setEndpoint(first.endpoint);
+          setModel(preset?.default_model ?? "");
         }
         setProviderCatalog(next);
       })
-      .catch(() => { if (current) setProviderCatalog({ providers: [], allow_custom: true }); });
+      .catch(() => { if (current) setCatalogLoadFailed(true); });
     return () => { current = false; };
-  }, []);
+  }, [catalogAttempt, providerSetupAllowed]);
 
-  function perform(action: () => Promise<unknown>, message: string) {
+  React.useEffect(() => {
+    if (!busy && connectionError && focusKeyAfterFailure.current) {
+      focusKeyAfterFailure.current = false;
+      keyInput.current?.focus();
+    }
+  }, [busy, connectionError]);
+
+  function perform(
+    action: () => Promise<unknown>,
+    message: string,
+    describeError?: (error: unknown) => string,
+    reportError = setError,
+  ) {
     return runAction(async () => {
       setError("");
+      setVerified(null);
       try {
         await action();
         toast.success(message);
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : "Could not save provider settings");
+        reportError(describeError?.(cause) ?? (cause instanceof Error ? cause.message : "Could not save provider settings"));
       }
     });
+  }
+
+  // Keep the raw value in the password input, not React state or a rendered
+  // value attribute. Clear it on submission or provider changes.
+  function clearKey() {
+    if (keyInput.current) keyInput.current.value = "";
+    setKeyReady(false);
+  }
+
+  function clearRotationKey() {
+    if (rotationInput.current) rotationInput.current.value = "";
+    setRotationReady(false);
   }
 
   function testConnection(id: string) {
@@ -171,10 +223,15 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
       if (result.status !== "connected") {
         throw new Error("Connection test failed. Check credentials, endpoint and account permissions.");
       }
-    }, "Connection authenticated. Voice and tool quality still require testing.");
+    }, "Provider access checked. Model responses, voice, and tools were not tested.", (cause) =>
+      cause instanceof ApiError && cause.status === 409
+        ? "The saved key changed or was revoked during the check. Refresh the connections and try again."
+        : "The access check failed. Check the saved key, endpoint, and provider permissions.");
   }
 
   async function loadCatalog(record?: ProviderConnection) {
+    if (catalogPending.current || busy) return;
+    catalogPending.current = true;
     setCatalogBusy(true);
     setError("");
     try {
@@ -182,7 +239,9 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
         const available = await listConnectionModels(record.id);
         setEditing({ id: record.id, model: record.model, voice: record.voice, catalog: available });
       } else if (modelCatalogProvider) {
-        const available = await previewProviderModels(modelCatalogProvider, secret);
+        const key = keyInput.current?.value;
+        if (!key?.trim()) return;
+        const available = await previewProviderModels(modelCatalogProvider, key);
         if (modelCatalogProvider === "deepgram" ? !available.stt.length || !available.tts.length : !available.llm.length) {
           throw new Error("The provider returned no compatible models for this connection.");
         }
@@ -190,22 +249,66 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
         setModel(available.stt.some(({ id }) => id === "nova-3") ? "nova-3" : "");
         setVoice(available.tts.some(({ id }) => id === "aura-2-asteria-en") ? "aura-2-asteria-en" : "");
       }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load models");
+    } catch {
+      setError("Could not load compatible models. Check the provider key and account permissions, then retry.");
     } finally {
+      catalogPending.current = false;
       setCatalogBusy(false);
     }
   }
 
   function selectProvider(next: string) {
+    if (catalogPending.current || busy) return;
     const entry = providerCatalog?.providers.find((item) => item.id === next);
     setProvider(next);
     setKind(entry ? entry.kind : "llm");
     setEndpoint(entry ? entry.endpoint : "https://api.openai.com/v1");
-    setSecret("");
+    clearKey();
     setCatalog(null);
-    setModel("");
+    setModel(isVerifiablePreset(entry) ? entry.default_model : "");
     setVoice("");
+    setName("");
+    setError("");
+    setConnectionError("");
+    setVerified(null);
+  }
+
+  function submitConnection(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!data || !canAddConnection || busy || catalogPending.current) return;
+    const apiKey = keyInput.current?.value;
+    if (!apiKey?.trim() ||
+        (!verifiable && (!name.trim() || !model.trim() || (kind === "speech" && !voice)))) return;
+    void perform(async () => {
+      setConnectionError("");
+      clearKey();
+      if (verifiable) {
+        setVerifying(true);
+        try {
+          const result = await verifyAndConnectProvider(verifiable, apiKey.trim(), {
+            name: name.trim() || undefined,
+            model: model.trim() || undefined,
+          });
+          updateConnection(result.connection);
+          setVerified({ label: verifiable.label, model: result.verification.model });
+        } finally {
+          setVerifying(false);
+        }
+      } else {
+        const connection = await createProviderConnection({
+          name: name.trim(), kind, endpoint, model: model.trim(), voice: voice || "aura-2-asteria-en", api_key: apiKey,
+        });
+        updateConnection(connection);
+      }
+      setName(""); setCatalog(null); setModel(verifiable?.default_model ?? ""); setVoice("");
+    },
+    verifiable ? "Verified a non-streaming text response and saved the connection." : "Connection configured. Check access before assigning it to an agent.",
+    verifiable ? verificationErrorMessage : () =>
+      "Could not save the connection. Check the endpoint, model, and key, then try again.",
+    (message) => {
+      focusKeyAfterFailure.current = true;
+      setConnectionError(message);
+    });
   }
 
   return <div className="space-y-5">
@@ -219,14 +322,14 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
           <Button size="sm" variant="outline" onClick={() => { setError(""); setLoadFailed(false); }}>Retry loading connections</Button>
         ) : connections.length === 0 ? <p className="text-xs text-muted-foreground">Add your first connection below.</p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><p className="text-sm font-medium">{record.name}</p><p className="text-xs text-muted-foreground">{record.model}{record.kind === "speech" && ` · ${record.voice}`} · {record.status}</p></div>
+            <div><p className="text-sm font-medium">{record.name}</p><p className="text-xs text-muted-foreground">{record.model}{record.kind === "speech" && ` · ${record.voice}`} · {connectionStatus(record)}</p></div>
             <div className="flex gap-2">
               {([GROQ_ENDPOINT, DEEPGRAM_ENDPOINT].includes(record.endpoint)) && (
                 <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials}
                   onClick={() => void loadCatalog(record)}>Change models</Button>
               )}
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void testConnection(record.id)}>Test</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => { setRotating(record.id); setRotationKey(""); }}>Rotate key</Button>
+              <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials} onClick={() => void testConnection(record.id)}>Check access</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => { clearRotationKey(); setRotating(record.id); }}>Rotate key</Button>
             </div>
           </div>
           {editing?.id === record.id && (
@@ -255,87 +358,124 @@ export function ProviderSettings({ data, reload, busy, runAction, updateConnecti
               </div>
             </form>
           )}
-          {rotating === record.id && <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void perform(async () => {
-            const key = rotationKey;
-            setRotationKey("");
+          {rotating === record.id && <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault();
+            const key = rotationInput.current?.value;
+            if (busy || !key?.trim()) return;
+            void perform(async () => {
+            clearRotationKey();
             updateConnection(await rotateProviderConnection(record.id, key));
             setRotating("");
-          }, "Key rotated. Test the connection again."); }}>
-            <Input aria-label={`New API key for ${record.name}`} type="password" autoComplete="new-password" required value={rotationKey} onChange={(e) => setRotationKey(e.target.value)} />
-            <Button type="submit" disabled={busy || !rotationKey}>Save key</Button>
-            <Button type="button" variant="outline" onClick={() => { setRotating(""); setRotationKey(""); }}>Cancel</Button>
+          }, "Key rotated. Check access again.", () => "Could not rotate the key. Check your permissions, then try again."); }}>
+            <Input aria-label={`New API key for ${record.name}`} type="password" autoComplete="new-password" required
+              ref={rotationInput} maxLength={4096} disabled={busy} onChange={(e) => setRotationReady(!!e.target.value.trim())} />
+            <Button type="submit" disabled={busy || !rotationReady}>Save key</Button>
+            <Button type="button" variant="outline" disabled={busy} onClick={() => { clearRotationKey(); setRotating(""); }}>Cancel</Button>
           </form>}
         </div>)}
-        {!providerCatalog && <p role="status" className="text-xs text-muted-foreground">Loading providers…</p>}
-        {providerCatalog && !canAddConnection && (
+        {providerSetupAllowed && (catalogLoadFailed ? (
+          <div className="space-y-2">
+            <p role="alert" className="text-sm text-destructive">Could not load enabled providers. Your saved connections are unchanged.</p>
+            <Button size="sm" variant="outline" onClick={() => {
+              setCatalogLoadFailed(false);
+              setCatalogAttempt((attempt) => attempt + 1);
+            }}>Retry loading providers</Button>
+          </div>
+        ) : !providerCatalog && <p role="status" className="text-xs text-muted-foreground">Loading providers…</p>)}
+        {!providerSetupAllowed && (
+          <p className="text-xs text-muted-foreground">Only signed-in workspace owners and admins can add provider connections.</p>
+        )}
+        {providerSetupAllowed && providerCatalog && !hasAvailableProviders && (
           <p className="text-xs text-muted-foreground">No providers are enabled for this deployment.</p>
         )}
-        {canAddConnection && <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => {
-          e.preventDefault();
-          if (!data) return;
-          void perform(async () => {
-            const api_key = secret;
-            setSecret("");
-            updateConnection(await createProviderConnection({ name, kind, endpoint, model, voice: voice || "aura-2-asteria-en", api_key }));
-            setName(""); setCatalog(null); setModel(""); setVoice("");
-          }, "Connection saved. Test it and assign it to an agent.");
-        }}>
-          <label className="space-y-1 text-xs">Connection name<Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
-          <label className="space-y-1 text-xs">Provider type
-            <select className={selectClass} value={provider} disabled={catalogBusy}
-              onChange={(event) => selectProvider(event.target.value)}>
-              {providerCatalog.allow_custom && <option value="custom">Custom provider</option>}
-              {providerCatalog.providers.map((entry) => (
-                <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind})</option>
-              ))}
-            </select>
-          </label>
-          {showEndpoint && (
-            <label className="space-y-1 text-xs">HTTPS endpoint
-              <Input type="url" required value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
+        {canAddConnection && <form onSubmit={submitConnection}>
+          <fieldset className="grid min-w-0 gap-3 sm:grid-cols-2" disabled={busy || catalogBusy} aria-busy={verifying}>
+            <legend className="mb-2 text-sm font-medium">Add a connection</legend>
+            <div className="space-y-1 text-xs">
+              <label htmlFor={providerSelectId} className="block">Provider type</label>
+              <select id={providerSelectId} className={selectClass} value={provider} onChange={(event) => selectProvider(event.target.value)}>
+                {providerCatalog?.providers.map((entry) => (
+                  <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind === "llm" ? "text model" : "speech"})</option>
+                ))}
+                {providerCatalog?.allow_custom && <option value="custom">Custom provider (advanced)</option>}
+              </select>
+            </div>
+            <label className="space-y-1 text-xs">API key
+              <Input ref={keyInput} type="password" autoComplete="new-password" spellCheck={false} required
+                aria-describedby={connectionError ? `${keyHintId} ${connectionErrorId}` : keyHintId} maxLength={4096} onChange={(e) => {
+                  setKeyReady(!!e.target.value.trim());
+                  setCatalog(null);
+                  if (modelCatalogProvider) { setModel(""); setVoice(""); }
+                }} />
             </label>
-          )}
-          {provider === "custom" && (
-            <label className="space-y-1 text-xs">Model
-              <Input required value={model} maxLength={100} onChange={(e) => setModel(e.target.value)} />
-            </label>
-          )}
-          {provider !== "custom" && !modelCatalogProvider && selectedEntry && (
-            <label className="space-y-1 text-xs">Model
-              <Input required value={model} list={modelListId} maxLength={100}
-                onChange={(e) => setModel(e.target.value)} />
-              {selectedEntry.models.length > 0 && (
-                <datalist id={modelListId}>
-                  {selectedEntry.models.map((option) => <option key={option} value={option} />)}
-                </datalist>
-              )}
-            </label>
-          )}
-          <label className="space-y-1 text-xs">API key
-            <Input type="password" autoComplete="new-password" required value={secret}
-              disabled={catalogBusy} maxLength={4096} onChange={(e) => {
-                setSecret(e.target.value);
-                setCatalog(null);
-                if (modelCatalogProvider) { setModel(""); setVoice(""); }
-              }} />
-          </label>
-          {modelCatalogProvider && <>
-            <div className="flex items-end">
-              <Button type="button" variant="outline" disabled={!secret.trim() || busy || catalogBusy}
-                onClick={() => void loadCatalog()}>
-                {catalogBusy ? "Loading models…" : "Load models"}
+            {verifiable ? (
+              <>
+                <p id={keyHintId} className="break-words text-xs text-muted-foreground sm:col-span-2">
+                  Check <code>{model || verifiable.default_model}</code> at {verifiable.endpoint} with one small, non-streaming text request before saving. This does not test live agents, streaming, voice, or tools. Provider usage may be billed.
+                </p>
+                <details key={verifiable.id} className="rounded-lg border border-border p-2 sm:col-span-2">
+                  <summary className="cursor-pointer rounded px-1 text-xs font-medium focus-visible:outline focus-visible:outline-2">Advanced options</summary>
+                  <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                    <label className="space-y-1 text-xs">Connection name (optional)
+                      <Input value={name} placeholder={verifiable.label} maxLength={120} onChange={(e) => setName(e.target.value)} />
+                    </label>
+                    <div className="space-y-1 text-xs">
+                      <label htmlFor={modelListId} className="block">Text model</label>
+                      <select id={modelListId} className={selectClass} value={model} onChange={(e) => setModel(e.target.value)}>
+                        {[...new Set(verifiable.models)].map((option) => <option key={option} value={option}>{option}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                </details>
+              </>
+            ) : (
+              <>
+                <p id={keyHintId} className="text-xs text-muted-foreground sm:col-span-2">
+                  {provider === "custom" || selectedEntry?.known === false
+                    ? "Use a compatible HTTPS base URL. The supported text protocol is OpenAI-compatible Chat Completions."
+                    : "Saving configures the connection. Check access separately before assigning it to an agent."}
+                </p>
+                <label className="space-y-1 text-xs">Connection name
+                  <Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} />
+                </label>
+                {showEndpoint && (
+                  <label className="space-y-1 text-xs">HTTPS endpoint
+                    <Input type="url" required pattern="https://.+" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
+                  </label>
+                )}
+                {!modelCatalogProvider && (
+                  <label className="space-y-1 text-xs">Model
+                    <Input required value={model} list={selectedEntry?.models.length ? modelListId : undefined}
+                      maxLength={100} onChange={(e) => setModel(e.target.value)} />
+                    {!!selectedEntry?.models.length && <datalist id={modelListId}>
+                      {selectedEntry.models.map((option) => <option key={option} value={option} />)}
+                    </datalist>}
+                  </label>
+                )}
+                {modelCatalogProvider && <>
+                  <div className="flex items-end">
+                    <Button type="button" variant="outline" disabled={!keyReady || catalogBusy}
+                      onClick={() => void loadCatalog()}>
+                      {catalogBusy ? "Loading models…" : "Load models"}
+                    </Button>
+                  </div>
+                  <ModelSelect label={kind === "speech" ? "STT model" : "Groq model"} value={model}
+                    onChange={setModel} options={(kind === "speech" ? catalog?.stt : catalog?.llm) ?? []}
+                    disabled={!catalog || catalogBusy} />
+                  {kind === "speech" && <ModelSelect label="TTS model / voice" value={voice} allowCustom
+                    onChange={setVoice} options={catalog?.tts ?? []} disabled={!catalog || catalogBusy} />}
+                </>}
+              </>
+            )}
+            <div className="sm:col-span-2">
+              <Button type="submit" disabled={!data || !keyReady || (!verifiable && (!name.trim() || !model.trim() || (kind === "speech" && !voice)))}>
+                {verifying ? "Verifying…" : verifiable ? "Verify & connect" : "Save connection"}
               </Button>
             </div>
-            <ModelSelect label={kind === "speech" ? "STT model" : "Groq model"} value={model}
-              onChange={setModel} options={(kind === "speech" ? catalog?.stt : catalog?.llm) ?? []}
-              disabled={!catalog || catalogBusy} />
-            {kind === "speech" && <ModelSelect label="TTS model / voice" value={voice} allowCustom
-              onChange={setVoice} options={catalog?.tts ?? []} disabled={!catalog || catalogBusy} />}
-          </>}
-          <div className="sm:col-span-2">
-            <Button type="submit" disabled={busy || !data || catalogBusy || !model || (kind === "speech" && !voice)}>
-              Save connection
-            </Button>
+          </fieldset>
+          {connectionError && <p id={connectionErrorId} role="alert" className="mt-2 text-sm text-destructive">{connectionError}</p>}
+          <div role="status" className="mt-2 text-xs text-muted-foreground">
+            {verifying ? "Checking the provider’s text response…" : verified &&
+              <>Verified one non-streaming {verified.label} text response with {verified.model}. Connection saved, not assigned to an agent.</>}
           </div>
         </form>}
         <p className="text-xs text-muted-foreground">An agent’s voice override takes precedence over the speech connection’s default. Model changes apply to new previews. Publish a new release to apply them to live agents.</p>

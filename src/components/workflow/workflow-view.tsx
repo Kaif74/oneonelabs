@@ -47,6 +47,7 @@ import {
   writeWorkflowStepTool,
 } from "@/lib/workflow-draft";
 import { cn } from "@/lib/utils";
+import { WorkflowSimulator } from "./workflow-simulator";
 
 const NODE_WIDTH = 200;
 const NODE_HEIGHT = 74;
@@ -440,7 +441,9 @@ function ConditionEditor({
   );
 }
 
-export function WorkflowView({ agentId, draftScope }: { agentId: string; draftScope?: string }) {
+export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }: {
+  agentId: string; draftScope?: string; canSimulateRouting?: boolean;
+}) {
   const editor = React.useMemo(() => workflowEditorFor<Workflow>(draftScope), [draftScope]);
   const activeEditor = React.useRef<typeof editor | null>(null);
   const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getServerSnapshot);
@@ -648,7 +651,7 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
         title="Workflow"
         description="Edit step guidance, tool conditions, and how the call moves between nodes."
         actions={
-          <>
+          <div className="flex max-w-[calc(100vw-2.5rem)] flex-wrap items-center gap-2 sm:max-w-none">
             {ready ? <Badge variant={errorCount ? "danger" : "outline"}>
               {errorCount ? `${errorCount} error${errorCount === 1 ? "" : "s"}` : `Contract v${schemaVersion}`}
             </Badge> : null}
@@ -657,6 +660,9 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                 <History className="size-3.5" /> Version history
               </Link>
             </Button>
+            <WorkflowSimulator key={JSON.stringify([agentId, draftScope, canSimulateRouting])}
+              agentId={agentId} allowed={canSimulateRouting} dirtyDraft={!saved}
+              savedDraftUnavailable={ready && (schemaVersion !== 2 || (saved && nodes.length === 0))} />
             <Button
               variant="primary"
               size="sm"
@@ -670,7 +676,7 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
               )}
               {saving ? "Saving…" : !ready ? "Save changes" : saved ? "Saved" : "Save changes"}
             </Button>
-          </>
+          </div>
         }
       />
 

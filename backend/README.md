@@ -39,6 +39,29 @@ Speech is restricted to `https://api.deepgram.com`, model `nova-3`, and a suppli
 `flux-*-en` or `flux-*-hi` voice. Consult Deepgram's catalog for actual voice IDs.
 No provider failure silently selects another connection or installation key.
 
+## Campaign CSV preflight
+
+An interactive workspace operator can send a multipart `POST` to
+`/api/v1/campaigns/{campaign_id}/contacts/import/preview` with a
+`file` and a JSON `mapping` field. The mapping must name the phone
+column and may name a separate name column, for example
+`{"phone":"Contact number","name":"Name"}`. Headers are matched without
+regard to casing or surrounding whitespace. The preview accepts UTF-8
+CSV (including a BOM), up to 2 MB and 5,000 nonblank records.
+
+The response gives disjoint contact-level counts and up to 30 issue
+codes with CSV record numbers (the header is record 1). It does not echo
+cell values, write contacts, change consent, queue dispatch, or place
+calls. It uses the current workspace's DNC entries, contacts on this
+campaign, and existing campaign-level consent evidence for new contacts.
+Passing these checks does not grant permission to dial or reserve
+capacity. Recheck eligibility in the actual dispatch workflow.
+
+The existing CSV import endpoint is unchanged and uses its original
+header aliases. If `legacy_import_matches_mapping` is false, relabel the
+CSV columns before using that importer. A true flag means the columns
+agree, not that the two endpoints perform identical validation.
+
 ## Knowledge ingestion
 
 All paths below have the `/api/v1` prefix and require workspace authentication.

@@ -145,7 +145,16 @@ export function CallRecordingPanel({
         deny: "Recording consent declined",
         withdraw: "Recording consent withdrawn",
       } as const;
-      toast.success(messages[action]);
+      if (
+        action === "withdraw" &&
+        next.recording?.deletionStatus === "pending"
+      ) {
+        toast.success("Recording stop and deletion requested", {
+          description: "Access is revoked. Refresh to check deletion progress.",
+        });
+      } else {
+        toast.success(messages[action]);
+      }
     } catch (cause) {
       toast.error("Could not record consent", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
@@ -187,6 +196,11 @@ export function CallRecordingPanel({
 
   const policy: CallRecordingPolicyInfo | null = state?.policy ?? null;
   const recording = state?.recording ?? null;
+  const captureQueued = recording?.status === "requested" && recording.failureReason === "start_pending";
+  const recordingExists =
+    recording?.status === "requested" ||
+    recording?.status === "processing" ||
+    recording?.status === "available";
   const canMarkDisclosure =
     policy?.enabled &&
     policy.status === "awaiting_disclosure" &&
@@ -203,10 +217,16 @@ export function CallRecordingPanel({
     policy.status !== "disabled" &&
     policy.status !== "withdrawn" &&
     !policy.consentWithdrawnAt &&
-    Boolean(policy.consentGrantedAt || policy.captureStartedAt || policy.status === "started");
+    Boolean(
+      policy.consentGrantedAt ||
+      policy.captureStartedAt ||
+      policy.status === "started" ||
+      recordingExists
+    );
   const canCapture =
     call.status === "in_progress" &&
     policy?.enabled &&
+    (!recording || recording.status === "failed") &&
     (policy.status === "ready" || policy.status === "failed");
   const mayAccessMedia = policy?.status !== "withdrawn";
 
@@ -260,7 +280,7 @@ export function CallRecordingPanel({
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium">Captured media</span>
                 <Badge variant={recordingVariant(recording.status)} dot>
-                  {recording.status.replaceAll("_", " ")}
+                  {captureQueued ? "Capture queued" : recording.status.replaceAll("_", " ")}
                 </Badge>
               </div>
               <dl className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-muted-foreground">
@@ -285,7 +305,7 @@ export function CallRecordingPanel({
                   </dd>
                 </div>
               </dl>
-              {recording.failureReason ? (
+              {recording.failureReason && !captureQueued ? (
                 <p className="mt-2 text-[11px] text-danger">
                   {recording.failureReason.replaceAll("_", " ")}
                 </p>

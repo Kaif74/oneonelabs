@@ -32,7 +32,7 @@ const baseItems: CommandItem[] = workspaceNavWithAgents([]).flatMap(({ label, it
 
 const CommandContext = React.createContext<{
   open: boolean;
-  setOpen: (open: boolean) => void;
+  setOpen: (open: boolean, focusReturn?: HTMLElement | null) => void;
 }>({ open: false, setOpen: () => undefined });
 
 export function useCommandMenu() {
@@ -49,9 +49,9 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
   const resultListId = React.useId();
   const router = useRouter();
 
-  const setOpen = React.useCallback((next: boolean) => {
+  const setOpen = React.useCallback((next: boolean, focusReturn?: HTMLElement | null) => {
     if (next) {
-      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      opener.current = focusReturn ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       setAgents(null);
     } else {
       setQuery("");
@@ -145,8 +145,13 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
           }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            const restore = opener.current?.isConnected ? opener.current : document.getElementById("app-main");
-            restore?.focus({ preventScroll: true });
+            const trigger = opener.current;
+            const opts = { preventScroll: true };
+            if (trigger?.isConnected && trigger !== document.body && trigger.getClientRects().length) {
+              trigger.focus(opts);
+              if (document.activeElement === trigger) return;
+            }
+            document.getElementById("app-main")?.focus(opts);
           }}
         >
           <DialogTitle className="sr-only">Search workspace</DialogTitle>
@@ -221,22 +226,18 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
 
 export function CommandMenuButton({
   variant = "sidebar",
-  onBeforeOpen,
+  onOpen,
 }: {
   variant?: "sidebar" | "topbar";
-  onBeforeOpen?: () => void;
+  onOpen?: () => void;
 }) {
   const { setOpen } = useCommandMenu();
   return (
     <button
       type="button"
-      onClick={() => {
-        if (onBeforeOpen) {
-          onBeforeOpen();
-          requestAnimationFrame(() => setOpen(true));
-        } else {
-          setOpen(true);
-        }
+      onClick={(event) => {
+        if (onOpen) onOpen();
+        else setOpen(true, event.currentTarget);
       }}
       className={cn(
         "flex items-center justify-center gap-2 rounded-lg border border-border bg-surface px-2.5 text-sm font-medium text-foreground hover:bg-surface-subtle",

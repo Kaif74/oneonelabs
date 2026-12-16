@@ -128,7 +128,9 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
     <header className="app-topbar">
       <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
         <NavigationDrawer label="Agent navigation">
-          {(onNavigate) => <AgentSidebarContent onNavigate={onNavigate} session={session} agent={agent} />}
+          {(onNavigate, onOpenSearch) => (
+            <AgentSidebarContent onNavigate={onNavigate} onOpenSearch={onOpenSearch} session={session} agent={agent} />
+          )}
         </NavigationDrawer>
         <AgentAvatar
           initials={agent.initials}

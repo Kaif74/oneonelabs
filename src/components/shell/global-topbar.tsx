@@ -20,7 +20,9 @@ export function GlobalTopbar({ session }: { session: AuthSession }) {
     <header className="app-topbar">
       <div className="flex min-w-0 items-center gap-2">
         <NavigationDrawer label="Workspace navigation">
-          {(onNavigate) => <GlobalSidebarContent session={session} onNavigate={onNavigate} />}
+          {(onNavigate, onOpenSearch) => (
+            <GlobalSidebarContent session={session} onNavigate={onNavigate} onOpenSearch={onOpenSearch} />
+          )}
         </NavigationDrawer>
         <p className="app-breadcrumb" aria-label={"Workspace: " + title}>
           <span className="hidden text-muted-foreground sm:inline">Workspace</span>

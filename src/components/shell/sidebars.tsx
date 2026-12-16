@@ -95,9 +95,11 @@ function NavigationGroups({
 
 export function GlobalSidebarContent({
   onNavigate,
+  onOpenSearch,
   session,
 }: {
   onNavigate?: NavigateHandler;
+  onOpenSearch?: () => void;
   session: AuthSession;
 }) {
   const agents = useAgentDirectory();
@@ -107,7 +109,7 @@ export function GlobalSidebarContent({
       <SidebarBrand onNavigate={onNavigate} />
       <div className="app-sidebar-context">
         <WorkspaceSwitcher session={session} onNavigate={onNavigate} />
-        <CommandMenuButton onBeforeOpen={onNavigate} />
+        <CommandMenuButton onOpen={onOpenSearch} />
       </div>
       <NavigationGroups
         label="Workspace navigation"
@@ -130,9 +132,10 @@ type AgentSidebarProps = {
   agent: Agent;
   session: AuthSession;
   onNavigate?: NavigateHandler;
+  onOpenSearch?: () => void;
 };
 
-export function AgentSidebarContent({ onNavigate, session, agent }: AgentSidebarProps) {
+export function AgentSidebarContent({ onNavigate, onOpenSearch, session, agent }: AgentSidebarProps) {
   const agents = useAgentDirectory();
 
   return (
@@ -140,7 +143,7 @@ export function AgentSidebarContent({ onNavigate, session, agent }: AgentSidebar
       <SidebarBrand onNavigate={onNavigate} />
       <div className="app-sidebar-context">
         <WorkspaceSwitcher session={session} onNavigate={onNavigate} compact />
-        <CommandMenuButton onBeforeOpen={onNavigate} />
+        <CommandMenuButton onOpen={onOpenSearch} />
         <Link
           href="/agents"
           onNavigate={onNavigate}

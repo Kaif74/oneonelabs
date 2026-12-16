@@ -10,16 +10,20 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
+import { useCommandMenu } from "./command-menu";
 
 export function NavigationDrawer({
   label,
   children,
 }: {
   label: string;
-  children: (onNavigate: () => void) => ReactNode;
+  children: (onNavigate: () => void, onOpenSearch: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const handoffToSearch = useRef(false);
+  const { setOpen: setCommandOpen } = useCommandMenu();
 
   useEffect(() => {
     const desktop = matchMedia("(min-width: 64rem)");
@@ -33,7 +37,7 @@ export function NavigationDrawer({
   return (
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild>
-        <button type="button" className="app-shell-icon app-nav-trigger" aria-label={"Open " + label.toLowerCase()}>
+        <button ref={trigger} type="button" className="app-shell-icon app-nav-trigger" aria-label={"Open " + label.toLowerCase()}>
           <Menu aria-hidden="true" className="size-5" />
         </button>
       </SheetTrigger>
@@ -46,6 +50,12 @@ export function NavigationDrawer({
           closeButton.current?.focus();
         }}
         onCloseAutoFocus={(event) => {
+          if (handoffToSearch.current) {
+            handoffToSearch.current = false;
+            event.preventDefault();
+            setCommandOpen(true, trigger.current);
+            return;
+          }
           if (matchMedia("(min-width: 64rem)").matches) {
             event.preventDefault();
             document.getElementById("app-main")?.focus();
@@ -63,7 +73,10 @@ export function NavigationDrawer({
         >
           <X aria-hidden="true" className="size-5" />
         </SheetClose>
-        {children(() => setOpen(false))}
+        {children(() => setOpen(false), () => {
+          handoffToSearch.current = true;
+          setOpen(false);
+        })}
       </SheetContent>
     </Sheet>
   );

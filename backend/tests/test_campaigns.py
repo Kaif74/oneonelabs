@@ -676,6 +676,100 @@ def test_campaign_pause_resume_preserves_retry_after_all_contacts_attempted(
     assert client.post(f"{campaign_url}/resume").status_code == 409
 
 
+@pytest.mark.parametrize("restore_before_callback", [False, True])
+def test_mixed_campaign_pauses_when_only_consent_holds_remain(
+    client: TestClient, engine, monkeypatch, restore_before_callback,
+) -> None:
+    _patch_clock(monkeypatch)
+    monkeypatch.setattr("app.api.routes.campaigns.utcnow", lambda: FIXED_NOW)
+    url = "/api/v1/campaigns/camp_01"
+    held_phone, ready_phone = "4155550561", "4155550562"
+    assert client.patch(
+        url, json={"max_attempts": 2, "retry_delays_minutes": [1]},
+    ).status_code == 200
+    assert client.post(f"{url}/contacts", json={
+        "contacts": [{"phone": held_phone}, {"phone": ready_phone}],
+    }).status_code == 201
+    held = next(
+        item for item in client.get(f"{url}/contacts").json()["items"]
+        if item["phone"] == held_phone
+    )
+    consent_url = f"{url}/contacts/{held['id']}/consent"
+    assert client.post(f"{url}/run", json={"limit": 2}).json()["enqueued"] == 2
+    assert client.post(f"{url}/pause").json()["status"] == "paused"
+    assert client.post(consent_url, json={"consent_confirmed": False}).status_code == 200
+    assert client.post(f"{url}/resume").json()["status"] == "running"
+    jobs = client.get(f"{url}/dispatch").json()["jobs"]
+    original = next(job for job in jobs if job["contact_id"] == held["id"])
+    assert original["pause_reason"] == "consent_withdrawn"
+
+    dialed: list[str] = []
+    assert _drain(engine, monkeypatch, dialed=dialed)[0]["status"] == "accepted"
+    assert dialed == [ready_phone]
+    assert client.get(url).json()["status"] == "running"
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.to_number == ready_phone)).one()
+        call.status = "completed"
+        call.outcome = "No answer"
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=FIXED_NOW)
+        session.commit()
+        retry = session.exec(
+            select(CampaignDispatchJob).where(CampaignDispatchJob.kind == "retry")
+        ).one()
+        retry_id = retry.id
+    assert client.get(url).json()["status"] == "running"
+    retry_due = FIXED_NOW + timedelta(minutes=1)
+    assert process_job(
+        retry_id, DEMO_WORKSPACE_ID, engine=engine, now=retry_due,
+    )["status"] == "accepted"
+    assert dialed == [ready_phone, ready_phone]
+
+    if restore_before_callback:
+        assert client.post(
+            consent_url, json={"consent_confirmed": True, "consent_source": "New form"},
+        ).status_code == 200
+
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(
+            Call.to_number == ready_phone, Call.status == "in_progress",
+        )).one()
+        call.status = "completed"
+        call.outcome = "Connected"
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=retry_due)
+        session.commit()
+
+    after_callback = client.get(url).json()
+    assert after_callback["status"] == "paused"
+    assert after_callback["pause_reason"] == "consent_required"
+    assert dialed == [ready_phone, ready_phone]
+    if not restore_before_callback:
+        assert client.post(f"{url}/resume").json()["status"] == "paused"
+        assert client.post(
+            consent_url, json={"consent_confirmed": True, "consent_source": "New form"},
+        ).status_code == 200
+
+    assert client.post(f"{url}/resume").json()["status"] == "running"
+    assert client.post(f"{url}/resume").json()["status"] == "running"
+    jobs = client.get(f"{url}/dispatch").json()["jobs"]
+    resumed = next(job for job in jobs if job["contact_id"] == held["id"])
+    assert resumed["status"] == "queued"
+    assert resumed["id"] == original["id"]
+    assert resumed["eligible_at"] == original["eligible_at"]
+    assert _drain(engine, monkeypatch, dialed=dialed)[0]["status"] == "accepted"
+    assert dialed == [ready_phone, ready_phone, held_phone]
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.to_number == held_phone)).one()
+        call.status = "completed"
+        call.outcome = "Connected"
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=FIXED_NOW)
+        session.commit()
+
+    assert client.get(url).json()["status"] == "completed"
+
+
 def test_campaign_validation(client: TestClient) -> None:
     unknown_agent = client.post(
         "/api/v1/campaigns",

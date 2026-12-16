@@ -111,6 +111,7 @@ TERMINAL_JOB_STATUSES = ("terminal", "cancelled", "blocked")
 ACTIVE_ATTEMPT_STATUSES = ("claimed", "dialing", "accepted", "ambiguous")
 TERMINAL_ATTEMPT_STATUSES = ("terminal", "cancelled")
 TERMINAL_CONTACT_STATUSES = ("completed", "dnc", "failed")
+CONSENT_HOLD_REASONS = ("consent_missing", "consent_unverified", "consent_withdrawn")
 RESUME_TERMINAL_EXCLUSIONS = {
     "dnc": ("dnc", "dnc", "Destination is on DNC"),
     "attempt_limit": ("completed", None, "Attempt limit reached"),
@@ -1137,33 +1138,81 @@ def _campaign_has_contacts(session: Session, campaign: OutboundCampaign) -> bool
     ).first() is not None
 
 
-def campaign_has_remaining_work(session: Session, campaign: OutboundCampaign) -> bool:
-    """Persisted contacts and dispatch, not the historical attempted-contact count."""
-    checks = (
+def _campaign_active_dispatch(campaign: OutboundCampaign):
+    return or_(
         select(CampaignDispatchJob.id).where(
             CampaignDispatchJob.campaign_id == campaign.id,
             CampaignDispatchJob.status.in_(ACTIVE_JOB_STATUSES),
-        ),
+        ).exists(),
         select(CampaignAttempt.id).where(
             CampaignAttempt.campaign_id == campaign.id,
             CampaignAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
-        ),
-        select(CampaignContact.id).where(
-            CampaignContact.campaign_id == campaign.id,
-            CampaignContact.status.not_in(TERMINAL_CONTACT_STATUSES),
-        ),
+        ).exists(),
     )
-    return bool(session.exec(select(or_(*(query.exists() for query in checks)))).one())
+
+
+def _campaign_remaining_contacts(campaign: OutboundCampaign):
+    return select(CampaignContact).where(
+        CampaignContact.campaign_id == campaign.id,
+        CampaignContact.status.not_in(TERMINAL_CONTACT_STATUSES),
+    )
+
+
+def campaign_has_remaining_work(session: Session, campaign: OutboundCampaign) -> bool:
+    """Persisted contacts and dispatch, not the historical attempted-contact count."""
+    return bool(session.exec(select(or_(
+        _campaign_active_dispatch(campaign),
+        _campaign_remaining_contacts(campaign).exists(),
+    ))).one())
+
+
+def _only_consent_holds(session: Session, campaign: OutboundCampaign) -> bool:
+    held_ids = set(session.exec(
+        select(CampaignDispatchJob.contact_id).where(
+            CampaignDispatchJob.campaign_id == campaign.id,
+            CampaignDispatchJob.status == "blocked",
+            CampaignDispatchJob.pause_reason.in_(CONSENT_HOLD_REASONS),
+        )
+    ))
+    contacts = _campaign_remaining_contacts(campaign).execution_options(yield_per=200)
+    for contact in session.exec(contacts):
+        if contact.status not in {"pending", "dialed", "interrupted"} or (
+            contact.status == "dialed" and contact.next_attempt_at is None
+            and contact.id not in held_ids
+        ):
+            return False
+        if contact.id not in held_ids and campaign_consent(campaign, contact)[0]:
+            return False
+    # A durable hold still requires explicit Resume if evidence was updated
+    # before the other calls finished. Never redial from a terminal callback.
+    return True
 
 
 def maybe_complete_campaign(
-    session: Session, campaign: OutboundCampaign, *, now: datetime
+    session: Session,
+    campaign: OutboundCampaign,
+    *,
+    now: datetime,
+    hold_consent_only: bool = True,
 ) -> bool:
-    if (
-        campaign.status not in {"running", "paused"}
-        or campaign_has_remaining_work(session, campaign)
-        or not _campaign_has_contacts(session, campaign)
-    ):
+    if campaign.status not in {"running", "paused"} or session.exec(
+        select(_campaign_active_dispatch(campaign))
+    ).one():
+        return False
+
+    if session.exec(select(_campaign_remaining_contacts(campaign).exists())).one():
+        if (
+            hold_consent_only
+            and campaign.status == "running"
+            and _only_consent_holds(session, campaign)
+        ):
+            campaign.status = "paused"
+            campaign.pause_reason = "consent_required"
+            campaign.paused_at = now
+            campaign.updated_at = now
+            session.add(campaign)
+        return False
+    if not _campaign_has_contacts(session, campaign):
         return False
     campaign.status = "completed"
     campaign.updated_at = now
@@ -1477,6 +1526,7 @@ def process_job(
                 now=current,
                 error="Explicit consent evidence is missing or withdrawn",
             )
+            maybe_complete_campaign(session, campaign, now=current)
             session.commit()
             return {"status": "blocked", "reason": consent_reason}
 
@@ -1970,7 +2020,7 @@ def resume_campaign(
                 for job in history:
                     if job.status == "blocked":
                         _cancel_job(session, job, reason=decision.reason, now=current, error=error)
-            elif decision.reason.startswith("consent_"):
+            elif decision.reason in CONSENT_HOLD_REASONS:
                 has_consent_holds = True
                 if held is not None and held.pause_reason != decision.reason:
                     _block_job(

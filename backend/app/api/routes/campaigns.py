@@ -253,7 +253,9 @@ def _refresh_campaign_counts(session: Session, campaign: OutboundCampaign) -> No
     campaign.connect_rate = connect_rate
     campaign.meetings_booked = meetings
     campaign.updated_at = utcnow()
-    maybe_complete_campaign(session, campaign, now=campaign.updated_at)
+    maybe_complete_campaign(
+        session, campaign, now=campaign.updated_at, hold_consent_only=False,
+    )
     session.add(campaign)
 
 

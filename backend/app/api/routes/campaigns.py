@@ -11,10 +11,12 @@ from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
 from app.campaign_dispatch import (
     CampaignDispatchError,
     EnqueuedDispatch,
+    campaign_has_remaining_work,
     cancel_campaign_dispatch,
     dispatch_progress,
     enqueue_dial,
     enqueue_run,
+    maybe_complete_campaign,
     reconcile_attempt,
 )
 from app.campaign_dispatch import (
@@ -250,11 +252,10 @@ def _refresh_campaign_counts(session: Session, campaign: OutboundCampaign) -> No
     campaign.connected = connected
     campaign.connect_rate = connect_rate
     campaign.meetings_booked = meetings
-    if contacts and all(
-        contact.status in {"completed", "dnc", "failed"} for contact in contacts
-    ):
-        campaign.status = "completed"
     campaign.updated_at = utcnow()
+    maybe_complete_campaign(
+        session, campaign, now=campaign.updated_at, hold_consent_only=False,
+    )
     session.add(campaign)
 
 
@@ -774,17 +775,15 @@ def update_campaign(
         except CampaignDispatchError as exc:
             raise _dispatch_http_error(exc) from exc
     elif new_status == "paused":
-        pause_campaign_dispatch(
-            session, campaign, reason="manual", now=now, block_pending=False
-        )
+        pause_campaign_dispatch(session, campaign, reason="manual", now=now)
     elif new_status is not None:
+        if new_status == "completed" and campaign_has_remaining_work(session, campaign):
+            raise HTTPException(status_code=409, detail="Campaign still has remaining work")
         campaign.status = new_status
         if new_status in {"draft", "scheduled"}:
             campaign.pause_reason = ""
             campaign.paused_at = None
 
-    if campaign.completed >= campaign.contacts and campaign.contacts > 0:
-        campaign.status = "completed"
     campaign.updated_at = now
     session.add(campaign)
     session.commit()
@@ -806,7 +805,7 @@ def pause_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRe
     campaign = get_campaign_or_404(session, campaign_id)
     if campaign.status != "running":
         raise HTTPException(status_code=409, detail="Only running campaigns can be paused")
-    pause_campaign_dispatch(session, campaign, reason="manual", block_pending=False)
+    pause_campaign_dispatch(session, campaign, reason="manual")
     session.refresh(campaign)
     return campaign_read(session, campaign)
 
@@ -816,12 +815,6 @@ def resume_campaign(
     campaign_id: str, session: WorkspaceSessionDep, principal: PrincipalDep
 ) -> CampaignRead:
     campaign = get_campaign_or_404(session, campaign_id)
-    if campaign.status not in ("paused", "scheduled", "draft"):
-        raise HTTPException(
-            status_code=409, detail="Only paused, scheduled, or draft campaigns can start"
-        )
-    if campaign.completed >= campaign.contacts and campaign.contacts > 0:
-        raise HTTPException(status_code=409, detail="Campaign has no remaining contacts")
     # Resuming is an explicit, authorized action. Renewal never runs this
     # automatically; consent, DNC, destination, calling-window, attempt limits
     # and capacity are rechecked again at dispatch time.

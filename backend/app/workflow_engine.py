@@ -17,6 +17,9 @@ provider loop; they leave the step waiting with diagnostic state.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -592,6 +595,33 @@ def _transition_depends_on_tools(
     return False
 
 
+@dataclass(frozen=True)
+class ObservedWorkflowEdge:
+    turn: int
+    edge_id: str
+    source: str
+    target: str
+    condition_type: Literal["default", "always", "caller_text", "tool_result"]
+    tool_status: Literal["success", "error"] | None
+    automatic: bool
+
+
+_edge_observer: ContextVar[list[ObservedWorkflowEdge] | None] = ContextVar(
+    "workflow_edge_observer", default=None
+)
+
+
+@contextmanager
+def observe_workflow_edges() -> Iterator[list[ObservedWorkflowEdge]]:
+    """Capture exact v2 edge IDs without altering ordinary runtime state or evidence."""
+    observed: list[ObservedWorkflowEdge] = []
+    token = _edge_observer.set(observed)
+    try:
+        yield observed
+    finally:
+        _edge_observer.reset(token)
+
+
 def _append_transition(
     state: dict[str, Any],
     *,
@@ -602,6 +632,7 @@ def _append_transition(
     tool_call_id: int | None,
     condition: WorkflowCondition | None,
     automatic: bool,
+    edge: WorkflowEdgeModel,
 ) -> bool:
     total = int(state.get("transition_count") or 0)
     if total >= _MAX_TRANSITIONS:
@@ -640,6 +671,23 @@ def _append_transition(
     state["visited"] = visited[-_MAX_VISITED:]
     state["waiting_reason"] = ""
     state["last_transition"] = evidence
+    observed = _edge_observer.get()
+    if observed is not None:
+        observed.append(
+            ObservedWorkflowEdge(
+                turn=turn,
+                edge_id=edge.id,
+                source=source,
+                target=target,
+                condition_type=edge.condition.type if edge.condition is not None else "default",
+                tool_status=(
+                    edge.condition.status
+                    if isinstance(edge.condition, ToolResultCondition)
+                    else None
+                ),
+                automatic=automatic,
+            )
+        )
     return True
 
 
@@ -676,6 +724,7 @@ def _auto_resolve(
             tool_call_id=evaluation.tool_call_id if evaluation else None,
             condition=evaluation.matched if evaluation else None,
             automatic=True,
+            edge=edge,
         ):
             return
 
@@ -836,6 +885,7 @@ def _advance_state_v2(
                     tool_call_id=branch.tool_call_id,
                     condition=branch.matched,
                     automatic=False,
+                    edge=edge,
                 ):
                     _auto_resolve(
                         nodes,
@@ -885,6 +935,7 @@ def _advance_state_v2(
         or (evaluation.tool_call_id if evaluation else None),
         condition=branch.matched if branch else None,
         automatic=False,
+        edge=edge,
     ):
         state.pop("active_node_id", None)
         return state
@@ -902,7 +953,13 @@ def workflow_closing_guidance(
     user_text: str,
     tool_events: list[Any],
 ) -> str:
-    resolved = _advance_state_v2(workflow, state, user_text, tool_events=tool_events)
+    # Closing guidance projects a possible path on a copy, not an observed transition.
+    observer_token = _edge_observer.set(None) if _edge_observer.get() is not None else None
+    try:
+        resolved = _advance_state_v2(workflow, state, user_text, tool_events=tool_events)
+    finally:
+        if observer_token is not None:
+            _edge_observer.reset(observer_token)
     if not resolved.get("ended") or resolved.get("limit_reached"):
         return ""
     return next(

@@ -6,7 +6,7 @@ from sqlmodel import Session, select
 
 from app.campaign_dispatch import process_job, sync_attempt_for_call
 from app.carrier import DialResult
-from app.models import Call, CampaignDispatchJob
+from app.models import Call, CampaignDispatchJob, OutboundCampaign
 from tests.conftest import DEMO_WORKSPACE_ID
 from tests.test_licensing import (
     _install_entitlement,
@@ -478,7 +478,7 @@ def test_campaign_run_enforces_window_consent_and_contacts(
 
     _patch_clock(monkeypatch, hour=10)
     client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
-    # Pause cancels the queued job; resume skips the contact because consent is
+    # Pause holds the queued job; resume skips the contact because consent is
     # now withdrawn, so the next run reports the explicit skip reason.
     client.post("/api/v1/campaigns/camp_01/pause")
     client.post("/api/v1/campaigns/camp_01/resume")
@@ -534,6 +534,108 @@ def test_campaign_run_stops_at_max_attempts(client: TestClient, engine, monkeypa
     assert second.status_code == 409
     assert second.json()["detail"]["code"] == "campaign_not_running"
     assert client.get("/api/v1/campaigns/camp_01").json()["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("pause_before_callback", "resume_with_patch", "legacy_cancelled"),
+    [(False, False, False), (True, True, False), (False, False, True)],
+)
+def test_campaign_pause_resume_preserves_retry_after_all_contacts_attempted(
+    client: TestClient, engine, monkeypatch,
+    pause_before_callback, resume_with_patch, legacy_cancelled,
+) -> None:
+    _patch_clock(monkeypatch)
+    monkeypatch.setattr("app.api.routes.campaigns.utcnow", lambda: FIXED_NOW)
+    campaign_url = "/api/v1/campaigns/camp_01"
+    imported = client.post(
+        f"{campaign_url}/contacts",
+        json={"contacts": [{"phone": "4155550520", "name": "Retry"}]},
+    )
+    assert imported.status_code == 201
+    assert client.patch(
+        campaign_url, json={"max_attempts": 2, "retry_delays_minutes": [30]}
+    ).status_code == 200
+    enqueued = client.post(f"{campaign_url}/run", json={"limit": 1})
+    assert enqueued.status_code == 202
+    dialed: list[str] = []
+    assert _drain(engine, monkeypatch, dialed=dialed)[0]["status"] == "accepted"
+
+    assert client.patch(campaign_url, json={"name": "Still running"}).json()["status"] == "running"
+    assert client.patch(campaign_url, json={"status": "completed"}).status_code == 409
+    if pause_before_callback:
+        assert client.patch(campaign_url, json={"status": "paused"}).json()["status"] == "paused"
+
+    due = FIXED_NOW + timedelta(minutes=30)
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.to_number == "4155550520")).one()
+        call.status = "completed"
+        call.outcome = "No answer"
+        call.last_carrier_event_at = FIXED_NOW
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=FIXED_NOW)
+        session.commit()
+        retry = session.exec(select(CampaignDispatchJob).where(
+            CampaignDispatchJob.kind == "retry",
+        )).one()
+        retry_id = retry.id
+        retry_run = retry.run_id
+        assert retry.eligible_at.replace(tzinfo=UTC) == due
+        assert retry.status == ("blocked" if pause_before_callback else "queued")
+    if not pause_before_callback:
+        response = client.post(f"{campaign_url}/pause")
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "paused"
+
+    with Session(engine) as session:
+        retry = session.get(CampaignDispatchJob, retry_id)
+        assert retry.status == "blocked"
+        assert retry.eligible_at.replace(tzinfo=UTC) == due
+        if legacy_cancelled:
+            # Old manual pause cancelled the row and older PATCH could falsely
+            # mark a campaign completed simply because every contact was tried.
+            retry.status = "cancelled"
+            campaign = session.get(OutboundCampaign, "camp_01")
+            campaign.status = "completed"
+            session.add(retry)
+            session.add(campaign)
+            session.commit()
+
+    body = client.get(campaign_url).json()
+    assert body["completed"] == body["contacts"] == 1
+    resumed = (
+        client.patch(campaign_url, json={"status": "running"})
+        if resume_with_patch else client.post(f"{campaign_url}/resume")
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "running"
+    assert client.post(f"{campaign_url}/resume").json()["status"] == "running"
+    with Session(engine) as session:
+        retry = session.exec(
+            select(CampaignDispatchJob).where(CampaignDispatchJob.kind == "retry")
+        ).one()
+        assert (retry.id, retry.run_id, retry.status) == (retry_id, retry_run, "queued")
+        assert retry.eligible_at.replace(tzinfo=UTC) == due
+
+    early = process_job(
+        retry_id, DEMO_WORKSPACE_ID, engine=engine,
+        now=due - timedelta(seconds=1), publish=lambda *_: True,
+    )
+    assert early == {"status": "queued", "reason": "not_claimed"}
+    assert dialed == ["4155550520"]
+    later = process_job(retry_id, DEMO_WORKSPACE_ID, engine=engine, now=due)
+    assert later["status"] == "accepted"
+    assert dialed == ["4155550520", "4155550520"]
+    with Session(engine) as session:
+        call = session.exec(
+            select(Call).where(Call.campaign_id == "camp_01", Call.status == "in_progress")
+        ).one()
+        call.status = "completed"
+        call.outcome = "Connected"
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=due)
+        session.commit()
+    assert client.get(campaign_url).json()["status"] == "completed"
+    assert client.post(f"{campaign_url}/resume").status_code == 409
 
 
 def test_campaign_validation(client: TestClient) -> None:

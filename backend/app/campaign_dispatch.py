@@ -110,6 +110,7 @@ IN_FLIGHT_JOB_STATUSES = ("dialing", "accepted", "ambiguous")
 TERMINAL_JOB_STATUSES = ("terminal", "cancelled", "blocked")
 ACTIVE_ATTEMPT_STATUSES = ("claimed", "dialing", "accepted", "ambiguous")
 TERMINAL_ATTEMPT_STATUSES = ("terminal", "cancelled")
+TERMINAL_CONTACT_STATUSES = ("completed", "dnc", "failed")
 
 _CAPACITY_REASONS = frozenset(
     {
@@ -173,6 +174,13 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _refresh_paused_state(session: Session, campaign: OutboundCampaign) -> None:
+    if campaign.status == "paused":
+        # Do not save a new hold based on a stale pause after a concurrent
+        # resume has already restored the campaign's pending jobs.
+        session.refresh(campaign, with_for_update=True)
 
 
 def _new_id(prefix: str) -> str:
@@ -640,7 +648,7 @@ def enqueue_run(
     }
     run.updated_at = current
     session.add(run)
-    _maybe_complete_campaign(session, campaign, now=current)
+    maybe_complete_campaign(session, campaign, now=current)
     session.commit()
 
     publisher = publish or _publish
@@ -975,6 +983,8 @@ def _abort_attempt(
         return "cancelled"
     contact = session.get(CampaignContact, contact_id)
     campaign = session.get(OutboundCampaign, campaign_id)
+    if retryable and campaign is not None:
+        _refresh_paused_state(session, campaign)
     if attempt is not None and attempt.status not in TERMINAL_ATTEMPT_STATUSES:
         attempt.status = "cancelled"
         attempt.error = error[:2000]
@@ -1000,8 +1010,15 @@ def _abort_attempt(
     status = "blocked"
     if job is not None:
         if retryable:
-            _requeue_job(session, job, eligible_at=retry_at or now, now=now, error=error)
-            status = "queued"
+            if campaign is not None and campaign.status == "paused":
+                job.eligible_at = retry_at or now
+                _block_job(
+                    session, job, reason=campaign.pause_reason or "campaign_paused",
+                    now=now, error=error,
+                )
+            else:
+                _requeue_job(session, job, eligible_at=retry_at or now, now=now, error=error)
+                status = "queued"
         elif reason in {"dnc"}:
             _cancel_job(session, job, reason=reason, now=now, error=error)
             status = "cancelled"
@@ -1018,7 +1035,7 @@ def _abort_attempt(
         else:
             _block_job(session, job, reason=reason, now=now, error=error)
     if campaign is not None:
-        _maybe_complete_campaign(session, campaign, now=now)
+        maybe_complete_campaign(session, campaign, now=now)
     session.commit()
     if status == "queued" and retry_at is not None and retry_at <= now:
         _publish(job_id, campaign.workspace_id if campaign is not None else "")
@@ -1097,35 +1114,48 @@ def _schedule_retry(
         eligible_at=eligible_at,
         now=now,
     )
+    if next_job is not None:
+        _refresh_paused_state(session, campaign)
+        if campaign.status == "paused":
+            _block_job(
+                session, next_job, reason=campaign.pause_reason or "campaign_paused", now=now,
+            )
     return next_job.id if next_job is not None else None
 
 
-def _maybe_complete_campaign(
-    session: Session, campaign: OutboundCampaign, *, now: datetime
-) -> bool:
-    if campaign.status != "running":
-        return False
-    active_jobs = session.exec(
-        select(func.count())
-        .select_from(CampaignDispatchJob)
-        .where(
+def _campaign_has_contacts(session: Session, campaign: OutboundCampaign) -> bool:
+    return session.exec(
+        select(CampaignContact.id).where(CampaignContact.campaign_id == campaign.id).limit(1)
+    ).first() is not None
+
+
+def campaign_has_remaining_work(session: Session, campaign: OutboundCampaign) -> bool:
+    """Persisted contacts and dispatch, not the historical attempted-contact count."""
+    checks = (
+        select(CampaignDispatchJob.id).where(
             CampaignDispatchJob.campaign_id == campaign.id,
             CampaignDispatchJob.status.in_(ACTIVE_JOB_STATUSES),
-        )
-    ).one()
-    if active_jobs:
-        return False
-    remaining = session.exec(
-        select(func.count())
-        .select_from(CampaignContact)
-        .where(
+        ),
+        select(CampaignAttempt.id).where(
+            CampaignAttempt.campaign_id == campaign.id,
+            CampaignAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+        ),
+        select(CampaignContact.id).where(
             CampaignContact.campaign_id == campaign.id,
-            CampaignContact.status.in_(
-                ("pending", "dialed", "dialing", "ambiguous", "in_progress", "interrupted")
-            ),
-        )
-    ).one()
-    if remaining:
+            CampaignContact.status.not_in(TERMINAL_CONTACT_STATUSES),
+        ),
+    )
+    return bool(session.exec(select(or_(*(query.exists() for query in checks)))).one())
+
+
+def maybe_complete_campaign(
+    session: Session, campaign: OutboundCampaign, *, now: datetime
+) -> bool:
+    if (
+        campaign.status != "running"
+        or campaign_has_remaining_work(session, campaign)
+        or not _campaign_has_contacts(session, campaign)
+    ):
         return False
     campaign.status = "completed"
     campaign.updated_at = now
@@ -1265,7 +1295,7 @@ def sync_attempt_for_call(
             outcome=call.outcome,
             now=now,
         )
-        _maybe_complete_campaign(session, campaign, now=now)
+        maybe_complete_campaign(session, campaign, now=now)
     return "terminal" + (f":{next_job_id}" if next_job_id else "")
 
 
@@ -1308,7 +1338,7 @@ def _finalize_definitive_failure(
         now=now,
         force_retry=force_retry,
     )
-    _maybe_complete_campaign(session, campaign, now=now)
+    maybe_complete_campaign(session, campaign, now=now)
     return next_job_id
 
 
@@ -1385,22 +1415,23 @@ def process_job(
                 session.commit()
             return {"status": "cancelled", "reason": "contact_missing"}
 
+        if campaign.status == "paused":
+            owned = _locked_dispatch_job(session, job_id)
+            if owned is None or owned.status != "claimed" or owned.claim_token != token:
+                return {"status": "cancelled", "reason": "claim_invalidated"}
+            job = owned
+            _refresh_paused_state(session, campaign)
+
         if campaign.status != "running":
-            if campaign.status == "paused" and campaign.pause_reason == "license":
+            if campaign.status == "paused":
                 _block_job(
-                    session,
-                    job,
-                    reason="license",
-                    now=current,
-                    error="Campaign is paused by license admission",
+                    session, job, reason=campaign.pause_reason or "campaign_paused",
+                    now=current, error="Campaign is paused",
                 )
             else:
                 _cancel_job(
-                    session,
-                    job,
-                    reason=campaign.pause_reason or "campaign_paused",
-                    now=current,
-                    error="Campaign is not running",
+                    session, job, reason="campaign_not_running",
+                    now=current, error="Campaign is not running",
                 )
             session.commit()
             return {"status": job.status, "reason": "campaign_not_running"}
@@ -1447,7 +1478,7 @@ def process_job(
             contact.updated_at = current
             session.add(contact)
             _cancel_job(session, job, reason="dnc", now=current, error="Destination is on DNC")
-            _maybe_complete_campaign(session, campaign, now=current)
+            maybe_complete_campaign(session, campaign, now=current)
             session.commit()
             return {"status": "cancelled", "reason": "dnc"}
 
@@ -1459,7 +1490,7 @@ def process_job(
             _cancel_job(
                 session, job, reason="attempt_limit", now=current, error="Attempt limit reached"
             )
-            _maybe_complete_campaign(session, campaign, now=current)
+            maybe_complete_campaign(session, campaign, now=current)
             session.commit()
             return {"status": "cancelled", "reason": "attempt_limit"}
 
@@ -1559,7 +1590,7 @@ def process_job(
         session.flush()
         attempt_id = attempt.id
 
-        # Compare-and-update ownership: a pause that cancelled the job after the
+        # Compare-and-update ownership: a pause that blocked the job after the
         # claim must win before any attempt is counted or any carrier request is
         # possible.
         transition = (
@@ -1796,36 +1827,41 @@ def pause_campaign(
     *,
     reason: str,
     now: datetime | None = None,
-    block_pending: bool = False,
+    block_pending: bool = True,
     commit: bool = True,
 ) -> dict[str, int]:
-    """Pause a campaign and invalidate pending dispatch.
+    """Hold pre-dial jobs in place, preserving their deadlines and history.
 
-    ``dialing`` jobs are the in-flight boundary and are left alone. A carrier
-    request that already left the worker is reconciled by callback or operator,
-    not cancelled by pretending it never happened.
+    The guarded update cannot overwrite a job that crossed the dialing boundary
+    after the pause began. Explicit deletion uses cancellation instead.
     """
-
     current = now or utcnow()
+    with session.no_autoflush:
+        pending = session.execute(
+            update(CampaignDispatchJob)
+            .where(
+                CampaignDispatchJob.campaign_id == campaign.id,
+                CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
+            )
+            .values(
+                status="blocked" if block_pending else "cancelled",
+                claim_token=None,
+                claimed_by=None,
+                lease_expires_at=None,
+                pause_reason=reason[:40],
+                last_error="Campaign paused",
+                updated_at=current,
+            )
+        )
+
     campaign.status = "paused"
     campaign.pause_reason = reason[:40]
     campaign.paused_at = current
     campaign.updated_at = current
     session.add(campaign)
-    pending = session.exec(
-        select(CampaignDispatchJob).where(
-            CampaignDispatchJob.campaign_id == campaign.id,
-            CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
-        )
-    ).all()
-    for job in pending:
-        if block_pending:
-            _block_job(session, job, reason=reason, now=current, error="Campaign paused")
-        else:
-            _cancel_job(session, job, reason=reason, now=current, error="Campaign paused")
     if commit:
         session.commit()
-    return {"jobs": len(pending)}
+    return {"jobs": pending.rowcount}
 
 
 def resume_campaign(
@@ -1836,25 +1872,24 @@ def resume_campaign(
     requested_by: str = "",
     publish: Callable[[str, str], bool] | None = None,
 ) -> dict[str, int]:
-    """Explicitly resume a campaign and requeue blocked work.
-
-    Renewal never calls this automatically. The caller must be authorized, and
-    every requeued job is rechecked for consent, DNC, window, license, attempt
-    limits and capacity by the worker immediately before dialing.
-    """
-
+    """Re-enable eligible work without resetting its original due time."""
     current = now or utcnow()
+    # Serialize repeated resumes; keep configuration changes from PATCH.
+    session.flush()
+    session.refresh(campaign, with_for_update=True)
+    if campaign.status == "running":
+        return {"requeued": 0, "created": 0}
+    if not campaign_has_remaining_work(session, campaign) and (
+        campaign.status == "completed" or _campaign_has_contacts(session, campaign)
+    ):
+        raise CampaignDispatchError(
+            "Campaign has no remaining contacts", code="campaign_drained"
+        )
+
     try:
         require_admission(session, action="Resume a campaign", now=current)
     except LicenseAdmissionError:
-        pause_campaign(
-            session,
-            campaign,
-            reason="license",
-            now=current,
-            block_pending=True,
-            commit=True,
-        )
+        pause_campaign(session, campaign, reason="license", now=current, commit=True)
         raise
     campaign.status = "running"
     campaign.pause_reason = ""
@@ -1863,54 +1898,84 @@ def resume_campaign(
     campaign.updated_at = current
     session.add(campaign)
 
-    blocked = session.exec(
-        select(CampaignDispatchJob).where(
-            CampaignDispatchJob.campaign_id == campaign.id,
-            CampaignDispatchJob.status == "blocked",
-        )
-    ).all()
-    for job in blocked:
-        _requeue_job(
-            session,
-            job,
-            eligible_at=current,
-            now=current,
-            error=f"Requeued by {requested_by or 'operator'}",
-        )
-    requeued = len(blocked)
-
     active_contacts = _active_contact_ids(session, campaign.id)
+    active_contacts.update(
+        session.exec(
+            select(CampaignAttempt.contact_id).where(
+                CampaignAttempt.campaign_id == campaign.id,
+                CampaignAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+            )
+        )
+    )
+    held_jobs: dict[int, CampaignDispatchJob] = {}
+    for job in session.exec(
+        select(CampaignDispatchJob)
+        .where(
+            CampaignDispatchJob.campaign_id == campaign.id,
+            or_(
+                CampaignDispatchJob.status == "blocked",
+                # Older releases cancelled pre-dial work on manual pause.
+                # Only recover an old row with no carrier attempt attached.
+                (CampaignDispatchJob.status == "cancelled")
+                & CampaignDispatchJob.pause_reason.in_(("manual", "operator", "campaign_paused"))
+                & CampaignDispatchJob.attempt_id.is_(None),
+            ),
+        )
+        .order_by(CampaignDispatchJob.updated_at.desc(), CampaignDispatchJob.id.desc())
+    ):
+        if job.contact_id is not None:
+            held_jobs.setdefault(job.contact_id, job)
+
     contacts = session.exec(
         select(CampaignContact)
         .where(CampaignContact.campaign_id == campaign.id)
         .order_by(CampaignContact.created_at, CampaignContact.id)
     ).all()
-    created = 0
+    requeued = created = 0
+    due_ids: list[str] = []
     limit = _settings().campaign_resume_batch_limit
     for contact in contacts:
-        if created >= limit:
-            break
-        if contact.id in active_contacts:
+        if contact.id in active_contacts or contact.status in TERMINAL_CONTACT_STATUSES:
             continue
         decision = evaluate_contact(session, campaign, contact, now=current)
-        if not decision.eligible:
+        if not decision.eligible and decision.retry_at is None:
             continue
-        job = _add_job(
-            session,
-            campaign=campaign,
-            contact=contact,
-            run_id=None,
-            kind="resume",
-            eligible_at=decision.retry_at or current,
-            now=current,
-        )
-        if job is not None:
-            created += 1
-    session.commit()
+        held = held_jobs.get(contact.id) if contact.id is not None else None
+        if held is not None:
+            eligible_at = _as_utc(held.eligible_at)
+            if decision.retry_at is not None:
+                eligible_at = max(eligible_at, _as_utc(decision.retry_at))
+            try:
+                with session.begin_nested():
+                    _requeue_job(
+                        session, held, eligible_at=eligible_at, now=current,
+                        error=f"Requeued by {requested_by or 'operator'}",
+                    )
+                    session.flush()
+            except IntegrityError:
+                # A concurrent run already activated work for this contact.
+                continue
+            requeued += 1
+            if eligible_at <= _as_utc(current):
+                due_ids.append(held.id)
+        elif created < limit:
+            # A dialed row without a retry deadline is not proof of a safe retry.
+            if contact.status == "dialed" and contact.next_attempt_at is None:
+                continue
+            eligible_at = decision.retry_at or current
+            job = _add_job(
+                session, campaign=campaign, contact=contact, run_id=None,
+                kind="resume", eligible_at=eligible_at, now=current,
+            )
+            if job is not None:
+                created += 1
+                if _as_utc(eligible_at) <= _as_utc(current):
+                    due_ids.append(job.id)
 
+    session.commit()
     publisher = publish or _publish
-    for job in blocked:
-        publisher(job.id, campaign.workspace_id)
+    for job_id in due_ids:
+        publisher(job_id, campaign.workspace_id)
     return {"requeued": requeued, "created": created}
 
 
@@ -2099,7 +2164,7 @@ def reconcile_attempt(
         if call is not None:
             mark_call_failed(session, call, "Reconciled: cancelled")
             session.add(call)
-        _maybe_complete_campaign(session, campaign, now=current)
+        maybe_complete_campaign(session, campaign, now=current)
         session.commit()
         return {"status": "cancelled", "next_job_id": None}
 
@@ -2193,24 +2258,23 @@ def recover_jobs(
                 session.commit()
                 counts["cancelled"] += 1
                 continue
-            if campaign.status != "running":
-                if campaign.pause_reason == "license":
-                    _block_job(session, job, reason="license", now=current)
-                else:
-                    _cancel_job(
-                        session,
-                        job,
-                        reason=campaign.pause_reason or "campaign_paused",
-                        now=current,
-                    )
-                session.commit()
-                counts["cancelled"] += 1
-                continue
+            _refresh_paused_state(session, campaign)
             if job.status == "claimed":
+                if campaign.status != "running":
+                    if campaign.status == "paused":
+                        _block_job(
+                            session, job, reason=campaign.pause_reason or "campaign_paused",
+                            now=current,
+                        )
+                    else:
+                        _cancel_job(session, job, reason="campaign_not_running", now=current)
+                        counts["cancelled"] += 1
+                    session.commit()
+                    continue
                 _requeue_job(
                     session,
                     job,
-                    eligible_at=current,
+                    eligible_at=max(_as_utc(job.eligible_at), _as_utc(current)),
                     now=current,
                     error="Worker stopped before the dialing boundary; requeued",
                 )
@@ -2252,16 +2316,23 @@ def recover_jobs(
                     now=current,
                 )
                 session.add(contact)
-                _requeue_job(
-                    session,
-                    job,
-                    eligible_at=current,
-                    now=current,
-                    error="Worker stopped before the carrier call was persisted; requeued",
-                )
-                session.commit()
-                counts["requeued"] += 1
-                publisher(job.id, workspace_id)
+                if campaign.status == "paused":
+                    _block_job(
+                        session, job, reason=campaign.pause_reason or "campaign_paused",
+                        now=current, error="Worker stopped before the carrier call was persisted",
+                    )
+                    session.commit()
+                else:
+                    _requeue_job(
+                        session,
+                        job,
+                        eligible_at=max(_as_utc(job.eligible_at), _as_utc(current)),
+                        now=current,
+                        error="Worker stopped before the carrier call was persisted; requeued",
+                    )
+                    session.commit()
+                    counts["requeued"] += 1
+                    publisher(job.id, workspace_id)
                 continue
             # Release the pre-call classification lock, then follow callback
             # ordering (call before job/attempt). Recheck the lease after waiting.
@@ -2374,6 +2445,14 @@ def cleanup_dispatch_records(
         select(CampaignDispatchJob).where(
             CampaignDispatchJob.status.in_(TERMINAL_JOB_STATUSES),
             CampaignDispatchJob.updated_at < record_cutoff,
+            # A manual/license hold remains pending until the campaign resumes.
+            or_(
+                CampaignDispatchJob.status != "blocked",
+                ~select(OutboundCampaign.id).where(
+                    OutboundCampaign.id == CampaignDispatchJob.campaign_id,
+                    OutboundCampaign.status == "paused",
+                ).exists(),
+            ),
         )
     ).all()
     job_ids = [job.id for job in stale_jobs]

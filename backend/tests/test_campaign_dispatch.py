@@ -18,6 +18,7 @@ from app.campaign_dispatch import (
     CampaignIdempotencyConflict,
     campaign_consent,
     claim_job,
+    cleanup_dispatch_records,
     enqueue_dial,
     enqueue_run,
     pause_campaign,
@@ -406,7 +407,7 @@ def test_consent_withdrawal_and_dnc_are_rechecked_before_dial(engine, monkeypatc
         assert contacts[1].status == "dnc"
 
 
-def test_pause_cancels_pending_and_claimed_but_not_dialing(engine, monkeypatch):
+def test_pause_blocks_pending_and_claimed_but_not_dialing(engine, monkeypatch):
     _patch_clock(monkeypatch)
     _seed_campaign(engine, phones=("4155551500", "4155551501"))
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
@@ -435,7 +436,7 @@ def test_pause_cancels_pending_and_claimed_but_not_dialing(engine, monkeypatch):
         counts = pause_campaign(
             session, campaign, reason="operator", now=FIXED_NOW, commit=True
         )
-        # Only queued/claimed work is cancelled. The dialing job is the
+        # Only queued/claimed work is held. The dialing job is the
         # documented in-flight boundary and stays untouched.
         assert counts == {"jobs": 1}
         assert campaign.status == "paused"
@@ -443,7 +444,7 @@ def test_pause_cancels_pending_and_claimed_but_not_dialing(engine, monkeypatch):
         first_job = session.get(CampaignDispatchJob, enqueued.job_ids[0])
         second_job = session.get(CampaignDispatchJob, enqueued.job_ids[1])
         assert first_job is not None and second_job is not None
-        assert first_job.status == "cancelled"
+        assert first_job.status == "blocked"
         assert first_job.claim_token is None
         # The in-flight boundary is documented: pause cannot pretend a carrier
         # request that may already have left the worker did not happen.
@@ -457,12 +458,69 @@ def test_pause_cancels_pending_and_claimed_but_not_dialing(engine, monkeypatch):
         now=FIXED_NOW,
         publish=lambda *_: True,
     )
-    assert result["status"] == "cancelled"
+    assert result["status"] == "blocked"
     with Session(engine) as session:
         assert session.exec(
             select(Call).where(Call.campaign_id == "camp_dispatch")
         ).all() == []
 
+
+def test_resuming_held_work_rechecks_consent_and_dnc(engine, monkeypatch):
+    _patch_clock(monkeypatch)
+    ids = _seed_campaign(engine, phones=("4155552500", "4155552501", "4155552502"))
+    published: list[str] = []
+
+    def publish(job_id: str, _workspace_id: str) -> bool:
+        published.append(job_id)
+        return True
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        campaign = session.get(OutboundCampaign, "camp_dispatch")
+        enqueued = enqueue_run(session, campaign, limit=3, now=FIXED_NOW, publish=lambda *_: True)
+        pause_campaign(session, campaign, reason="manual", now=FIXED_NOW)
+        withdrawn = session.get(CampaignContact, ids[0])
+        withdrawn.consent_withdrawn_at = FIXED_NOW
+        session.add(withdrawn)
+        session.add(DoNotCallEntry(
+            workspace_id=DEMO_WORKSPACE_ID, phone="4155552501", reason="Opted out",
+        ))
+        session.commit()
+        assert resume_campaign(session, campaign, now=FIXED_NOW, publish=publish) == {
+            "requeued": 1, "created": 0,
+        }
+        assert resume_campaign(session, campaign, now=FIXED_NOW, publish=publish) == {
+            "requeued": 0, "created": 0,
+        }
+        assert published == [enqueued.job_ids[2]]
+
+    calls = []
+    dialer = _fake_dialer(calls)
+    for job_id in enqueued.job_ids[:2]:
+        result = process_job(
+            job_id, DEMO_WORKSPACE_ID, engine=engine, dialer=dialer, now=FIXED_NOW,
+        )
+        assert result["status"] == "blocked"
+    assert calls == []
+
+
+def test_cleanup_keeps_paused_dispatch_and_its_deadline(engine, monkeypatch):
+    _patch_clock(monkeypatch)
+    _seed_campaign(engine)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        campaign = session.get(OutboundCampaign, "camp_dispatch")
+        run = enqueue_run(session, campaign, limit=1, now=FIXED_NOW, publish=lambda *_: True)
+        job = session.get(CampaignDispatchJob, run.job_ids[0])
+        due = FIXED_NOW + timedelta(days=3)
+        job.eligible_at = due
+        session.add(job)
+        pause_campaign(session, campaign, reason="manual", now=FIXED_NOW)
+        counts = cleanup_dispatch_records(
+            session, now=FIXED_NOW + timedelta(days=2), record_retention_days=1,
+        )
+        assert counts["jobs"] == 0
+        session.refresh(job)
+        assert job.status == "blocked"
+        assert job.eligible_at.replace(tzinfo=UTC) == due
 
 def test_license_expiry_blocks_and_renewal_requires_explicit_resume(engine, monkeypatch):
     _patch_clock(monkeypatch)
@@ -819,7 +877,8 @@ def test_callback_before_response_and_duplicate_reordered_callbacks(engine, monk
         assert retry is not None and retry.status == "queued"
 
 
-def test_worker_death_before_during_and_after_carrier_request(engine, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True])
+def test_worker_death_before_during_and_after_carrier_request(engine, monkeypatch, paused):
     _patch_clock(monkeypatch)
     _seed_campaign(engine, phones=("4155551800", "4155551801", "4155551802"))
 
@@ -899,8 +958,13 @@ def test_worker_death_before_during_and_after_carrier_request(engine, monkeypatc
         {"carrier_request_state": "accepted", "provider_call_id": "CA_after"},
     )
 
+    if paused:
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            campaign = session.get(OutboundCampaign, "camp_dispatch")
+            pause_campaign(session, campaign, reason="manual", now=FIXED_NOW)
+
     counts = recover_jobs(engine, now=FIXED_NOW, publish=lambda *_: True)
-    assert counts["requeued"] == 1
+    assert counts["requeued"] == (0 if paused else 1)
     assert counts["ambiguous"] == 1
     assert counts["reconciled"] == 1
 
@@ -908,7 +972,7 @@ def test_worker_death_before_during_and_after_carrier_request(engine, monkeypatc
         before_job = session.get(CampaignDispatchJob, before)
         during_job = session.get(CampaignDispatchJob, during)
         after_job = session.get(CampaignDispatchJob, after)
-        assert before_job is not None and before_job.status == "queued"
+        assert before_job is not None and before_job.status == ("blocked" if paused else "queued")
         assert during_job is not None and during_job.status == "ambiguous"
         assert after_job is not None and after_job.status == "accepted"
         attempts = session.exec(
@@ -926,6 +990,14 @@ def test_worker_death_before_during_and_after_carrier_request(engine, monkeypatc
         assert contacts[0].attempts == 0
         assert contacts[1].status == "ambiguous"
         assert contacts[2].status == "dialed"
+
+        if paused:
+            campaign = session.get(OutboundCampaign, "camp_dispatch")
+            assert resume_campaign(
+                session, campaign, now=FIXED_NOW, publish=lambda *_: True,
+            ) == {"requeued": 1, "created": 0}
+            assert during_job.status == "ambiguous"
+            assert after_job.status == "accepted"
 
 
 def test_capacity_is_shared_with_browser_and_transferred_to_worker(

@@ -2,7 +2,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlmodel import Session, select
+from sqlalchemy import func
+from sqlalchemy.orm import load_only
+from sqlmodel import Session, col, select
 
 from app.models import (
     Agent,
@@ -67,6 +69,8 @@ TOPIC_LABELS = {
     "pets": "Pets",
     "parking": "Parking & transit",
 }
+
+
 @dataclass
 class Bucket:
     conversations: int = 0
@@ -121,16 +125,52 @@ class Bucket:
 class WindowMetrics:
     current: Bucket = field(default_factory=Bucket)
     previous: Bucket = field(default_factory=Bucket)
-    current_days: dict[str, Bucket] = field(default_factory=dict)
-    previous_days: dict[str, Bucket] = field(default_factory=dict)
+    current_days: dict[date, Bucket] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AnalyticsWindow:
+    generated_at: datetime
+    days: int
+
+    @property
+    def today(self) -> date:
+        return self.generated_at.date()
+
+    @property
+    def current_start(self) -> date:
+        return self.today - timedelta(days=self.days - 1)
+
+    @property
+    def previous_start(self) -> date:
+        return self.current_start - timedelta(days=self.days)
+
+    @property
+    def end(self) -> date:
+        """Exclusive end, including today's UTC day."""
+        return self.today + timedelta(days=1)
+
+
+@dataclass
+class WindowRows:
+    by_agent_day: dict[str | None, dict[date, Bucket]] = field(default_factory=dict)
+    current_conversations: list[Conversation] = field(default_factory=list)
+    previous_conversations: list[Conversation] = field(default_factory=list)
+
+    def buckets_for(self, agent_id: str | None) -> dict[date, Bucket]:
+        return self.by_agent_day.setdefault(agent_id, {})
 
 
 def _day_start(day: date) -> datetime:
     return datetime.combine(day, time.min, tzinfo=UTC)
 
 
-def _parse_day(value: str) -> date:
-    return date.fromisoformat(value)
+def _as_utc(value: datetime) -> datetime:
+    # SQLite returns naive values for timestamps stored in UTC; PostgreSQL
+    # may return aware values in the connection's time zone.
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _change(current: float, previous: float) -> float:
@@ -143,163 +183,123 @@ def _day_label(day: date) -> str:
     return day.strftime("%a")
 
 
-def _window(days: int) -> tuple[date, date]:
-    today = utcnow().date()
-    return today - timedelta(days=days - 1), today
-
-
-def _snapshot_buckets(
-    session: Session,
-    start: date,
-    end: date,
-    agent_id: str | None = None,
-) -> dict[str, Bucket]:
-    statement = select(AnalyticsDaily).where(
-        AnalyticsDaily.day >= start.isoformat(),
-        AnalyticsDaily.day <= end.isoformat(),
+def _load_rows(
+    session: Session, window: AnalyticsWindow, agent_id: str | None = None
+) -> WindowRows:
+    start = _day_start(window.previous_start)
+    end = _day_start(window.end)
+    rows = WindowRows()
+    # Fetch only the fields used by analytics, not potentially large transcripts.
+    conversations = (
+        select(Conversation)
+        .options(
+            load_only(
+                Conversation.agent_id,
+                Conversation.agent_name,
+                Conversation.user_name,
+                Conversation.started_at,
+                Conversation.outcome,
+                Conversation.sentiment,
+                Conversation.duration_sec,
+                Conversation.cost,
+                Conversation.llm_cost,
+                Conversation.tags,
+                Conversation.score,
+                Conversation.summary,
+            )
+        )
+        .where(Conversation.started_at >= start, Conversation.started_at < end)
+        .order_by(col(Conversation.started_at).desc(), col(Conversation.id).desc())
     )
-    if agent_id:
-        statement = statement.where(AnalyticsDaily.agent_id == agent_id)
-    buckets: dict[str, Bucket] = {}
-    for row in session.exec(statement).all():
-        bucket = buckets.setdefault(row.day, Bucket())
-        bucket.conversations += row.conversations
-        bucket.successful += row.successful
-        bucket.duration_sum += row.avg_duration_sec * row.conversations
-        bucket.cost += row.cost
-        bucket.llm_cost += row.llm_cost
-        bucket.csat_weight += row.csat * row.conversations
-        bucket.csat_count += row.conversations
-    return buckets
-
-
-def _live_buckets(
-    session: Session,
-    start: datetime,
-    end: datetime,
-    agent_id: str | None = None,
-) -> dict[str, Bucket]:
-    statement = select(Conversation).where(
-        Conversation.started_at >= start,
-        Conversation.started_at < end,
+    snapshots = select(AnalyticsDaily).where(
+        AnalyticsDaily.day >= window.previous_start.isoformat(),
+        AnalyticsDaily.day < window.today.isoformat(),
     )
-    if agent_id:
-        statement = statement.where(Conversation.agent_id == agent_id)
-    buckets: dict[str, Bucket] = {}
-    for conversation in session.exec(statement).all():
+    calls = (
+        select(Call)
+        .options(
+            load_only(Call.agent_id, Call.started_at, Call.status, Call.conversation_id, Call.cost)
+        )
+        .where(Call.started_at >= start, Call.started_at < end)
+    )
+    if agent_id is not None:
+        conversations = conversations.where(Conversation.agent_id == agent_id)
+        snapshots = snapshots.where(AnalyticsDaily.agent_id == agent_id)
+        calls = calls.where(Call.agent_id == agent_id)
+
+    for conversation in session.exec(conversations):
+        day = _as_utc(conversation.started_at).date()
+        bucket = rows.buckets_for(conversation.agent_id).setdefault(day, Bucket())
         if "preview" in conversation.tags:
             continue
-        day = conversation.started_at.date().isoformat()
-        bucket = buckets.setdefault(day, Bucket())
+        if day >= window.current_start:
+            rows.current_conversations.append(conversation)
+        else:
+            rows.previous_conversations.append(conversation)
         bucket.conversations += 1
-        if conversation.outcome in SUCCESS_OUTCOMES:
-            bucket.successful += 1
+        bucket.successful += int(conversation.outcome in SUCCESS_OUTCOMES)
         bucket.duration_sum += conversation.duration_sec
         bucket.cost += conversation.cost
         bucket.llm_cost += conversation.llm_cost
         if conversation.score > 0:
             bucket.csat_weight += conversation.score / 20
             bucket.csat_count += 1
-    return buckets
 
+    for snapshot in session.exec(snapshots):
+        # Snapshot and persisted rows have no membership link; combining both
+        # can count the same activity twice. Actual rows (even if only previews)
+        # are authoritative per agent/day. Keep snapshots for older seed-only days.
+        rows.buckets_for(snapshot.agent_id).setdefault(
+            date.fromisoformat(snapshot.day),
+            Bucket(
+                conversations=snapshot.conversations,
+                successful=snapshot.successful,
+                duration_sum=snapshot.avg_duration_sec * snapshot.conversations,
+                cost=snapshot.cost,
+                llm_cost=snapshot.llm_cost,
+                csat_weight=snapshot.csat * snapshot.conversations,
+                csat_count=snapshot.conversations,
+            ),
+        )
 
-def _call_buckets(
-    session: Session,
-    start: datetime,
-    end: datetime,
-    agent_id: str | None = None,
-) -> dict[str, Bucket]:
-    statement = select(Call).where(Call.started_at >= start, Call.started_at < end)
-    if agent_id:
-        statement = statement.where(Call.agent_id == agent_id)
-    buckets: dict[str, Bucket] = {}
-    for call in session.exec(statement).all():
-        day = call.started_at.date().isoformat()
-        bucket = buckets.setdefault(day, Bucket())
+    for call in session.exec(calls):
+        day = _as_utc(call.started_at).date()
+        bucket = rows.buckets_for(call.agent_id).setdefault(day, Bucket())
         bucket.calls += 1
-        if call.status == "completed":
-            bucket.connected_calls += 1
+        bucket.connected_calls += int(call.status == "completed")
+        # Linked call spend is represented in the conversation's cost.
         if not call.conversation_id:
             bucket.calls_cost += call.cost
-    return buckets
+    return rows
 
 
-def _merge(target: dict[str, Bucket], source: dict[str, Bucket]) -> None:
-    for day, bucket in source.items():
-        target.setdefault(day, Bucket()).add(bucket)
-
-
-def _sum(buckets: dict[str, Bucket]) -> Bucket:
-    total = Bucket()
-    for bucket in buckets.values():
-        total.add(bucket)
-    return total
-
-
-def _load_window(
-    session: Session,
-    days: int,
-    agent_id: str | None = None,
+def _metrics(
+    rows: WindowRows, window: AnalyticsWindow, agent_id: str | None = None
 ) -> WindowMetrics:
-    start, end = _window(days)
-    previous_end = start - timedelta(days=1)
-    previous_start = previous_end - timedelta(days=days - 1)
-
-    current = _snapshot_buckets(session, start, end, agent_id)
-    previous = _snapshot_buckets(session, previous_start, previous_end, agent_id)
-
-    # Snapshots cover completed days. Today's live conversations and all calls
-    # inside each window are added on top.
-    today = end
-    live_start = _day_start(today)
-    live_end = live_start + timedelta(days=1)
-    _merge(current, _live_buckets(session, live_start, live_end, agent_id))
-    _merge(
-        current,
-        _call_buckets(
-            session,
-            _day_start(start),
-            _day_start(end) + timedelta(days=1),
-            agent_id,
-        ),
+    metrics = WindowMetrics()
+    sources = (
+        rows.by_agent_day.values() if agent_id is None else (rows.by_agent_day.get(agent_id, {}),)
     )
-    _merge(
-        previous,
-        _live_buckets(
-            session,
-            _day_start(previous_start),
-            _day_start(previous_end) + timedelta(days=1),
-            agent_id,
-        ),
-    )
-    _merge(
-        previous,
-        _call_buckets(
-            session,
-            _day_start(previous_start),
-            _day_start(previous_end) + timedelta(days=1),
-            agent_id,
-        ),
-    )
-
-    return WindowMetrics(
-        current=_sum(current),
-        previous=_sum(previous),
-        current_days=current,
-        previous_days=previous,
-    )
+    current_start = window.current_start
+    for days in sources:
+        for day, bucket in days.items():
+            if day >= current_start:
+                metrics.current.add(bucket)
+                metrics.current_days.setdefault(day, Bucket()).add(bucket)
+            else:
+                metrics.previous.add(bucket)
+    return metrics
 
 
-def _series(metrics: WindowMetrics, days: int) -> list[AnalyticsPoint]:
-    start, _ = _window(days)
+
+def _series(metrics: WindowMetrics, window: AnalyticsWindow) -> list[AnalyticsPoint]:
     points: list[AnalyticsPoint] = []
-    for offset in range(days):
-        day = start + timedelta(days=offset)
-        key = day.isoformat()
-        bucket = metrics.current_days.get(key, Bucket())
+    for offset in range(window.days):
+        day = window.current_start + timedelta(days=offset)
+        bucket = metrics.current_days.get(day, Bucket())
         points.append(
             AnalyticsPoint(
-                date=key,
+                date=day.isoformat(),
                 label=_day_label(day),
                 conversations=bucket.conversations,
                 calls=bucket.calls,
@@ -316,7 +316,7 @@ def _series(metrics: WindowMetrics, days: int) -> list[AnalyticsPoint]:
 def _summary(
     session: Session,
     metrics: WindowMetrics,
-    days: int,
+    window: AnalyticsWindow,
     agent_id: str | None = None,
 ) -> AnalyticsSummary:
     current = metrics.current
@@ -326,7 +326,8 @@ def _summary(
     )
     tests_statement = select(AgentTest)
     tool_calls_statement = select(ToolCall).where(
-        ToolCall.created_at >= _day_start(_window(days)[0])
+        ToolCall.created_at >= _day_start(window.current_start),
+        ToolCall.created_at < _day_start(window.end),
     )
     channels_statement = select(ChannelDeployment)
     campaigns_statement = select(OutboundCampaign)
@@ -355,9 +356,14 @@ def _summary(
     tools = session.exec(tools_statement).all()
     if agent_id:
         tools = [tool for tool in tools if agent_id in tool.agent_ids]
-    active_sessions = session.exec(
-        select(RuntimeSession).where(RuntimeSession.status == "active")
-    ).all()
+    active_sessions_statement = select(func.count()).select_from(RuntimeSession).where(
+        RuntimeSession.status == "active", col(RuntimeSession.preview).is_(False)
+    )
+    if agent_id is not None:
+        active_sessions_statement = active_sessions_statement.where(
+            RuntimeSession.agent_id == agent_id
+        )
+    active_sessions = session.exec(active_sessions_statement).one()
     scored_tests = [test for test in tests if test.runs > 0]
     avg_pass_rate = (
         round(sum(test.pass_rate for test in scored_tests) / len(scored_tests), 1)
@@ -390,7 +396,7 @@ def _summary(
             else 0
         ),
         calls_cost=round(current.calls_cost, 2),
-        active_conversations=len(active_sessions),
+        active_conversations=active_sessions,
         live_agents=live_agents,
         tests=len(tests),
         test_pass_rate=avg_pass_rate,
@@ -549,43 +555,6 @@ def _agent_stats(metrics: WindowMetrics, series: list[AnalyticsPoint]) -> list[A
     ]
 
 
-def _conversations_between(
-    session: Session,
-    start_day: date,
-    end_day: date,
-    agent_id: str | None = None,
-) -> list[Conversation]:
-    statement = select(Conversation).where(
-        Conversation.started_at >= _day_start(start_day),
-        Conversation.started_at < _day_start(end_day) + timedelta(days=1),
-    )
-    if agent_id:
-        statement = statement.where(Conversation.agent_id == agent_id)
-    conversations = [
-        conversation
-        for conversation in session.exec(statement).all()
-        if "preview" not in conversation.tags
-    ]
-    return sorted(conversations, key=lambda item: item.started_at, reverse=True)
-
-
-def _conversations_in_window(
-    session: Session, days: int, agent_id: str | None = None
-) -> list[Conversation]:
-    start, end = _window(days)
-    return _conversations_between(session, start, end, agent_id)
-
-
-def _previous_conversations(
-    session: Session, days: int, agent_id: str | None = None
-) -> list[Conversation]:
-    start, _ = _window(days)
-    end = start - timedelta(days=1)
-    return _conversations_between(
-        session, end - timedelta(days=days - 1), end, agent_id
-    )
-
-
 def _sentiment(conversations: list[Conversation]) -> AnalyticsSentiment:
     if not conversations:
         return AnalyticsSentiment(positive=0, neutral=0, negative=0)
@@ -651,18 +620,21 @@ def _evaluations(conversations: list[Conversation], limit: int = 5) -> list[Anal
     ]
 
 
-def _by_agent(session: Session, days: int) -> list[AnalyticsAgentRead]:
+def _by_agent(
+    session: Session, window: AnalyticsWindow, data: WindowRows
+) -> list[AnalyticsAgentRead]:
     agents = session.exec(select(Agent)).all()
+    conversations_by_agent: dict[str, list[Conversation]] = defaultdict(list)
+    for conversation in data.current_conversations:
+        conversations_by_agent[conversation.agent_id].append(conversation)
     rows: list[AnalyticsAgentRead] = []
     for agent in agents:
-        metrics = _load_window(session, days, agent.id)
-        conversations = _conversations_in_window(session, days, agent.id)
-        start, _ = _window(days)
+        metrics = _metrics(data, window, agent.id)
         trend = [
             metrics.current_days.get(
-                (start + timedelta(days=offset)).isoformat(), Bucket()
+                window.current_start + timedelta(days=offset), Bucket()
             ).conversations
-            for offset in range(days)
+            for offset in range(window.days)
         ]
         rows.append(
             AnalyticsAgentRead(
@@ -678,7 +650,7 @@ def _by_agent(session: Session, days: int) -> list[AnalyticsAgentRead]:
                 avg_cost=round(metrics.current.avg_cost, 3),
                 llm_cost=round(metrics.current.llm_cost, 2),
                 csat=round(metrics.current.csat, 2),
-                sentiment=_sentiment(conversations),
+                sentiment=_sentiment(conversations_by_agent.get(agent.id, [])),
                 trend=trend,
             )
         )
@@ -686,21 +658,22 @@ def _by_agent(session: Session, days: int) -> list[AnalyticsAgentRead]:
 
 
 def workspace_analytics(session: Session, days: int = 7) -> WorkspaceAnalytics:
-    metrics = _load_window(session, days)
-    series = _series(metrics, days)
-    summary = _summary(session, metrics, days)
-    conversations = _conversations_in_window(session, days)
-    previous = _previous_conversations(session, days)
+    window = AnalyticsWindow(_as_utc(utcnow()), days)
+    data = _load_rows(session, window)
+    metrics = _metrics(data, window)
+    series = _series(metrics, window)
+    summary = _summary(session, metrics, window)
+    conversations = data.current_conversations
     return WorkspaceAnalytics(
         days=days,
-        generated_at=utcnow(),
+        generated_at=window.generated_at,
         summary=summary,
         series=series,
         stats=_workspace_stats(metrics, series),
-        by_agent=_by_agent(session, days),
+        by_agent=_by_agent(session, window, data),
         outcomes=_outcomes(conversations),
         sentiment=_sentiment(conversations),
-        topics=_topics(conversations, previous),
+        topics=_topics(conversations, data.previous_conversations),
         evaluations=_evaluations(conversations),
     )
 
@@ -730,14 +703,15 @@ def agent_analytics(session: Session, agent_id: str, days: int = 7) -> AgentAnal
     agent = session.get(Agent, agent_id)
     if agent is None:
         raise ValueError(f"Unknown agent id: {agent_id}")
-    metrics = _load_window(session, days, agent_id)
-    series = _series(metrics, days)
-    summary = _summary(session, metrics, days, agent_id)
-    conversations = _conversations_in_window(session, days, agent_id)
-    previous = _previous_conversations(session, days, agent_id)
+    window = AnalyticsWindow(_as_utc(utcnow()), days)
+    data = _load_rows(session, window, agent_id)
+    metrics = _metrics(data, window, agent_id)
+    series = _series(metrics, window)
+    summary = _summary(session, metrics, window, agent_id)
+    conversations = data.current_conversations
     return AgentAnalytics(
         days=days,
-        generated_at=utcnow(),
+        generated_at=window.generated_at,
         agent_id=agent.id,
         agent_name=agent.name,
         status=agent.status,
@@ -746,7 +720,7 @@ def agent_analytics(session: Session, agent_id: str, days: int = 7) -> AgentAnal
         stats=_agent_stats(metrics, series),
         outcomes=_outcomes(conversations),
         sentiment=_sentiment(conversations),
-        topics=_topics(conversations, previous),
+        topics=_topics(conversations, data.previous_conversations),
         evaluations=_evaluations(conversations),
         cost_breakdown=_cost_breakdown(metrics.current),
         latency=AnalyticsLatency(

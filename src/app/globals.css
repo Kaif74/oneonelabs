@@ -302,6 +302,10 @@ a {
   color: var(--foreground);
 }
 
+.app-navigation-drawer[data-state="open"] {
+  animation: none;
+}
+
 .app-navigation-drawer .app-sidebar-brand {
   padding-inline-end: 3.75rem;
 }
@@ -344,6 +348,7 @@ a {
 
 .app-sidebar-context {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   flex: none;
   gap: 0.5rem;
   padding: 0 0.75rem 0.75rem;
@@ -351,6 +356,7 @@ a {
 
 .app-sidebar-select {
   display: flex;
+  min-width: 0;
   width: 100%;
   min-height: 2.75rem;
   align-items: center;
@@ -516,7 +522,6 @@ a {
     scroll-behavior: auto;
   }
 
-  .app-navigation-drawer[data-state="open"],
   .app-command-dialog[data-state="open"] {
     animation: none;
   }

@@ -138,9 +138,7 @@ const sections: {
 ];
 
 export function SettingsView({ initialSection }: { initialSection?: string }) {
-  const [active, setActive] = React.useState<SectionId>(
-    () => sections.find(({ id }) => id === initialSection)?.id ?? "general",
-  );
+  const active = sections.find(({ id }) => id === initialSection)?.id ?? "general";
   const [providerData, setProviderData] = React.useState<ProviderSettingsData | null>(null);
   const pendingProviderLoad = React.useRef<Promise<void> | null>(null);
   const [providerBusy, setProviderBusy] = React.useState(false);
@@ -187,7 +185,7 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
       />
 
       <div className="grid gap-5 lg:grid-cols-[210px_minmax(0,1fr)]">
-        <nav className="flex flex-row gap-1 overflow-x-auto lg:flex-col">
+        <nav aria-label="Settings sections" className="flex flex-row gap-1 overflow-x-auto lg:flex-col">
           {groups.map((group) => (
             <div key={group} className="contents lg:block">
               <div className="hidden px-2 pb-1 pt-3 text-[9px] font-medium uppercase tracking-[0.08em] text-subtle-foreground first:pt-0 lg:block">
@@ -198,10 +196,10 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
                 .map((section) => {
                   const Icon = section.icon;
                   return (
-                    <button
+                    <Link
                       key={section.id}
-                      type="button"
-                      onClick={() => setActive(section.id)}
+                      href={section.id === "general" ? "/settings" : "/settings?section=" + section.id}
+                      aria-current={active === section.id ? "page" : undefined}
                       className={cn(
                         "flex h-8 shrink-0 items-center gap-2 rounded-md px-2 text-left text-xs transition",
                         active === section.id
@@ -209,9 +207,9 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
                           : "text-muted-foreground hover:bg-surface-subtle hover:text-foreground"
                       )}
                     >
-                      <Icon className="size-3.5" />
+                      <Icon aria-hidden="true" className="size-3.5" />
                       {section.label}
-                    </button>
+                    </Link>
                   );
                 })}
             </div>

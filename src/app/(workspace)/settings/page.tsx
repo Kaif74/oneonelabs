@@ -8,6 +8,6 @@ export default async function SettingsPage({
 }) {
   const [{ section }, { session }] = await Promise.all([searchParams, getServerAuthSession()]);
   const initialSection = typeof section === "string" ? section : undefined;
-  const settingsKey = JSON.stringify([session?.user.id, session?.workspace.id, initialSection]);
+  const settingsKey = JSON.stringify([session?.user.id, session?.workspace.id]);
   return <SettingsView key={settingsKey} initialSection={initialSection} />;
 }

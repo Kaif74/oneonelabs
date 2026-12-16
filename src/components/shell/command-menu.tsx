@@ -52,6 +52,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
   const setOpen = React.useCallback((next: boolean) => {
     if (next) {
       opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setAgents(null);
     } else {
       setQuery("");
       setSelected(0);
@@ -60,12 +61,13 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
   }, []);
 
   React.useEffect(() => {
-    if (!open || agents !== null) return;
+    if (!open) return;
     let cancelled = false;
     void listAgents().then(
       (items) => { if (!cancelled) setAgents(items); },
       (cause) => {
         if (!cancelled) {
+          setAgents([]);
           toast.error("Could not load agents", {
             description: cause instanceof Error ? cause.message : "Check the API connection.",
           });
@@ -75,13 +77,13 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
     return () => {
       cancelled = true;
     };
-  }, [open, agents]);
+  }, [open]);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.altKey || event.shiftKey) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        if (!open && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+        if (!open && document.querySelector('[role="dialog"][data-state="open"], dialog[open]')) return;
         event.preventDefault();
         setOpen(!open);
       }
@@ -248,9 +250,11 @@ export function CommandMenuButton({
       <span className={variant === "sidebar" ? "min-w-0 flex-1 truncate text-start" : "hidden sm:inline"}>
         {variant === "sidebar" ? "Find a page or agent" : "Search"}
       </span>
-      <kbd aria-hidden="true" className="hidden whitespace-nowrap rounded border border-border bg-surface-subtle px-1 font-mono text-[10px] text-muted-foreground sm:inline">
-        ⌘ / Ctrl K
-      </kbd>
+      {variant === "topbar" ? (
+        <kbd aria-hidden="true" className="hidden whitespace-nowrap rounded border border-border bg-surface-subtle px-1 font-mono text-[10px] text-muted-foreground sm:inline">
+          ⌘ / Ctrl K
+        </kbd>
+      ) : null}
     </button>
   );
 }

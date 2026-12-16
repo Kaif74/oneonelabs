@@ -37,12 +37,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, Input, Textarea } from "@/components/ui/input";
-import { getAgentWorkflow, listTools, updateAgentWorkflow } from "@/lib/oneone-api";
+import { getAgentWorkflow, listTools, updateAgentWorkflow, type Workflow } from "@/lib/oneone-api";
 import {
-  createWorkflowDraftTracker,
   isWorkflowStepInstructionKey,
   readWorkflowStepInstructions,
   readWorkflowStepTool,
+  workflowEditorFor,
   writeWorkflowStepInstructions,
   writeWorkflowStepTool,
 } from "@/lib/workflow-draft";
@@ -440,58 +440,28 @@ function ConditionEditor({
   );
 }
 
-export function WorkflowView({ agentId }: { agentId?: string }) {
-  const [nodes, setNodes] = React.useState<WorkflowNode[]>([]);
-  const [edges, setEdges] = React.useState<WorkflowEdge[]>([]);
-  const [schemaVersion, setSchemaVersion] = React.useState(1);
-  const [issues, setIssues] = React.useState<WorkflowValidationIssue[]>([]);
+export function WorkflowView({ agentId, draftScope }: { agentId: string; draftScope?: string }) {
+  const editor = React.useMemo(() => workflowEditorFor<Workflow>(draftScope), [draftScope]);
+  const activeEditor = React.useRef<typeof editor | null>(null);
+  const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getServerSnapshot);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
-  const [saved, setSaved] = React.useState(true);
-  const [loading, setLoading] = React.useState(true);
-  const [loadedAgent, setLoadedAgent] = React.useState<string | undefined>();
-  const [saving, setSaving] = React.useState(false);
-  const [error, setError] = React.useState<{ kind: "load" | "save"; message: string } | null>(null);
-  const [draftTracker] = React.useState(createWorkflowDraftTracker);
-  const ready = agentId !== undefined && loadedAgent === agentId;
+  const { loading, saving, error } = state;
+  const { nodes = [], edges = [], schemaVersion = 1, validationIssues: issues = [] } = state.workflow ?? {};
+  const ready = Boolean(state.workflow) && !loading;
+  const saved = !state.dirty;
   const instructionsId = React.useId();
   const toolId = React.useId();
 
-  const refresh = React.useCallback(async () => {
-    const generation = draftTracker.reset();
-    setLoadedAgent(undefined);
-    setError(null);
-    setSaving(false);
-    if (!agentId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      const workflow = await getAgentWorkflow(agentId);
-      if (!draftTracker.isGeneration(generation)) return;
-      setNodes(workflow.nodes);
-      setEdges(workflow.edges);
-      setSchemaVersion(workflow.schemaVersion);
-      setIssues(workflow.validationIssues);
-      setSelectedId(workflow.nodes[0]?.id ?? null);
-      setSaved(true);
-      setLoadedAgent(agentId);
-    } catch (cause) {
-      if (!draftTracker.isGeneration(generation)) return;
-      setError({
-        kind: "load",
-        message: cause instanceof Error ? cause.message : "Could not load the workflow.",
-      });
-    } finally {
-      if (draftTracker.isGeneration(generation)) setLoading(false);
-    }
-  }, [agentId, draftTracker]);
+  const refresh = React.useCallback(() => editor.load(() => getAgentWorkflow(agentId)), [agentId, editor]);
 
   React.useEffect(() => {
+    activeEditor.current = editor;
     void refresh();
-    return () => { draftTracker.reset(); };
-  }, [draftTracker, refresh]);
+    return () => {
+      if (activeEditor.current === editor) activeEditor.current = null;
+    };
+  }, [editor, refresh]);
 
   React.useEffect(() => {
     if (!agentId) return;
@@ -512,9 +482,12 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
   const nodeById = Object.fromEntries(nodes.map((node) => [node.id, node]));
   const outgoing = selected ? edges.filter((edge) => edge.from === selected.id) : [];
 
-  function markEdited() {
-    draftTracker.edit();
-    setSaved(false);
+  function setNodes(update: (current: WorkflowNode[]) => WorkflowNode[]) {
+    editor.edit((state) => ({ ...state, nodes: update(state.nodes) }));
+  }
+
+  function setEdges(update: (current: WorkflowEdge[]) => WorkflowEdge[]) {
+    editor.edit((state) => ({ ...state, edges: update(state.edges) }));
   }
 
   function updateInstructions(value: string) {
@@ -526,7 +499,6 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
           : node
       )
     );
-    markEdited();
   }
 
   function updateConfig(key: string, value: unknown) {
@@ -543,7 +515,6 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
         return { ...node, config };
       })
     );
-    markEdited();
   }
 
   function updateSelected(patch: Partial<WorkflowNode>) {
@@ -551,7 +522,6 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     setNodes((current) =>
       current.map((node) => (node.id === selected.id ? { ...node, ...patch } : node))
     );
-    markEdited();
   }
 
   function updateTool(name: string) {
@@ -569,14 +539,12 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
         return { ...node, config };
       })
     );
-    markEdited();
   }
 
   function updateEdge(edgeId: string, patch: Partial<WorkflowEdge>) {
     setEdges((current) =>
       current.map((edge) => (edge.id === edgeId ? { ...edge, ...patch } : edge))
     );
-    markEdited();
   }
 
   function addEdge() {
@@ -595,53 +563,26 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
       condition: null,
     };
     setEdges((current) => [...current, edge]);
-    markEdited();
   }
 
   function removeEdge(edgeId: string) {
     setEdges((current) => current.filter((edge) => edge.id !== edgeId));
-    markEdited();
   }
 
   async function save() {
-    if (!agentId || !ready || saved) return;
-    const ticket = draftTracker.beginSave();
-    if (!ticket) return;
-    setSaving(true);
-    let result:
-      | { workflow: Awaited<ReturnType<typeof updateAgentWorkflow>> }
-      | { message: string };
-    try {
-      result = { workflow: await updateAgentWorkflow(agentId, nodes, edges) };
-    } catch (cause) {
-      result = {
-        message: cause instanceof Error ? cause.message : "Check the API connection.",
-      };
-    }
-
-    const outcome = draftTracker.finishSave(ticket);
-    if (outcome === "superseded") return;
-    setSaving(false);
-    if ("message" in result) {
-      setError({ kind: "save", message: result.message });
+    const result = await editor.save((draft) => updateAgentWorkflow(agentId, draft.nodes, draft.edges));
+    if (activeEditor.current !== editor || result.kind === "ignored") return;
+    if (result.kind === "failed") {
       toast.error("Could not save the workflow", { description: result.message });
       return;
     }
-
-    const { workflow } = result;
-    setSchemaVersion(workflow.schemaVersion);
-    setIssues(workflow.validationIssues);
-    setError(null);
-    if (outcome === "edited") {
+    if (result.kind === "edited") {
       toast.info("Earlier changes saved", {
         description: "Your newer changes are still unsaved.",
       });
       return;
     }
-    setNodes(workflow.nodes);
-    setEdges(workflow.edges);
-    setSaved(true);
-    const errors = workflow.validationIssues.filter((issue) => issue.severity === "error");
+    const errors = result.workflow.validationIssues.filter((issue) => issue.severity === "error");
     if (errors.length) {
       toast.warning("Workflow saved with validation errors", { description: errors[0].message });
     } else {
@@ -663,7 +604,6 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     };
     setNodes((current) => [...current, node]);
     setSelectedId(node.id);
-    markEdited();
   }
 
   function duplicateSelected() {
@@ -678,17 +618,16 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     };
     setNodes((current) => [...current, node]);
     setSelectedId(node.id);
-    markEdited();
   }
 
   function deleteSelected() {
     if (!selected) return;
-    setNodes((current) => current.filter((node) => node.id !== selected.id));
-    setEdges((current) =>
-      current.filter((edge) => edge.from !== selected.id && edge.to !== selected.id)
-    );
+    editor.edit((state) => ({
+      ...state,
+      nodes: state.nodes.filter((node) => node.id !== selected.id),
+      edges: state.edges.filter((edge) => edge.from !== selected.id && edge.to !== selected.id),
+    }));
     setSelectedId(nodes.find((node) => node.id !== selected.id)?.id ?? null);
-    markEdited();
   }
 
   const completion = selected ? readCondition(selected.config.completion) : null;

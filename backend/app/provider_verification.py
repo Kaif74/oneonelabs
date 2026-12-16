@@ -1,4 +1,4 @@
-"""Minimal text inference against a registered public Chat Completions preset."""
+"""Minimal text inference against the registered public Groq GPT OSS preset."""
 
 import asyncio
 import json
@@ -10,8 +10,7 @@ from app.provider_network import AsyncPublicProviderTransport
 
 _DEADLINE_SECONDS = 8.0
 _MAX_RESPONSE_BYTES = 16_384
-_MAX_TOKENS = 64
-_SNAPSHOT_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_MAX_COMPLETION_TOKENS = 256
 
 
 class ProviderProbeError(Exception):
@@ -68,23 +67,15 @@ def _require_success(response: httpx.Response) -> None:
     raise _unavailable()
 
 
-def _require_text_response(body: bytearray, requested_model: str, *, aliases: bool) -> None:
+def _require_text_response(body: bytearray, requested_model: str) -> None:
     try:
         payload = json.loads(body)
         delivered_model = payload["model"]
         choice = payload["choices"][0]
         message = choice["message"]
         content = message["content"]
-        if not isinstance(delivered_model, str):
-            raise _invalid_response()
-        suffix = delivered_model.removeprefix(f"{requested_model}-")
-        # OpenAI may return the dated snapshot behind a requested model alias.
-        # Do not accept unrelated model substitutions or arbitrary prefixes.
-        same_model = delivered_model == requested_model or (
-            aliases and suffix != delivered_model and _SNAPSHOT_DATE.fullmatch(suffix) is not None
-        )
         if (
-            not same_model
+            delivered_model != requested_model
             or choice.get("finish_reason") != "stop"
             or message.get("role") != "assistant"
             or message.get("refusal")
@@ -98,12 +89,11 @@ def _require_text_response(body: bytearray, requested_model: str, *, aliases: bo
         raise _invalid_response() from None
 
 
-async def probe_chat_completion(
-    endpoint: str, model: str, api_key: str, *, aliases: bool = False
-) -> None:
+async def probe_groq_chat_completion(endpoint: str, model: str, api_key: str) -> None:
     """Use one synthetic non-streaming request, without data, tools, or retries."""
     try:
-        # Bounds DNS pinning, connection, response headers and the entire body.
+        # Bounds waiting on DNS pinning, connection, response headers and body.
+        # Cancelling the await does not terminate the OS resolver's worker thread.
         # Individual HTTPX idle timeouts alone do not bound a slowly sent reply.
         async with asyncio.timeout(_DEADLINE_SECONDS):
             async with httpx.AsyncClient(
@@ -124,7 +114,8 @@ async def probe_chat_completion(
                         "model": model,
                         "messages": [{"role": "user", "content": "Reply with the word ready."}],
                         "temperature": 0.2,
-                        "max_tokens": _MAX_TOKENS,
+                        "reasoning_effort": "low",
+                        "max_completion_tokens": _MAX_COMPLETION_TOKENS,
                         "stream": False,
                     },
                 ) as response:
@@ -141,7 +132,7 @@ async def probe_chat_completion(
                         if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
                             raise _invalid_response()
                         body.extend(chunk)
-                    _require_text_response(body, model, aliases=aliases)
+                    _require_text_response(body, model)
     except (TimeoutError, httpx.TimeoutException):
         raise _timeout() from None
     except (httpx.HTTPError, ValueError):

@@ -17,6 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
+from app.api.provider_verify_limit import VerifyConnectionBodyLimitRoute
 from app.core.config import get_settings
 from app.execution_config import current_config
 from app.limits import shared_limit
@@ -31,7 +32,7 @@ from app.provider_models import (
     fetch_model_catalog,
 )
 from app.provider_network import PublicProviderTransport, public_address
-from app.provider_verification import ProviderProbeError, probe_chat_completion
+from app.provider_verification import ProviderProbeError, probe_groq_chat_completion
 from app.security import decrypt_secret, encrypt_secret
 
 router = APIRouter(prefix="/provider-connections", tags=["provider-connections"])
@@ -281,7 +282,6 @@ def _verify_error(
     return HTTPException(status, {"code": code, "message": message}, headers=headers)
 
 
-@router.post("/verify-and-connect", response_model=VerifyConnectionRead, status_code=201)
 def verify_and_connect(
     payload: VerifyConnectionRequest,
     session: WorkspaceSessionDep,
@@ -291,7 +291,7 @@ def verify_and_connect(
     if admin.is_api_key or admin.session_id is None:
         raise HTTPException(403, "An interactive administrator session is required")
     preset = verification_preset(payload.provider)
-    if preset is None or preset.verification_default_model is None:
+    if preset is None or preset.id != "groq" or preset.verification_default_model is None:
         raise _verify_error(422, "provider_disabled", "This provider cannot be verified here.")
     try:
         # The network transport resolves and pins at the actual connection, inside
@@ -302,6 +302,12 @@ def verify_and_connect(
             422, "provider_disabled", "This provider is not enabled by the deployment."
         ) from None
     model = payload.model or preset.verification_default_model
+    if model not in preset.models:
+        raise _verify_error(
+            422,
+            "provider_model_unsupported",
+            "Choose a model supported by Verify & Connect for this provider.",
+        )
     raw_key = payload.api_key.get_secret_value()
     if not _VERIFY_SLOTS.acquire(blocking=False):
         raise _verify_error(
@@ -330,11 +336,7 @@ def verify_and_connect(
                 503, "verification_unavailable", "Credential storage is not configured."
             ) from None
         try:
-            from_thread.run(
-                partial(
-                    probe_chat_completion, endpoint, model, raw_key, aliases=preset.id == "openai"
-                )
-            )
+            from_thread.run(partial(probe_groq_chat_completion, endpoint, model, raw_key))
         except ProviderProbeError as exc:
             raise _verify_error(
                 exc.status, exc.code, str(exc), retry_after=exc.retry_after
@@ -367,6 +369,16 @@ def verify_and_connect(
         ) from None
     response.headers["Cache-Control"] = "no-store"
     return VerifyConnectionRead(connection=view, verification=TextVerificationRead(model=model))
+
+
+router.add_api_route(
+    "/verify-and-connect",
+    verify_and_connect,
+    methods=["POST"],
+    response_model=VerifyConnectionRead,
+    status_code=201,
+    route_class_override=VerifyConnectionBodyLimitRoute,
+)
 
 
 @router.get("/{connection_id}/models", response_model=ModelCatalog)

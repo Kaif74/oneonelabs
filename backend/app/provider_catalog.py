@@ -50,13 +50,7 @@ def _known(
 # Registry order is the order the deployment offers these providers. The host
 # is derived from the endpoint so the allowlist check stays in one place.
 KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
-    _known(
-        "openai",
-        "OpenAI",
-        "https://api.openai.com/v1",
-        models=("gpt-4o", "gpt-4o-mini"),
-        verification_default_model="gpt-4o-mini",
-    ),
+    _known("openai", "OpenAI", "https://api.openai.com/v1", models=("gpt-4o", "gpt-4o-mini")),
     _known("anthropic", "Anthropic", "https://api.anthropic.com/v1"),
     _known(
         "gemini",
@@ -67,8 +61,8 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
         "groq",
         "Groq",
         "https://api.groq.com/openai/v1",
-        models=("openai/gpt-oss-120b", "llama-3.3-70b-versatile"),
-        verification_default_model="llama-3.3-70b-versatile",
+        models=("openai/gpt-oss-20b", "openai/gpt-oss-120b"),
+        verification_default_model="openai/gpt-oss-20b",
     ),
     _known(
         "openrouter",

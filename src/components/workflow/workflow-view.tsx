@@ -47,9 +47,11 @@ import {
   writeWorkflowStepTool,
 } from "@/lib/workflow-draft";
 import { cn } from "@/lib/utils";
-
-const NODE_WIDTH = 200;
-const NODE_HEIGHT = 74;
+import {
+  getWorkflowCanvasBounds,
+  WORKFLOW_NODE_HEIGHT as NODE_HEIGHT,
+  WORKFLOW_NODE_WIDTH as NODE_WIDTH,
+} from "./workflow-canvas-bounds";
 
 const CALLER_TEXT_OPERATORS: CallerTextOperator[] = [
   "contains",
@@ -480,6 +482,7 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
 
   const selected = nodes.find((node) => node.id === selectedId) ?? nodes[0] ?? null;
   const nodeById = Object.fromEntries(nodes.map((node) => [node.id, node]));
+  const canvasBounds = getWorkflowCanvasBounds(nodes);
   const outgoing = selected ? edges.filter((edge) => edge.from === selected.id) : [];
 
   function setNodes(update: (current: WorkflowNode[]) => WorkflowNode[]) {
@@ -788,11 +791,12 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                   </Button>
                 </div>
               ) : (
-                <div className="relative" style={{ width: 1480, height: 660 }}>
+                <div className="relative" style={{ width: canvasBounds.width, height: canvasBounds.height }}>
                   <svg
                     className="pointer-events-none absolute inset-0"
-                    width={1480}
-                    height={660}
+                    width={canvasBounds.width}
+                    height={canvasBounds.height}
+                    viewBox={`${canvasBounds.minX} ${canvasBounds.minY} ${canvasBounds.width} ${canvasBounds.height}`}
                     aria-hidden
                   >
                     <defs>
@@ -865,7 +869,11 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                           style.border,
                           active && "ring-2 ring-foreground/70 ring-offset-2 ring-offset-[#fbfaf7]"
                         )}
-                        style={{ left: node.x, top: node.y, height: NODE_HEIGHT }}
+                        style={{
+                          left: node.x - canvasBounds.minX,
+                          top: node.y - canvasBounds.minY,
+                          height: NODE_HEIGHT,
+                        }}
                       >
                         <span className="flex items-start gap-2">
                           <span

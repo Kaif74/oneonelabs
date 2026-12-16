@@ -46,15 +46,21 @@ type StartupStep = "readiness" | "microphone" | "runtime" | "handshake";
 const PREVIEW_SETUP_MS = 20_000;
 const PREVIEW_READY_MS = 8_000;
 const PREVIEW_DRAIN_MS = 15_000;
+// The worker relay may wait up to five seconds for a terminal response.
+const PREVIEW_END_ACK_MS = 6_000;
+const MANUAL_END_OUTCOME = "Preview ended";
 
 type PreviewAttempt = {
   audio: boolean;
-  phase: "opening" | "ready" | "terminal";
+  phase: "opening" | "ready" | "ending" | "terminal";
   step: StartupStep;
   controller: AbortController;
   startupTimer?: number;
   readyTimer?: number;
   drainTimer?: number;
+  endAckTimer?: number;
+  endSent?: boolean;
+  endFallbackStarted?: boolean;
   sessionId?: string;
   socket?: WebSocket;
   microphone?: MicrophoneCapture;
@@ -143,7 +149,7 @@ export function AgentPreviewProvider({
 
   React.useEffect(() => () => {
     const attempt = attemptRef.current;
-    if (attempt) disposeAttempt(attempt, attempt.phase !== "terminal");
+    if (attempt) leaveAttempt(attempt);
   }, []);
 
   function clearStartupTimers(attempt: PreviewAttempt) {
@@ -155,6 +161,7 @@ export function AgentPreviewProvider({
     if (attemptRef.current === attempt) attemptRef.current = null;
     clearStartupTimers(attempt);
     window.clearTimeout(attempt.drainTimer);
+    window.clearTimeout(attempt.endAckTimer);
     attempt.controller.abort();
     const socket = attempt.socket;
     attempt.socket = undefined;
@@ -171,6 +178,61 @@ export function AgentPreviewProvider({
     const id = attempt.sessionId;
     attempt.sessionId = undefined;
     if (id && endOnServer) void endRuntimeSession(id).catch(() => undefined);
+  }
+
+  function leaveAttempt(attempt: PreviewAttempt) {
+    if (attempt.phase === "ending") {
+      // Local media is already gone. Let this old, bounded End finish on its
+      // own socket even if the sheet closes or the user opens a new preview.
+      if (attemptRef.current === attempt) attemptRef.current = null;
+      return;
+    }
+    disposeAttempt(attempt, attempt.phase !== "terminal");
+  }
+
+  function finishManualEnd(attempt: PreviewAttempt) {
+    if (attempt.phase !== "ending") return;
+    attempt.phase = "terminal";
+    disposeAttempt(attempt, false);
+  }
+
+  function fallbackManualEnd(attempt: PreviewAttempt) {
+    if (attempt.phase !== "ending" || attempt.endFallbackStarted) return;
+    attempt.endFallbackStarted = true;
+    window.clearTimeout(attempt.endAckTimer);
+    const id = attempt.sessionId;
+    if (!id) {
+      finishManualEnd(attempt);
+      return;
+    }
+    // The runtime HTTP client bounds this request. Only close the old socket
+    // after the fallback settles, otherwise disconnect may finalize first.
+    void endRuntimeSession(id, MANUAL_END_OUTCOME)
+      .catch(() => undefined)
+      .finally(() => finishManualEnd(attempt));
+  }
+
+  function beginManualEnd(attempt: PreviewAttempt) {
+    attempt.phase = "ending";
+    attempt.liveAudio = false;
+    attempt.controller.abort();
+    stopMicrophone(attempt);
+    const player = attempt.player;
+    attempt.player = undefined;
+    player?.close();
+
+    const socket = attempt.socket;
+    if (socket?.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(JSON.stringify({ type: "end", outcome: MANUAL_END_OUTCOME }));
+        attempt.endSent = true;
+        attempt.endAckTimer = window.setTimeout(() => fallbackManualEnd(attempt), PREVIEW_END_ACK_MS);
+        return;
+      } catch {
+        // Transport failed; try the existing HTTP finish route once instead.
+      }
+    }
+    fallbackManualEnd(attempt);
   }
 
   function stopMicrophone(attempt: PreviewAttempt) {
@@ -232,7 +294,7 @@ export function AgentPreviewProvider({
 
   function reset() {
     const attempt = attemptRef.current;
-    if (attempt) disposeAttempt(attempt, attempt.phase !== "terminal");
+    if (attempt) leaveAttempt(attempt);
     setCallState("idle");
     setSeconds(0);
     mutedRef.current = false;
@@ -303,7 +365,7 @@ export function AgentPreviewProvider({
     const isCurrent = () => attemptRef.current === attempt && attempt.socket === socket;
 
     socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
-      if (!isCurrent()) return;
+      if (attempt.socket !== socket || (attempt.phase !== "ending" && !isCurrent())) return;
       if (typeof event.data !== "string") {
         if (attempt.audio && attempt.liveAudio && event.data instanceof ArrayBuffer) {
           attempt.player?.play(event.data);
@@ -316,6 +378,14 @@ export function AgentPreviewProvider({
         payload = JSON.parse(event.data) as RuntimeEvent;
         if (!payload || typeof payload !== "object") return;
       } catch {
+        return;
+      }
+
+      if (attempt.phase === "ending") {
+        if (payload.type === "session.ended" && payload.session?.id === id &&
+            payload.session.status === "ended") {
+          finishManualEnd(attempt);
+        }
         return;
       }
 
@@ -435,15 +505,30 @@ export function AgentPreviewProvider({
         : `${attempt.audio ? "Browser voice" : "Text preview"} disconnected. Your transcript is below. Start a new preview to continue.`;
       failAttempt(attempt, message);
     }
-    socket.onclose = disconnected;
-    socket.onerror = disconnected;
+    socket.onclose = (event) => {
+      if (attempt.socket === socket && attempt.phase === "ending") {
+        // In-process browser voice may persist End then close normally
+        // without a JSON acknowledgement.
+        if (attempt.endSent && event.code === 1000) finishManualEnd(attempt);
+        else fallbackManualEnd(attempt);
+        return;
+      }
+      disconnected();
+    };
+    socket.onerror = () => {
+      if (attempt.socket === socket && attempt.phase === "ending") {
+        fallbackManualEnd(attempt);
+        return;
+      }
+      disconnected();
+    };
   }
 
   function activateOutput(attempt: PreviewAttempt) {
     if (!attempt.player) return;
     // Called directly by Start/Enable audio, before the first awaited request.
     void attempt.player.resume().then((running) => {
-      if (attemptRef.current === attempt && attempt.phase !== "terminal") {
+      if (attemptRef.current === attempt && (attempt.phase === "opening" || attempt.phase === "ready")) {
         setAudioNeedsGesture(!running);
       }
     });
@@ -452,7 +537,7 @@ export function AgentPreviewProvider({
   async function startCall() {
     const previous = attemptRef.current;
     if (previous?.phase === "opening" || previous?.phase === "ready") return;
-    if (previous) disposeAttempt(previous, false);
+    if (previous) leaveAttempt(previous);
     const attempt: PreviewAttempt = {
       audio: audioMode, phase: "opening", step: audioMode ? "readiness" : "runtime",
       controller: new AbortController(), liveAudio: false, playbackFeedback: false, playbackSummary: false,
@@ -498,7 +583,7 @@ export function AgentPreviewProvider({
         }
 
         player.onProgress = (progress) => {
-          if (attemptRef.current !== attempt) return;
+          if (attemptRef.current !== attempt || attempt.phase === "ending") return;
           if (progress.first) {
             const diag = player.diagnostics();
             setVoiceEngine((engine) => engine ? { ...engine, player: diag.player, deviceRate: diag.deviceRate } : engine);
@@ -534,7 +619,8 @@ export function AgentPreviewProvider({
         player.onSummary = (summary) => {
           recordPlaybackSummary(summary);
           const socket = attempt.socket;
-          if (attemptRef.current === attempt && attempt.playbackSummary && socket?.readyState === WebSocket.OPEN) {
+          if (attemptRef.current === attempt && attempt.phase !== "ending" &&
+              attempt.playbackSummary && socket?.readyState === WebSocket.OPEN) {
             try { socket.send(JSON.stringify(buildPlaybackSummaryFrame(summary))); } catch {
               // A socket that closed during drain cannot acknowledge this summary.
             }
@@ -596,10 +682,10 @@ export function AgentPreviewProvider({
 
   function endCall() {
     const attempt = attemptRef.current;
-    if (!attempt) return;
+    if (!attempt || attempt.phase === "ending" || attempt.phase === "terminal") return;
     const canceled = attempt.phase === "opening";
-    if (!canceled) attempt.player?.stop();
-    disposeAttempt(attempt, attempt.phase !== "terminal");
+    if (canceled) disposeAttempt(attempt);
+    else beginManualEnd(attempt);
     clearReply();
     setSpeaking(false);
     setStaleAudio(false);
@@ -709,7 +795,7 @@ export function AgentPreviewProvider({
                   <div className="flex flex-wrap items-center gap-2">
                     {audioMode && (
                       <>
-                        <Button variant="secondary" size="sm" onClick={toggleMute} aria-pressed={muted} disabled={staleAudio}>
+                        <Button variant="secondary" size="sm" onClick={toggleMute} aria-label="Mute microphone" aria-pressed={muted} disabled={staleAudio}>
                           {muted ? <MicOff aria-hidden="true" className="size-3.5" /> : <Mic aria-hidden="true" className="size-3.5" />}
                           {muted ? "Unmute microphone" : "Mute microphone"}
                         </Button>

@@ -356,13 +356,16 @@ def test_websocket_streaming_and_disconnect(client: TestClient, llm_settings: Se
         websocket.send_json({"type": "ping"})
         assert websocket.receive_json() == {"type": "pong"}
 
-        websocket.send_json({"type": "end"})
+        websocket.send_json({"type": "end", "outcome": "Preview ended"})
         ended = websocket.receive_json()
         assert ended["type"] == "session.ended"
         assert ended["session"]["status"] == "ended"
 
     detail = client.get(f"/api/v1/runtime/sessions/{session['id']}").json()
     assert detail["status"] == "ended"
+    review = client.get(f"/api/v1/conversations/{detail['conversation_id']}")
+    assert review.status_code == 200, review.text
+    assert review.json()["outcome"] == "Preview ended"
 
 
 def test_websocket_disconnect_ends_session(client: TestClient) -> None:

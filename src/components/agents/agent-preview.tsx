@@ -311,6 +311,12 @@ export function AgentPreviewProvider({
     setVoiceEngine(null);
   }
 
+  // A refreshed workspace role can revoke access without remounting this
+  // provider. Retire the owned attempt before hiding its controls.
+  React.useLayoutEffect(() => {
+    if (!canStartPreview && attemptRef.current) reset();
+  });
+
   function switchMode(voice: boolean) {
     if (callState === "connecting" || callState === "live") return;
     setAudioMode(voice);
@@ -841,7 +847,7 @@ export function AgentPreviewProvider({
                 )}
               </section>}
 
-              {(messages.length > 0 || callState === "live" || callState === "ended" || pendingReply) && (
+              {canStartPreview && (messages.length > 0 || callState === "live" || callState === "ended" || pendingReply) && (
                 <section className="space-y-2" aria-label="Transcript section">
                   <h3 className="text-xs font-semibold">Transcript</h3>
                   <div role="log" aria-label="Preview transcript" className="space-y-3">
@@ -883,7 +889,7 @@ export function AgentPreviewProvider({
               )}
             </div>
 
-            {callState === "live" && (
+            {canStartPreview && callState === "live" && (
               <form className="flex items-end gap-2 border-t border-border p-4" onSubmit={sendMessage}>
                 <label className="min-w-0 flex-1 space-y-1 text-xs font-medium">
                   Message

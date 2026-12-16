@@ -9,6 +9,7 @@ const hooks = {
   useState: (initial) => [initial, () => {}],
   useRef: (current) => ({ current }),
   useEffect: () => {},
+  useLayoutEffect: () => {},
 };
 
 function load(path, stubs = {}) {
@@ -19,7 +20,7 @@ function load(path, stubs = {}) {
   const exports = {};
   new Function("require", "exports", outputText)((id) => {
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
-    if (id === "react") return hooks;
+    if (id === "react") return stubs.react ?? hooks;
     return stubs[id] ?? new Proxy({}, { get: (_, key) => key });
   }, exports);
   return exports;
@@ -59,4 +60,19 @@ test("both preview starts are unavailable to viewers or unknown roles without re
     assert.equal(content(preview).includes("Start text preview"), allowed, String(role));
     assert.equal(content(preview).includes("your workspace role can’t start a preview"), !allowed, String(role));
   }
+});
+
+
+test("a denied role immediately loses controls, transcript and composer even with live state", () => {
+  const { AgentPreviewProvider } = load("components/agents/agent-preview.tsx", {
+    react: { ...hooks, useState: (initial) => [initial === "idle" ? "live" : initial, () => {}] },
+  });
+  const agent = { id: "agent_fixture", name: "Fixture" };
+  const active = AgentPreviewProvider({ agent, canStartPreview: true });
+  assert.match(content(active), /End preview/);
+  assert.ok(find(active, node => node.type === "form"));
+  const denied = AgentPreviewProvider({ agent, canStartPreview: false });
+  assert.doesNotMatch(content(denied), /End preview/);
+  assert.equal(find(denied, node => node.type === "form"), undefined);
+  assert.equal(find(denied, node => node.props["aria-label"] === "Transcript section"), undefined);
 });

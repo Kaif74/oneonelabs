@@ -197,3 +197,21 @@ Exact access needed to close the gap:
 
 3. Browser acoustic playout: a real audio device or a captured `AudioContext` trace to confirm the
    final word is audible and interrupted audio stays stopped end to end.
+
+### Exact-release synthetic voice evidence
+
+Use `--release-id rel_…` **in place of** `--published` to benchmark a specific published
+configuration. The benchmark uses preview sessions pinned to that release; it does not follow
+the currently published pointer. The output includes `release_identity` with the exact release
+ID, the digest of its published configuration, the fixture PCM digest and the session match count.
+The command fails if either runtime identity check mismatches, the release digest cannot be
+reconfirmed, or any planned turn lacks a first-PCM measurement. Inspect both `passed` and
+`release_identity.verified`: identity verification alone is not a latency pass.
+
+Use only approved synthetic WAVs on an explicitly isolated test deployment with safe tool
+fixtures, providers and notification endpoints. Preview is **not** an isolation boundary:
+it can still invoke configured providers and tools. The receive-clock timing is the first
+non-silent PCM frame at the benchmark client, **not** sound heard on a browser or PSTN handset.
+Offline `--replay` never claims release evidence, and the legacy `--published` flag still tests
+the moving published pointer without release verification. A release digest pins configuration,
+not the secrets of revocable provider connections.

@@ -8,16 +8,18 @@ are SIMULATED/OFFLINE, not live-browser evidence.
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import wave
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from websockets.asyncio.client import connect
@@ -179,28 +181,86 @@ async def measure_turn(ws, frames, *, turn_index: int | None = None):
         await asyncio.gather(sender, return_exceptions=True)
 
 
+class ReleaseEvidenceError(RuntimeError):
+    """The synthetic sample cannot be attached to the requested release."""
+
+
+async def release_digest(client, agent_id: str, release_id: str) -> str:
+    """Read only the published metadata, never its private execution snapshot."""
+    response = await client.get(f"/api/v1/agents/{quote(agent_id, safe='')}/releases")
+    response.raise_for_status()
+    records = response.json()
+    if not isinstance(records, list):
+        raise ReleaseEvidenceError("Published release metadata is unavailable")
+    matches = [
+        item for item in records
+        if isinstance(item, dict)
+        and item.get("id") == release_id
+        and item.get("agent_id") == agent_id
+    ]
+    if len(matches) != 1:
+        raise ReleaseEvidenceError("Requested release is not listed for this agent")
+    digest = matches[0].get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ReleaseEvidenceError("Published release metadata has no valid digest")
+    return digest
+
+
+def require_pinned_session(state, *, agent_id: str, release_id: str, session_id: str) -> None:
+    if (
+        not isinstance(state, dict)
+        or state.get("id") != session_id
+        or state.get("agent_id") != agent_id
+        or state.get("release_id") != release_id
+        or state.get("preview") is not True
+    ):
+        raise ReleaseEvidenceError("Runtime did not confirm the requested pinned preview")
+
+
+def measured_ms(value) -> bool:
+    return type(value) in {int, float} and math.isfinite(value) and value >= 0
+
+
 async def benchmark(args, frames):
     origin = args.origin.rstrip("/")
     token = os.environ["ONEONE_BENCH_SESSION_TOKEN"]
     headers = {"Authorization": f"Bearer {token}"}
     results, failures, greetings = [], [], []
+    pinned_release_id = getattr(args, "release_id", None)
+    pinned_digest = None
+    digest_confirmed = False
+    sessions_with_identity = 0
     async with httpx.AsyncClient(
         base_url=origin, headers=headers, timeout=20
     ) as client:
+        if pinned_release_id is not None:
+            try:
+                pinned_digest = await release_digest(client, args.agent, pinned_release_id)
+            except (httpx.HTTPError, ValueError, ReleaseEvidenceError):
+                failures.append("Could not verify the requested release before running")
 
         async def session():
+            nonlocal sessions_with_identity
             path = None
             try:
-                response = await client.post(
-                    "/api/v1/runtime/sessions",
-                    json={
-                        "agent_id": args.agent,
-                        "preview": not args.published,
-                    },
-                )
+                request = {
+                    "agent_id": args.agent,
+                    "preview": pinned_release_id is not None or not args.published,
+                }
+                if pinned_release_id is not None:
+                    request["release_id"] = pinned_release_id
+                response = await client.post("/api/v1/runtime/sessions", json=request)
                 response.raise_for_status()
-                session_id = response.json()["id"]
-                path = "/api/v1/runtime/sessions/" + session_id
+                created = response.json()
+                session_id = created["id"]
+                path = "/api/v1/runtime/sessions/" + quote(session_id, safe="")
+                if pinned_release_id is not None:
+                    require_pinned_session(
+                        created,
+                        agent_id=args.agent,
+                        release_id=pinned_release_id,
+                        session_id=session_id,
+                    )
                 response = await client.post(
                     path + "/connection-ticket?transport=audio"
                 )
@@ -218,7 +278,15 @@ async def benchmark(args, frames):
                         ready = json.loads(await ws.recv())
                         if ready["type"] != "audio.ready":
                             raise RuntimeError("Audio admission failed")
-                        state = ready["session"]
+                        state = ready.get("session")
+                        if pinned_release_id is not None:
+                            require_pinned_session(
+                                state,
+                                agent_id=args.agent,
+                                release_id=pinned_release_id,
+                                session_id=session_id,
+                            )
+                            sessions_with_identity += 1
                         if state["turn_count"] == 0 and any(
                             m["role"] == "agent" and m["text"]
                             for m in state["transcript"]
@@ -274,7 +342,17 @@ async def benchmark(args, frames):
                     except httpx.HTTPError:
                         failures.append("Session cleanup failed")
 
-        await asyncio.gather(*(session() for _ in range(args.calls)))
+        if pinned_release_id is None or pinned_digest is not None:
+            await asyncio.gather(*(session() for _ in range(args.calls)))
+        if pinned_digest is not None:
+            try:
+                digest_confirmed = (
+                    await release_digest(client, args.agent, pinned_release_id) == pinned_digest
+                )
+            except (httpx.HTTPError, ValueError, ReleaseEvidenceError):
+                pass
+            if not digest_confirmed:
+                failures.append("Requested release digest could not be reconfirmed after the run")
 
     completed = [turn for turn in results if not turn["was_interrupted"]]
     percentiles = {}
@@ -287,7 +365,7 @@ async def benchmark(args, frames):
         "interruption",
     ):
         sample = results if stage == "interruption" else completed
-        values = sorted(turn[stage] for turn in sample if stage in turn)
+        values = sorted(turn[stage] for turn in sample if measured_ms(turn.get(stage)))
         if values:
             percentiles[stage] = {
                 f"p{p}": values[math.ceil(len(values) * p / 100) - 1]
@@ -303,16 +381,45 @@ async def benchmark(args, frames):
         "turns_with_generation": sum(1 for turn in results if turn.get("generation") is not None),
     }
     first_audio = percentiles.get("first_audio")
+    measurement_count = sum(measured_ms(turn.get("first_audio")) for turn in completed)
+    planned = args.calls * args.turns
+    identity_match = pinned_release_id is None or (
+        digest_confirmed and sessions_with_identity == args.calls
+    )
     passed = (
-        len(completed) == args.calls * args.turns
+        planned > 0
+        and len(completed) == planned
+        and measurement_count == planned
         and not failures
+        and identity_match
         and first_audio is not None
         and first_audio["p95"] < args.target_ms
     )
+    release_identity = None
+    if pinned_release_id is not None:
+        fixture = hashlib.sha256()
+        for frame in frames:
+            fixture.update(frame)
+        release_identity = {
+            "requested_release_id": pinned_release_id,
+            "configuration_digest": pinned_digest if identity_match else None,
+            "matched_sessions": sessions_with_identity,
+            "fixture_pcm_sha256": fixture.hexdigest(),
+            "verified": (
+                planned > 0
+                and len(completed) == planned
+                and measurement_count == planned
+                and identity_match
+                and not failures
+            ),
+        }
     print(
         json.dumps(
             {
-                "planned": args.calls * args.turns,
+                "planned": planned,
+                "measurement_scope": "Synthetic input; first non-silent PCM received, not playout",
+                "first_audio_samples": measurement_count,
+                "release_identity": release_identity,
                 "completed": len(completed),
                 "interrupted": len(results) - len(completed),
                 "failures": failures,
@@ -352,7 +459,11 @@ if __name__ == "__main__":
     )
     parser.add_argument("--agent")
     parser.add_argument(
-        "--published", action="store_true", help="Use the published agent release"
+        "--published", action="store_true", help="Use the current published release (not pinned)"
+    )
+    parser.add_argument(
+        "--release-id",
+        help="Verify one exact published release in a pinned preview on an isolated test host",
     )
     parser.add_argument("--wav", type=Path)
     parser.add_argument(
@@ -390,6 +501,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    if args.release_id is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.release_id):
+            parser.error("--release-id must be an identifier of 1–64 characters")
+        if args.replay is not None or args.published:
+            parser.error("--release-id uses a pinned preview and cannot be combined with "
+                         "--replay or --published")
     if args.replay is not None:
         raise SystemExit(run_offline_replay(args))
 

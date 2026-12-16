@@ -137,7 +137,10 @@ const sections: {
   { id: "developer-api", label: "Developer API", icon: Code2, group: "Developers" },
 ];
 
-export function SettingsView({ initialSection }: { initialSection?: string }) {
+export function SettingsView({ initialSection, providerSetupAllowed }: {
+  initialSection?: string;
+  providerSetupAllowed: boolean;
+}) {
   const [active, setActive] = React.useState<SectionId>(
     () => sections.find(({ id }) => id === initialSection)?.id ?? "general",
   );
@@ -222,6 +225,7 @@ export function SettingsView({ initialSection }: { initialSection?: string }) {
           {active === "providers" ? (
             <ProviderSettings
               data={providerData}
+              providerSetupAllowed={providerSetupAllowed}
               reload={reloadProviders}
               busy={providerBusy}
               runAction={runProviderAction}

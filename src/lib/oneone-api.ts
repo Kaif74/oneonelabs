@@ -86,7 +86,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
 export class ApiError extends Error {
   status: number;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -114,11 +114,11 @@ async function resolveApiContext(): Promise<ApiContext> {
   return { baseUrl: API_BASE, headers: {}, credentials: "include" };
 }
 
-async function parseError(response: Response): Promise<string> {
+async function parseError(response: Response): Promise<{ message: string; code?: string }> {
   try {
     const payload = (await response.json()) as { detail?: unknown };
     if (typeof payload.detail === "string" && payload.detail.trim()) {
-      return payload.detail;
+      return { message: payload.detail };
     }
     if (
       payload.detail &&
@@ -126,12 +126,13 @@ async function parseError(response: Response): Promise<string> {
       "message" in payload.detail &&
       typeof (payload.detail as { message?: unknown }).message === "string"
     ) {
-      return (payload.detail as { message: string }).message;
+      const { message, code } = payload.detail as { message: string; code?: unknown };
+      return { message, code: typeof code === "string" ? code : undefined };
     }
   } catch {
     // Non-JSON error body.
   }
-  return `Request failed (${response.status})`;
+  return { message: `Request failed (${response.status})` };
 }
 
 export async function request<T>(
@@ -180,7 +181,8 @@ export async function request<T>(
       );
     }
     if (!response.ok) {
-      throw new ApiError(await parseError(response), response.status);
+      const { message, code } = await parseError(response);
+      throw new ApiError(message, response.status, code);
     }
     if (response.status === 204) return {} as T;
     return (await response.json()) as T;

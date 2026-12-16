@@ -145,6 +145,15 @@ def _run_builtin(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolConfigError(f"Unknown system tool '{tool.name}'")
 
 
+def run_preview_end_call(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
+    """End the local Preview only, without tool counters, jobs or delivery."""
+    if tool.kind != "system" or tool.name != "end_call" or tool.status == "disabled":
+        raise ToolUnavailableError("External tools are disabled in Preview")
+    validate_tool_config(tool)
+    validate_arguments(tool, arguments)
+    return _run_builtin(tool, arguments)
+
+
 def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool) -> ToolCall:
     if evaluation_policy.get() is not None:
         session.add(call)

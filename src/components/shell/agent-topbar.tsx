@@ -31,12 +31,13 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
-import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
+import { duplicateAgent, request, updateAgent } from "@/lib/oneone-api";
 
 export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const publishing = React.useRef(false);
   const { openPreview } = useAgentPreview();
 
   function copyId() {
@@ -85,6 +86,31 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
     } finally {
+      setBusy(false);
+    }
+  }
+
+  async function publish() {
+    if (busy || publishing.current) return;
+    publishing.current = true;
+    setBusy(true);
+    try {
+      await request(`/agents/${encodeURIComponent(agent.id)}/publish`, {
+        method: "POST",
+        body: {},
+      });
+      toast.success("Release published", {
+        description: agent.status === "paused"
+          ? "The agent is still paused. Resume it separately to accept new calls."
+          : "Active sessions retain their configuration.",
+      });
+      router.refresh();
+    } catch (cause) {
+      toast.error("Could not publish the agent", {
+        description: cause instanceof Error ? cause.message : "Check the API connection.",
+      });
+    } finally {
+      publishing.current = false;
       setBusy(false);
     }
   }
@@ -168,7 +194,7 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
           dot
           className="hidden md:inline-flex"
         >
-          {agent.status === "active" ? "Live" : agent.status === "draft" ? "Draft" : "Paused"}
+          {agent.status === "active" ? "Active status" : agent.status === "draft" ? "Draft status" : "Paused"}
         </Badge>
       </div>
 
@@ -182,8 +208,8 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             variant="primary"
             size="sm"
             className="rounded-r-none pr-2.5"
-            disabled={busy || agent.status === "active"}
-            onClick={() => void setStatus("active", "Agent published")}
+            disabled={busy}
+            onClick={() => void publish()}
           >
             Publish
           </Button>
@@ -200,23 +226,32 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
             <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuLabel>Publish</DropdownMenuLabel>
               <DropdownMenuItem
-                disabled={busy || agent.status === "active"}
-                onSelect={() => void setStatus("active", "Agent published")}
+                disabled={busy}
+                onSelect={() => void publish()}
               >
-                Publish to production
+                Publish current draft
               </DropdownMenuItem>
               <DropdownMenuItem
-                disabled={busy || agent.status === "draft"}
-                onSelect={() => void setStatus("draft", "Agent moved to draft")}
+                disabled={busy || agent.status !== "active"}
+                onSelect={() => void setStatus("draft", "Status set to draft. Published release unchanged.")}
               >
-                Save as draft
+                Set status to draft
               </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={busy || agent.status === "paused"}
-                onSelect={() => void setStatus("paused", "Agent paused")}
-              >
-                Pause agent
-              </DropdownMenuItem>
+              {agent.status === "paused" ? (
+                <DropdownMenuItem
+                  disabled={busy}
+                  onSelect={() => void setStatus("active", "Agent resumed")}
+                >
+                  Resume agent
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem
+                  disabled={busy}
+                  onSelect={() => void setStatus("paused", "Agent paused")}
+                >
+                  Pause agent
+                </DropdownMenuItem>
+              )}
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
                 <Link href={`/agents/${agent.id}/versions`}>View version history</Link>

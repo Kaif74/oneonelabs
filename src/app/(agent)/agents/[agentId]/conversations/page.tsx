@@ -1,15 +1,25 @@
 import { getServerAgent } from "@/lib/oneone-api-server";
 import { notFound } from "next/navigation";
 import { ConversationsView } from "@/components/conversations/conversations-view";
-import { listConversations } from "@/lib/oneone-api";
+import {
+  listConversationsPage,
+  parseConversationListFilters,
+  type ConversationSearchParams,
+} from "@/lib/oneone-api";
 
 export default async function AgentConversationsPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ agentId: string }>;
+  searchParams: Promise<ConversationSearchParams>;
 }) {
-  const { agentId } = await params;
-  const [agent, conversations] = await Promise.all([getServerAgent(agentId), listConversations(agentId)]);
+  const [{ agentId }, query] = await Promise.all([params, searchParams]);
+  const filters = parseConversationListFilters(query);
+  const [agent, page] = await Promise.all([
+    getServerAgent(agentId),
+    listConversationsPage(filters, agentId),
+  ]);
   if (!agent) notFound();
-  return <ConversationsView items={conversations} agentId={agent.id} />;
+  return <ConversationsView page={page} filters={filters} agentId={agent.id} />;
 }

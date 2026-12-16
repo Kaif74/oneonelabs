@@ -478,19 +478,32 @@ def test_campaign_run_enforces_window_consent_and_contacts(
 
     _patch_clock(monkeypatch, hour=10)
     client.patch("/api/v1/campaigns/camp_01", json={"consent_confirmed": False})
-    # Pause holds the queued job; resume skips the contact because consent is
-    # now withdrawn, so the next run reports the explicit skip reason.
+    # A consent-only hold is visible and reversible, not a running campaign
+    # with no dialable work. Its original delay stays in the database.
     client.post("/api/v1/campaigns/camp_01/pause")
-    client.post("/api/v1/campaigns/camp_01/resume")
-    no_consent = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
-    assert no_consent.status_code == 202
-    assert no_consent.json()["enqueued"] == 0
-    assert no_consent.json()["skip_reasons"] == {"consent_withdrawn": 1}
+    blocked = client.post("/api/v1/campaigns/camp_01/resume")
+    assert blocked.status_code == 200
+    assert blocked.json()["status"] == "paused"
+    assert blocked.json()["pause_reason"] == "consent_required"
+    assert client.post("/api/v1/campaigns/camp_01/resume").json()["status"] == "paused"
+    details = client.get("/api/v1/campaigns/camp_01/dispatch").json()
+    assert len(details["jobs"]) == 1
+    original = details["jobs"][0]
+    assert original["status"] == "blocked"
+    assert original["pause_reason"] == "consent_withdrawn"
 
     client.patch(
         "/api/v1/campaigns/camp_01",
         json={"consent_confirmed": True, "consent_source": "Web form"},
     )
+    assert client.post("/api/v1/campaigns/camp_01/resume").json()["status"] == "running"
+    restored = client.get("/api/v1/campaigns/camp_01/dispatch").json()["jobs"]
+    assert len(restored) == 1
+    assert restored[0]["id"] == original["id"]
+    assert restored[0]["eligible_at"] == original["eligible_at"]
+    assert restored[0]["status"] == "queued"
+    assert client.get("/api/v1/campaigns/camp_01/calls").json()["total"] == 0
+
     client.post("/api/v1/campaigns/camp_01/pause")
     paused = client.post("/api/v1/campaigns/camp_01/run", json={"limit": 5})
     assert paused.status_code == 409
@@ -534,6 +547,31 @@ def test_campaign_run_stops_at_max_attempts(client: TestClient, engine, monkeypa
     assert second.status_code == 409
     assert second.json()["detail"]["code"] == "campaign_not_running"
     assert client.get("/api/v1/campaigns/camp_01").json()["status"] == "completed"
+
+
+def test_last_in_flight_terminal_callback_completes_a_paused_campaign(
+    client: TestClient, engine, monkeypatch,
+) -> None:
+    _patch_clock(monkeypatch)
+    url = "/api/v1/campaigns/camp_01"
+    assert client.post(
+        f"{url}/contacts", json={"contacts": [{"phone": "4155550519", "name": "Last"}]},
+    ).status_code == 201
+    assert client.post(f"{url}/run", json={"limit": 1}).status_code == 202
+    assert _drain(engine, monkeypatch)[0]["status"] == "accepted"
+    assert client.post(f"{url}/pause").json()["status"] == "paused"
+
+    with Session(engine) as session:
+        call = session.exec(select(Call).where(Call.to_number == "4155550519")).one()
+        call.status = "completed"
+        call.outcome = "Connected"
+        session.add(call)
+        sync_attempt_for_call(session, call, received_at=FIXED_NOW)
+        session.commit()
+
+    assert client.get(url).json()["status"] == "completed"
+    assert client.post(f"{url}/resume").status_code == 409
+    assert client.get(f"{url}/calls").json()["total"] == 1
 
 
 @pytest.mark.parametrize(

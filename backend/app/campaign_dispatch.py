@@ -111,6 +111,11 @@ TERMINAL_JOB_STATUSES = ("terminal", "cancelled", "blocked")
 ACTIVE_ATTEMPT_STATUSES = ("claimed", "dialing", "accepted", "ambiguous")
 TERMINAL_ATTEMPT_STATUSES = ("terminal", "cancelled")
 TERMINAL_CONTACT_STATUSES = ("completed", "dnc", "failed")
+RESUME_TERMINAL_EXCLUSIONS = {
+    "dnc": ("dnc", "dnc", "Destination is on DNC"),
+    "attempt_limit": ("completed", None, "Attempt limit reached"),
+    "destination_invalid": ("failed", "Invalid destination", "Destination number is not dialable"),
+}
 
 _CAPACITY_REASONS = frozenset(
     {
@@ -335,6 +340,7 @@ def evaluate_contact(
     contact: CampaignContact,
     *,
     now: datetime,
+    terminal_first: bool = False,
 ) -> JobDecision:
     """Evaluate every non-capacity, non-license dial precondition."""
 
@@ -347,7 +353,7 @@ def evaluate_contact(
         # a second attempt.
         return JobDecision(False, "contact_not_eligible", terminal=True)
     consent_ok, consent_reason = campaign_consent(campaign, contact)
-    if not consent_ok:
+    if not consent_ok and not terminal_first:
         return JobDecision(False, consent_reason)
     if is_on_dnc(session, contact.phone):
         return JobDecision(False, "dnc", terminal=True)
@@ -355,6 +361,8 @@ def evaluate_contact(
         return JobDecision(False, "attempt_limit", terminal=True)
     if not _destination_valid(contact.phone):
         return JobDecision(False, "destination_invalid", terminal=True)
+    if not consent_ok:
+        return JobDecision(False, consent_reason)
     if contact.next_attempt_at is not None:
         next_attempt = _as_utc(contact.next_attempt_at)
         if next_attempt > _as_utc(now):
@@ -1152,7 +1160,7 @@ def maybe_complete_campaign(
     session: Session, campaign: OutboundCampaign, *, now: datetime
 ) -> bool:
     if (
-        campaign.status != "running"
+        campaign.status not in {"running", "paused"}
         or campaign_has_remaining_work(session, campaign)
         or not _campaign_has_contacts(session, campaign)
     ):
@@ -1891,10 +1899,11 @@ def resume_campaign(
     except LicenseAdmissionError:
         pause_campaign(session, campaign, reason="license", now=current, commit=True)
         raise
+    previous_pause_reason = campaign.pause_reason
+    previous_paused_at = campaign.paused_at
     campaign.status = "running"
     campaign.pause_reason = ""
     campaign.paused_at = None
-    campaign.start_date = campaign.start_date or current
     campaign.updated_at = current
     session.add(campaign)
 
@@ -1907,7 +1916,7 @@ def resume_campaign(
             )
         )
     )
-    held_jobs: dict[int, CampaignDispatchJob] = {}
+    held_jobs: dict[int, list[CampaignDispatchJob]] = {}
     for job in session.exec(
         select(CampaignDispatchJob)
         .where(
@@ -1924,7 +1933,7 @@ def resume_campaign(
         .order_by(CampaignDispatchJob.updated_at.desc(), CampaignDispatchJob.id.desc())
     ):
         if job.contact_id is not None:
-            held_jobs.setdefault(job.contact_id, job)
+            held_jobs.setdefault(job.contact_id, []).append(job)
 
     contacts = session.exec(
         select(CampaignContact)
@@ -1932,15 +1941,46 @@ def resume_campaign(
         .order_by(CampaignContact.created_at, CampaignContact.id)
     ).all()
     requeued = created = 0
+    has_consent_holds = False
+    has_other_work = bool(active_contacts)
     due_ids: list[str] = []
     limit = _settings().campaign_resume_batch_limit
     for contact in contacts:
         if contact.id in active_contacts or contact.status in TERMINAL_CONTACT_STATUSES:
             continue
-        decision = evaluate_contact(session, campaign, contact, now=current)
-        if not decision.eligible and decision.retry_at is None:
+        history = held_jobs.get(contact.id, []) if contact.id is not None else []
+        held = history[0] if history else None
+        # No deadline on an untracked dial is not proof it is safe to retry
+        # or settle. Leave it unresolved rather than guessing carrier state.
+        if contact.status == "dialed" and contact.next_attempt_at is None and (
+            held is None or held.pause_reason == "contact_in_progress"
+        ):
+            has_other_work = True
             continue
-        held = held_jobs.get(contact.id) if contact.id is not None else None
+        decision = evaluate_contact(session, campaign, contact, now=current, terminal_first=True)
+        if not decision.eligible and decision.retry_at is None:
+            if decision.terminal and decision.reason in RESUME_TERMINAL_EXCLUSIONS:
+                status, outcome, error = RESUME_TERMINAL_EXCLUSIONS[decision.reason]
+                contact.status = status
+                contact.next_attempt_at = None
+                contact.updated_at = current
+                if outcome is not None:
+                    contact.last_outcome = outcome
+                session.add(contact)
+                for job in history:
+                    if job.status == "blocked":
+                        _cancel_job(session, job, reason=decision.reason, now=current, error=error)
+            elif decision.reason.startswith("consent_"):
+                has_consent_holds = True
+                if held is not None and held.pause_reason != decision.reason:
+                    _block_job(
+                        session, held, reason=decision.reason, now=current,
+                        error="Explicit consent evidence is missing or withdrawn",
+                    )
+            else:
+                has_other_work = True
+            continue
+        has_other_work = True
         if held is not None:
             eligible_at = _as_utc(held.eligible_at)
             if decision.retry_at is not None:
@@ -1959,9 +1999,6 @@ def resume_campaign(
             if eligible_at <= _as_utc(current):
                 due_ids.append(held.id)
         elif created < limit:
-            # A dialed row without a retry deadline is not proof of a safe retry.
-            if contact.status == "dialed" and contact.next_attempt_at is None:
-                continue
             eligible_at = decision.retry_at or current
             job = _add_job(
                 session, campaign=campaign, contact=contact, run_id=None,
@@ -1971,6 +2008,15 @@ def resume_campaign(
                 created += 1
                 if _as_utc(eligible_at) <= _as_utc(current):
                     due_ids.append(job.id)
+
+    if has_consent_holds and not has_other_work:
+        campaign.status = "paused"
+        campaign.pause_reason = "consent_required"
+        campaign.paused_at = (
+            previous_paused_at if previous_pause_reason == "consent_required" else current
+        )
+    elif not maybe_complete_campaign(session, campaign, now=current):
+        campaign.start_date = campaign.start_date or current
 
     session.commit()
     publisher = publish or _publish

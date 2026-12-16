@@ -495,12 +495,60 @@ def test_resuming_held_work_rechecks_consent_and_dnc(engine, monkeypatch):
 
     calls = []
     dialer = _fake_dialer(calls)
-    for job_id in enqueued.job_ids[:2]:
+    for job_id, expected in zip(enqueued.job_ids[:2], ("blocked", "cancelled"), strict=True):
         result = process_job(
             job_id, DEMO_WORKSPACE_ID, engine=engine, dialer=dialer, now=FIXED_NOW,
         )
-        assert result["status"] == "blocked"
+        assert result["status"] == expected
     assert calls == []
+
+
+def test_resume_finishes_when_all_held_contacts_are_permanently_ineligible(engine, monkeypatch):
+    _patch_clock(monkeypatch)
+    ids = _seed_campaign(engine, phones=("4155552600", "4155552601", "4155552602"))
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        campaign = session.get(OutboundCampaign, "camp_dispatch")
+        run = enqueue_run(session, campaign, limit=3, now=FIXED_NOW, publish=lambda *_: True)
+        pause_campaign(session, campaign, reason="manual", now=FIXED_NOW)
+
+        dnc = session.get(CampaignContact, ids[0])
+        dnc.consent_withdrawn_at = FIXED_NOW
+        session.add(DoNotCallEntry(
+            workspace_id=DEMO_WORKSPACE_ID, phone=dnc.phone, reason="Opted out",
+        ))
+        invalid = session.get(CampaignContact, ids[1])
+        invalid.phone = "123"
+        exhausted = session.get(CampaignContact, ids[2])
+        exhausted.status = "dialed"
+        exhausted.attempts = campaign.max_attempts
+        exhausted.next_attempt_at = FIXED_NOW + timedelta(minutes=30)
+        exhausted.last_outcome = "No answer"
+        session.add_all([dnc, invalid, exhausted])
+        session.commit()
+
+        published: list[str] = []
+        assert resume_campaign(
+            session, campaign, now=FIXED_NOW,
+            publish=lambda job_id, _: published.append(job_id) or True,
+        ) == {"requeued": 0, "created": 0}
+        assert campaign.status == "completed"
+        assert [dnc.status, invalid.status, exhausted.status] == ["dnc", "failed", "completed"]
+        assert exhausted.last_outcome == "No answer"
+        assert exhausted.next_attempt_at is None
+        jobs = [session.get(CampaignDispatchJob, job_id) for job_id in run.job_ids]
+        assert [job.status for job in jobs] == ["cancelled"] * 3
+        assert [job.pause_reason for job in jobs] == ["dnc", "destination_invalid", "attempt_limit"]
+        assert session.exec(select(CampaignAttempt)).all() == []
+        assert published == []
+        with pytest.raises(CampaignDispatchError, match="no remaining contacts"):
+            resume_campaign(session, campaign, now=FIXED_NOW)
+
+    seen: list[str] = []
+    for job_id in run.job_ids:
+        process_job(
+            job_id, DEMO_WORKSPACE_ID, engine=engine, now=FIXED_NOW, dialer=_fake_dialer(seen),
+        )
+    assert seen == []
 
 
 def test_cleanup_keeps_paused_dispatch_and_its_deadline(engine, monkeypatch):

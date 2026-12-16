@@ -1419,6 +1419,9 @@ async def stream_deepgram(
                     channel=channel,
                     execution_mode=execution_mode,
                 ) as turn_span:
+                    # Export a zero completion point even if the worker's first
+                    # turns all fail. A missing series would suppress the alert.
+                    voice_metrics.increment("voice.turn.completions", amount=0, **metric_labels)
                     voice_metrics.increment("voice.turn.attempts", **metric_labels)
                     outcome = None
                     try:

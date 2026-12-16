@@ -45,7 +45,13 @@ from app.schemas import (
 from app.security import decrypt_secret
 from app.services import unique_conversation_id
 from app.speech_text import VOICE_REPLY_INSTRUCTION
-from app.tools import ToolArgumentError, ToolConfigError, execute_tool, run_preview_end_call
+from app.tools import (
+    ToolArgumentError,
+    ToolConfigError,
+    execute_tool,
+    preview_end_call_parameters,
+    run_preview_end_call,
+)
 from app.workflow_engine import (
     advance_state,
     initial_state,
@@ -442,9 +448,9 @@ def _preview_tools(session: Session, agent: Agent) -> list[Tool]:
                     workspace_id=agent.workspace_id,
                     name="end_call",
                     kind="system",
-                    method=item["method"],
-                    description=item.get("description", ""),
-                    parameters=item.get("parameters") or {},
+                    method="-",
+                    description="End this local Preview after the caller confirms they are done.",
+                    parameters=preview_end_call_parameters(),
                     status=tool_status,
                 )
             ]

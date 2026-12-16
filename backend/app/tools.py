@@ -145,13 +145,31 @@ def _run_builtin(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolConfigError(f"Unknown system tool '{tool.name}'")
 
 
+PREVIEW_END_REASON_MAX_CHARS = 200
+
+
+def preview_end_call_parameters() -> dict[str, Any]:
+    """Server-owned schema for a strictly local end operation."""
+    return {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "maxLength": PREVIEW_END_REASON_MAX_CHARS},
+        },
+        "additionalProperties": False,
+    }
+
+
 def run_preview_end_call(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     """End the local Preview only, without tool counters, jobs or delivery."""
     if tool.kind != "system" or tool.name != "end_call" or tool.status == "disabled":
         raise ToolUnavailableError("External tools are disabled in Preview")
-    validate_tool_config(tool)
-    validate_arguments(tool, arguments)
-    return _run_builtin(tool, arguments)
+    # Do not validate a workspace-provided JSON schema in this mode.
+    reason = arguments.get("reason", "completed")
+    if arguments.keys() - {"reason"}:
+        raise ToolArgumentError("Preview End accepts only an optional reason")
+    if not isinstance(reason, str) or len(reason) > PREVIEW_END_REASON_MAX_CHARS:
+        raise ToolArgumentError("Preview End reason must be text up to 200 characters")
+    return _run_builtin(tool, {"reason": reason})
 
 
 def _record_call(session: Session, tool: Tool, call: ToolCall, *, success: bool) -> ToolCall:

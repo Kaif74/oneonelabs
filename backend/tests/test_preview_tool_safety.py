@@ -123,9 +123,18 @@ def _fake_completion(monkeypatch, *names, expected_preview=True, refusals=True):
     seen = []
 
     def complete(payload, _settings, on_delta=None):
-        advertised = {item["function"]["name"] for item in payload.get("tools", [])}
+        advertised = {
+            item["function"]["name"]: item["function"] for item in payload.get("tools", [])
+        }
         if expected_preview:
-            assert not advertised - {"end_call"}
+            assert not advertised.keys() - {"end_call"}
+            if "end_call" in advertised:
+                assert advertised["end_call"]["parameters"] == {
+                    "type": "object",
+                    "properties": {"reason": {"type": "string", "maxLength": 200}},
+                    "additionalProperties": False,
+                }
+                assert advertised["end_call"]["description"].startswith("End this local Preview")
             assert "External tools are off in this preview" in payload["messages"][0]["content"]
         else:
             assert TOOL_NAME in advertised
@@ -271,6 +280,17 @@ def test_preview_local_end_is_real_without_production_tool_records(
     before = _snapshot(engine)
     _fake_completion(monkeypatch, "end_call", refusals=False)
     _block_tool_execution(monkeypatch)
+
+    def no_configurable_validation(*args, **kwargs):
+        pytest.fail("Preview End must not invoke the workspace schema validator")
+
+    monkeypatch.setattr(tools, "Draft202012Validator", no_configurable_validation)
+    with Session(engine) as session:
+        local = session.get(Tool, "tool_end_call")
+        local.description = "Workspace-defined fixture description."
+        local.parameters = {"type": "array"}
+        session.add(local)
+        session.commit()
     created = create_session(client, preview=True)
     response = client.post(
         f"/api/v1/runtime/sessions/{created['id']}/messages", json={"text": "Finish the preview."}
@@ -283,6 +303,20 @@ def test_preview_local_end_is_real_without_production_tool_records(
     _assert_clean_end(client, created["id"], transcript_contains="local preview is finished")
     assert _snapshot(engine) == before
     assert not network and not notifications
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"unexpected": True},
+        {"reason": ["not text"]},
+        {"reason": "x" * 201},
+    ],
+)
+def test_preview_local_end_rejects_other_fields_types_and_lengths(arguments):
+    tool = Tool(id="fake", workspace_id="fake", kind="system", name="end_call")
+    with pytest.raises(tools.ToolArgumentError, match="Preview End"):
+        tools.run_preview_end_call(tool, arguments)
 
 
 @pytest.mark.parametrize("changes", ["webhook_name", "disabled_after_start"])
@@ -383,31 +417,64 @@ def test_published_phone_runtime_keeps_tools_and_webhooks_without_dialing(
         assert jobs[NAMED_SUBSCRIPTION, event] == 1
 
 
-def test_pipecat_bridge_reloads_preview_policy_in_worker_turn(
-    client, engine, monkeypatch, preview_dependencies
+@pytest.mark.parametrize("with_pipecat", [False, True], ids=["worker-thread", "pipecat"])
+def test_voice_worker_reloads_persisted_preview_policy(
+    client, engine, monkeypatch, preview_dependencies, with_pipecat
 ):
-    pytest.importorskip("pipecat")
-    from app.voice_pipeline import pipecat_turn_events
+    from app.runtime_stream import turn_events
+    from app.voice_ownership import finish_assignment
+    from app.voice_registry import release_voice_session, verify_voice_session
+    from tests.test_voice_workers import assign, guard_for
+
+    if with_pipecat:
+        pytest.importorskip("pipecat")
+        from app.voice_pipeline import pipecat_turn_events
+
+        bridge = pipecat_turn_events
+    else:
+        bridge = turn_events
 
     network, notifications = preview_dependencies
     before = _snapshot(engine)
     _fake_completion(monkeypatch, TOOL_NAME)
     _block_tool_execution(monkeypatch)
     created = create_session(client, preview=True)
+    admission = assign(engine, created["id"])
+    guard = guard_for(created["id"], admission)
+    check_commit = guard.check_commit
+    commits = []
+
+    def observe_commit(session, active):
+        check_commit(session, active)
+        commits.append((active.preview, active.voice_worker_id, active.voice_generation))
+
+    monkeypatch.setattr(guard, "check_commit", observe_commit)
 
     async def run():
         return [
             event
-            async for event in pipecat_turn_events(
-                engine, created["id"], DEMO_WORKSPACE_ID, "Check account.", guard=None
+            async for event in bridge(
+                engine, created["id"], DEMO_WORKSPACE_ID, "Check account.", guard=guard
             )
         ]
 
-    events = asyncio.run(run())
-    (reply,) = [item for item in events if item["type"] == "assistant.completed"]
-    assert not reply["tool_calls"]
-    path = f"/api/v1/runtime/sessions/{created['id']}"
-    assert client.post(f"{path}/end", json={"outcome": "Preview ended"}).status_code == 200
+    try:
+        events = asyncio.run(run())
+        (reply,) = [item for item in events if item["type"] == "assistant.completed"]
+        assert not reply["tool_calls"]
+        assert commits == [(True, admission.worker_id, admission.generation)]
+        ended = finish_assignment(
+            engine,
+            created["id"],
+            DEMO_WORKSPACE_ID,
+            admission.worker_id,
+            admission.generation,
+            "Preview ended",
+        )
+        assert ended["status"] == "ended"
+    finally:
+        release_voice_session(created["id"], admission.worker_id, admission.generation)
+    assert not verify_voice_session(created["id"], admission.worker_id, admission.generation)
     _assert_clean_end(client, created["id"], transcript_contains="did not contact")
     assert _snapshot(engine) == before
     assert not network and not notifications

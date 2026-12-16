@@ -7,15 +7,17 @@ import json
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
 from app.models import AgentWorkflow
 from app.workflow_engine import (
     ToolResultCondition,
     WorkflowContractError,
+    WorkflowValidationError,
     _config_text,
     _node_completion,
     advance_state,
+    assert_workflow_executable,
     initial_state,
     observe_workflow_edges,
     parse_workflow_payload,
@@ -36,7 +38,7 @@ _WAITING = frozenset(
 )
 _LIMITS = frozenset({"turn_automatic_transition_limit", "session_transition_limit"})
 
-ToolName = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")]
+ToolName = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 FieldPath = Annotated[
     str,
     Field(max_length=100, pattern=r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,3}$"),
@@ -170,18 +172,20 @@ def _graph_digest(workflow: AgentWorkflow) -> str:
 
 def _allowed_fixture_tools(workflow: AgentWorkflow) -> set[str]:
     try:
+        # Enforce the same structural admission as live workflows. No provider
+        # availability is inferred or queried: this evaluation uses fixtures.
+        assert_workflow_executable(workflow.nodes, workflow.edges, schema_version=2)
         nodes, edges = parse_workflow_payload(workflow.nodes, workflow.edges)
         completions = [_node_completion(node) for node in nodes]
-    except WorkflowContractError as exc:
-        raise SimulationError("The saved workflow has invalid routing data") from exc
-    by_id = {node.id for node in nodes}
-    if (
-        len(by_id) != len(nodes)
-        or len({edge.id for edge in edges}) != len(edges)
-        or any(edge.from_ not in by_id or edge.to not in by_id for edge in edges)
-    ):
-        raise SimulationError("The saved workflow has invalid routing data")
-    names = {_config_text(node, "tool", "name") for node in nodes if node.kind == "tool"}
+        # The runtime synthesizes this condition even for a configured Tool
+        # without an explicit completion. Check its name bounds before running.
+        names = {
+            ToolResultCondition(type="tool_result", tool=_config_text(node, "tool", "name")).tool
+            for node in nodes
+            if node.kind == "tool"
+        }
+    except (WorkflowContractError, WorkflowValidationError, ValidationError):
+        raise SimulationError("The saved workflow has invalid routing data") from None
     names.update(
         condition.tool
         for condition in [*completions, *(edge.condition for edge in edges)]
@@ -190,7 +194,9 @@ def _allowed_fixture_tools(workflow: AgentWorkflow) -> set[str]:
     return names - {""}
 
 
-def simulate_routing(workflow: AgentWorkflow, request: SimulationRequest) -> SimulationResult:
+def simulate_routing(
+    workflow: AgentWorkflow, request: SimulationRequest, *, selected_release_id: str | None
+) -> SimulationResult:
     digest = _graph_digest(workflow)
     allowed = _allowed_fixture_tools(workflow)
     if any(event.tool not in allowed for turn in request.turns for event in turn.tool_outcomes):
@@ -232,11 +238,7 @@ def simulate_routing(workflow: AgentWorkflow, request: SimulationRequest) -> Sim
 
     return SimulationResult(
         source=request.source.kind,
-        release_id=(
-            _trace_id(request.source.release_id)
-            if isinstance(request.source, PublishedRelease)
-            else None
-        ),
+        release_id=selected_release_id,
         workflow_digest=digest,
         status=status,
         limit_reason=limit_reason,

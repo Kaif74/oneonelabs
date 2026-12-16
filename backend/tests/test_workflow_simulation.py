@@ -231,7 +231,7 @@ def test_release_is_explicit_and_draft_changes_do_not_replace_it(client, engine)
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         session.add(
             AgentRelease(
-                id="release_fixture",
+                id="rel_0123456789abcdef0123456789abcdef",
                 agent_id=AGENT,
                 label="synthetic",
                 digest="a" * 64,
@@ -240,11 +240,11 @@ def test_release_is_explicit_and_draft_changes_do_not_replace_it(client, engine)
             )
         )
         session.commit()
-    published = {"kind": "published_release", "release_id": "release_fixture"}
+    published = {"kind": "published_release", "release_id": "rel_0123456789abcdef0123456789abcdef"}
     before = _run(client, {"caller_text": "unmatched"}, source=published)
     assert before.status_code == 200, before.text
     assert before.json()["final_node_id"] == "fallback"
-    assert before.json()["release_id"] == "release_fixture"
+    assert before.json()["release_id"] == "rel_0123456789abcdef0123456789abcdef"
     assert "private-frozen-agent" not in before.text
     same = _run(client, {"caller_text": "unmatched"}).json()
     assert same["workflow_digest"] == before.json()["workflow_digest"]
@@ -396,7 +396,16 @@ def test_a_fixture_from_a_prior_turn_does_not_complete_a_later_step(client):
     assert result["turns"][1]["waiting_reason"] == "completion_not_satisfied"
 
 
-def test_streamed_body_limit_without_content_length(client: TestClient):
+def _no_parser_or_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("Over-limit requests must stop before JSON parsing and authentication")
+
+    monkeypatch.setattr("starlette.requests.Request.json", forbidden)
+    monkeypatch.setattr("app.api.deps.resolve_token", forbidden)
+
+
+def test_streamed_body_limit_without_content_length(client: TestClient, monkeypatch):
+    _no_parser_or_auth(monkeypatch)
     chunks = [b"x" * MAX_SIMULATION_BODY, b"y", b"must not read"]
     received = []
     messages = []
@@ -444,7 +453,7 @@ def test_identifier_redaction_keeps_stable_joinable_trace(client: TestClient):
     _save(
         client,
         [{"id": "start", "kind": "trigger"}, {"id": opaque_id, "kind": "end"}],
-        [{"id": "unsafe edge 4155550111", "from": "start", "to": opaque_id}],
+        [{"id": "unsafe_edge_4155550111", "from": "start", "to": opaque_id}],
     )
     results = [_run(client, {"caller_text": ""}) for _ in range(2)]
     assert all(result.status_code == 200 for result in results)
@@ -476,3 +485,83 @@ def test_agent_end_guidance_preview_does_not_duplicate_real_transition(client):
     assert result["status"] == "end_reached"
     assert _edge_ids(result) == ["to-agent", "to-end"]
     assert "private prompt" not in response.text and "private closing" not in response.text
+
+
+def test_slow_body_times_out_before_json_and_auth(client: TestClient, monkeypatch):
+    _no_parser_or_auth(monkeypatch)
+    monkeypatch.setattr("app.api.routes.workflow_simulations._READ_TIMEOUT_SECONDS", 0.02)
+    messages = []
+    started = False
+
+    async def receive():
+        nonlocal started
+        if not started:
+            started = True
+            return {"type": "http.request", "body": b"private-incomplete", "more_body": True}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": SIMULATE,
+        "raw_path": SIMULATE.encode("ascii"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"cookie", f"{SESSION_COOKIE}={client.cookies[SESSION_COOKIE]}".encode("ascii")),
+        ],
+        "server": ("testserver", 80),
+        "client": ("testclient", 50000),
+    }
+
+    async def run():
+        await asyncio.wait_for(client.app(scope, receive, send), timeout=2)
+
+    asyncio.run(run())
+    start = next(message for message in messages if message["type"] == "http.response.start")
+    assert start["status"] == 408
+    assert (b"cache-control", b"no-store") in start["headers"]
+    data = b"".join(m["body"] for m in messages if m["type"] == "http.response.body")
+    assert json.loads(data) == {"detail": "The simulation request took too long"}
+    assert b"private-incomplete" not in data
+
+
+@pytest.mark.parametrize(
+    "invalid", ["missing_tool", "invalid_end_edge", "mismatched_tool", "overlong_tool"]
+)
+def test_saved_nonexecutable_v2_draft_fails_safely(client: TestClient, engine, invalid: str):
+    nodes = [
+        {"id": "start", "kind": "trigger", "title": "private-title"},
+        {"id": "tool", "kind": "tool", "config": {"description": "private-config"}},
+        {"id": "end", "kind": "end"},
+    ]
+    edges = [
+        {"id": "to-tool", "from": "start", "to": "tool"},
+        {"id": "to-end", "from": "tool", "to": "end"},
+    ]
+    if invalid != "missing_tool":
+        nodes[1]["config"]["tool"] = "calendar_fixture"
+    if invalid == "overlong_tool":
+        nodes[1]["config"]["tool"] = "private_overlong_tool_" * 5
+    if invalid == "invalid_end_edge":
+        edges.append({"id": "end-outgoing", "from": "end", "to": "tool"})
+    if invalid == "mismatched_tool":
+        nodes[1]["config"]["completion"] = _tool("private_other_tool", "success")
+
+    saved = _save(client, nodes, edges)
+    assert any(issue["severity"] == "error" for issue in saved["validation_issues"])
+    before = _state(engine)
+    result = _run(client, {"caller_text": "private-synthetic-text"})
+    assert result.status_code == 422
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json() == {"detail": "The saved workflow has invalid routing data"}
+    assert "private-" not in result.text and "private_" not in result.text
+    assert _state(engine) == before

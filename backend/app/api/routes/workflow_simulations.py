@@ -1,5 +1,6 @@
 """Interactive routing simulation over an exact existing workflow graph."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -23,6 +24,7 @@ from app.workflow_simulation import (
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_READ_TIMEOUT_SECONDS = 8
 
 
 def _too_large() -> JSONResponse:
@@ -60,14 +62,21 @@ class _SimulationBodyRoute(APIRoute):
                 return _too_large()
             body = bytearray()
             try:
-                async for chunk in request.stream():
-                    if len(body) + len(chunk) > MAX_SIMULATION_BODY:
-                        return _too_large()
-                    body.extend(chunk)
+                async with asyncio.timeout(_READ_TIMEOUT_SECONDS):
+                    async for chunk in request.stream():
+                        if len(body) + len(chunk) > MAX_SIMULATION_BODY:
+                            return _too_large()
+                        body.extend(chunk)
             except ClientDisconnect:
                 return JSONResponse(
                     {"detail": "The simulation request was interrupted"},
                     status_code=400,
+                    headers=_NO_STORE,
+                )
+            except TimeoutError:
+                return JSONResponse(
+                    {"detail": "The simulation request took too long"},
+                    status_code=408,
                     headers=_NO_STORE,
                 )
 
@@ -121,6 +130,7 @@ def simulate_agent_workflow(
     if agent is None:
         raise HTTPException(status_code=404, detail="Agent not found")
     owned_agent_id, workspace_id = agent
+    selected_release_id = None
 
     if isinstance(payload.source, PublishedRelease):
         release = session.exec(
@@ -132,7 +142,7 @@ def simulate_agent_workflow(
         ).first()
         if release is None:
             raise HTTPException(status_code=404, detail="Published release not found")
-        _, graph = release
+        selected_release_id, graph = release
         if not isinstance(graph, dict):
             raise HTTPException(status_code=409, detail="This release has no saved workflow")
         if (
@@ -161,6 +171,6 @@ def simulate_agent_workflow(
             raise HTTPException(status_code=404, detail="Saved workflow not found")
 
     try:
-        return simulate_routing(workflow, payload)
+        return simulate_routing(workflow, payload, selected_release_id=selected_release_id)
     except SimulationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

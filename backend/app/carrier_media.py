@@ -52,6 +52,11 @@ from app.telephony_media import (
     PhoneAudioEncoder,
     mulaw_to_pcm16,
 )
+from app.twilio_transfer import (
+    CarrierTransferError,
+    defer_parent_close_during_transfer,
+    transfer_carrier_call,
+)
 from app.voice_gateway import relay_voice_session
 
 logger = logging.getLogger("oneone.carrier_media")
@@ -80,10 +85,6 @@ class MediaAuthorizationError(Exception):
         super().__init__(detail)
         self.detail = detail
         self.close_code = close_code
-
-
-class CarrierTransferError(Exception):
-    """A human transfer could not be completed; detail is operator-safe."""
 
 
 # ---------------------------------------------------------------------------
@@ -1017,16 +1018,21 @@ def finalize_carrier_call(
                 return
             if generation is None and runtime.voice_worker_id is not None:
                 return
-            call = session.get(Call, target.call_id)
+            call = session.exec(
+                select(Call).where(Call.id == target.call_id).with_for_update()
+            ).first()
             if call is not None and call.status not in TERMINAL_CALL_STATUSES:
                 ended = utcnow()
-                call.status = "completed"
-                call.outcome = (outcome or "Completed")[:40]
-                if call.started_at is not None:
-                    call.duration_sec = max(
-                        0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds())
-                    )
-                call.ended_at = ended
+                # A REST redirect replaces <Connect><Stream>. Its socket close
+                # ends the AI runtime, not necessarily the carrier parent call.
+                if not defer_parent_close_during_transfer(call, outcome=outcome, ended=ended):
+                    call.status = "completed"
+                    call.outcome = (outcome or "Completed")[:40]
+                    if call.started_at is not None:
+                        call.duration_sec = max(
+                            0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds())
+                        )
+                    call.ended_at = ended
                 session.add(call)
             if call is not None and diagnostic_digits:
                 from app.installation_diagnostics import record_result
@@ -1161,91 +1167,6 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
             )
         finally:
             release_socket(target.session_id, claims.jti)
-
-
-# ---------------------------------------------------------------------------
-# Human transfer
-# ---------------------------------------------------------------------------
-
-
-def transfer_carrier_call(
-    session: Session,
-    call: Call,
-    *,
-    to_number: str | None,
-    fallback_message: str | None = None,
-) -> str:
-    """Transfer an active Twilio call to a human destination.
-
-    The carrier call update is attempted first; when it is rejected the configured
-    spoken fallback is played. The persisted outcome is ``Transferred`` or
-    ``Transfer failed`` and never contains the raw carrier response. Raises
-    ``CarrierTransferError`` with an operator-safe message when the call, account
-    or destination cannot be used at all (the caller still hears the provider's
-    own error handling in that case).
-    """
-
-    import httpx
-
-    from app.call_control import resolve_carrier_account
-    from app.carrier import _TWILIO_API, canonical_twilio_number
-
-    settings = get_settings()
-    number = session.get(PhoneNumber, call.phone_number_id)
-    if number is None:
-        raise CarrierTransferError("The call's phone number is unavailable")
-    if number.provider != "Twilio":
-        raise CarrierTransferError("Transfers are only supported for Twilio calls")
-    account_sid = (call.carrier_account_sid or "").strip()
-    if not account_sid:
-        raise CarrierTransferError("The call has no carrier account to transfer with")
-    account = resolve_carrier_account(session, account_sid)
-    if account is None:
-        raise CarrierTransferError("The call's carrier account is unavailable")
-    config = number.carrier_config if isinstance(number.carrier_config, dict) else {}
-    destination = canonical_twilio_number(to_number or str(config.get("human_destination", "")))
-    if not destination:
-        raise CarrierTransferError("A human destination number is required")
-    if not call.provider_call_id:
-        raise CarrierTransferError("The call has no carrier call id yet")
-    caller_id = canonical_twilio_number(number.number)
-    caller_attr = f" callerId={quoteattr(caller_id)}" if caller_id else ""
-    twiml = f"<Response><Dial{caller_attr}>{destination}</Dial></Response>"
-    message = str(
-        fallback_message
-        or config.get("unavailable_message")
-        or settings.telephony_unavailable_message
-    ).strip()[:500]
-    fallback_twiml = f'<Response><Say voice="alice">{message}</Say><Hangup/></Response>'
-    endpoint = f"{_TWILIO_API}/Accounts/{account_sid}/Calls/{call.provider_call_id}.json"
-    try:
-        with httpx.Client(
-            trust_env=False,
-            follow_redirects=False,
-            timeout=settings.twilio_request_timeout_seconds,
-        ) as client:
-            response = client.post(
-                endpoint,
-                data={"Twiml": twiml},
-                auth=(account_sid, account.credentials.auth_token),
-            )
-            transferred = response.status_code < 400
-            if not transferred:
-                client.post(
-                    endpoint,
-                    data={"Twiml": fallback_twiml},
-                    auth=(account_sid, account.credentials.auth_token),
-                )
-    except (httpx.HTTPError, ValueError) as exc:
-        raise CarrierTransferError("The carrier transfer request failed") from exc
-    ended = utcnow()
-    if call.started_at is not None:
-        call.duration_sec = max(0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds()))
-    call.status = "completed"
-    call.outcome = ("Transferred" if transferred else "Transfer failed")[:40]
-    call.ended_at = ended
-    session.add(call)
-    return call.outcome
 
 
 __all__ = [

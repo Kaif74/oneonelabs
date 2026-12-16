@@ -11,7 +11,6 @@ import {
   MoreHorizontal,
   PhoneCall,
   Settings,
-  Menu,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { Agent } from "@/lib/types";
@@ -27,7 +26,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { NavigationDrawer } from "./navigation-drawer";
 import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
@@ -36,7 +35,6 @@ import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 
 export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const router = useRouter();
-  const [mobileOpen, setMobileOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const publishing = useAgentPublishing(agent.id);
   const controlsBusy = busy || publishing;
@@ -127,27 +125,11 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
   }
 
   return (
-    <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border bg-background/90 px-4 backdrop-blur-md lg:px-5">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-          <button
-            type="button"
-            onClick={() => setMobileOpen(true)}
-            className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong lg:hidden"
-            aria-label="Open agent navigation"
-          >
-            <Menu className="size-4" />
-          </button>
-          <SheetContent side="left" className="max-w-[280px] p-0" hideClose>
-            <SheetTitle className="sr-only">Agent navigation</SheetTitle>
-            <AgentSidebarContent
-              agentId={agent.id}
-              onNavigate={() => setMobileOpen(false)}
-              session={session}
-              agent={agent}
-            />
-          </SheetContent>
-        </Sheet>
+    <header className="app-topbar">
+      <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
+        <NavigationDrawer label="Agent navigation">
+          {(onNavigate) => <AgentSidebarContent onNavigate={onNavigate} session={session} agent={agent} />}
+        </NavigationDrawer>
         <AgentAvatar
           initials={agent.initials}
           color={agent.color}
@@ -155,12 +137,12 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
           status={agent.status}
           className="hidden sm:inline-grid"
         />
-        <span className="truncate text-[13px] font-medium">{agent.name}</span>
+        <span className="min-w-0 truncate text-sm font-semibold">{agent.name}</span>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
               type="button"
-              className="grid size-6 place-items-center rounded text-muted-foreground transition hover:bg-surface-strong hover:text-foreground"
+              className="app-shell-icon"
               aria-label="Agent actions"
             >
               <MoreHorizontal className="size-4" />
@@ -195,8 +177,8 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button variant="secondary" size="sm" onClick={openPreview}>
-          <PhoneCall className="size-3.5" />
+        <Button variant="secondary" size="sm" onClick={openPreview} aria-label="Preview agent">
+          <PhoneCall aria-hidden="true" className="size-3.5" />
           <span className="hidden sm:inline">Preview</span>
         </Button>
         <div className="flex">

@@ -1,87 +1,38 @@
 "use client";
 
-import * as React from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import {
-  BookOpen,
-  Command,
-  Home,
-  Menu,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { usePathname, useSearchParams } from "next/navigation";
+import { BookOpen, ChevronRight } from "lucide-react";
 import type { AuthSession } from "@/lib/auth-types";
+import { workspaceNavTitle } from "@/lib/nav";
+import { CommandMenuButton } from "./command-menu";
+import { NavigationDrawer } from "./navigation-drawer";
 import { GlobalSidebarContent } from "./sidebars";
-import { useCommandMenu } from "./command-menu";
 import { UserMenu } from "./user-menu";
-
-const titles: Record<string, string> = {
-  "/": "Home",
-  "/agents": "Agents",
-  "/issues": "Issues",
-  "/conversations": "Conversations",
-  "/users": "Users",
-  "/tests": "Tests",
-  "/knowledge-base": "Knowledge Base",
-  "/tools": "Tools",
-  "/integrations": "Integrations",
-  "/voices": "Voices",
-  "/channels": "Channels",
-  "/phone-numbers": "Phone Numbers",
-  "/outbound": "Outbound",
-  "/settings": "Settings",
-};
 
 export function GlobalTopbar({ session }: { session: AuthSession }) {
   const pathname = usePathname();
-  const [mobileOpen, setMobileOpen] = React.useState(false);
-  const { setOpen } = useCommandMenu();
-  const title = titles[pathname] ?? "Workspace";
+  const searchParams = useSearchParams();
+  const section = searchParams.getAll("section").length === 1 ? searchParams.get("section") : null;
+  const title = workspaceNavTitle(pathname, section);
 
   return (
-    <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border bg-background/90 px-4 backdrop-blur-md lg:px-6">
+    <header className="app-topbar">
       <div className="flex min-w-0 items-center gap-2">
-        <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-          <button
-            type="button"
-            onClick={() => setMobileOpen(true)}
-            className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong lg:hidden"
-            aria-label="Open navigation"
-          >
-            <Menu className="size-4" />
-          </button>
-          <SheetContent side="left" className="max-w-[280px] p-0" hideClose>
-            <SheetTitle className="sr-only">Navigation</SheetTitle>
-            <GlobalSidebarContent
-              onNavigate={() => setMobileOpen(false)}
-              session={session}
-            />
-          </SheetContent>
-        </Sheet>
-        <div className="flex items-center gap-2 text-[13px]">
-          <Home className="size-3.5 text-muted-foreground" />
-          <span className="font-medium text-foreground">{title}</span>
-        </div>
+        <NavigationDrawer label="Workspace navigation">
+          {(onNavigate) => <GlobalSidebarContent session={session} onNavigate={onNavigate} />}
+        </NavigationDrawer>
+        <p className="app-breadcrumb" aria-label={"Workspace: " + title}>
+          <span className="hidden text-muted-foreground sm:inline">Workspace</span>
+          <ChevronRight aria-hidden="true" className="hidden size-3.5 text-muted-foreground sm:block" />
+          <span className="min-w-0 truncate font-semibold">{title}</span>
+        </p>
       </div>
-
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className="mr-1 hidden h-8 items-center gap-2 rounded-lg border border-border bg-surface px-2.5 text-xs text-muted-foreground transition hover:border-border-strong md:flex"
-        >
-          <Command className="size-3" />
-          <span>Search</span>
-          <kbd className="ml-1 rounded border border-border bg-surface-subtle px-1 font-mono text-[9px]">
-            ⌘K
-          </kbd>
-        </button>
-        <Button variant="ghost" size="sm" className="hidden lg:inline-flex" asChild>
-          <Link href="/developers">
-            <BookOpen className="size-3.5" /> Docs
-          </Link>
-        </Button>
+      <div className="flex shrink-0 items-center gap-2">
+        <CommandMenuButton variant="topbar" />
+        <Link href="/developers" className="app-shell-action hidden sm:inline-flex">
+          <BookOpen aria-hidden="true" className="size-4" /> Docs
+        </Link>
         <UserMenu session={session} />
       </div>
     </header>

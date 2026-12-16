@@ -1,14 +1,15 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { ChevronDown } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { agentNav, workspaceFooterNav, workspaceNavWithAgents } from "@/lib/nav";
+import { usePathname, useSearchParams } from "next/navigation";
+import { ArrowLeft, Check, ChevronDown } from "lucide-react";
+import { agentNav, isCurrentNavItem, workspaceNavWithAgents, type NavSection } from "@/lib/nav";
 import type { Agent } from "@/lib/types";
 import type { AuthSession } from "@/lib/auth-types";
-import { AgentAvatar, BrandMark } from "@/components/common/agent-avatar";
-import { Badge } from "@/components/ui/badge";
+import { AgentAvatar } from "@/components/common/agent-avatar";
+import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
+import { LinkPending } from "@/components/common/link-pending";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,291 +19,183 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { CommandMenuButton } from "./command-menu";
-import { CreateAgentButton } from "@/components/agents/create-agent-dialog";
 import { WorkspaceSwitcher } from "./workspace-switcher";
 import { useAgentDirectory } from "./agent-directory";
-import { LinkPending } from "@/components/common/link-pending";
 
-function isActivePath(pathname: string, href: string, exact?: boolean) {
-  if (exact || href === "/") return pathname === href;
-  return pathname === href || pathname.startsWith(`${href}/`);
+type NavigateHandler = () => void;
+
+function SidebarBrand({ onNavigate }: { onNavigate?: NavigateHandler }) {
+  return (
+    <div className="app-sidebar-brand">
+      <Link href="/" onNavigate={onNavigate} className="app-sidebar-wordmark">
+        <Image src="/icon.svg" width={34} height={34} alt="" unoptimized />
+        <span>OneOne <span>Labs</span></span>
+      </Link>
+    </div>
+  );
+}
+
+function NavigationGroups({
+  label,
+  sections,
+  onNavigate,
+}: {
+  label: string;
+  sections: NavSection[];
+  onNavigate?: NavigateHandler;
+}) {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const section = searchParams.getAll("section").length === 1 ? searchParams.get("section") : null;
+  return (
+    <nav className="app-nav-groups" aria-label={label} tabIndex={0}>
+      {sections.map((group) => (
+        <div key={group.label} className="app-nav-group">
+          <div className="app-nav-group-label">
+            <span>{group.label}</span>
+            {group.action === "add-agent" ? (
+              <CreateAgentButton variant="icon" className="size-8 shrink-0 text-muted-foreground" />
+            ) : null}
+          </div>
+          {group.items.length ? (
+            <ul className="m-0 list-none p-0">
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <li key={item.href}>
+                    <Link
+                      href={item.href}
+                      onNavigate={onNavigate}
+                      aria-current={isCurrentNavItem(item, pathname, section) ? "page" : undefined}
+                      className="app-nav-link"
+                      title={item.agent ? item.label : undefined}
+                    >
+                      <span aria-hidden="true" className="app-nav-icon">
+                        {item.agent ? (
+                          <AgentAvatar initials={item.agent.initials} color={item.agent.color} size="xs" />
+                        ) : (
+                          <Icon className="size-4" />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      <LinkPending />
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="app-nav-empty">Agents you create will appear here.</p>
+          )}
+        </div>
+      ))}
+    </nav>
+  );
 }
 
 export function GlobalSidebarContent({
   onNavigate,
   session,
 }: {
-  onNavigate?: () => void;
+  onNavigate?: NavigateHandler;
   session: AuthSession;
 }) {
-  const pathname = usePathname();
   const agents = useAgentDirectory();
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex h-14 shrink-0 items-center gap-2 px-4">
-        <Link href="/" className="flex items-center gap-2" onClick={onNavigate}>
-          <BrandMark />
-          <span className="text-[13px] font-semibold tracking-[-0.02em]">
-            OneOne<span className="ml-1 font-normal text-muted-foreground">Labs</span>
-          </span>
-        </Link>
-      </div>
-      <div className="px-3 pb-3">
-        <CommandMenuButton />
-      </div>
-      <nav className="no-scrollbar flex-1 overflow-y-auto px-3 pb-4">
-        {workspaceNavWithAgents(agents).map((section, sectionIndex) => (
-          <div key={section.label ?? `section-${sectionIndex}`} className="mb-4">
-            {section.label ? (
-              <div className="mb-1 flex h-6 items-center justify-between px-2">
-                <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-subtle-foreground">
-                  {section.label}
-                </span>
-                {section.action === "add-agent" ? (
-                  <CreateAgentButton
-                    variant="icon"
-                    className="size-5 text-subtle-foreground hover:bg-surface-strong hover:text-foreground"
-                  />
-                ) : null}
-              </div>
-            ) : null}
-            <div className="space-y-0.5">
-              {section.items.map((item) => {
-                const active = isActivePath(pathname, item.href, item.exact);
-                const agent = item.href.startsWith("/agents/")
-                  ? agents.find((entry) => item.href === `/agents/${entry.id}`)
-                  : undefined;
-                const Icon = item.icon;
-                return (
-                  <Link
-                    key={`${item.label}-${item.href}`}
-                    href={item.href}
-                    onClick={onNavigate}
-                    aria-current={active ? "page" : undefined}
-                    className={cn(
-                      "group flex h-[30px] items-center gap-2 rounded-md px-2 text-xs transition-colors",
-                      active
-                        ? "bg-[#eae9e5] font-medium text-foreground"
-                        : "text-muted-foreground hover:bg-[#efeeeb] hover:text-foreground"
-                    )}
-                  >
-                    {agent ? (
-                      <AgentAvatar
-                        initials={agent.initials}
-                        color={agent.color}
-                        size="xs"
-                        className="shrink-0"
-                      />
-                    ) : (
-                      <Icon
-                        className={cn(
-                          "size-3.5 shrink-0",
-                          active ? "text-foreground" : "text-muted-foreground"
-                        )}
-                      />
-                    )}
-                    <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                    <LinkPending />
-                    {item.badge ? (
-                      <Badge
-                        variant="warning"
-                        className="h-4 px-1 text-[9px] uppercase tracking-wide"
-                      >
-                        {item.badge}
-                      </Badge>
-                    ) : null}
-                  </Link>
-                );
-              })}
-            </div>
-          </div>
-        ))}
-      </nav>
-      <div className="mt-auto border-t border-border px-3 py-3">
-        <div className="space-y-0.5 pb-2">
-          {workspaceFooterNav.map((item) => {
-            const Icon = item.icon;
-            const active = isActivePath(pathname, item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={onNavigate}
-                aria-current={active ? "page" : undefined}
-                className={cn(
-                  "flex h-[30px] items-center gap-2 rounded-md px-2 text-xs transition-colors",
-                  active
-                    ? "bg-[#eae9e5] font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-[#efeeeb] hover:text-foreground"
-                )}
-              >
-                <Icon className="size-3.5" />
-                {item.label}
-                <LinkPending />
-              </Link>
-            );
-          })}
-        </div>
+    <div className="app-sidebar-inner">
+      <SidebarBrand onNavigate={onNavigate} />
+      <div className="app-sidebar-context">
         <WorkspaceSwitcher session={session} onNavigate={onNavigate} />
+        <CommandMenuButton onBeforeOpen={onNavigate} />
       </div>
+      <NavigationGroups
+        label="Workspace navigation"
+        sections={workspaceNavWithAgents(agents)}
+        onNavigate={onNavigate}
+      />
     </div>
   );
 }
 
 export function GlobalSidebar({ session }: { session: AuthSession }) {
   return (
-    <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
+    <aside className="app-sidebar" aria-label="Workspace sidebar">
       <GlobalSidebarContent session={session} />
     </aside>
   );
 }
 
-export function AgentSidebarContent({
-  agentId,
-  onNavigate,
-  session,
-  agent,
-}: {
-  agentId: string;
-  onNavigate?: () => void;
-  session: AuthSession;
+type AgentSidebarProps = {
   agent: Agent;
-}) {
-  const pathname = usePathname();
+  session: AuthSession;
+  onNavigate?: NavigateHandler;
+};
+
+export function AgentSidebarContent({ onNavigate, session, agent }: AgentSidebarProps) {
   const agents = useAgentDirectory();
-  const sections = agentNav(agent.id);
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex h-14 shrink-0 items-center gap-2 px-4">
-        <Link href="/" className="flex items-center gap-2" onClick={onNavigate}>
-          <BrandMark />
-          <span className="text-[13px] font-semibold tracking-[-0.02em]">
-            OneOne<span className="ml-1 font-normal text-muted-foreground">Labs</span>
-          </span>
-        </Link>
-      </div>
-      <div className="px-3 pb-2">
-        <CommandMenuButton />
-      </div>
-      <div className="px-3 pb-3">
+    <div className="app-sidebar-inner">
+      <SidebarBrand onNavigate={onNavigate} />
+      <div className="app-sidebar-context">
+        <WorkspaceSwitcher session={session} onNavigate={onNavigate} compact />
+        <CommandMenuButton onBeforeOpen={onNavigate} />
         <Link
-          href="/"
-          onClick={onNavigate}
-          className="mb-2 flex items-center gap-1 px-1 text-[10px] font-medium text-muted-foreground transition hover:text-foreground"
+          href="/agents"
+          onNavigate={onNavigate}
+          className="flex min-h-9 items-center gap-2 rounded-md px-2 text-xs font-medium text-muted-foreground hover:bg-surface-strong hover:text-foreground"
         >
-          <span className="text-sm leading-none">‹</span> Back to workspace
+          <ArrowLeft aria-hidden="true" className="size-4" /> All agents
         </Link>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              className="flex w-full items-center gap-2 rounded-lg border border-border bg-surface px-2 py-1.5 text-left shadow-[0_1px_1px_rgba(20,20,19,0.02)] transition hover:border-border-strong"
-            >
-              <AgentAvatar
-                initials={agent.initials}
-                color={agent.color}
-                size="sm"
-                status={agent.status}
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[11px] font-medium">{agent.name}</span>
-                <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
-                  <span className="size-1.5 rounded-full bg-success" /> Main
-                </span>
+            <button type="button" className="app-sidebar-select" aria-label={"Switch agent, current agent " + agent.name}>
+              <span aria-hidden="true">
+                <AgentAvatar
+                  initials={agent.initials}
+                  color={agent.color}
+                  size="sm"
+                  status={agent.status}
+                />
               </span>
-              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-semibold">{agent.name}</span>
+                <span className="block text-[11px] text-muted-foreground">Agent workspace</span>
+              </span>
+              <ChevronDown aria-hidden="true" className="size-4 shrink-0" />
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-[248px]">
+          <DropdownMenuContent align="start" className="w-60">
             <DropdownMenuLabel>Agents</DropdownMenuLabel>
             {agents.map((entry) => (
               <DropdownMenuItem key={entry.id} asChild>
-                <Link href={`/agents/${entry.id}`} onClick={onNavigate} className="gap-2">
-                  <AgentAvatar
-                    initials={entry.initials}
-                    color={entry.color}
-                    size="xs"
-                    status={entry.status}
-                  />
+                <Link href={"/agents/" + encodeURIComponent(entry.id)} onNavigate={onNavigate} className="gap-2">
+                  <span aria-hidden="true">
+                    <AgentAvatar initials={entry.initials} color={entry.color} size="xs" status={entry.status} />
+                  </span>
                   <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-                  {entry.id === agent.id ? (
-                    <span className="size-1.5 rounded-full bg-success" />
-                  ) : null}
+                  {entry.id === agent.id ? <Check aria-label="Current agent" className="size-4" /> : null}
                 </Link>
               </DropdownMenuItem>
             ))}
             <DropdownMenuSeparator />
             <DropdownMenuItem asChild>
-              <Link href="/agents" onClick={onNavigate}>
-                All agents
-              </Link>
+              <Link href="/agents" onNavigate={onNavigate}>All agents</Link>
             </DropdownMenuItem>
             <CreateAgentButton variant="menu-item" />
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      <nav className="no-scrollbar flex-1 overflow-y-auto px-3 pb-4">
-        {sections.map((section) => (
-          <div key={section.label} className="mb-4">
-            <div className="mb-1 flex h-6 items-center px-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-subtle-foreground">
-              {section.label}
-            </div>
-            <div className="space-y-0.5">
-              {section.items.map((item) => {
-                const active = isActivePath(pathname, item.href, item.exact);
-                const Icon = item.icon;
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    onClick={onNavigate}
-                    aria-current={active ? "page" : undefined}
-                    className={cn(
-                      "flex h-[30px] items-center gap-2 rounded-md px-2 text-xs transition-colors",
-                      active
-                        ? "bg-[#eae9e5] font-medium text-foreground"
-                        : "text-muted-foreground hover:bg-[#efeeeb] hover:text-foreground"
-                    )}
-                  >
-                    <Icon className="size-3.5 shrink-0" />
-                    <span className="flex-1 truncate">{item.label}</span>
-                    <LinkPending />
-                    {item.badge ? (
-                      <Badge
-                        variant="warning"
-                        className="h-4 px-1 text-[9px] uppercase tracking-wide"
-                      >
-                        {item.badge}
-                      </Badge>
-                    ) : null}
-                  </Link>
-                );
-              })}
-            </div>
-          </div>
-        ))}
-      </nav>
-      <div className="mt-auto border-t border-border px-3 py-3">
-        <WorkspaceSwitcher session={session} onNavigate={onNavigate} compact />
-      </div>
+      <NavigationGroups label="Agent navigation" sections={agentNav(agent.id)} onNavigate={onNavigate} />
     </div>
   );
 }
 
-export function AgentSidebar({
-  agentId,
-  session,
-  agent,
-}: {
-  agentId: string;
-  session: AuthSession;
-  agent: Agent;
-}) {
+export function AgentSidebar({ session, agent }: AgentSidebarProps) {
   return (
-    <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] border-r border-border bg-[#f7f7f5] lg:block">
-      <AgentSidebarContent agentId={agentId} session={session} agent={agent} />
+    <aside className="app-sidebar" aria-label="Agent sidebar">
+      <AgentSidebarContent session={session} agent={agent} />
     </aside>
   );
 }

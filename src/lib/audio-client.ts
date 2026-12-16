@@ -54,80 +54,123 @@ function createOutputContext(bufferRate: number): AudioContext {
   }
 }
 
+function untilAborted<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    pending.then(
+      (value) => { signal.removeEventListener("abort", abort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", abort); reject(error); },
+    );
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 export async function startMicrophone(
   onChunk: (chunk: ArrayBuffer) => void,
-  sampleRate = 16000
+  sampleRate = 16000,
+  signal?: AbortSignal,
 ): Promise<MicrophoneCapture> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error("Microphone capture is not available in this browser.");
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
+  signal?.throwIfAborted();
 
-  const context = createContext(sampleRate);
+  let stream: MediaStream | undefined;
+  let context: AudioContext | undefined;
+  let source: MediaStreamAudioSourceNode | undefined;
+  let capture: AudioWorkletNode | undefined;
+  let processor: ScriptProcessorNode | undefined;
+  let mute: GainNode | undefined;
+  let stopped = false;
+
+  function clearGraph() {
+    if (capture) {
+      capture.port.onmessage = null;
+      capture.port.close();
+    }
+    if (processor) processor.onaudioprocess = null;
+    source?.disconnect();
+    capture?.disconnect();
+    processor?.disconnect();
+    mute?.disconnect();
+    source = capture = processor = mute = undefined;
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    signal?.removeEventListener("abort", stop);
+    try {
+      clearGraph();
+    } finally {
+      stream?.getTracks().forEach((track) => track.stop());
+      if (context) void context.close().catch(() => undefined);
+    }
+  }
+
+  signal?.addEventListener("abort", stop, { once: true });
   try {
-    await context.resume();
-    if (context.audioWorklet && context.sampleRate === sampleRate) {
+    // Browsers cannot cancel their native permission prompt. If it returns
+    // after cancellation, release the newly returned tracks before building
+    // any audio graph (or allowing them to reach another preview attempt).
+    const media = await untilAborted(navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    }).then((value) => {
+      if (stopped) {
+        value.getTracks().forEach((track) => track.stop());
+        throw signal?.reason ?? new DOMException("Microphone setup canceled", "AbortError");
+      }
+      stream = value;
+      return value;
+    }), signal);
+    signal?.throwIfAborted();
+
+    const audioContext = createContext(sampleRate);
+    context = audioContext;
+    await untilAborted(audioContext.resume(), signal);
+    signal?.throwIfAborted();
+    if (audioContext.state !== "running") throw new Error("The browser did not enable microphone audio.");
+    if (audioContext.audioWorklet && audioContext.sampleRate === sampleRate) {
       try {
-        await context.audioWorklet.addModule("/voice-capture.js");
-        const capture = new AudioWorkletNode(context, "voice-capture");
-        const source = context.createMediaStreamSource(stream);
-        capture.port.onmessage = (event: MessageEvent<ArrayBuffer>) => onChunk(event.data);
-        source.connect(capture);
-        // The worklet's output is silent. Connecting it keeps the graph rendering.
-        capture.connect(context.destination);
-        return {
-          stop() {
-            capture.port.onmessage = null;
-            capture.port.close();
-            source.disconnect();
-            capture.disconnect();
-            stream.getTracks().forEach((track) => track.stop());
-            void context.close();
-          },
+        await untilAborted(audioContext.audioWorklet.addModule("/voice-capture.js"), signal);
+        signal?.throwIfAborted();
+        capture = new AudioWorkletNode(audioContext, "voice-capture");
+        source = audioContext.createMediaStreamSource(media);
+        capture.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+          if (!stopped) onChunk(event.data);
         };
+        source.connect(capture);
+        // The worklet's output is silent. Connecting keeps capture rendering.
+        capture.connect(audioContext.destination);
+        return { stop };
       } catch {
+        signal?.throwIfAborted();
+        clearGraph();
         // Some embedded browsers expose audioWorklet but cannot load modules.
       }
     }
+
+    source = audioContext.createMediaStreamSource(media);
+    processor = audioContext.createScriptProcessor(audioContext.sampleRate === sampleRate ? 512 : 2048, 1, 1);
+    mute = audioContext.createGain();
+    mute.gain.value = 0;
+    processor.onaudioprocess = (event) => {
+      if (stopped || audioContext.state !== "running") return;
+      const input = event.inputBuffer.getChannelData(0);
+      const prepared = audioContext.sampleRate === sampleRate ? input : resample(input, audioContext.sampleRate, sampleRate);
+      onChunk(floatToPcm16(prepared).buffer as ArrayBuffer);
+    };
+
+    source.connect(processor);
+    processor.connect(mute);
+    mute.connect(audioContext.destination);
+    return { stop };
   } catch (error) {
-    stream.getTracks().forEach((track) => track.stop());
-    void context.close();
+    stop();
     throw error;
   }
-  const source = context.createMediaStreamSource(stream);
-  const processor = context.createScriptProcessor(context.sampleRate === sampleRate ? 512 : 2048, 1, 1);
-  const mute = context.createGain();
-  mute.gain.value = 0;
-
-  processor.onaudioprocess = (event) => {
-    if (context.state !== "running") return;
-    const input = event.inputBuffer.getChannelData(0);
-    const prepared =
-      context.sampleRate === sampleRate ? input : resample(input, context.sampleRate, sampleRate);
-    onChunk(floatToPcm16(prepared).buffer as ArrayBuffer);
-  };
-
-  source.connect(processor);
-  processor.connect(mute);
-  mute.connect(context.destination);
-
-  return {
-    stop() {
-      processor.onaudioprocess = null;
-      processor.disconnect();
-      source.disconnect();
-      mute.disconnect();
-      stream.getTracks().forEach((track) => track.stop());
-      void context.close();
-    },
-  };
 }
 
 export type PlaybackState = "playing" | "drained" | "stopped";
@@ -193,7 +236,8 @@ export interface PcmPlayer {
   finish: () => void;
   stop: () => void;
   close: () => void;
-  resume: () => void;
+  resume: () => Promise<boolean>;
+  isRunning: () => boolean;
   /** Resolves when every scheduled chunk has played or been stopped. */
   drained: () => Promise<void>;
   /** Open a new spoken reply so progress is reported against its playback id. */
@@ -433,9 +477,16 @@ export function createPcmPlayer(
     finish,
     stop,
     close,
-    resume() {
-      void context.resume();
+    async resume() {
+      if (closed) return false;
+      try {
+        await context.resume();
+        return context.state === "running";
+      } catch {
+        return false;
+      }
     },
+    isRunning: () => context.state === "running",
     drained() {
       if (sources.size === 0 && !workletPending) return Promise.resolve();
       return new Promise<void>((resolve) => drainWaiters.push(resolve));
@@ -547,7 +598,7 @@ export function createPcmPlayer(
 
   function play(chunk: ArrayBuffer) {
     if (chunk.byteLength < 2) return;
-    if (context.state === "suspended") void context.resume();
+    if (context.state === "suspended") void player.resume();
     if (mode === "worklet") {
       routeToWorklet(chunk, sampleRate);
     } else if (mode === "buffer") {
@@ -829,13 +880,14 @@ export function createPcmPlayer(
   }
 
   function close() {
+    if (closed) return;
     closed = true;
     clearLoadTimer();
     stop();
     worklet?.disconnect();
     worklet?.port.close();
     worklet = undefined;
-    void context.close();
+    void context.close().catch(() => undefined);
   }
 
   if (context.audioWorklet) {

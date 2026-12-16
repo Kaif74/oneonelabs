@@ -31,7 +31,8 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
-import { duplicateAgent, request, updateAgent } from "@/lib/oneone-api";
+import { publishAgentRelease } from "@/lib/agent-publication";
+import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 
 export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const router = useRouter();
@@ -95,10 +96,7 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
     publishing.current = true;
     setBusy(true);
     try {
-      await request(`/agents/${encodeURIComponent(agent.id)}/publish`, {
-        method: "POST",
-        body: {},
-      });
+      await publishAgentRelease(agent.id);
       toast.success("Release published", {
         description: agent.status === "paused"
           ? "The agent is still paused. Resume it separately to accept new calls."

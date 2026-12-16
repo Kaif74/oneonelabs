@@ -937,6 +937,10 @@ class Call(SQLModel, table=True):
     provider_call_id: str = Field(default="", max_length=120, index=True)
     carrier_account_sid: str = Field(default="", max_length=64, index=True)
     carrier_request_state: str = Field(default="none", max_length=16, index=True)
+    transfer_state: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False, server_default=text("'{}'")),
+    )
     campaign_id: str | None = Field(default=None, max_length=64, index=True)
     campaign_attempt_id: int | None = Field(default=None, index=True)
     voice_reservation_id: str | None = Field(default=None, max_length=64, index=True)

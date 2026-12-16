@@ -685,6 +685,14 @@ class CallCreate(BaseModel):
     ended_at: datetime | None = None
 
 
+class CallTransferRead(BaseModel):
+    id: str
+    status: Literal["pending", "bridged", "no_answer", "busy", "failed", "unknown"]
+    callback_received: bool
+    requested_at: datetime
+    updated_at: datetime | None = None
+
+
 class CallRead(BaseModel):
     id: str
     phone_number_id: str
@@ -704,6 +712,7 @@ class CallRead(BaseModel):
     conversation_id: str | None
     provider_call_id: str = ""
     carrier_request_state: str = "none"
+    transfer: CallTransferRead | None = None
     started_at: datetime
     ended_at: datetime | None
     created_at: datetime

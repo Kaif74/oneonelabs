@@ -723,6 +723,14 @@ def apply_carrier_status(
         # dial response that was lost can be reconciled from the callback alone.
         call.carrier_request_state = "accepted"
     call.last_carrier_event_at = received_at
+    if is_terminal(new_status) and call.transfer_state.get("status") == "pending":
+        # Parent termination is not destination evidence. A delayed signed Dial
+        # disposition can still resolve this attempt.
+        call.transfer_state = {
+            **call.transfer_state,
+            "status": "unknown",
+            "updated_at": received_at.isoformat(),
+        }
 
     if call.status in TERMINAL_CALL_STATUSES:
         # Terminal state is absorbing. A later terminal event for the same
@@ -853,7 +861,10 @@ def record_status_callback(
             return StatusResult(outcome="duplicate", call_id=call.id, status=call.status)
 
         locked = session.exec(
-            select(Call).where(Call.id == call.id).with_for_update()
+            select(Call)
+            .where(Call.id == call.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).one()
         changed = apply_carrier_status(locked, normalized, received_at=received_at)
         session.add(locked)

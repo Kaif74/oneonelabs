@@ -6,10 +6,11 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket, status
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response, WebSocket, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.call_control import (
@@ -190,6 +191,14 @@ def call_payload(
         "conversation_id": call.conversation_id,
         "provider_call_id": call.provider_call_id,
         "carrier_request_state": call.carrier_request_state,
+        "transfer": (
+            {
+                key: call.transfer_state.get(key)
+                for key in ("id", "status", "callback_received", "requested_at", "updated_at")
+            }
+            if call.transfer_state.get("id")
+            else None
+        ),
         "started_at": call.started_at,
         "ended_at": call.ended_at,
         "created_at": call.created_at,
@@ -565,18 +574,15 @@ def transfer_call(
     payload: CallTransferRequest,
     session: WorkspaceSessionDep,
 ) -> CallRead:
-    """Transfer an active carrier call to a human destination.
+    """Attempt one Twilio handoff; REST acceptance is not a completed transfer."""
 
-    Uses the carrier's own call update to redirect the live call to a ``<Dial>``
-    TwiML. On failure it plays the configured spoken fallback and records the
-    outcome without exposing the raw carrier response.
-    """
-
-    from app.carrier_media import CarrierTransferError, transfer_carrier_call
+    from app.twilio_transfer import (
+        CarrierTransferConflict,
+        CarrierTransferError,
+        transfer_carrier_call,
+    )
 
     call = get_call_or_404(session, call_id)
-    if call.status in {"completed", "missed", "failed", "voicemail"}:
-        raise HTTPException(status_code=409, detail="This call has already ended")
     try:
         transfer_carrier_call(
             session,
@@ -584,11 +590,10 @@ def transfer_call(
             to_number=payload.to_number,
             fallback_message=payload.fallback_message,
         )
+    except CarrierTransferConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CarrierTransferError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    session.add(call)
-    session.commit()
-    session.refresh(call)
     numbers = {call.phone_number_id: get_number_or_404(session, call.phone_number_id)}
     result = CallRead(**call_payload(call, numbers, agent_lookup(session)))
     return result
@@ -812,6 +817,28 @@ async def twilio_status(request: Request) -> Response:
     if result.outcome == "unknown":
         raise HTTPException(status_code=404, detail="Call not found")
     return Response(status_code=204)
+
+
+@router.post("/twilio/transfer-result/{attempt_id}", include_in_schema=False)
+async def twilio_transfer_result(
+    attempt_id: Annotated[str, Path(pattern=r"^xfer_[0-9a-f]{32}$")],
+    request: Request,
+) -> Response:
+    from app.twilio_transfer import record_transfer_result
+
+    params = await _twilio_form(request)
+    engine = request.app.state.engine
+    account = _twilio_account(engine, params.get("AccountSid", "").strip())
+    if account is None:
+        raise HTTPException(status_code=403, detail="Unknown Twilio account")
+    _require_valid_twilio_signature(request, params, account.credentials.auth_token)
+    try:
+        twiml = await run_in_threadpool(
+            record_transfer_result, engine, account=account, attempt_id=attempt_id, params=params
+        )
+    except CarrierAuthenticationError as exc:
+        raise HTTPException(status_code=403, detail="Invalid transfer callback") from exc
+    return Response(content=twiml, media_type="application/xml")
 
 
 @router.post("/twilio/recording-gate", include_in_schema=False)

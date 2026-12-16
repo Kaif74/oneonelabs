@@ -17,7 +17,9 @@ import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from xml.etree import ElementTree
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
@@ -25,7 +27,7 @@ from sqlmodel import Session, select
 
 from app import carrier_media, telemetry
 from app.call_control import VerifiedInboundNumber, create_inbound_call
-from app.carrier import TwilioCredentials
+from app.carrier import TwilioCredentials, twilio_signature
 from app.carrier_media import (
     MediaAuthorizationError,
     mint_media_token,
@@ -1100,17 +1102,12 @@ def test_carrier_mark_records_outcome_counter_and_duration():
 # ---------------------------------------------------------------------------
 
 
-def test_transfer_call_marks_transferred(
-    engine, twilio_number, published_media_agent, media_settings, monkeypatch
-):
-    result, _token = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
-
-    class FakeResponse:
-        status_code = 200
+def _mock_transfer_redirect(monkeypatch, *, http_status=200, before_response=None, timeout=False):
+    sent = []
 
     class FakeClient:
         def __init__(self, **_kwargs):
-            self.calls: list[dict[str, Any]] = []
+            pass
 
         def __enter__(self):
             return self
@@ -1118,54 +1115,194 @@ def test_transfer_call_marks_transferred(
         def __exit__(self, *_args):
             return False
 
-        def post(self, _url, data=None, auth=None):
-            self.calls.append(data or {})
-            return FakeResponse()
+        def post(self, url, data=None, auth=None):
+            assert url.startswith("https://api.twilio.com/")
+            assert auth == (ACCOUNT_SID, AUTH_TOKEN)
+            dial = ElementTree.fromstring(data["Twiml"]).find("Dial")
+            assert dial is not None and dial.get("method") == "POST"
+            assert dial.findtext("Number") == "+14155550111"
+            action = dial.get("action")
+            assert action.startswith(f"{BASE_URL}/api/v1/telephony/twilio/transfer-result/xfer_")
+            sent.append(action)
+            if before_response is not None:
+                before_response(action)
+            if timeout:
+                raise httpx.ReadTimeout("fixture timeout")
+            return SimpleNamespace(status_code=http_status)
 
     monkeypatch.setattr("httpx.Client", FakeClient)
-    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
-        call = session.get(Call, result.call.id)
-        call.provider_call_id = "CA_transfer"
-        call.carrier_account_sid = ACCOUNT_SID
-        session.add(call)
-        session.commit()
-        outcome = carrier_media.transfer_carrier_call(session, call, to_number="+14155550111")
-        assert outcome == "Transferred"
-        assert call.outcome == "Transferred"
+    return sent
 
 
-def test_transfer_failure_falls_back_to_spoken_message(
-    engine, twilio_number, published_media_agent, media_settings, monkeypatch
+def _request_transfer(client, call_id):
+    return client.post(
+        f"/api/v1/telephony/calls/{call_id}/transfer",
+        json={"to_number": "+14155550111", "fallback_message": "Sorry <support> & team.\u0000"},
+    )
+
+
+def _transfer_callback(client, action_url, *, parent="CA_transfer", valid_signature=True, **facts):
+    form = {
+        "AccountSid": ACCOUNT_SID,
+        "CallSid": parent,
+        "DialCallSid": "CA_child",
+        **facts,
+    }
+    signature = twilio_signature(AUTH_TOKEN, action_url, form) if valid_signature else "bad"
+    return client.post(
+        action_url.removeprefix(BASE_URL), data=form, headers={"X-Twilio-Signature": signature}
+    )
+
+
+def test_transfer_acknowledgement_is_pending_and_operator_retry_does_not_redial(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch
 ):
-    result, _token = _create_bound_call(engine, twilio_number, call_sid="CA_transfer_fail")
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    sent = _mock_transfer_redirect(monkeypatch)
 
-    class FakeResponse:
-        def __init__(self, status_code):
-            self.status_code = status_code
+    response = _request_transfer(client, result.call.id)
+    assert response.status_code == 200, response.text
+    call = response.json()
+    assert call["status"] == "in_progress" and call["ended_at"] is None
+    assert call["outcome"] != "Transferred"
+    assert call["transfer"]["status"] == "pending"
+    assert not call["transfer"]["callback_received"]
+    assert call["transfer"]["id"] == sent[0].rsplit("/", 1)[-1]
+    assert "fallback_message" not in call["transfer"]
+    rejected = _request_transfer(client, result.call.id)
+    assert rejected.status_code == 409 and len(sent) == 1
 
-    class FakeClient:
-        def __init__(self, **_kwargs):
-            self.calls: list[dict[str, Any]] = []
 
-        def __enter__(self):
-            return self
+@pytest.mark.parametrize(
+    ("provider_status", "dial_bridged", "outcome", "fallback"),
+    [
+        ("completed", "true", "bridged", False),
+        ("completed", "false", "unknown", False),
+        ("no-answer", "false", "no_answer", True),
+        ("busy", "false", "busy", True),
+        ("failed", "false", "failed", True),
+        ("canceled", "false", "unknown", False),
+    ],
+)
+def test_signed_transfer_result_and_replay(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+    provider_status, dial_bridged, outcome, fallback,
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    sent = _mock_transfer_redirect(monkeypatch)
+    assert _request_transfer(client, result.call.id).status_code == 200
+    reply = _transfer_callback(
+        client, sent[0], DialCallStatus=provider_status, DialBridged=dial_bridged
+    )
+    assert reply.status_code == 200, reply.text
+    twiml = ElementTree.fromstring(reply.content)
+    assert twiml.find("Hangup") is not None
+    assert twiml.findtext("Say") == ("Sorry <support> & team." if fallback else None)
 
-        def __exit__(self, *_args):
-            return False
+    # Duplicates and contradictory late data for this attempt cannot rewrite the
+    # first signed result or choose a different response.
+    replay = _transfer_callback(
+        client, sent[0], DialCallStatus="busy" if provider_status == "completed" else "completed"
+    )
+    assert replay.content == reply.content and len(sent) == 1
+    detail = client.get(f"/api/v1/telephony/calls/{result.call.id}").json()
+    assert detail["transfer"]["status"] == outcome
+    assert detail["transfer"]["callback_received"] is True
+    assert detail["status"] == "in_progress"
 
-        def post(self, _url, data=None, auth=None):
-            self.calls.append(data or {})
-            return FakeResponse(500 if len(self.calls) == 1 else 200)
 
-    monkeypatch.setattr("httpx.Client", FakeClient)
-    with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
-        call = session.get(Call, result.call.id)
-        call.provider_call_id = "CA_transfer_fail"
-        call.carrier_account_sid = ACCOUNT_SID
-        session.add(call)
+def test_transfer_result_rejects_bad_signature_and_unbound_call_or_attempt(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    _create_bound_call(engine, twilio_number, call_sid="CA_different")
+    sent = _mock_transfer_redirect(monkeypatch)
+    assert _request_transfer(client, result.call.id).status_code == 200
+    assert _transfer_callback(
+        client, sent[0], valid_signature=False, DialCallStatus="completed"
+    ).status_code == 403
+    assert _transfer_callback(
+        client, sent[0], parent="CA_different", DialCallStatus="completed"
+    ).status_code == 403
+    other_account = "AC" + "8" * 32
+    other_token = "synthetic-other-workspace-secret"
+    with Session(engine) as session:
+        session.add(CarrierConnection(
+            id="cc_other_transfer",
+            workspace_id="ws_acme",
+            provider="Twilio",
+            name="Other Twilio",
+            account_ref=other_account,
+            credentials_encrypted=encrypt_secret(other_token),
+            status="verified",
+        ))
         session.commit()
-        outcome = carrier_media.transfer_carrier_call(session, call, to_number="+14155550111")
-    assert outcome == "Transfer failed"
+    foreign_params = {
+        "AccountSid": other_account, "CallSid": "CA_transfer", "DialCallStatus": "completed",
+    }
+    other_signature = twilio_signature(other_token, sent[0], foreign_params)
+    assert client.post(
+        sent[0].removeprefix(BASE_URL),
+        data=foreign_params,
+        headers={"X-Twilio-Signature": other_signature},
+    ).status_code == 403
+    wrong_attempt = sent[0].rsplit("/", 1)[0] + "/xfer_" + "0" * 32
+    assert _transfer_callback(client, wrong_attempt, DialCallStatus="completed").status_code == 403
+    call = client.get(f"/api/v1/telephony/calls/{result.call.id}").json()
+    assert call["transfer"]["status"] == "pending"
+
+
+@pytest.mark.parametrize(("http_status", "timeout", "status"), [
+    (400, False, "failed"), (500, False, "unknown"), (200, True, "unknown"),
+])
+def test_transfer_outbound_failure_does_not_hang_up_or_retry(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+    http_status, timeout, status,
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    sent = _mock_transfer_redirect(monkeypatch, http_status=http_status, timeout=timeout)
+    response = _request_transfer(client, result.call.id)
+    assert response.status_code == 200, response.text
+    assert response.json()["transfer"]["status"] == status
+    assert response.json()["status"] == "in_progress"
+    assert len(sent) == 1
+
+
+def test_transfer_callback_can_win_race_with_ambiguous_api_response(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+
+    def on_early_event(action):
+        assert _transfer_callback(
+            client, action, DialCallStatus="completed", DialBridged="true"
+        ).status_code == 200
+
+    sent = _mock_transfer_redirect(monkeypatch, http_status=500, before_response=on_early_event)
+    response = _request_transfer(client, result.call.id)
+    assert response.status_code == 200, response.text
+    assert response.json()["transfer"]["status"] == "bridged"
+    assert response.json()["transfer"]["callback_received"] is True
+    assert len(sent) == 1
+
+
+def test_parent_end_leaves_unknown_until_signed_destination_result(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    sent = _mock_transfer_redirect(monkeypatch)
+    assert _request_transfer(client, result.call.id).status_code == 200
+    status_path = "/api/v1/telephony/twilio/status"
+    form = {"CallSid": "CA_transfer", "AccountSid": ACCOUNT_SID, "CallStatus": "completed"}
+    signature = twilio_signature(AUTH_TOKEN, BASE_URL + status_path, form)
+    ended = client.post(status_path, data=form, headers={"X-Twilio-Signature": signature})
+    assert ended.status_code == 204
+    path = f"/api/v1/telephony/calls/{result.call.id}"
+    assert client.get(path).json()["transfer"]["status"] == "unknown"
+    assert _transfer_callback(client, sent[0], DialCallStatus="completed").status_code == 200
+    completed = client.get(path).json()
+    assert completed["transfer"]["status"] == "bridged"
+    assert completed["status"] == "completed"
 
 
 # ---------------------------------------------------------------------------

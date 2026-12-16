@@ -7,6 +7,7 @@ import {
   Check,
   Clock,
   Download,
+  FileCheck2,
   Loader2,
   Megaphone,
   MoreHorizontal,
@@ -82,6 +83,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
+import { CampaignCsvPreflight } from "@/components/outbound/campaign-csv-preflight";
 
 const statusMeta: Record<
   Campaign["status"],
@@ -149,10 +151,12 @@ export function OutboundView({
   items,
   stats,
   agentItems,
+  canPreviewCsv,
 }: {
   items: Campaign[];
   stats: CampaignStats;
   agentItems: Agent[];
+  canPreviewCsv: boolean;
 }) {
   const [campaigns, setCampaigns] = React.useState(items);
   const [summary, setSummary] = React.useState(stats);
@@ -758,6 +762,7 @@ export function OutboundView({
 
       <CampaignContactsDialog
         campaign={contactsTarget}
+        canPreviewCsv={canPreviewCsv}
         busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setContactsTarget(null)}
         onChanged={refreshCampaigns}
@@ -1105,12 +1110,14 @@ const contactStatusMeta: Record<
 
 function CampaignContactsDialog({
   campaign,
+  canPreviewCsv,
   busy,
   onOpenChange,
   onChanged,
   onRun,
 }: {
   campaign: Campaign | null;
+  canPreviewCsv: boolean;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
   onChanged: () => Promise<void>;
@@ -1120,6 +1127,14 @@ function CampaignContactsDialog({
   const [dispatch, setDispatch] = React.useState<CampaignDispatchStatus | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
+  const [preflightFor, setPreflightFor] = React.useState<string | null>(null);
+  const previewTrigger = React.useRef<HTMLButtonElement>(null);
+  const previewOpen = canPreviewCsv && campaign !== null && preflightFor === campaign.id;
+
+  function closePreview() {
+    setPreflightFor(null);
+    window.requestAnimationFrame(() => previewTrigger.current?.focus());
+  }
   const [removingId, setRemovingId] = React.useState<number | null>(null);
   const [reconcilingId, setReconcilingId] = React.useState<number | null>(null);
 
@@ -1186,6 +1201,7 @@ function CampaignContactsDialog({
   React.useEffect(() => {
     if (!campaign) {
       setContacts([]);
+      setPreflightFor(null);
       return;
     }
     void load();
@@ -1253,49 +1269,67 @@ function CampaignContactsDialog({
             <DialogHeader>
               <DialogTitle>Contacts · {campaign.name}</DialogTitle>
               <DialogDescription>
-                Import a CSV, review the audience, and dial the next eligible batch. Numbers on
-                the do-not-call list are skipped automatically.
+                {canPreviewCsv
+                  ? "Preview a CSV without dialing, or manage the campaign audience and dispatch."
+                  : "Review the campaign audience and dispatch."}
               </DialogDescription>
             </DialogHeader>
             <DialogBody className="space-y-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-3 py-2 text-[11px] font-medium transition hover:border-foreground/30">
-                  {importing ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <Upload className="size-3.5" />
-                  )}
-                  Import CSV
-                  <input
-                    type="file"
-                    accept=".csv,text/csv"
-                    className="sr-only"
-                    disabled={importing}
-                    onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      event.target.value = "";
-                      if (file) void importFile(file);
-                    }}
-                  />
-                </label>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void run()}
-                  disabled={busy || campaign.status !== "running"}
-                >
-                  {busy ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <PhoneOutgoing className="size-3.5" />
-                  )}
-                  Run next batch
-                </Button>
-                <span className="ml-auto text-[10px] text-muted-foreground">
-                  {contacts.length} contacts · {counts.pending ?? 0} pending ·{" "}
-                  {counts.dnc ?? 0} do-not-call
-                </span>
-              </div>
+              {previewOpen ? (
+                <CampaignCsvPreflight key={campaign.id} campaignId={campaign.id} onClose={closePreview} />
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  {canPreviewCsv ? (
+                    <Button asChild variant="secondary" size="sm">
+                      <button
+                        ref={previewTrigger}
+                        type="button"
+                        disabled={importing}
+                        onClick={() => setPreflightFor(campaign.id)}
+                      >
+                        <FileCheck2 aria-hidden="true" className="size-3.5" />
+                        Preview CSV
+                      </button>
+                    </Button>
+                  ) : null}
+                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-3 py-2 text-[11px] font-medium transition hover:border-foreground/30">
+                    {importing ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="size-3.5" />
+                    )}
+                    Import CSV
+                    <input
+                      type="file"
+                      accept=".csv,text/csv"
+                      className="sr-only"
+                      disabled={importing}
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        event.target.value = "";
+                        if (file) void importFile(file);
+                      }}
+                    />
+                  </label>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void run()}
+                    disabled={busy || campaign.status !== "running"}
+                  >
+                    {busy ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <PhoneOutgoing className="size-3.5" />
+                    )}
+                    Run next batch
+                  </Button>
+                  <span className="ml-auto text-[10px] text-muted-foreground">
+                    {contacts.length} contacts · {counts.pending ?? 0} pending ·{" "}
+                    {counts.dnc ?? 0} do-not-call
+                  </span>
+                </div>
+              )}
 
               {dispatch ? (
                 <div className="rounded-lg border border-border bg-surface-subtle p-3">

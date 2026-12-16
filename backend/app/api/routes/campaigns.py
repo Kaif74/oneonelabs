@@ -17,6 +17,7 @@ from fastapi import (
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
+from app.api.campaign_csv_limit import CsvPreviewBodyLimitRoute
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
 from app.campaign_dispatch import (
     CampaignDispatchError,
@@ -393,10 +394,6 @@ async def import_contacts_csv(
     return _import_contacts(session, campaign, rows)
 
 
-@router.post(
-    "/{campaign_id}/contacts/import/preview",
-    response_model=CsvPreflightResult,
-)
 def preview_campaign_csv_import(
     campaign_id: str,
     session: WorkspaceSessionDep,
@@ -427,6 +424,15 @@ def preview_campaign_csv_import(
         file.file.close()
     response.headers.update(headers)
     return result
+
+
+router.add_api_route(
+    "/{campaign_id}/contacts/import/preview",
+    preview_campaign_csv_import,
+    methods=["POST"],
+    response_model=CsvPreflightResult,
+    route_class_override=CsvPreviewBodyLimitRoute,
+)
 
 
 @router.get("/{campaign_id}/contacts", response_model=CampaignContactList)

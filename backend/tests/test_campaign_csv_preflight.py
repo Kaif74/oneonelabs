@@ -1,11 +1,15 @@
 """API-level safety and compatibility checks for the read-only CSV preflight."""
 
+import asyncio
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
+from starlette.formparsers import MultiPartParser
 
+from app.api.campaign_csv_limit import MAX_PREVIEW_REQUEST_BYTES
+from app.auth import SESSION_COOKIE
 from app.core.db import TenantSession
 from app.models import (
     AutomationEvent,
@@ -231,3 +235,127 @@ def test_preview_rejects_viewers_keys_and_other_workspaces(client, viewer_client
     )
     assert _preview(client).status_code == 404
     assert _state(engine) == before
+
+
+_BOUNDARY = b"synthetic-oneone-upload-boundary"
+_MULTIPART_TYPE = "multipart/form-data; boundary=" + _BOUNDARY.decode("ascii")
+_FILE_START = (
+    b"--"
+    + _BOUNDARY
+    + b'\r\nContent-Disposition: form-data; name="mapping"\r\n\r\n'
+    + MAPPING.encode("ascii")
+    + b"\r\n--"
+    + _BOUNDARY
+    + b'\r\nContent-Disposition: form-data; name="file"; '
+    b'filename="synthetic-private-preview.csv"\r\nContent-Type: text/csv\r\n\r\n'
+)
+_FILE_END = b"\r\n--" + _BOUNDARY + b"--\r\n"
+
+
+@pytest.mark.parametrize(
+    ("content_length", "reads"),
+    [(None, 3), (32, 3), (MAX_PREVIEW_REQUEST_BYTES + 1, 0)],
+    ids=["no-length", "underreported-length", "declared-oversized"],
+)
+def test_transport_size_rejects_before_multipart_auth_or_writes(
+    client,
+    engine,
+    monkeypatch,
+    content_length,
+    reads,
+) -> None:
+    # Drive the real application using ordinary ASGI body events so the tests
+    # cover multiple chunks, rather than a buffered TestClient request.
+    chunks = [
+        _FILE_START + b"phone,name\n",
+        b"x" * 1_000_000,
+        b"x" * 1_000_000,
+        _FILE_END,
+    ]
+    headers = [
+        (b"host", b"testserver"),
+        (b"content-type", _MULTIPART_TYPE.encode("ascii")),
+        (b"cookie", f"{SESSION_COOKIE}={client.cookies[SESSION_COOKIE]}".encode("ascii")),
+    ]
+    if content_length is not None:
+        headers.append((b"content-length", str(content_length).encode("ascii")))
+    before = _state(engine)
+
+    def must_not_execute(*_args, **_kwargs):
+        pytest.fail("oversize request reached form parsing, authentication, or dispatch")
+
+    monkeypatch.setattr(MultiPartParser, "parse", must_not_execute)
+    monkeypatch.setattr("app.api.deps.resolve_token", must_not_execute)
+    monkeypatch.setattr("app.campaign_dispatch._publish", must_not_execute)
+    monkeypatch.setattr("app.campaign_dispatch.dial_prepared_call", must_not_execute)
+
+    async def post_streamed():
+        messages = []
+        read_count = 0
+
+        async def receive():
+            nonlocal read_count
+            if read_count >= len(chunks):
+                return {"type": "http.disconnect"}
+            index = read_count
+            read_count += 1
+            return {
+                "type": "http.request",
+                "body": chunks[index],
+                "more_body": index + 1 < len(chunks),
+            }
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": PREVIEW,
+            "raw_path": PREVIEW.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": headers,
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+        }
+        await client.app(scope, receive, send)
+        return messages, read_count
+
+    messages, read_count = asyncio.run(post_streamed())
+    start = next(message for message in messages if message["type"] == "http.response.start")
+    body = b"".join(
+        message["body"] for message in messages if message["type"] == "http.response.body"
+    )
+    assert start["status"] == 413
+    assert (b"cache-control", b"no-store") in start["headers"]
+    assert json.loads(body) == {"detail": "The CSV preview request is too large"}
+    assert read_count == reads
+    assert _state(engine) == before
+
+
+def test_multipart_body_exactly_at_transport_limit_is_accepted(client: TestClient) -> None:
+    header = b"phone,name\n"
+    row_prefix = b"4155550197,"
+    filled_row = row_prefix + b"x" * 64_000 + b"\n"
+    available = (
+        MAX_PREVIEW_REQUEST_BYTES
+        - len(_FILE_START)
+        - len(_FILE_END)
+        - len(header)
+        - len(row_prefix)
+        - 1
+    )
+    complete_rows, tail = divmod(available, len(filled_row))
+    raw = header + filled_row * complete_rows + row_prefix + b"x" * tail + b"\n"
+    body = _FILE_START + raw + _FILE_END
+    assert len(body) == MAX_PREVIEW_REQUEST_BYTES
+    result = client.post(PREVIEW, content=body, headers={"Content-Type": _MULTIPART_TYPE})
+    assert result.status_code == 200, result.text
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json()["rows"] == complete_rows + 1
+    assert result.json()["duplicates_in_file"] == complete_rows
+    assert "4155550197" not in result.text

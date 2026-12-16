@@ -99,9 +99,11 @@ export function useAgentPreview() {
 
 export function AgentPreviewProvider({
   agent,
+  canStartPreview,
   children,
 }: {
   agent: Agent;
+  canStartPreview: boolean;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
@@ -535,6 +537,7 @@ export function AgentPreviewProvider({
   }
 
   async function startCall() {
+    if (!canStartPreview) return;
     const previous = attemptRef.current;
     if (previous?.phase === "opening" || previous?.phase === "ready") return;
     if (previous) leaveAttempt(previous);
@@ -749,14 +752,15 @@ export function AgentPreviewProvider({
                   <Badge variant="purple">Current draft</Badge>
                 </div>
                 <SheetDescription className="mt-1 text-xs text-muted-foreground">
-                  Preview uses the current saved draft. It can use provider quota, save a transcript,
-                  and run real tools or webhooks. Fixture tests are separate.
+                  {canStartPreview
+                    ? "Preview uses the current saved draft. It can use provider quota, save a transcript, and run real tools or webhooks. Fixture tests are separate."
+                    : "You can view this draft, but your workspace role can’t start a preview. Ask a workspace admin if you need access."}
                 </SheetDescription>
               </div>
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
-              <section className="space-y-3 rounded-xl border border-border bg-surface-subtle p-4" aria-label="Preview controls">
+              {canStartPreview && <section className="space-y-3 rounded-xl border border-border bg-surface-subtle p-4" aria-label="Preview controls">
                 {atRest ? (
                   <>
                     <div role="group" aria-label="Preview mode" className="flex flex-wrap gap-2">
@@ -835,7 +839,7 @@ export function AgentPreviewProvider({
                     )}
                   </div>
                 )}
-              </section>
+              </section>}
 
               {(messages.length > 0 || callState === "live" || callState === "ended" || pendingReply) && (
                 <section className="space-y-2" aria-label="Transcript section">

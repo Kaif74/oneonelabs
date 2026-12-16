@@ -59,7 +59,9 @@ export function canUseWorkflowSimulator(session?: Pick<AuthSession, "authMode" |
 const toolName = /^[A-Za-z0-9_-]+$/;
 const releaseId = /^[A-Za-z0-9_-]{1,64}$/;
 const fieldPath = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,3}$/;
-const traceId = /^(?:[A-Za-z][A-Za-z0-9_-]{0,63}|opaque:[0-9a-f]{24})$/;
+const traceId = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const opaqueTraceId = /^opaque:[0-9a-f]{24}$/;
+const longDigits = /[0-9]{8,}/;
 const digest = /^[0-9a-f]{64}$/;
 const numberText = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
@@ -150,7 +152,8 @@ function isOneOf<T extends string>(value: unknown, options: readonly T[]): value
 }
 
 function isTraceId(value: unknown): value is string {
-  return typeof value === "string" && traceId.test(value);
+  return typeof value === "string" &&
+    (opaqueTraceId.test(value) || (traceId.test(value) && !longDigits.test(value)));
 }
 
 function validNullableTraceId(value: unknown): value is string | null {

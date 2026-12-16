@@ -108,12 +108,22 @@ test("unknown routing enums or unexpected IDs cannot appear as a verified struct
     { ...receipt(), status: "success" },
     { ...receipt(), workflow_digest: "short" },
     { ...receipt(), transitions: [{ ...receipt().transitions[0], from_node_id: "secret path!" }] },
+    { ...receipt(), transitions: [{ ...receipt().transitions[0], from_node_id: "node_1234567890" }] },
     { ...receipt(), turns: [{ ...receipt().turns[0], waiting_reason: "sensitive payload" }] },
     { ...receipt(), source: "published_release" },
   ]) {
     const { client } = harness(scenario);
     await assert.rejects(client.simulateSavedWorkflow("ag", client.buildSimulationRequest(draft, [turn()])), /confirm the exact workflow/);
   }
+});
+
+test("masked structural IDs are accepted without changing the exact authorized release ID", async () => {
+  const masked = "opaque:abcdef0123456789abcdef01";
+  const { client } = harness({ ...receipt(release), final_node_id: masked,
+    transitions: [{ ...receipt(release).transitions[0], edge_id: masked }] });
+  const result = await client.simulateSavedWorkflow("ag", client.buildSimulationRequest(release, [turn()]));
+  assert.equal(result.final_node_id, masked);
+  assert.equal(result.release_id, release.release_id);
 });
 
 test("input exhausted cannot omit a submitted fixture turn", async () => {

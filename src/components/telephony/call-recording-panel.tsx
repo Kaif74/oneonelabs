@@ -128,6 +128,13 @@ export function CallRecordingPanel({
   async function runConsent(
     action: "disclosure_played" | "grant" | "deny" | "withdraw"
   ) {
+    if (
+      action === "withdraw" &&
+      !window.confirm(
+        "Stop recording and revoke access? Any captured audio will be queued for deletion. The call can continue."
+      )
+    ) return;
+
     setBusy(true);
     try {
       const next = await recordCallConsent(call.id, { action });
@@ -180,7 +187,28 @@ export function CallRecordingPanel({
 
   const policy: CallRecordingPolicyInfo | null = state?.policy ?? null;
   const recording = state?.recording ?? null;
-  const canCapture = policy?.enabled && policy.status === "ready";
+  const canMarkDisclosure =
+    policy?.enabled &&
+    policy.status === "awaiting_disclosure" &&
+    policy.disclosureRequired &&
+    !policy.disclosurePlayedAt &&
+    Boolean(policy.disclosureText.trim());
+  const canRecordConsent =
+    policy?.enabled &&
+    policy.status === "awaiting_consent" &&
+    policy.consentRequired &&
+    (!policy.disclosureRequired || Boolean(policy.disclosurePlayedAt));
+  const canWithdraw =
+    policy?.enabled &&
+    policy.status !== "disabled" &&
+    policy.status !== "withdrawn" &&
+    !policy.consentWithdrawnAt &&
+    Boolean(policy.consentGrantedAt || policy.captureStartedAt || policy.status === "started");
+  const canCapture =
+    call.status === "in_progress" &&
+    policy?.enabled &&
+    (policy.status === "ready" || policy.status === "failed");
+  const mayAccessMedia = policy?.status !== "withdrawn";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -262,7 +290,7 @@ export function CallRecordingPanel({
                   {recording.failureReason.replaceAll("_", " ")}
                 </p>
               ) : null}
-              {recording.canPlay ? (
+              {mayAccessMedia && recording.canPlay ? (
                 <audio
                   className="mt-3 w-full"
                   controls
@@ -271,14 +299,14 @@ export function CallRecordingPanel({
                 />
               ) : null}
               <div className="mt-3 flex flex-wrap gap-2">
-                {recording.canDownload ? (
+                {mayAccessMedia && recording.canDownload ? (
                   <Button size="xs" variant="secondary" asChild>
                     <a href={callRecordingDownloadUrl(call.id)} download>
                       <Download className="size-3.5" /> Download
                     </a>
                   </Button>
                 ) : null}
-                {recording.canExport ? (
+                {mayAccessMedia && recording.canExport ? (
                   <Button size="xs" variant="secondary" asChild>
                     <a href={callRecordingExportUrl(call.id)}>
                       <FileArchive className="size-3.5" /> Export
@@ -342,22 +370,22 @@ export function CallRecordingPanel({
           >
             <RefreshCw className="size-3.5" /> Refresh
           </Button>
-          {policy?.enabled && policy.status !== "disabled" ? (
+          {canMarkDisclosure ? (
             <Button
               size="sm"
               variant="secondary"
-              disabled={busy}
+              disabled={busy || loading}
               onClick={() => void runConsent("disclosure_played")}
             >
               Mark disclosure played
             </Button>
           ) : null}
-          {policy?.consentRequired && policy.status !== "withdrawn" ? (
+          {canRecordConsent ? (
             <>
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={busy}
+                disabled={busy || loading}
                 onClick={() => void runConsent("grant")}
               >
                 Grant consent
@@ -365,25 +393,25 @@ export function CallRecordingPanel({
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={busy}
+                disabled={busy || loading}
                 onClick={() => void runConsent("deny")}
               >
                 Decline
               </Button>
             </>
           ) : null}
-          {policy?.enabled && policy.status === "withdrawn" ? (
+          {canWithdraw ? (
             <Button
               size="sm"
-              variant="ghost"
-              disabled={busy}
+              variant="danger"
+              disabled={busy || loading}
               onClick={() => void runConsent("withdraw")}
             >
-              Withdraw consent
+              {policy.consentGrantedAt ? "Withdraw consent" : "Stop and delete recording"}
             </Button>
           ) : null}
-          {canCapture || policy?.status === "failed" ? (
-            <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleStart()}>
+          {canCapture ? (
+            <Button size="sm" variant="primary" disabled={busy || loading} onClick={() => void handleStart()}>
               {policy?.status === "failed" ? "Retry capture" : "Start capture"}
             </Button>
           ) : null}

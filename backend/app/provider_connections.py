@@ -1,22 +1,27 @@
 """Workspace BYOK connections. Secrets never appear in response contracts."""
 
 from datetime import datetime
+from functools import partial
+from threading import BoundedSemaphore
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, SecretStr
+from anyio import from_thread
+from fastapi import APIRouter, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from sqlalchemy import update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.core.config import get_settings
 from app.execution_config import current_config
+from app.limits import shared_limit
 from app.models import Agent, AgentConnection, ProviderConnection, ProviderEvent, utcnow
-from app.provider_catalog import catalog_for
+from app.provider_catalog import catalog_for, verification_preset
 from app.provider_models import (
     DEEPGRAM_ENDPOINT,
     DEEPGRAM_STT_MODELS,
@@ -26,9 +31,11 @@ from app.provider_models import (
     fetch_model_catalog,
 )
 from app.provider_network import PublicProviderTransport, public_address
+from app.provider_verification import ProviderProbeError, probe_chat_completion
 from app.security import decrypt_secret, encrypt_secret
 
 router = APIRouter(prefix="/provider-connections", tags=["provider-connections"])
+_VERIFY_SLOTS = BoundedSemaphore(4)
 
 
 class ConnectionCreate(BaseModel):
@@ -54,6 +61,46 @@ class ConnectionRead(BaseModel):
     has_credentials: bool
     status: str
     updated_at: datetime
+
+
+class VerifyConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["openai", "groq"]
+    api_key: SecretStr = Field(min_length=1, max_length=4096)
+    model: str | None = Field(
+        default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:-]*$"
+    )
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unexpected_fields(cls, value):
+        # The global validation handler suppresses input values but returns
+        # field paths. Avoid echoing a user-supplied key as an unknown field name.
+        if isinstance(value, dict) and value.keys() - {"provider", "api_key", "model", "name"}:
+            raise ValueError("Only provider, API key, model and connection name are allowed")
+        return value
+
+    @field_validator("api_key")
+    @classmethod
+    def _valid_bearer(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        if any(not 33 <= ord(char) <= 126 for char in raw):
+            raise ValueError("Use a provider API key without spaces or control characters")
+        return value
+
+
+class TextVerificationRead(BaseModel):
+    state: Literal["verified"] = "verified"
+    capability: Literal["llm"] = "llm"
+    mode: Literal["inference"] = "inference"
+    model: str
+
+
+class VerifyConnectionRead(BaseModel):
+    connection: ConnectionRead
+    verification: TextVerificationRead
 
 
 class RotateRequest(BaseModel):
@@ -91,6 +138,8 @@ class ProviderCatalogEntry(BaseModel):
     docs_url: str | None = None
     # False for generic allowlisted hosts whose endpoint may need a path prefix.
     known: bool
+    verify_and_connect: bool = False
+    default_model: str | None = None
 
 
 class ProviderCatalogRead(BaseModel):
@@ -98,7 +147,7 @@ class ProviderCatalogRead(BaseModel):
     allow_custom: bool
 
 
-def validate_endpoint(endpoint: str, kind: str) -> str:
+def _allowed_endpoint(endpoint: str, kind: str) -> str:
     parsed = urlsplit(endpoint)
     if (
         parsed.scheme != "https"
@@ -120,8 +169,13 @@ def validate_endpoint(endpoint: str, kind: str) -> str:
         and parsed.hostname.lower() not in settings.provider_allowed_hosts
     ):
         raise ValueError("Provider host must be enabled by the deployment administrator")
-    public_address(parsed.hostname)
     return endpoint.rstrip("/")
+
+
+def validate_endpoint(endpoint: str, kind: str) -> str:
+    endpoint = _allowed_endpoint(endpoint, kind)
+    public_address(urlsplit(endpoint).hostname or "")
+    return endpoint
 
 
 def read_connection(record: ProviderConnection) -> ConnectionRead:
@@ -216,6 +270,103 @@ def create_connection(payload: ConnectionCreate, session: WorkspaceSessionDep, a
     session.commit()
     session.refresh(record)
     return read_connection(record)
+
+
+def _verify_error(
+    status: int, code: str, message: str, *, retry_after: int | None = None
+) -> HTTPException:
+    headers = {"Cache-Control": "no-store"}
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return HTTPException(status, {"code": code, "message": message}, headers=headers)
+
+
+@router.post("/verify-and-connect", response_model=VerifyConnectionRead, status_code=201)
+def verify_and_connect(
+    payload: VerifyConnectionRequest,
+    session: WorkspaceSessionDep,
+    admin: AdminDep,
+    response: Response,
+) -> VerifyConnectionRead:
+    if admin.is_api_key or admin.session_id is None:
+        raise HTTPException(403, "An interactive administrator session is required")
+    preset = verification_preset(payload.provider)
+    if preset is None or preset.verification_default_model is None:
+        raise _verify_error(422, "provider_disabled", "This provider cannot be verified here.")
+    try:
+        # The network transport resolves and pins at the actual connection, inside
+        # a total deadline. Only check static URL policy here; no duplicate DNS.
+        endpoint = _allowed_endpoint(preset.endpoint, preset.kind)
+    except ValueError:
+        raise _verify_error(
+            422, "provider_disabled", "This provider is not enabled by the deployment."
+        ) from None
+    model = payload.model or preset.verification_default_model
+    raw_key = payload.api_key.get_secret_value()
+    if not _VERIFY_SLOTS.acquire(blocking=False):
+        raise _verify_error(
+            429, "verification_busy", "Verification is busy. Try again shortly.", retry_after=1
+        )
+    try:
+        try:
+            shared_limit(f"provider-verify:{admin.workspace.id}", 6, 60)
+        except HTTPException as exc:
+            if exc.status_code == 429:
+                raise _verify_error(
+                    429,
+                    "verification_busy",
+                    "This workspace has tried verification too often. Try again shortly.",
+                    retry_after=int((exc.headers or {}).get("Retry-After", "60")),
+                ) from None
+            raise _verify_error(
+                503, "verification_unavailable", "Verification is temporarily unavailable."
+            ) from None
+        try:
+            # Check that encrypted storage is configured before making the paid
+            # inference request. The ciphertext is not persisted yet.
+            credentials = encrypt_secret(raw_key)
+        except RuntimeError:
+            raise _verify_error(
+                503, "verification_unavailable", "Credential storage is not configured."
+            ) from None
+        try:
+            from_thread.run(
+                partial(
+                    probe_chat_completion, endpoint, model, raw_key, aliases=preset.id == "openai"
+                )
+            )
+        except ProviderProbeError as exc:
+            raise _verify_error(
+                exc.status, exc.code, str(exc), retry_after=exc.retry_after
+            ) from None
+    finally:
+        _VERIFY_SLOTS.release()
+
+    # A failed probe never creates a provider connection or an audit event.
+    # The verification is evidence about this request, not a standing guarantee.
+    record = ProviderConnection(
+        id=f"pc_{uuid4().hex}",
+        name=(payload.name or "").strip() or preset.label,
+        kind=preset.kind,
+        endpoint=endpoint,
+        model=model,
+        credentials_encrypted=credentials,
+        status="connected",
+    )
+    session.add(record)
+    audit(session, record, "created", admin.user.id)
+    audit(session, record, "verified:llm_inference", admin.user.id)
+    try:
+        session.flush()
+        view = read_connection(record)
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        raise _verify_error(
+            503, "verification_unavailable", "The verified connection could not be saved."
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return VerifyConnectionRead(connection=view, verification=TextVerificationRead(model=model))
 
 
 @router.get("/{connection_id}/models", response_model=ModelCatalog)

@@ -23,6 +23,7 @@ All paths below have the `/api/v1` prefix and require workspace authentication.
 | Method | Path | Behavior |
 | --- | --- | --- |
 | GET / POST | `/provider-connections` | List safe metadata / create encrypted connection (admin) |
+| POST | `/provider-connections/verify-and-connect` | One bounded synthetic text inference, then save OpenAI or Groq credentials on success (interactive admin) |
 | GET | `/provider-connections/events` | Latest 100 workspace audit events (admin) |
 | POST | `/provider-connections/{id}/test` | Bounded authenticated account probe (admin) |
 | POST | `/provider-connections/{id}/rotate` | Replace encrypted API key; reset test status (admin) |
@@ -32,6 +33,18 @@ All paths below have the `/api/v1` prefix and require workspace authentication.
 Connections have `kind` (`llm` / `speech`), name, HTTPS endpoint, model, optional Flux
 voice and a write-only `api_key`. Responses expose only `has_credentials`. Do not log
 payloads. Account tests do not certify the configured streaming model.
+
+The catalog advertises `verify_and_connect` and `default_model` for supported presets.
+The interactive verify route accepts `{provider, api_key, model?, name?}`. It sends
+one small, potentially billable synthetic Chat Completions request to the preset's
+fixed endpoint. It never sends conversations, connects a call, or executes tools.
+The response contains the saved `connection` and one-shot `verification`
+(`state: verified`, `capability: llm`, `mode: inference`, requested `model`). It is
+not a guarantee of streaming, tool support, deployment identity behind a vendor
+alias, or speech. The existing account-test status remains separate. Failed probes
+do not save the credential. Expected probe errors expose a safe `detail.code` and
+`detail.message`; upstream error bodies and keys are never returned. Production
+verification uses the shared workspace limiter and a fixed local concurrency cap.
 
 LLM hosts must appear in `ONEONE_PROVIDER_ALLOWED_HOSTS`; addresses must all be public.
 Requests pin the validated IP while preserving Host/SNI and certificate verification.

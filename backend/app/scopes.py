@@ -281,6 +281,7 @@ INTERACTIVE_PREFIXES: tuple[str, ...] = (
     "/auth/invitations",
     "/installation",
     "/license",
+    "/provider-connections/verify-and-connect",
     "/webhooks/signing-secret",
 )
 

@@ -182,11 +182,20 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _lock_campaign_state(session: Session, campaign: OutboundCampaign) -> None:
+    # Flush changes to this call's dispatch rows first. The progress read below
+    # must be a separate statement after waiting for earlier campaign writers.
+    session.flush()
+    # PostgreSQL FOR NO KEY UPDATE serializes campaign state without blocking
+    # foreign-key key-share checks from other attempts/retry-job inserts.
+    session.refresh(campaign, with_for_update={"key_share": True})
+
+
 def _refresh_paused_state(session: Session, campaign: OutboundCampaign) -> None:
     if campaign.status == "paused":
         # Do not save a new hold based on a stale pause after a concurrent
         # resume has already restored the campaign's pending jobs.
-        session.refresh(campaign, with_for_update=True)
+        _lock_campaign_state(session, campaign)
 
 
 def _new_id(prefix: str) -> str:
@@ -1195,6 +1204,10 @@ def maybe_complete_campaign(
     now: datetime,
     hold_consent_only: bool = True,
 ) -> bool:
+    # Distinct terminal callbacks cannot both decide based on the other's
+    # uncommitted active job. With the parent lock, the later check sees the
+    # preceding callback's committed result at READ COMMITTED.
+    _lock_campaign_state(session, campaign)
     if campaign.status not in {"running", "paused"} or session.exec(
         select(_campaign_active_dispatch(campaign))
     ).one():
@@ -1272,6 +1285,8 @@ def sync_attempt_for_call(
     if attempt.status in TERMINAL_ATTEMPT_STATUSES:
         if is_terminal(call.status):
             _release_call_reservation(call)
+            if campaign is not None:
+                maybe_complete_campaign(session, campaign, now=now)
         return "terminal"
     if call.carrier_request_state == "conflict":
         if job is not None and contact is not None:
@@ -1933,8 +1948,8 @@ def resume_campaign(
     """Re-enable eligible work without resetting its original due time."""
     current = now or utcnow()
     # Serialize repeated resumes; keep configuration changes from PATCH.
-    session.flush()
-    session.refresh(campaign, with_for_update=True)
+    # Resume touches only held/not-yet-dispatched rows, not active attempts.
+    _lock_campaign_state(session, campaign)
     if campaign.status == "running":
         return {"requeued": 0, "created": 0}
     if not campaign_has_remaining_work(session, campaign) and (

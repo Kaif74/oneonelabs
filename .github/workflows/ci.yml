@@ -222,10 +222,8 @@ jobs:
       - name: Show current Alembic revision
         run: uv run alembic current
 
-      # The application test suite always creates an in-memory SQLite engine in
-      # tests/conftest.py, so it cannot be pointed at this Postgres service.
-      # This job therefore verifies the production migration path and resulting
-      # schema instead of pretending the tests ran against Postgres.
+      # The default application tests use SQLite. PostgreSQL-specific checks
+      # below use the explicit database URL rather than that default fixture.
       - name: Verify migrated Postgres schema
         run: |
           uv run python - <<'PY'
@@ -270,6 +268,11 @@ jobs:
               f"revision={revision} tables={len(tables)} vector=ok hnsw=ok"
           )
           PY
+
+      - name: Concurrent terminal campaign callbacks on PostgreSQL
+        run: >-
+          ONEONE_TEST_POSTGRES_URL="$ONEONE_DATABASE_URL"
+          uv run pytest tests/test_campaign_dispatch_postgres.py -p no:cacheprovider
 
   frontend:
     name: Frontend typecheck and build

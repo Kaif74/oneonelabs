@@ -22,6 +22,7 @@ from app.api.routes import (
     procedures,
     public,
     recordings,
+    replay,
     runtime,
     telephony,
     tests,
@@ -54,6 +55,7 @@ api_router.include_router(license.router)
 api_router.include_router(procedures.router)
 api_router.include_router(public.router)
 api_router.include_router(recordings.router)
+api_router.include_router(replay.router)
 api_router.include_router(runtime.router)
 api_router.include_router(telephony.router)
 api_router.include_router(tests.router)

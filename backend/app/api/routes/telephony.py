@@ -65,6 +65,7 @@ from app.schemas import (
     TestCallRequest,
 )
 from app.telephony_media import run_twilio_media_stream
+from app.twilio_transfer import read_transfer_state
 
 router = APIRouter(tags=["telephony"], prefix="/telephony")
 logger = logging.getLogger("oneone.telephony")
@@ -191,14 +192,7 @@ def call_payload(
         "conversation_id": call.conversation_id,
         "provider_call_id": call.provider_call_id,
         "carrier_request_state": call.carrier_request_state,
-        "transfer": (
-            {
-                key: call.transfer_state.get(key)
-                for key in ("id", "status", "callback_received", "requested_at", "updated_at")
-            }
-            if call.transfer_state.get("id")
-            else None
-        ),
+        "transfer": read_transfer_state(call),
         "started_at": call.started_at,
         "ended_at": call.ended_at,
         "created_at": call.created_at,

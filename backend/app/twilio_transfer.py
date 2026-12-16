@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -27,9 +27,11 @@ from app.carrier import (
 )
 from app.core.config import get_settings
 from app.models import Call, PhoneNumber, utcnow
+from app.session_lifecycle import as_utc
 
 TRANSFER_ACTION_PATH = "/api/v1/telephony/twilio/transfer-result"
 _END_CALL_TWIML = "<Response><Hangup/></Response>"
+_TRANSFER_UNCONFIRMED_AFTER = timedelta(minutes=5)
 # These indicate that this particular REST update was rejected, not merely delayed.
 _REJECTED_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 410, 422})
 
@@ -56,6 +58,81 @@ def _safe_message(message: str) -> str:
         or 0xE000 <= ord(char) <= 0xFFFD
         or 0x10000 <= ord(char) <= 0x10FFFF
     )
+
+
+def read_transfer_state(call: Call, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Expose evidence, not fallback text or private media-detach bookkeeping."""
+    state = call.transfer_state
+    if not state.get("id"):
+        return None
+    result = {
+        key: state.get(key)
+        for key in ("id", "status", "callback_received", "requested_at", "updated_at")
+    }
+    # A provider can delay the final Dial disposition until a connected leg
+    # ends. Aged pending means unconfirmed, not failed; never redial from it.
+    if result["status"] == "pending":
+        requested = as_utc(datetime.fromisoformat(state["requested_at"]))
+        if as_utc(now or utcnow()) - requested >= _TRANSFER_UNCONFIRMED_AFTER:
+            result["status"] = "unknown"
+    return result
+
+
+def defer_parent_close_during_transfer(call: Call, *, outcome: str, ended: datetime) -> bool:
+    """Leave the live parent with Twilio when AI media is detached for a handoff."""
+    state = call.transfer_state
+    if state.get("callback_received") or state.get("status") == "unknown":
+        return True
+    if state.get("status") != "pending":
+        return False
+    # Close may precede the REST result. Preserve normal media completion if
+    # this redirect is later definitively rejected rather than merely lost.
+    if not state.get("media_ended_at"):
+        call.transfer_state = {
+            **state,
+            "media_ended_at": _stamp(ended),
+            "media_outcome": (outcome or "Completed")[:40],
+        }
+    return True
+
+
+def _record_redirect_failure(
+    session: Session,
+    scope: tuple,
+    *,
+    attempt_id: str,
+    status: str,
+) -> None:
+    current = session.exec(
+        select(Call).where(*scope).with_for_update().execution_options(populate_existing=True)
+    ).first()
+    if current is None:
+        return
+    state = current.transfer_state
+    if state.get("id") != attempt_id or state.get("status") != "pending":
+        return
+    fields: dict[str, Any] = {
+        "transfer_state": {**state, "status": status, "updated_at": _stamp()},
+    }
+    if status == "failed" and state.get("media_ended_at") and current.status == "in_progress":
+        ended = datetime.fromisoformat(state["media_ended_at"])
+        fields.update(
+            status="completed",
+            ended_at=ended,
+            outcome=state["media_outcome"],
+            duration_sec=max(0, int((as_utc(ended) - as_utc(current.started_at)).total_seconds())),
+        )
+    session.execute(
+        update(Call)
+        .where(
+            *scope,
+            Call.transfer_state["id"].as_string() == attempt_id,
+            Call.transfer_state["status"].as_string() == "pending",
+        )
+        .values(**fields)
+        .execution_options(synchronize_session=False)
+    )
+    session.commit()
 
 
 def transfer_carrier_call(
@@ -163,17 +240,7 @@ def transfer_carrier_call(
     except (httpx.HTTPError, ValueError):
         status = "unknown"
     if status != "pending":
-        session.execute(
-            update(Call)
-            .where(
-                *scope,
-                Call.transfer_state["id"].as_string() == attempt_id,
-                Call.transfer_state["status"].as_string() == "pending",
-            )
-            .values(transfer_state={**state, "status": status, "updated_at": _stamp()})
-            .execution_options(synchronize_session=False)
-        )
-        session.commit()
+        _record_redirect_failure(session, scope, attempt_id=attempt_id, status=status)
     session.refresh(call)
     return str(call.transfer_state["status"])
 

@@ -52,7 +52,11 @@ from app.telephony_media import (
     PhoneAudioEncoder,
     mulaw_to_pcm16,
 )
-from app.twilio_transfer import CarrierTransferError, transfer_carrier_call
+from app.twilio_transfer import (
+    CarrierTransferError,
+    defer_parent_close_during_transfer,
+    transfer_carrier_call,
+)
 from app.voice_gateway import relay_voice_session
 
 logger = logging.getLogger("oneone.carrier_media")
@@ -1014,16 +1018,21 @@ def finalize_carrier_call(
                 return
             if generation is None and runtime.voice_worker_id is not None:
                 return
-            call = session.get(Call, target.call_id)
+            call = session.exec(
+                select(Call).where(Call.id == target.call_id).with_for_update()
+            ).first()
             if call is not None and call.status not in TERMINAL_CALL_STATUSES:
                 ended = utcnow()
-                call.status = "completed"
-                call.outcome = (outcome or "Completed")[:40]
-                if call.started_at is not None:
-                    call.duration_sec = max(
-                        0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds())
-                    )
-                call.ended_at = ended
+                # A REST redirect replaces <Connect><Stream>. Its socket close
+                # ends the AI runtime, not necessarily the carrier parent call.
+                if not defer_parent_close_during_transfer(call, outcome=outcome, ended=ended):
+                    call.status = "completed"
+                    call.outcome = (outcome or "Completed")[:40]
+                    if call.started_at is not None:
+                        call.duration_sec = max(
+                            0, int((as_utc(ended) - as_utc(call.started_at)).total_seconds())
+                        )
+                    call.ended_at = ended
                 session.add(call)
             if call is not None and diagnostic_digits:
                 from app.installation_diagnostics import record_result

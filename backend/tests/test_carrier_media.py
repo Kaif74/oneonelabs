@@ -1305,6 +1305,102 @@ def test_parent_end_leaves_unknown_until_signed_destination_result(
     assert completed["status"] == "completed"
 
 
+def test_old_pending_transfer_is_unknown_and_can_only_resolve_from_evidence(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    sent = _mock_transfer_redirect(monkeypatch)
+    assert _request_transfer(client, result.call.id).status_code == 200
+    with Session(engine) as session:
+        call = session.get(Call, result.call.id)
+        call.transfer_state = {
+            **call.transfer_state,
+            "requested_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat(),
+        }
+        session.add(call)
+        session.commit()
+    path = f"/api/v1/telephony/calls/{result.call.id}"
+    assert client.get(path).json()["transfer"]["status"] == "unknown"
+    assert _request_transfer(client, result.call.id).status_code == 409 and len(sent) == 1
+    assert _transfer_callback(
+        client, sent[0], DialCallStatus="completed", DialBridged="true"
+    ).status_code == 200
+    assert client.get(path).json()["transfer"]["status"] == "bridged"
+
+
+def _active_transfer_target(engine, media_settings, token):
+    claims = verify_media_token(carrier_media.media_secret(media_settings), token)
+    return carrier_media.resolve_media_target(engine, claims, stream_sid="MZ_transfer")
+
+
+def test_transfer_media_detach_does_not_end_parent_before_signed_status(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+):
+    result, token = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    target = _active_transfer_target(engine, media_settings, token)
+
+    def detach(_action):
+        carrier_media.finalize_carrier_call(engine, target, outcome="disconnected")
+
+    sent = _mock_transfer_redirect(monkeypatch, before_response=detach)
+    response = _request_transfer(client, result.call.id)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "in_progress"
+    assert response.json()["ended_at"] is None
+    with Session(engine) as session:
+        runtime = session.get(RuntimeSession, target.session_id)
+        assert runtime.status == "ended"
+
+    path = f"/api/v1/telephony/calls/{result.call.id}"
+    assert _transfer_callback(
+        client, sent[0], DialCallStatus="completed", DialBridged="true"
+    ).status_code == 200
+    bridged = client.get(path).json()
+    assert bridged["transfer"]["status"] == "bridged"
+    assert bridged["status"] == "in_progress"
+
+    status_path = "/api/v1/telephony/twilio/status"
+    form = {
+        "CallSid": "CA_transfer", "AccountSid": ACCOUNT_SID, "CallStatus": "completed",
+        "CallDuration": "93",
+    }
+    signature = twilio_signature(AUTH_TOKEN, BASE_URL + status_path, form)
+    assert client.post(
+        status_path, data=form, headers={"X-Twilio-Signature": signature}
+    ).status_code == 204
+    finished = client.get(path).json()
+    assert finished["status"] == "completed"
+    assert finished["duration_sec"] == 93
+    assert finished["outcome"] == "Completed"
+    assert finished["transfer"]["status"] == "bridged"
+
+
+@pytest.mark.parametrize("detach_before_response", [True, False])
+def test_rejected_transfer_preserves_normal_media_finalization(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch,
+    detach_before_response,
+):
+    result, token = _create_bound_call(engine, twilio_number, call_sid="CA_transfer")
+    target = _active_transfer_target(engine, media_settings, token)
+
+    def detach(_action=None):
+        carrier_media.finalize_carrier_call(engine, target, outcome="disconnected")
+
+    _mock_transfer_redirect(
+        monkeypatch, http_status=400, before_response=detach if detach_before_response else None
+    )
+    response = _request_transfer(client, result.call.id)
+    assert response.status_code == 200, response.text
+    if not detach_before_response:
+        assert response.json()["status"] == "in_progress"
+        detach()
+    finished = client.get(f"/api/v1/telephony/calls/{result.call.id}").json()
+    assert finished["status"] == "completed"
+    assert finished["ended_at"] is not None
+    assert finished["outcome"] == "disconnected"
+    assert finished["transfer"]["status"] == "failed"
+
+
 # ---------------------------------------------------------------------------
 # License admission, capacity and single-session linkage
 # ---------------------------------------------------------------------------

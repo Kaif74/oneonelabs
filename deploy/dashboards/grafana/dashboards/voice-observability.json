@@ -91,14 +91,14 @@
     {
       "id": 4,
       "title": "Turn completion rate",
-      "description": "Completions / attempts. A cancelled reply is never counted as completed.",
+      "description": "Completions / attempts. A cancelled reply is never counted as completed. No data is shown when there are no attempts or completion telemetry is missing.",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(voice_turn_completions_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) / clamp_min(sum(rate(voice_turn_attempts_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])), 1)",
+          "expr": "sum(rate(voice_turn_completions_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) / (sum(rate(voice_turn_attempts_total{channel=~\"$channel\",execution_mode=~\"$execution_mode\"}[5m])) > 0)",
           "legendFormat": "completion rate",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }

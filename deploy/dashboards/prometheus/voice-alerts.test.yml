@@ -1,0 +1,88 @@
+# Run from this directory: promtool test rules voice-alerts.test.yml
+rule_files:
+  - voice-alerts.yml
+evaluation_interval: 1m
+tests:
+  # Healthy: 12 attempts and 12 completions per minute.
+  - interval: 1m
+    input_series:
+      - series: 'voice_turn_attempts_total{channel="browser",execution_mode="local"}'
+        values: '0+12x25'
+      - series: 'voice_turn_completions_total{channel="browser",execution_mode="local"}'
+        values: '0+12x25'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: VoiceCompletionRateDrop
+        exp_alerts: []
+
+  # Degraded: 12 attempts and 10 completions per minute.
+  - interval: 1m
+    input_series:
+      - series: 'voice_turn_attempts_total{channel="browser",execution_mode="local"}'
+        values: '0+12x25'
+      - series: 'voice_turn_completions_total{channel="browser",execution_mode="local"}'
+        values: '0+10x25'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: VoiceCompletionRateDrop
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: Voice turn completion rate is below 90%.
+              description: >-
+                Completions / attempts < 0.9 for 10m with real traffic. Inspect
+                cancellations, timeouts, failures, and provider errors.
+
+  # Fresh worker: attempts initialize the completion counter at zero.
+  - interval: 1m
+    input_series:
+      - series: 'voice_turn_attempts_total{channel="browser",execution_mode="local"}'
+        values: '0+12x25'
+      - series: 'voice_turn_completions_total{channel="browser",execution_mode="local"}'
+        values: '0+0x25'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: VoiceCompletionRateDrop
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: Voice turn completion rate is below 90%.
+              description: >-
+                Completions / attempts < 0.9 for 10m with real traffic. Inspect
+                cancellations, timeouts, failures, and provider errors.
+
+  # Quiet: low completion ratio below the traffic guard.
+  - interval: 1m
+    input_series:
+      - series: 'voice_turn_attempts_total{channel="browser",execution_mode="local"}'
+        values: '0+4x25'
+      - series: 'voice_turn_completions_total{channel="browser",execution_mode="local"}'
+        values: '0+2x25'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: VoiceCompletionRateDrop
+        exp_alerts: []
+
+  # Idle: zero attempts.
+  - interval: 1m
+    input_series:
+      - series: 'voice_turn_attempts_total{channel="browser",execution_mode="local"}'
+        values: '0+0x25'
+      - series: 'voice_turn_completions_total{channel="browser",execution_mode="local"}'
+        values: '0+0x25'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: VoiceCompletionRateDrop
+        exp_alerts: []
+
+  # Missing completion telemetry is distinct from an exported zero.
+  - interval: 1m
+    input_series:
+      - series: 'voice_turn_attempts_total{channel="browser",execution_mode="local"}'
+        values: '0+12x25'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: VoiceCompletionRateDrop
+        exp_alerts: []

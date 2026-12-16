@@ -7,7 +7,7 @@ import test_voice_turn_state as turn_state
 from opentelemetry import trace
 from opentelemetry.trace import Link
 from test_voice_turn_state import _finished_reply, _start_turn, voice_session
-from voice_metrics_fixture import counter_value, enable_voice_telemetry
+from voice_metrics_fixture import _data_points, counter_value, enable_voice_telemetry
 
 from app import telemetry
 from app.deepgram_audio import stream_deepgram
@@ -62,7 +62,13 @@ def test_cancelled_turn_is_never_counted_as_completed(monkeypatch):
 
     asyncio.run(run())
     assert counter_value(reader, "voice.turn.cancellations") == 1
-    assert counter_value(reader, "voice.turn.completions") == 0
+    # A missing series and a zero counter both sum to zero. Check that a
+    # fresh process exports a zero completion point with the attempt labels.
+    [attempt] = _data_points(reader, "voice.turn.attempts")
+    [completion] = _data_points(reader, "voice.turn.completions")
+    assert attempt.value == 1
+    assert completion.value == 0
+    assert completion.attributes == attempt.attributes
     telemetry.shutdown_telemetry(timeout_seconds=1)
     turns = [s for s in exporter.get_finished_spans() if s.name == "voice.turn"]
     assert turns and turns[0].parent is None

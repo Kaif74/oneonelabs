@@ -20,6 +20,12 @@ import {
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  getRenderableWorkflowNodes,
+  getWorkflowCanvasBounds,
+  WORKFLOW_NODE_HEIGHT as NODE_HEIGHT,
+  WORKFLOW_NODE_WIDTH as NODE_WIDTH,
+} from "./workflow-canvas-bounds";
 import type {
   CallerTextOperator,
   Tool,
@@ -47,9 +53,6 @@ import {
   writeWorkflowStepTool,
 } from "@/lib/workflow-draft";
 import { cn } from "@/lib/utils";
-
-const NODE_WIDTH = 200;
-const NODE_HEIGHT = 74;
 
 const CALLER_TEXT_OPERATORS: CallerTextOperator[] = [
   "contains",
@@ -136,7 +139,7 @@ function edgePath(source: WorkflowNode, target: WorkflowNode) {
   };
 }
 
-function nextNodePosition(nodes: WorkflowNode[]) {
+function nextNodePosition(nodes: readonly WorkflowNode[]) {
   if (nodes.length === 0) return { x: 80, y: 60 };
   const maxY = Math.max(...nodes.map((node) => node.y));
   const sameRow = nodes.filter((node) => node.y === maxY);
@@ -443,6 +446,8 @@ function ConditionEditor({
 export function WorkflowView({ agentId, draftScope }: { agentId: string; draftScope?: string }) {
   const editor = React.useMemo(() => workflowEditorFor<Workflow>(draftScope), [draftScope]);
   const activeEditor = React.useRef<typeof editor | null>(null);
+  const canvasScrollport = React.useRef<HTMLDivElement>(null);
+  const initiallyPositionedAgent = React.useRef<string | null>(null);
   const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getServerSnapshot);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
@@ -479,8 +484,28 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
   }, [agentId]);
 
   const selected = nodes.find((node) => node.id === selectedId) ?? nodes[0] ?? null;
-  const nodeById = Object.fromEntries(nodes.map((node) => [node.id, node]));
+  const canvasNodes = getRenderableWorkflowNodes(nodes);
+  const nodeById = Object.fromEntries(canvasNodes.map((node) => [node.id, node]));
+  const canvasBounds = getWorkflowCanvasBounds(canvasNodes);
   const outgoing = selected ? edges.filter((edge) => edge.from === selected.id) : [];
+
+  React.useLayoutEffect(() => {
+    const scrollport = canvasScrollport.current;
+    const entry = canvasNodes.find((node) => node.kind === "trigger") ?? canvasNodes[0];
+    if (!ready || !scrollport || !entry || initiallyPositionedAgent.current === agentId) return;
+    initiallyPositionedAgent.current = agentId;
+
+    // Imported coordinates can shift the stage origin. Reveal the entry once
+    // if it would start outside the viewport; do not steal later scroll.
+    const x = entry.x - canvasBounds.minX;
+    const y = entry.y - canvasBounds.minY;
+    if (x < scrollport.scrollLeft || x + NODE_WIDTH > scrollport.scrollLeft + scrollport.clientWidth) {
+      scrollport.scrollLeft = Math.max(0, x - 24);
+    }
+    if (y < scrollport.scrollTop || y + NODE_HEIGHT > scrollport.scrollTop + scrollport.clientHeight) {
+      scrollport.scrollTop = Math.max(0, y - 24);
+    }
+  }, [agentId, canvasBounds.minX, canvasBounds.minY, canvasNodes, ready]);
 
   function setNodes(update: (current: WorkflowNode[]) => WorkflowNode[]) {
     editor.edit((state) => ({ ...state, nodes: update(state.nodes) }));
@@ -592,7 +617,7 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
 
   function addNode(kind: WorkflowNodeKind) {
     const style = kindStyles[kind];
-    const position = nextNodePosition(nodes);
+    const position = nextNodePosition(canvasNodes);
     const node: WorkflowNode = {
       id: `${kind}_${Math.random().toString(36).slice(2, 8)}`,
       kind,
@@ -608,12 +633,13 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
 
   function duplicateSelected() {
     if (!selected) return;
+    const position = nodeById[selected.id] ?? selected;
     const node: WorkflowNode = {
       ...selected,
       id: `${selected.kind}_${Math.random().toString(36).slice(2, 8)}`,
       title: `${selected.title} copy`,
-      x: selected.x + 40,
-      y: selected.y + 40,
+      x: position.x + 40,
+      y: position.y + 40,
       config: { ...selected.config },
     };
     setNodes((current) => [...current, node]);
@@ -774,7 +800,11 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                 </Button>
               </div>
             </div>
-            <div className="dot-grid relative overflow-auto bg-[#fbfaf7]" style={{ maxHeight: 660 }}>
+            <div
+              ref={canvasScrollport}
+              className="dot-grid relative overflow-auto bg-[#fbfaf7]"
+              style={{ maxHeight: 660 }}
+            >
               {nodes.length === 0 ? (
                 <div className="flex min-h-[420px] flex-col items-center justify-center gap-2 p-10 text-center">
                   <GitBranch className="size-6 text-subtle-foreground" />
@@ -788,11 +818,12 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                   </Button>
                 </div>
               ) : (
-                <div className="relative" style={{ width: 1480, height: 660 }}>
+                <div className="relative" style={{ width: canvasBounds.width, height: canvasBounds.height }}>
                   <svg
                     className="pointer-events-none absolute inset-0"
-                    width={1480}
-                    height={660}
+                    width={canvasBounds.width}
+                    height={canvasBounds.height}
+                    viewBox={`${canvasBounds.minX} ${canvasBounds.minY} ${canvasBounds.width} ${canvasBounds.height}`}
                     aria-hidden
                   >
                     <defs>
@@ -851,7 +882,7 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                     })}
                   </svg>
 
-                  {nodes.map((node) => {
+                  {canvasNodes.map((node) => {
                     const style = kindStyles[node.kind];
                     const Icon = style.icon;
                     const active = node.id === selected?.id;
@@ -865,7 +896,11 @@ export function WorkflowView({ agentId, draftScope }: { agentId: string; draftSc
                           style.border,
                           active && "ring-2 ring-foreground/70 ring-offset-2 ring-offset-[#fbfaf7]"
                         )}
-                        style={{ left: node.x, top: node.y, height: NODE_HEIGHT }}
+                        style={{
+                          left: node.x - canvasBounds.minX,
+                          top: node.y - canvasBounds.minY,
+                          height: NODE_HEIGHT,
+                        }}
                       >
                         <span className="flex items-start gap-2">
                           <span

@@ -11,7 +11,8 @@ import {
   Star,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { ConversationListFilters, ConversationPage } from "@/lib/oneone-api";
+import { getConversationTranscript, type ConversationListFilters } from "@/lib/oneone-api";
+import type { ConversationInspectionPage } from "@/lib/conversation-transcripts";
 import type { Conversation, TranscriptItem } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -163,12 +164,21 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
   );
 }
 
+type TranscriptRequest = { id: string };
+type TranscriptReply = {
+  request: TranscriptRequest;
+  attempt: number;
+} & (
+  | { state: "loaded"; items: TranscriptItem[] }
+  | { state: "error" }
+);
+
 export function ConversationsView({
   page,
   filters,
   agentId,
 }: {
-  page: ConversationPage;
+  page: ConversationInspectionPage;
   filters: ConversationListFilters;
   agentId?: string;
 }) {
@@ -183,6 +193,36 @@ export function ConversationsView({
   const pathname = usePathname();
   const router = useRouter();
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
+  const id = selected?.id;
+  const transcriptRequest = React.useMemo<TranscriptRequest | null>(
+    () => id && page.deferredTranscriptIds?.includes(id) ? { id } : null,
+    [page, id],
+  );
+  const [transcriptAttempt, retryTranscript] = React.useReducer((attempt: number) => attempt + 1, 0);
+  const [transcriptReply, setTranscriptReply] = React.useState<TranscriptReply | null>(null);
+  const currentReply = transcriptReply?.request === transcriptRequest &&
+    transcriptReply.attempt === transcriptAttempt ? transcriptReply : null;
+  const transcript = transcriptRequest
+    ? currentReply?.state === "loaded" ? currentReply.items : undefined
+    : selected?.transcript;
+
+  React.useEffect(() => {
+    if (!transcriptRequest) return;
+    const controller = new AbortController();
+    void getConversationTranscript(transcriptRequest.id, controller.signal).then(
+      (items) => {
+        if (!controller.signal.aborted) {
+          setTranscriptReply({ request: transcriptRequest, attempt: transcriptAttempt, state: "loaded", items });
+        }
+      },
+      () => {
+        if (!controller.signal.aborted) {
+          setTranscriptReply({ request: transcriptRequest, attempt: transcriptAttempt, state: "error" });
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [transcriptRequest, transcriptAttempt]);
 
   function navigate(patch: Partial<ConversationListFilters>) {
     const next = { ...filters, page: 1, ...patch };
@@ -264,8 +304,8 @@ export function ConversationsView({
   }
 
   async function copyTranscript() {
-    if (!selected) return;
-    const text = selected.transcript
+    if (!transcript) return;
+    const text = transcript
       .map((item) => `${item.role}: ${item.text}`)
       .join("\n");
     try {
@@ -530,6 +570,7 @@ export function ConversationsView({
                     variant="secondary"
                     size="sm"
                     onClick={() => void copyTranscript()}
+                    disabled={transcript === undefined}
                   >
                     <Download className="size-3.5" /> Copy transcript
                   </Button>
@@ -585,9 +626,22 @@ export function ConversationsView({
                       </div>
                     </div>
                     <div className="space-y-4">
-                      {selected.transcript.map((item) => (
-                        <TranscriptLine key={item.id} item={item} agent={selected} />
-                      ))}
+                      {transcript === undefined ? (
+                        currentReply?.state === "error" ? (
+                          <div className="space-y-2 text-[11px] text-muted-foreground">
+                            <p role="alert">Couldn’t load this transcript.</p>
+                            <Button variant="secondary" size="xs" onClick={retryTranscript}>
+                              Retry transcript
+                            </Button>
+                          </div>
+                        ) : (
+                          <p role="status" className="text-[11px] text-muted-foreground">Loading transcript…</p>
+                        )
+                      ) : (
+                        transcript.map((item) => (
+                          <TranscriptLine key={item.id} item={item} agent={selected} />
+                        ))
+                      )}
                     </div>
                   </TabsContent>
 

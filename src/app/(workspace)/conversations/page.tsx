@@ -1,4 +1,5 @@
 import { ConversationsView } from "@/components/conversations/conversations-view";
+import { deferOffscreenConversationTranscripts } from "@/lib/conversation-transcripts";
 import {
   listConversationsPage,
   parseConversationListFilters,
@@ -12,5 +13,5 @@ export default async function ConversationsPage({
 }) {
   const filters = parseConversationListFilters(await searchParams);
   const page = await listConversationsPage(filters);
-  return <ConversationsView page={page} filters={filters} />;
+  return <ConversationsView page={deferOffscreenConversationTranscripts(page)} filters={filters} />;
 }

@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -29,4 +34,52 @@ test("native generated-media loopback (explicit Chromium opt-in)", {
   assert.equal(data.audio.trackAfterStop, "ended");
   assert.equal(data.contextFailure.track, "ended");
   assert.equal(data.cancel.track, "ended");
+});
+
+test("interruption reaps a stubborn local browser process and removes its profile", {
+  skip: process.platform === "win32" ? "This signal/process-group fixture is POSIX only" : false,
+  timeout: 12_000,
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "oneone-browser-signal-test-"));
+  const fake = join(dir, "fake-chromium");
+  const marker = join(dir, "started.json");
+  let runner, exited;
+  let context, stdout = "", stderr = "";
+  try {
+    await writeFile(fake, `#!/usr/bin/env node
+const fs = require('node:fs');
+const p = require('node:path');
+const profile = process.argv.find(arg => arg.startsWith('--user-data-dir=')).split('=')[1];
+process.on('SIGTERM', () => {});
+fs.writeFileSync(p.join(__dirname, 'started.json'), JSON.stringify({ profile, pid: process.pid }));
+setInterval(() => {}, 500);
+`, { mode: 0o700 });
+    runner = spawn(process.execPath, [script], {
+      env: { ...process.env, CHROMIUM_BIN: fake },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    exited = once(runner, "close");
+    runner.stdout.on("data", (chunk) => { stdout += chunk; });
+    runner.stderr.on("data", (chunk) => { stderr += chunk; });
+    for (let attempt = 0; attempt < 100 && !context; attempt++) {
+      try { context = JSON.parse(await readFile(marker, "utf8")); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (!context) await sleep(30);
+    }
+    assert.ok(context, stderr || stdout || "local fake Chromium did not start");
+    assert.match(basename(context.profile), /^oneone-chromium-audio-/);
+    runner.kill("SIGTERM");
+    const [status, signal] = await exited;
+    assert.equal(status, 1, stderr || stdout);
+    assert.equal(signal, null, "runner must handle the signal, not die mid-cleanup");
+    assert.match(JSON.parse(stdout).reason, /interrupted by SIGTERM/);
+    assert.throws(() => process.kill(context.pid, 0), { code: "ESRCH" });
+    await assert.rejects(stat(context.profile), { code: "ENOENT" });
+  } finally {
+    if (runner && runner.exitCode === null && runner.signalCode === null) {
+      runner.kill("SIGTERM");
+      await exited;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
 });

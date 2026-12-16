@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const host = "127.0.0.1";
 const mode = "synthetic-browser-loopback";
+const RUN_DEADLINE_MS = 24_000;
 const root = new URL("../", import.meta.url);
 const args = new Set(process.argv.slice(2));
 const require = createRequire(import.meta.url);
@@ -24,21 +25,48 @@ function report(status, detail = {}) {
   process.exitCode = status === "pass" ? 0 : status === "skip" ? 77 : 1;
 }
 
-function bounded(promise, ms, label) {
-  let timer;
+function bounded(promise, ms, label, signal) {
+  let timer, cancel;
   return Promise.race([
     promise,
     new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+      if (signal) {
+        cancel = () => reject(signal.reason);
+        if (signal.aborted) cancel();
+        else signal.addEventListener("abort", cancel, { once: true });
+      }
     }),
-  ]).finally(() => clearTimeout(timer));
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (cancel) signal.removeEventListener("abort", cancel);
+  });
 }
 
-function localPort(server) {
-  return new Promise((resolve, reject) => {
+function runControl() {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("Whole browser fixture deadline exceeded")), RUN_DEADLINE_MS,
+  );
+  const signals = new Map(["SIGINT", "SIGTERM"].map((name) => [
+    name, () => controller.abort(new Error(`Browser fixture interrupted by ${name}`)),
+  ]));
+  for (const [name, handler] of signals) process.on(name, handler);
+  return {
+    signal: controller.signal,
+    close() {
+      clearTimeout(timer);
+      for (const [name, handler] of signals) process.off(name, handler);
+    },
+  };
+}
+
+function localPort(server, signal) {
+  return bounded(new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     server.once("error", reject);
-    server.listen(0, host, () => resolve(server.address().port));
-  });
+    server.listen({ port: 0, host, signal }, () => resolve(server.address().port));
+  }), 2_000, "Loopback listener", signal);
 }
 
 const rate = 16_000;
@@ -119,6 +147,16 @@ function makeFixtureServer(assets, WebSocketServer) {
 }
 
 function chromeLaunch(binary, profile, port, noSandbox) {
+  // Keep loader, temp, locale and home settings; do not pass arbitrary app
+  // or cloud credential environment variables to the browser.
+  const envKeys = new Set([
+    "PATH", "HOME", "USER", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LANGUAGE", "LC_ALL", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+    "FONTCONFIG_PATH", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+  ]);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    envKeys.has(process.platform === "win32" ? key.toUpperCase() : key)
+  ));
   return spawn(binary, [
     "--headless", "--no-first-run", "--mute-audio", "--disable-dev-shm-usage",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
@@ -127,10 +165,39 @@ function chromeLaunch(binary, profile, port, noSandbox) {
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
     "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
     `--user-data-dir=${profile}`, ...(noSandbox ? ["--no-sandbox"] : []), "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
+  ], {
+    stdio: ["ignore", "ignore", "pipe"],
+    env,
+    detached: process.platform !== "win32",
+  });
 }
 
-function devtoolsPort(browser) {
+function signalBrowser(browser, signal) {
+  if (!browser?.pid) return;
+  try {
+    if (process.platform === "win32") browser.kill(signal);
+    else process.kill(-browser.pid, signal);
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+}
+
+async function stopBrowser(browser, childExit) {
+  if (!browser?.pid) return;
+  try {
+    signalBrowser(browser, "SIGTERM");
+    await bounded(childExit, 1_000, "Chromium shutdown");
+  } catch {
+    signalBrowser(browser, "SIGKILL");
+    await bounded(childExit, 1_000, "Chromium shutdown");
+  } finally {
+    // On POSIX, also remove leftovers in our own process group after the
+    // main Chromium process exits. Windows has no negative-PID group signal.
+    if (process.platform !== "win32") signalBrowser(browser, "SIGKILL");
+  }
+}
+
+function devtoolsPort(browser, signal) {
   return bounded(new Promise((resolve, reject) => {
     let stderr = "";
     browser.stderr.on("data", (text) => {
@@ -140,14 +207,15 @@ function devtoolsPort(browser) {
     });
     browser.once("error", reject);
     browser.once("exit", () => reject(new Error("Chromium exited before exposing its local DevTools endpoint")));
-  }), 6_000, "Chromium launch");
+  }), 6_000, "Chromium launch", signal);
 }
 
-async function connectDevtools(browser) {
-  const port = await devtoolsPort(browser);
+async function connectDevtools(browser, signal) {
+  const port = await devtoolsPort(browser, signal);
   const pages = await (await fetch(`http://${host}:${port}/json/list`, {
-    signal: AbortSignal.timeout(3_000), redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]), redirect: "error",
   })).json();
+  signal.throwIfAborted();
   const browserSocket = new URL(pages.find((page) => page.type === "page")?.webSocketDebuggerUrl ?? "invalid:");
   if (browserSocket.protocol !== "ws:" || browserSocket.hostname !== host || browserSocket.port !== port) {
     throw new Error("Refusing a non-loopback DevTools endpoint");
@@ -159,7 +227,7 @@ async function connectDevtools(browser) {
     await bounded(new Promise((resolve, reject) => {
       ws.addEventListener("open", resolve, { once: true });
       ws.addEventListener("error", reject, { once: true });
-    }), 3_000, "DevTools connection");
+    }), 3_000, "DevTools connection", signal);
   } catch (error) {
     ws.close();
     throw error;
@@ -173,12 +241,13 @@ async function connectDevtools(browser) {
   });
   return {
     async send(method, params = {}) {
+      signal.throwIfAborted();
       const id = ++nextId;
       try {
         return await bounded(new Promise((resolve, reject) => {
           pending.set(id, { resolve, reject });
           ws.send(JSON.stringify({ id, method, params }));
-        }), 3_000, method);
+        }), 3_000, method, signal);
       } finally {
         pending.delete(id);
       }
@@ -187,34 +256,40 @@ async function connectDevtools(browser) {
   };
 }
 
-async function poll(read, timeout = 8_000) {
+async function poll(read, signal, timeout = 8_000) {
   const end = performance.now() + timeout;
   while (performance.now() < end) {
+    signal.throwIfAborted();
     let result;
     try {
       result = await read();
     } catch {
       // A navigation can briefly replace the document or DevTools context.
     }
+    signal.throwIfAborted();
     if (result) return result;
-    await sleep(50);
+    try { await sleep(50, null, { signal }); }
+    catch (error) { signal.throwIfAborted(); throw error; }
   }
   throw new Error("The local browser fixture did not finish");
 }
 
-async function collect(devtools, port) {
+async function collect(devtools, port, signal) {
   const evaluate = async (expression) => {
     const result = await devtools.send("Runtime.evaluate", { expression, returnByValue: true });
     return result.result.value;
   };
   const version = await devtools.send("Browser.getVersion");
   await devtools.send("Page.navigate", { url: `http://${host}:${port}/` });
-  const button = await poll(() => evaluate("window.fixtureLoaded && document.querySelector('button').getBoundingClientRect().toJSON()"));
+  const button = await poll(
+    () => evaluate("window.fixtureLoaded && document.querySelector('button').getBoundingClientRect().toJSON()"),
+    signal,
+  );
   const position = { x: button.x + button.width / 2, y: button.y + button.height / 2 };
   for (const type of ["mousePressed", "mouseReleased"]) {
     await devtools.send("Input.dispatchMouseEvent", { type, ...position, button: "left", clickCount: 1 });
   }
-  return { browser: version.product, ...(await poll(() => evaluate("window.fixtureResult"), 14_000)) };
+  return { browser: version.product, ...(await poll(() => evaluate("window.fixtureResult"), signal, 14_000)) };
 }
 
 function verdict(result, network) {
@@ -233,49 +308,53 @@ function verdict(result, network) {
 }
 
 async function run(binary, ts, WebSocketServer) {
-  const source = await readFile(new URL("src/lib/audio-client.ts", root), "utf8");
-  const assets = new Map([
-    ["/", "<!doctype html><html lang=en><title>OneOne browser audio fixture</title><button>Run generated audio loopback</button><script type=module src=/fixture.js></script></html>"],
-    ["/audio-client.js", ts.transpileModule(source, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
-    }).outputText],
-    ["/fixture.js", await readFile(new URL("./browser_audio_loopback_fixture.mjs", import.meta.url))],
-  ]);
-  for (const file of ["voice-capture.js", "voice-playback.js", "voice-resampler.js"]) {
-    assets.set(`/${file}`, await readFile(new URL(`public/${file}`, root)));
-  }
-
-  const fixture = makeFixtureServer(assets, WebSocketServer);
-  const profile = await mkdtemp(join(tmpdir(), "oneone-chromium-audio-"));
-  let browser, devtools;
-  let childExit, evidence;
+  const control = runControl();
+  const { signal } = control;
+  let profile, fixture, browser, devtools, childExit, evidence;
   try {
-    const port = await localPort(fixture.server);
+    const source = await readFile(new URL("src/lib/audio-client.ts", root), { encoding: "utf8", signal });
+    const assets = new Map([
+      ["/", "<!doctype html><html lang=en><title>OneOne browser audio fixture</title><button>Run generated audio loopback</button><script type=module src=/fixture.js></script></html>"],
+      ["/audio-client.js", ts.transpileModule(source, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+      }).outputText],
+      ["/fixture.js", await readFile(new URL("./browser_audio_loopback_fixture.mjs", import.meta.url), { signal })],
+    ]);
+    for (const file of ["voice-capture.js", "voice-playback.js", "voice-resampler.js"]) {
+      assets.set(`/${file}`, await readFile(new URL(`public/${file}`, root), { signal }));
+    }
+
+    profile = await mkdtemp(join(tmpdir(), "oneone-chromium-audio-"));
+    signal.throwIfAborted();
+    fixture = makeFixtureServer(assets, WebSocketServer);
+    const port = await localPort(fixture.server, signal);
+    signal.throwIfAborted();
     browser = chromeLaunch(binary, profile, port, args.has("--no-sandbox"));
     childExit = new Promise((resolve) => {
       browser.once("exit", resolve);
       browser.once("error", resolve);
     });
-    devtools = await connectDevtools(browser);
-    const result = await collect(devtools, port);
-    if (fixture.state.upgrades) await poll(() => fixture.state.close !== null, 1_000);
+    devtools = await connectDevtools(browser, signal);
+    const result = await collect(devtools, port, signal);
+    if (fixture.state.upgrades) await poll(() => fixture.state.close !== null, signal, 1_000);
     evidence = { ...result, websocket: fixture.state };
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
   } finally {
     try {
       devtools?.close();
-      if (browser?.pid && browser.exitCode === null) {
-        browser.kill("SIGTERM");
-        try { await bounded(childExit, 1_000, "Chromium shutdown"); }
-        catch {
-          browser.kill("SIGKILL");
-          await bounded(childExit, 1_000, "Chromium shutdown");
-        }
-      }
+      await stopBrowser(browser, childExit);
     } finally {
-      fixture.close();
-      await rm(profile, { recursive: true, force: true });
+      try {
+        fixture?.close();
+        if (profile) await rm(profile, { recursive: true, force: true });
+      } finally {
+        control.close();
+      }
     }
   }
+  signal.throwIfAborted();
   report(verdict(evidence, fixture.state) ? "pass" : "fail", evidence);
 }
 

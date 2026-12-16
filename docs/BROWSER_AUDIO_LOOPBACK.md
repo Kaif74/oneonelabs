@@ -2,7 +2,9 @@
 
 This is **synthetic browser evidence**. It exercises the repository's actual
 `src/lib/audio-client.ts` and capture, playback, and resampler worklets in a
-fresh headless Chromium profile. It does not open the OneOne app or use an
+fresh headless Chromium profile. The verdict verifies real PCM capture and
+an active playback worklet, but does not assert which capture path or
+resampler implementation the browser used. It does not open the OneOne app or use an
 account, external provider, microphone, speaker output, phone call, or WebRTC.
 The localhost server sends fake protocol events and PCM; it is not the OneOne
 backend. For deterministic virtual-clock replay, see
@@ -27,8 +29,9 @@ The script binds ephemeral ports on `127.0.0.1` only, uses a throwaway profile,
 disables physical microphone permission and browser output, and routes
 non-loopback browser HTTP through a local non-forwarding proxy. The page
 replaces media acquisition with an oscillator-generated, in-browser
-MediaStream. All frames are synthetic. No environment secrets, recording,
-sample waveform, or transcripts are included in the report.
+MediaStream. All frames are synthetic. The browser inherits only selected system,
+loader, and locale settings, not arbitrary application environment variables.
+The report contains no recordings, waveform data, secrets, or transcripts.
 
 Exit codes: **0** synthetic pass; **1** failed or inconclusive; **2** invalid
 invocation; **77** missing optional tool (**SKIP**, not a pass). The automated
@@ -37,6 +40,13 @@ opt-in wrapper is:
 ```bash
 CHROMIUM_BIN=/absolute/path/to/chromium node --test tests/browser-audio-loopback.test.mjs
 ```
+
+The runner gives all browser startup and fixture interaction a shared 24-second
+deadline. Timeout or caught SIGINT/SIGTERM closes the local server and the
+disposable browser, then removes its profile. POSIX cleanup signals the isolated
+Chromium process group, with a bounded grace period before force kill. A hard
+kill or host failure can always prevent cleanup. The test wrapper leaves extra
+time for teardown.
 
 The test-runner wrapper skips the browser case without `CHROMIUM_BIN`. Set
 `ONEONE_BROWSER_LOOPBACK_ALLOW_NO_SANDBOX=1` only in the same disposable

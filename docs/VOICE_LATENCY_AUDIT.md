@@ -206,7 +206,9 @@ the currently published pointer. The output includes `release_identity` with the
 ID, the digest of its published configuration, the fixture PCM digest and the session match count.
 The command fails if either runtime identity check mismatches, the release digest cannot be
 reconfirmed, or any planned turn lacks a first-PCM measurement. Inspect both `passed` and
-`release_identity.verified`: identity verification alone is not a latency pass.
+`release_identity.verified`: identity verification alone is not a latency pass. If the create response cannot prove this is
+the requested pinned preview, the script will not open audio or send a cleanup request to its ID.
+An unverified newly-created session may instead expire under the server's normal deadline.
 
 Use only approved synthetic WAVs on an explicitly isolated test deployment with safe tool
 fixtures, providers and notification endpoints. Preview is **not** an isolation boundary:

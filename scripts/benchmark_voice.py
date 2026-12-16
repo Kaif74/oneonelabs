@@ -208,7 +208,9 @@ async def release_digest(client, agent_id: str, release_id: str) -> str:
 
 def require_pinned_session(state, *, agent_id: str, release_id: str, session_id: str) -> None:
     if (
-        not isinstance(state, dict)
+        not isinstance(session_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id)
+        or not isinstance(state, dict)
         or state.get("id") != session_id
         or state.get("agent_id") != agent_id
         or state.get("release_id") != release_id
@@ -230,6 +232,7 @@ async def benchmark(args, frames):
     pinned_digest = None
     digest_confirmed = False
     sessions_with_identity = 0
+    confirmed_create_ids: set[str] = set()
     async with httpx.AsyncClient(
         base_url=origin, headers=headers, timeout=20
     ) as client:
@@ -252,8 +255,7 @@ async def benchmark(args, frames):
                 response = await client.post("/api/v1/runtime/sessions", json=request)
                 response.raise_for_status()
                 created = response.json()
-                session_id = created["id"]
-                path = "/api/v1/runtime/sessions/" + quote(session_id, safe="")
+                session_id = created.get("id") if isinstance(created, dict) else None
                 if pinned_release_id is not None:
                     require_pinned_session(
                         created,
@@ -261,6 +263,15 @@ async def benchmark(args, frames):
                         release_id=pinned_release_id,
                         session_id=session_id,
                     )
+                    if session_id in confirmed_create_ids:
+                        raise ReleaseEvidenceError("Duplicate pinned preview session ID")
+                    confirmed_create_ids.add(session_id)
+                if not isinstance(session_id, str) or not session_id:
+                    raise ReleaseEvidenceError("Runtime session ID was missing or invalid")
+                # Only become eligible for cleanup after the create response
+                # positively attributes this preview. An untrusted ID could
+                # identify a different or live session.
+                path = "/api/v1/runtime/sessions/" + quote(session_id, safe="")
                 response = await client.post(
                     path + "/connection-ticket?transport=audio"
                 )

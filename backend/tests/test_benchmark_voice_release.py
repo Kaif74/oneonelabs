@@ -62,11 +62,13 @@ class _Transport:
         self,
         *,
         created_release=PIN,
+        created_overrides=None,
         ready_releases=None,
         digests=None,
         missing_audio_on=None,
     ):
         self.created_release = created_release
+        self.created_overrides = created_overrides or {}
         self.ready_releases = ready_releases
         self.digests = digests or [DIGEST, DIGEST]
         self.missing_audio_on = missing_audio_on
@@ -105,9 +107,13 @@ class _Transport:
     async def post(self, path, json=None):
         if path == "/api/v1/runtime/sessions":
             self.session_requests.append(json)
-            return _Response(self._state(
-                f"rt_{len(self.session_requests)}", self.created_release,
-            ))
+            state = self._state(f"rt_{len(self.session_requests)}", self.created_release)
+            for key, value in self.created_overrides.items():
+                if value is None:
+                    state.pop(key, None)
+                else:
+                    state[key] = value
+            return _Response(state)
         if path.endswith("/connection-ticket?transport=audio"):
             self.tickets.append(path)
             return _Response({"protocol": "oneone.test", "ticket": "fixture"})
@@ -179,8 +185,29 @@ def test_mismatched_create_session_never_opens_an_audio_socket(
     report = _run(bench_module, monkeypatch, capsys, transport)
     assert not report["passed"]
     assert report["release_identity"]["matched_sessions"] == 0
-    assert not transport.tickets and not transport.played
-    assert len(transport.closed) == 2
+    assert not transport.tickets and not transport.played and not transport.closed
+
+
+@pytest.mark.parametrize(
+    "unexpected",
+    [{"agent_id": "different-agent"}, {"preview": False}, {"agent_id": None}],
+)
+def test_untrusted_create_identity_is_not_used_for_ticket_or_cleanup(
+    bench_module, monkeypatch, capsys, unexpected,
+):
+    transport = _Transport(created_overrides=unexpected)
+    report = _run(bench_module, monkeypatch, capsys, transport)
+    assert not report["passed"] and not report["release_identity"]["verified"]
+    assert not transport.tickets and not transport.played and not transport.closed
+
+
+def test_duplicate_create_id_cannot_claim_two_calls(bench_module, monkeypatch, capsys):
+    transport = _Transport(created_overrides={"id": "rt_1"})
+    report = _run(bench_module, monkeypatch, capsys, transport)
+    assert not report["passed"] and not report["release_identity"]["verified"]
+    assert report["release_identity"]["matched_sessions"] == 1
+    assert len(transport.tickets) == 1 and transport.played == [("rt_1", 1)]
+    assert transport.closed == ["/api/v1/runtime/sessions/rt_1/end"]
 
 
 def test_mixed_audio_ready_release_cannot_pass(bench_module, monkeypatch, capsys):
@@ -191,6 +218,9 @@ def test_mixed_audio_ready_release_cannot_pass(bench_module, monkeypatch, capsys
     assert not report["release_identity"]["verified"]
     assert report["release_identity"]["configuration_digest"] is None
     assert transport.played == [("rt_1", 1)]
+    assert sorted(transport.closed) == [
+        "/api/v1/runtime/sessions/rt_1/end", "/api/v1/runtime/sessions/rt_2/end",
+    ]
 
 
 def test_missing_sample_cannot_pass_even_when_turn_completed(bench_module, monkeypatch, capsys):

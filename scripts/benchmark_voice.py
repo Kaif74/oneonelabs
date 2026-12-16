@@ -297,6 +297,16 @@ async def benchmark(args, frames):
                                 release_id=pinned_release_id,
                                 session_id=session_id,
                             )
+                            if (
+                                ready.get("format") != "pcm16"
+                                or type(ready.get("sample_rate")) is not int
+                                or ready["sample_rate"] != 16000
+                                or type(ready.get("channels")) is not int
+                                or ready["channels"] != 1
+                            ):
+                                raise ReleaseEvidenceError(
+                                    "Pinned preview did not advertise 16 kHz mono PCM16"
+                                )
                             sessions_with_identity += 1
                         if state["turn_count"] == 0 and any(
                             m["role"] == "agent" and m["text"]

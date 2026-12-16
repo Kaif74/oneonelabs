@@ -209,6 +209,8 @@ reconfirmed, or any planned turn lacks a first-PCM measurement. Inspect both `pa
 `release_identity.verified`: identity verification alone is not a latency pass. If the create response cannot prove this is
 the requested pinned preview, the script will not open audio or send a cleanup request to its ID.
 An unverified newly-created session may instead expire under the server's normal deadline.
+Pinned samples also require the audio handshake to advertise 16 kHz mono PCM16 before the
+fixture is sent.
 
 Use only approved synthetic WAVs on an explicitly isolated test deployment with safe tool
 fixtures, providers and notification endpoints. Preview is **not** an isolation boundary:

@@ -41,8 +41,9 @@ class _Response:
 
 
 class _Socket:
-    def __init__(self, state):
+    def __init__(self, state, audio_format):
         self.state = state
+        self.audio_format = audio_format
 
     async def __aenter__(self):
         return self
@@ -51,7 +52,7 @@ class _Socket:
         return False
 
     async def recv(self):
-        return json.dumps({"type": "audio.ready", "session": self.state})
+        return json.dumps({"type": "audio.ready", "session": self.state, **self.audio_format})
 
     async def send(self, value):
         assert json.loads(value) == {"type": "end"}
@@ -64,12 +65,14 @@ class _Transport:
         created_release=PIN,
         created_overrides=None,
         ready_releases=None,
+        ready_format_overrides=None,
         digests=None,
         missing_audio_on=None,
     ):
         self.created_release = created_release
         self.created_overrides = created_overrides or {}
         self.ready_releases = ready_releases
+        self.ready_format_overrides = ready_format_overrides or {}
         self.digests = digests or [DIGEST, DIGEST]
         self.missing_audio_on = missing_audio_on
         self.session_requests = []
@@ -125,7 +128,13 @@ class _Transport:
         session_id = url.split("/")[-2]
         index = int(session_id.rsplit("_", 1)[-1]) - 1
         release_id = self.ready_releases[index] if self.ready_releases else PIN
-        return _Socket(self._state(session_id, release_id))
+        audio_format = {"format": "pcm16", "sample_rate": 16000, "channels": 1}
+        for key, value in self.ready_format_overrides.items():
+            if value is None:
+                audio_format.pop(key, None)
+            else:
+                audio_format[key] = value
+        return _Socket(self._state(session_id, release_id), audio_format)
 
     async def measure(self, ws, frames, *, turn_index):
         assert frames == FRAMES
@@ -221,6 +230,20 @@ def test_mixed_audio_ready_release_cannot_pass(bench_module, monkeypatch, capsys
     assert sorted(transport.closed) == [
         "/api/v1/runtime/sessions/rt_1/end", "/api/v1/runtime/sessions/rt_2/end",
     ]
+
+
+@pytest.mark.parametrize(
+    "unexpected",
+    [{"sample_rate": 8000}, {"format": "mulaw"}, {"channels": None}, {"channels": True}],
+)
+def test_incompatible_pinned_audio_ready_never_sends_pcm(
+    bench_module, monkeypatch, capsys, unexpected,
+):
+    transport = _Transport(ready_format_overrides=unexpected)
+    report = _run(bench_module, monkeypatch, capsys, transport)
+    assert not report["passed"] and not report["release_identity"]["verified"]
+    assert report["release_identity"]["matched_sessions"] == 0
+    assert not transport.played and len(transport.closed) == 2
 
 
 def test_missing_sample_cannot_pass_even_when_turn_completed(bench_module, monkeypatch, capsys):

@@ -38,6 +38,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { getAgentWorkflow, listTools, updateAgentWorkflow } from "@/lib/oneone-api";
+import {
+  createWorkflowDraftTracker,
+  isWorkflowStepInstructionKey,
+  readWorkflowStepInstructions,
+  readWorkflowStepTool,
+  writeWorkflowStepInstructions,
+  writeWorkflowStepTool,
+} from "@/lib/workflow-draft";
 import { cn } from "@/lib/utils";
 
 const NODE_WIDTH = 200;
@@ -441,10 +449,19 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [saved, setSaved] = React.useState(true);
   const [loading, setLoading] = React.useState(true);
+  const [loadedAgent, setLoadedAgent] = React.useState<string | undefined>();
   const [saving, setSaving] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<{ kind: "load" | "save"; message: string } | null>(null);
+  const [draftTracker] = React.useState(createWorkflowDraftTracker);
+  const ready = agentId !== undefined && loadedAgent === agentId;
+  const instructionsId = React.useId();
+  const toolId = React.useId();
 
   const refresh = React.useCallback(async () => {
+    const generation = draftTracker.reset();
+    setLoadedAgent(undefined);
+    setError(null);
+    setSaving(false);
     if (!agentId) {
       setLoading(false);
       return;
@@ -452,23 +469,29 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     setLoading(true);
     try {
       const workflow = await getAgentWorkflow(agentId);
+      if (!draftTracker.isGeneration(generation)) return;
       setNodes(workflow.nodes);
       setEdges(workflow.edges);
       setSchemaVersion(workflow.schemaVersion);
       setIssues(workflow.validationIssues);
       setSelectedId(workflow.nodes[0]?.id ?? null);
       setSaved(true);
-      setError(null);
+      setLoadedAgent(agentId);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load the workflow.");
+      if (!draftTracker.isGeneration(generation)) return;
+      setError({
+        kind: "load",
+        message: cause instanceof Error ? cause.message : "Could not load the workflow.",
+      });
     } finally {
-      setLoading(false);
+      if (draftTracker.isGeneration(generation)) setLoading(false);
     }
-  }, [agentId]);
+  }, [agentId, draftTracker]);
 
   React.useEffect(() => {
     void refresh();
-  }, [refresh]);
+    return () => { draftTracker.reset(); };
+  }, [draftTracker, refresh]);
 
   React.useEffect(() => {
     if (!agentId) return;
@@ -489,6 +512,23 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
   const nodeById = Object.fromEntries(nodes.map((node) => [node.id, node]));
   const outgoing = selected ? edges.filter((edge) => edge.from === selected.id) : [];
 
+  function markEdited() {
+    draftTracker.edit();
+    setSaved(false);
+  }
+
+  function updateInstructions(value: string) {
+    if (!selected) return;
+    setNodes((current) =>
+      current.map((node) =>
+        node.id === selected.id
+          ? { ...node, config: writeWorkflowStepInstructions(node.config, value) }
+          : node
+      )
+    );
+    markEdited();
+  }
+
   function updateConfig(key: string, value: unknown) {
     if (!selected) return;
     setNodes((current) =>
@@ -503,7 +543,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
         return { ...node, config };
       })
     );
-    setSaved(false);
+    markEdited();
   }
 
   function updateSelected(patch: Partial<WorkflowNode>) {
@@ -511,30 +551,32 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     setNodes((current) =>
       current.map((node) => (node.id === selected.id ? { ...node, ...patch } : node))
     );
-    setSaved(false);
+    markEdited();
   }
 
   function updateTool(name: string) {
     if (!selected) return;
-    const completion = readCondition(selected.config.completion);
     setNodes((current) =>
       current.map((node) => {
         if (node.id !== selected.id) return node;
-        const config: Record<string, unknown> = { ...node.config, tool: name };
-        if (completion?.type === "tool_result") {
-          config.completion = { ...completion, tool: name };
+        const config = writeWorkflowStepTool(node.config, name);
+        if (readCondition(node.config.completion)?.type === "tool_result") {
+          config.completion = {
+            ...(node.config.completion as Record<string, unknown>),
+            tool: name,
+          };
         }
         return { ...node, config };
       })
     );
-    setSaved(false);
+    markEdited();
   }
 
   function updateEdge(edgeId: string, patch: Partial<WorkflowEdge>) {
     setEdges((current) =>
       current.map((edge) => (edge.id === edgeId ? { ...edge, ...patch } : edge))
     );
-    setSaved(false);
+    markEdited();
   }
 
   function addEdge() {
@@ -553,41 +595,57 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
       condition: null,
     };
     setEdges((current) => [...current, edge]);
-    setSaved(false);
+    markEdited();
   }
 
   function removeEdge(edgeId: string) {
     setEdges((current) => current.filter((edge) => edge.id !== edgeId));
-    setSaved(false);
+    markEdited();
   }
 
   async function save() {
-    if (!agentId) return;
+    if (!agentId || !ready || saved) return;
+    const ticket = draftTracker.beginSave();
+    if (!ticket) return;
     setSaving(true);
+    let result:
+      | { workflow: Awaited<ReturnType<typeof updateAgentWorkflow>> }
+      | { message: string };
     try {
-      const workflow = await updateAgentWorkflow(agentId, nodes, edges);
-      setNodes(workflow.nodes);
-      setEdges(workflow.edges);
-      setSchemaVersion(workflow.schemaVersion);
-      setIssues(workflow.validationIssues);
-      setSaved(true);
-      setError(null);
-      const errors = workflow.validationIssues.filter(
-        (issue) => issue.severity === "error"
-      );
-      if (errors.length) {
-        toast.warning("Workflow saved with validation errors", {
-          description: errors[0].message,
-        });
-      } else {
-        toast.success("Workflow saved");
-      }
+      result = { workflow: await updateAgentWorkflow(agentId, nodes, edges) };
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : "Check the API connection.";
-      setError(message);
-      toast.error("Could not save the workflow", { description: message });
-    } finally {
-      setSaving(false);
+      result = {
+        message: cause instanceof Error ? cause.message : "Check the API connection.",
+      };
+    }
+
+    const outcome = draftTracker.finishSave(ticket);
+    if (outcome === "superseded") return;
+    setSaving(false);
+    if ("message" in result) {
+      setError({ kind: "save", message: result.message });
+      toast.error("Could not save the workflow", { description: result.message });
+      return;
+    }
+
+    const { workflow } = result;
+    setSchemaVersion(workflow.schemaVersion);
+    setIssues(workflow.validationIssues);
+    setError(null);
+    if (outcome === "edited") {
+      toast.info("Earlier changes saved", {
+        description: "Your newer changes are still unsaved.",
+      });
+      return;
+    }
+    setNodes(workflow.nodes);
+    setEdges(workflow.edges);
+    setSaved(true);
+    const errors = workflow.validationIssues.filter((issue) => issue.severity === "error");
+    if (errors.length) {
+      toast.warning("Workflow saved with validation errors", { description: errors[0].message });
+    } else {
+      toast.success("Workflow saved");
     }
   }
 
@@ -605,7 +663,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     };
     setNodes((current) => [...current, node]);
     setSelectedId(node.id);
-    setSaved(false);
+    markEdited();
   }
 
   function duplicateSelected() {
@@ -620,7 +678,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
     };
     setNodes((current) => [...current, node]);
     setSelectedId(node.id);
-    setSaved(false);
+    markEdited();
   }
 
   function deleteSelected() {
@@ -630,28 +688,31 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
       current.filter((edge) => edge.from !== selected.id && edge.to !== selected.id)
     );
     setSelectedId(nodes.find((node) => node.id !== selected.id)?.id ?? null);
-    setSaved(false);
+    markEdited();
   }
 
   const completion = selected ? readCondition(selected.config.completion) : null;
+  const selectedTool = selected?.kind === "tool" ? readWorkflowStepTool(selected.config) : "";
   const advancedEntries = selected
     ? Object.entries(selected.config).filter(
         ([key]) =>
-          key !== "completion" && !(selected.kind === "tool" && key === "tool")
+          key !== "completion" &&
+          !(selected.kind === "agent" && isWorkflowStepInstructionKey(key)) &&
+          !(selected.kind === "tool" && (key === "tool" || key === "name"))
       )
     : [];
-  const errorCount = issues.filter((issue) => issue.severity === "error").length;
+  const errorCount = ready ? issues.filter((issue) => issue.severity === "error").length : 0;
 
   return (
     <PageShell>
       <PageHeader
         title="Workflow"
-        description="Design deterministic call flows with validated conditions, branches, tools, and human handoffs."
+        description="Edit step guidance, tool conditions, and how the call moves between nodes."
         actions={
           <>
-            <Badge variant={errorCount ? "danger" : "outline"}>
+            {ready ? <Badge variant={errorCount ? "danger" : "outline"}>
               {errorCount ? `${errorCount} error${errorCount === 1 ? "" : "s"}` : `Contract v${schemaVersion}`}
-            </Badge>
+            </Badge> : null}
             <Button variant="secondary" size="sm" asChild>
               <Link href={agentId ? `/agents/${agentId}/versions` : "/agents"}>
                 <History className="size-3.5" /> Version history
@@ -661,14 +722,14 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
               variant="primary"
               size="sm"
               onClick={() => void save()}
-              disabled={!agentId || saving || saved}
+              disabled={!ready || saving || saved}
             >
               {saving ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <Save className="size-3.5" />
               )}
-              {saved ? "Saved" : "Save changes"}
+              {saving ? "Saving…" : !ready ? "Save changes" : saved ? "Saved" : "Save changes"}
             </Button>
           </>
         }
@@ -676,21 +737,29 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
 
       {error ? (
         <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
-          <span>{error}</span>
-          <Button variant="secondary" size="xs" onClick={() => void refresh()}>
-            Retry
+          <span role="alert">
+            {error.kind === "save" ? "Your edits are still here. " : "Could not load the workflow. "}
+            {error.message}
+          </span>
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={loading || saving || (error.kind === "save" && !ready)}
+            onClick={() => void (error.kind === "save" ? save() : refresh())}
+          >
+            {error.kind === "save" ? "Retry save" : "Retry load"}
           </Button>
         </div>
       ) : null}
 
-      {issues.length ? (
+      {ready && issues.length ? (
         <Card className="mb-5">
           <CardHeader className="pb-2">
             <div>
               <CardTitle>Validation</CardTitle>
               <CardDescription>
-                Drafts stay editable. Publishing or starting a session is blocked while any
-                error remains.
+                {saved ? "Publishing or starting a session is blocked while any error remains." :
+                  "These results are for the last saved draft. Save your changes to refresh validation."}
               </CardDescription>
             </div>
           </CardHeader>
@@ -730,7 +799,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
         <div className="flex items-center gap-2 py-10 text-[11px] text-muted-foreground">
           <Loader2 className="size-3.5 animate-spin" /> Loading workflow...
         </div>
-      ) : (
+      ) : ready ? (
         <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_320px]">
           <Card className="overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
@@ -929,20 +998,52 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                       />
                     </Field>
 
+                    {selected.kind === "agent" ? (
+                      <div className="space-y-1.5">
+                        <label htmlFor={instructionsId} className="text-xs font-medium text-foreground">
+                          Instructions
+                        </label>
+                        <Textarea
+                          id={instructionsId}
+                          aria-describedby={`${instructionsId}-help`}
+                          value={readWorkflowStepInstructions(selected.config)}
+                          onChange={(event) => updateInstructions(event.target.value)}
+                          placeholder="Add guidance for this step, for example: Confirm the caller’s preferred appointment time."
+                          className="min-h-20 text-[11px]"
+                        />
+                        <p id={`${instructionsId}-help`} className="text-[11px] leading-relaxed text-muted-foreground">
+                          These instructions are added to the agent’s existing prompt for this step.
+                          The agent keeps its configured model and available tools.
+                        </p>
+                      </div>
+                    ) : null}
+
                     {selected.kind === "tool" ? (
-                      <Field label="Tool" hint="selected tool for this step">
+                      <div className="space-y-1.5">
+                        <label htmlFor={toolId} className="text-xs font-medium text-foreground">
+                          Tool
+                        </label>
                         <NativeSelect
-                          value={String(selected.config.tool ?? "")}
+                          id={toolId}
+                          aria-describedby={`${toolId}-help`}
+                          value={selectedTool}
                           onChange={(event) => updateTool(event.target.value)}
                         >
                           <option value="">Select a tool</option>
+                          {selectedTool && !tools.some((tool) => tool.name === selectedTool) ? (
+                            <option value={selectedTool}>{selectedTool} (not in tool list)</option>
+                          ) : null}
                           {tools.map((tool) => (
                             <option key={tool.id} value={tool.name}>
                               {tool.name}
                             </option>
                           ))}
                         </NativeSelect>
-                      </Field>
+                        <p id={`${toolId}-help`} className="text-[11px] leading-relaxed text-muted-foreground">
+                          Names the tool the agent should use when needed and the result the step checks.
+                          It does not force the model to call the tool or change which tools are available.
+                        </p>
+                      </div>
                     ) : null}
 
                     {selected.kind === "agent" ||
@@ -960,11 +1061,17 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
                             : ["always", "caller_text"]
                         }
                         defaultTool={
-                          selected.kind === "tool"
-                            ? String(selected.config.tool ?? "")
-                            : undefined
+                          selected.kind === "tool" ? selectedTool : undefined
                         }
                       />
+                    ) : null}
+
+                    {selected.kind === "tool" ? (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Default completion waits for a successful result from this tool on the current turn.
+                        With Default, add an explicit error branch to handle a failed result. Always still
+                        waits for this tool to run, but accepts either status.
+                      </p>
                     ) : null}
 
                     <div className="border-t border-border pt-3">
@@ -1144,7 +1251,7 @@ export function WorkflowView({ agentId }: { agentId?: string }) {
             </Card>
           </div>
         </div>
-      )}
+      ) : null}
     </PageShell>
   );
 }

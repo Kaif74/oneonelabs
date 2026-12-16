@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
 import {
   BarChart3,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   Star,
 } from "lucide-react";
 import { toast } from "sonner";
+import type { ConversationListFilters, ConversationPage } from "@/lib/oneone-api";
 import type { Conversation, TranscriptItem } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -162,36 +164,43 @@ function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Convers
 }
 
 export function ConversationsView({
-  items,
+  page,
+  filters,
   agentId,
 }: {
-  items: Conversation[];
+  page: ConversationPage;
+  filters: ConversationListFilters;
   agentId?: string;
 }) {
+  const { items, total, limit, offset } = page;
+  const { q, channel, outcome, sortOrder, includePreviews } = filters;
+  const currentPage = Math.floor(offset / limit) + 1;
+  const lastPage = Math.max(1, Math.ceil(total / limit));
   const [selectedId, setSelectedId] = React.useState(items[0]?.id ?? "");
-  const [query, setQuery] = React.useState("");
-  const [channel, setChannel] = React.useState("all");
-  const [outcome, setOutcome] = React.useState("all");
   const [tab, setTab] = React.useState("transcript");
-  const [sortOrder, setSortOrder] = React.useState<"newest" | "oldest">("newest");
+  const [pending, startTransition] = React.useTransition();
   const searchRef = React.useRef<HTMLInputElement>(null);
-
+  const pathname = usePathname();
+  const router = useRouter();
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
-  const filtered = items.filter((item) => {
-    const matchesQuery =
-      !query ||
-      `${item.userName} ${item.summary} ${item.outcome} ${item.id}`
-        .toLowerCase()
-        .includes(query.toLowerCase());
-    const matchesChannel = channel === "all" || item.channel === channel;
-    const matchesOutcome = outcome === "all" || item.outcome === outcome;
-    return matchesQuery && matchesChannel && matchesOutcome;
-  });
-  const ordered = sortOrder === "newest" ? filtered : [...filtered].reverse();
+
+  function navigate(patch: Partial<ConversationListFilters>) {
+    const next = { ...filters, page: 1, ...patch };
+    const params = new URLSearchParams();
+    if (next.page !== 1) params.set("page", String(next.page));
+    if (next.q) params.set("q", next.q);
+    if (next.channel !== "all") params.set("channel", next.channel);
+    if (next.outcome !== "all") params.set("outcome", next.outcome);
+    if (next.includePreviews) params.set("previews", "1");
+    if (next.sortOrder === "oldest") params.set("sort", next.sortOrder);
+    startTransition(() => {
+      router.push(params.size ? `${pathname}?${params}` : pathname, { scroll: false });
+    });
+  }
 
   React.useEffect(() => {
     setTab("transcript");
-  }, [selectedId]);
+  }, [selected?.id]);
 
   React.useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -214,25 +223,25 @@ export function ConversationsView({
       if (typing || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) {
         return;
       }
-      if (ordered.length === 0) {
+      if (items.length === 0) {
         return;
       }
       event.preventDefault();
-      const currentIndex = ordered.findIndex((item) => item.id === selectedId);
+      const currentIndex = items.findIndex((item) => item.id === selected?.id);
       const nextIndex =
         event.key === "ArrowDown"
-          ? Math.min(ordered.length - 1, Math.max(0, currentIndex) + 1)
+          ? Math.min(items.length - 1, Math.max(0, currentIndex) + 1)
           : Math.max(0, (currentIndex < 0 ? 0 : currentIndex) - 1);
-      setSelectedId(ordered[nextIndex].id);
+      setSelectedId(items[nextIndex].id);
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [ordered, selectedId]);
+  }, [items, selected?.id]);
 
   function exportCsv() {
     const header = ["id", "user", "email", "agent", "channel", "outcome", "duration_sec", "cost"];
-    const rows = ordered.map((item) => [
+    const rows = items.map((item) => [
       item.id,
       item.userName,
       item.userEmail,
@@ -251,7 +260,7 @@ export function ConversationsView({
     link.download = "conversations.csv";
     link.click();
     URL.revokeObjectURL(url);
-    toast.success("Conversations exported");
+    toast.success("Conversation page exported");
   }
 
   async function copyTranscript() {
@@ -282,9 +291,9 @@ export function ConversationsView({
               variant="secondary"
               size="sm"
               onClick={exportCsv}
-              disabled={filtered.length === 0}
+              disabled={pending || items.length === 0}
             >
-              <Download className="size-3.5" /> Export
+              <Download className="size-3.5" /> Export page
             </Button>
             {!agentId ? (
               <Button variant="secondary" size="sm" asChild>
@@ -298,20 +307,32 @@ export function ConversationsView({
       />
 
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[220px] flex-1 sm:max-w-[320px]">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle-foreground" />
+        <form
+          key={q}
+          className="flex min-w-[220px] flex-1 items-center gap-1 sm:max-w-[360px]"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!pending) navigate({ q: String(new FormData(event.currentTarget).get("q") ?? "").trim() });
+          }}
+        >
           <Input
             ref={searchRef}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            name="q"
+            defaultValue={q}
+            maxLength={120}
+            aria-label="Search conversations"
             placeholder="Search by user, summary, or ID..."
-            className="h-8 pl-8 pr-12 text-xs"
+            className="h-8 text-xs"
           />
-          <span className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 items-center gap-1 sm:flex">
-            <kbd className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-subtle-foreground">/</kbd>
-          </span>
-        </div>
-        <Select value={channel} onValueChange={setChannel}>
+          <Button type="submit" variant="secondary" size="sm" aria-label="Search" disabled={pending}>
+            <Search className="size-3.5" />
+          </Button>
+        </form>
+        <Select
+          value={channel}
+          disabled={pending}
+          onValueChange={(value) => navigate({ channel: value as ConversationListFilters["channel"] })}
+        >
           <SelectTrigger className="h-8 w-auto min-w-[120px] gap-2 text-xs">
             <SelectValue />
           </SelectTrigger>
@@ -324,7 +345,7 @@ export function ConversationsView({
             <SelectItem value="Slack">Slack</SelectItem>
           </SelectContent>
         </Select>
-        <Select value={outcome} onValueChange={setOutcome}>
+        <Select value={outcome} disabled={pending} onValueChange={(value) => navigate({ outcome: value })}>
           <SelectTrigger className="h-8 w-auto min-w-[120px] gap-2 text-xs">
             <SelectValue />
           </SelectTrigger>
@@ -339,23 +360,31 @@ export function ConversationsView({
             <SelectItem value="Not qualified">Not qualified</SelectItem>
           </SelectContent>
         </Select>
-        <div className="ml-auto hidden items-center gap-2 text-[10px] text-subtle-foreground sm:flex">
-          {items.length} conversations
-          <span className="text-border-strong">·</span>
-          {formatCurrency(items.reduce((sum, item) => sum + item.cost, 0))} spent
-        </div>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={includePreviews}
+            disabled={pending}
+            onChange={(event) => navigate({ includePreviews: event.target.checked })}
+          />
+          Include previews
+        </label>
+        <span className="ml-auto hidden text-[10px] text-subtle-foreground sm:inline">
+          {formatCurrency(items.reduce((sum, item) => sum + item.cost, 0))} on this page
+        </span>
       </div>
 
-      <Card className="overflow-hidden">
+      <Card className="overflow-hidden" aria-busy={pending}>
         <div className="grid lg:grid-cols-[350px_minmax(0,1fr)]">
           <div className="min-w-0 border-b border-border lg:border-b-0 lg:border-r">
             <div className="flex h-9 items-center justify-between border-b border-border px-3 text-[10px] font-medium uppercase tracking-wider text-subtle-foreground">
-              <span>{filtered.length} results</span>
+              <span aria-live="polite">
+                {items.length ? `${offset + 1}–${offset + items.length} of ${total}` : `${total} results`}
+              </span>
               <button
                 type="button"
-                onClick={() =>
-                  setSortOrder((current) => (current === "newest" ? "oldest" : "newest"))
-                }
+                disabled={pending}
+                onClick={() => navigate({ sortOrder: sortOrder === "newest" ? "oldest" : "newest" })}
                 className="flex items-center gap-1 normal-case tracking-normal text-muted-foreground hover:text-foreground"
               >
                 {sortOrder === "newest" ? "Newest" : "Oldest"}
@@ -368,7 +397,7 @@ export function ConversationsView({
               </button>
             </div>
             <div className="max-h-[320px] overflow-y-auto lg:max-h-[calc(100dvh-15.5rem)] lg:min-h-[520px]">
-              {ordered.map((conversation) => {
+              {items.map((conversation) => {
                 const active = conversation.id === selected?.id;
                 return (
                   <button
@@ -412,6 +441,9 @@ export function ConversationsView({
                         >
                           {conversation.outcome}
                         </Badge>
+                        {conversation.tags.includes("preview") ? (
+                          <Badge variant="neutral" className="h-4">Preview</Badge>
+                        ) : null}
                         <span className="ml-auto font-mono text-[9px] text-subtle-foreground">
                           {formatDuration(conversation.durationSec)}
                         </span>
@@ -420,9 +452,11 @@ export function ConversationsView({
                   </button>
                 );
               })}
-              {filtered.length === 0 ? (
+              {items.length === 0 ? (
                 <div className="px-4 py-12 text-center">
-                  <p className="text-xs font-medium">No conversations found</p>
+                  <p className="text-xs font-medium">
+                    {offset > 0 ? "No conversations on this page" : "No conversations found"}
+                  </p>
                   <p className="mt-1 text-[11px] text-muted-foreground">
                     Try a different search or filter.
                   </p>
@@ -430,17 +464,37 @@ export function ConversationsView({
                     variant="secondary"
                     size="sm"
                     className="mt-3"
-                    onClick={() => {
-                      setQuery("");
-                      setChannel("all");
-                      setOutcome("all");
-                    }}
+                    disabled={pending}
+                    onClick={() => navigate({ q: "", channel: "all", outcome: "all", includePreviews: false })}
                   >
                     Clear filters
                   </Button>
                 </div>
               ) : null}
             </div>
+            {offset > 0 || lastPage > 1 ? (
+              <nav aria-label="Conversation pages" className="flex items-center justify-between gap-2 border-t border-border px-3 py-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={pending || currentPage <= 1}
+                  onClick={() => navigate({ page: Math.min(currentPage - 1, lastPage) })}
+                >
+                  Previous
+                </Button>
+                <span className="text-[10px] text-muted-foreground">
+                  {currentPage <= lastPage ? `Page ${currentPage} of ${lastPage}` : `${lastPage} available page${lastPage === 1 ? "" : "s"}`}
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={pending || currentPage >= lastPage}
+                  onClick={() => navigate({ page: currentPage + 1 })}
+                >
+                  Next
+                </Button>
+              </nav>
+            ) : null}
           </div>
 
           {selected ? (

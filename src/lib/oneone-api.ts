@@ -2160,13 +2160,69 @@ export async function createAgent(input: NewAgent): Promise<Agent> {
   return mapAgent(data);
 }
 
-export async function listConversations(agentId?: string): Promise<Conversation[]> {
-  const query = new URLSearchParams({ limit: "100" });
+export type ConversationSearchParams = Record<string, string | string[] | undefined>;
+
+export interface ConversationListFilters {
+  page: number;
+  includePreviews: boolean;
+  q: string;
+  channel: Channel | "all";
+  outcome: string;
+  sortOrder: "newest" | "oldest";
+}
+
+export interface ConversationPage {
+  items: Conversation[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+const conversationChannels = ["Web", "Phone", "WhatsApp", "SMS", "Slack"] as const;
+
+export function parseConversationListFilters(params: ConversationSearchParams): ConversationListFilters {
+  function value(key: string) {
+    const raw = params[key];
+    return typeof raw === "string" ? raw : "";
+  }
+  const channel = value("channel");
+  const page = Number(value("page"));
+  return {
+    page: Number.isSafeInteger(page) && page > 0 && page <= Number.MAX_SAFE_INTEGER / 100
+      ? page
+      : 1,
+    includePreviews: value("previews") === "1",
+    q: value("q").trim().slice(0, 120),
+    channel: conversationChannels.find((item) => item === channel) ?? "all",
+    outcome: value("outcome").slice(0, 40) || "all",
+    sortOrder: value("sort") === "oldest" ? "oldest" : "newest",
+  };
+}
+
+export async function listConversationsPage(
+  filters: ConversationListFilters,
+  agentId?: string,
+  limit = 50,
+): Promise<ConversationPage> {
+  const query = new URLSearchParams({
+    limit: String(limit),
+    offset: String((filters.page - 1) * limit),
+    include_previews: String(filters.includePreviews),
+    sort_order: filters.sortOrder,
+  });
   if (agentId) query.set("agent_id", agentId);
-  const data = await apiGet<ApiList<ApiConversation>>(`/conversations?${query}`);
-  return data.items
-    .filter((conversation) => !conversation.tags.includes("preview"))
-    .map(mapConversation);
+  if (filters.q) query.set("q", filters.q);
+  if (filters.channel !== "all") query.set("channel", filters.channel);
+  if (filters.outcome !== "all") query.set("outcome", filters.outcome);
+  const data = await apiGet<Omit<ConversationPage, "items"> & { items: ApiConversation[] }>(
+    `/conversations?${query}`,
+  );
+  return { ...data, items: data.items.map(mapConversation) };
+}
+
+export async function listConversations(agentId?: string): Promise<Conversation[]> {
+  // The dashboard still takes a bounded sample, now filtered on the server.
+  return (await listConversationsPage(parseConversationListFilters({}), agentId, 100)).items;
 }
 
 export async function listRecentConversations(limit: number, agentId?: string) {

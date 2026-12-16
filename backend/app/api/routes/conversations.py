@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
@@ -29,6 +29,14 @@ def get_conversation_or_404(session: Session, conversation_id: str) -> Conversat
     return conversation
 
 
+def _has_preview_tag(session: Session):
+    if session.get_bind().dialect.name == "postgresql":
+        tags = func.json_array_elements_text(Conversation.tags).table_valued("value")
+    else:
+        tags = func.json_each(Conversation.tags).table_valued("value")
+    return select(tags.c.value).where(tags.c.value == "preview").exists()
+
+
 @router.get("", response_model=ConversationList)
 def list_conversations(
     session: WorkspaceSessionDep,
@@ -37,6 +45,11 @@ def list_conversations(
     channel: Annotated[Channel | None, Query()] = None,
     sentiment: Annotated[Sentiment | None, Query()] = None,
     q: Annotated[str | None, Query(max_length=120)] = None,
+    outcome: Annotated[str | None, Query(max_length=40)] = None,
+    include_previews: Annotated[
+        bool, Query(description="Include preview conversations (default for existing clients).")
+    ] = True,
+    sort_order: Annotated[Literal["newest", "oldest"], Query()] = "newest",
 ) -> ConversationList:
     limit, offset = pagination
 
@@ -47,6 +60,10 @@ def list_conversations(
         filters.append(Conversation.channel == channel)
     if sentiment is not None:
         filters.append(Conversation.sentiment == sentiment)
+    if outcome is not None:
+        filters.append(Conversation.outcome == outcome)
+    if not include_previews:
+        filters.append(~_has_preview_tag(session))
     if q and q.strip():
         term = f"%{q.strip().lower()}%"
         filters.append(
@@ -54,16 +71,21 @@ def list_conversations(
                 func.lower(Conversation.user_name).like(term),
                 func.lower(Conversation.summary).like(term),
                 func.lower(Conversation.outcome).like(term),
+                func.lower(Conversation.id).like(term),
             )
         )
 
     count_statement = select(func.count()).select_from(Conversation).where(*filters)
     total = session.exec(count_statement).one()
 
+    sort_columns = (Conversation.started_at, Conversation.id)
+    ordering = [
+        column.desc() if sort_order == "newest" else column.asc() for column in sort_columns
+    ]
     statement = (
         select(Conversation)
         .where(*filters)
-        .order_by(Conversation.started_at.desc())
+        .order_by(*ordering)
         .offset(offset)
         .limit(limit)
     )
@@ -77,11 +99,6 @@ def list_recent_conversations(
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
     limit: Annotated[int, Query(ge=1, le=20)] = 5,
 ) -> list[ConversationSummary]:
-    if session.get_bind().dialect.name == "postgresql":
-        tags = func.json_array_elements_text(Conversation.tags).table_valued("value")
-    else:
-        tags = func.json_each(Conversation.tags).table_valued("value")
-    has_preview_tag = select(tags.c.value).where(tags.c.value == "preview").exists()
     statement = (
         select(Conversation)
         .options(
@@ -98,7 +115,7 @@ def list_recent_conversations(
                 Conversation.summary,
             )
         )
-        .where(~has_preview_tag)
+        .where(~_has_preview_tag(session))
         .order_by(Conversation.started_at.desc(), Conversation.id.desc())
         .limit(limit)
     )

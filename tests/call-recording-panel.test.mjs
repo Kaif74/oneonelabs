@@ -47,10 +47,11 @@ const media = {
   canExport: true,
 };
 
-function renderPanel({ policy, recording = null, status = "in_progress", confirmed = true }) {
+function renderPanel({ policy, recording = null, status = "in_progress", confirmed = true, withdrawalState }) {
   const call = { id: "call_demo", status, direction: "outbound" };
   const hooks = [{ policy: { ...basePolicy, ...policy }, recording, consentEvents: [] }, false, false];
   const requests = [];
+  const notices = [];
   let hook = 0;
   const makeElement = (type, props) => ({ type, props });
   const modules = {
@@ -65,7 +66,7 @@ function renderPanel({ policy, recording = null, status = "in_progress", confirm
     },
     "react/jsx-runtime": { jsx: makeElement, jsxs: makeElement, Fragment: "Fragment" },
     "lucide-react": {},
-    sonner: { toast: { success() {}, error() {} } },
+    sonner: { toast: { success: (message) => notices.push(message), error() {} } },
     "@/components/ui/badge": { Badge: "Badge" },
     "@/components/ui/button": { Button: "Button" },
     "@/components/ui/dialog": Object.fromEntries(
@@ -75,7 +76,7 @@ function renderPanel({ policy, recording = null, status = "in_progress", confirm
     "@/lib/oneone-api": {
       async recordCallConsent(callId, input) {
         requests.push([callId, input.action]);
-        return { ...hooks[0], policy: { ...basePolicy, ...withdrawn } };
+        return withdrawalState ?? { ...hooks[0], policy: { ...basePolicy, ...withdrawn } };
       },
       callRecordingMediaUrl: () => "/mock/media",
       callRecordingDownloadUrl: () => "/mock/download",
@@ -95,7 +96,7 @@ function renderPanel({ policy, recording = null, status = "in_progress", confirm
     hook = 0;
     return exports.CallRecordingPanel({ call, open: true, onOpenChange() {} });
   }
-  return { render, requests };
+  return { render, requests, notices };
 }
 
 function elements(node, type) {
@@ -156,4 +157,42 @@ test("cancelled withdrawal does not send any request", async () => {
     .props.onClick();
   await setImmediate();
   assert.deepEqual(requests, []);
+});
+
+test("queued capture without a grant or start timestamp can be withdrawn, not started again", async () => {
+  const noGrant = { ...basePolicy, mode: "none", status: "ready",
+    disclosureRequired: false, consentRequired: false };
+  const requested = { status: "requested", failureReason: "start_pending", channels: "dual" };
+  const { render, requests, notices } = renderPanel({
+    policy: noGrant,
+    recording: requested,
+    withdrawalState: {
+      policy: { ...noGrant, status: "withdrawn", consentWithdrawnAt: stamp },
+      recording: { ...requested, status: "deletion_pending", deletionStatus: "pending",
+        failureReason: "" },
+      consentEvents: [],
+    },
+  });
+
+  const panel = render();
+  assert.match(textContent(panel), /Capture queued/);
+  assert.doesNotMatch(textContent(panel), /start pending/i);
+  const buttons = elements(panel, "Button");
+  assert.ok(!buttons.some((node) => textContent(node) === "Start capture"));
+  buttons.find((node) => textContent(node) === "Stop and delete recording").props.onClick();
+  await setImmediate();
+
+  assert.deepEqual(requests, [["call_demo", "withdraw"]]);
+  assert.deepEqual(notices, ["Recording stop and deletion requested"]);
+  assert.match(textContent(render()), /deletion pending/i);
+  assert.ok(!elements(render(), "Button").some((node) => actionNames.has(textContent(node))));
+});
+
+test("media processing suppresses Start while retaining the stop and deletion action", () => {
+  const { render } = renderPanel({
+    policy: { status: "ready", mode: "disclosure", consentRequired: false, disclosurePlayedAt: stamp },
+    recording: { status: "processing", channels: "dual" },
+  });
+  const actions = elements(render(), "Button").map(textContent).filter((v) => actionNames.has(v));
+  assert.deepEqual(actions, ["Stop and delete recording"]);
 });

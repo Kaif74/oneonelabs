@@ -74,7 +74,7 @@ function NeedsAttentionCard({
   title: string;
 }) {
   return (
-    <Card aria-busy={loading || undefined} className="border-[#f0ddbd] bg-[#fffbf3]">
+    <Card aria-busy={loading || undefined} className="min-w-0 border-[#f0ddbd] bg-[#fffbf3]">
       <CardContent className="flex items-start gap-3 p-4">
         <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#f0ddbd] bg-[#fff5e4] text-warning">
           <CircleAlert className="size-4" />
@@ -86,7 +86,10 @@ function NeedsAttentionCard({
               {loading ? "Loading" : openIssues === null ? "Unavailable" : openIssues + " open"}
             </Badge>
           </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+          <p
+            className="mt-1 line-clamp-2 h-[3.25em] text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]"
+            title={loading ? undefined : title}
+          >
             {title}
           </p>
           <Link
@@ -105,8 +108,14 @@ async function NeedsAttention({ issuesForCard }: {
   issuesForCard: ReturnType<typeof loadIssueCard>;
 }) {
   const [issues, stats] = await issuesForCard;
-  const openIssues = stats.status === "fulfilled"
-    ? stats.value.open + stats.value.investigating
+  const counts = stats.status === "fulfilled" ? stats.value : null;
+  const open = counts?.open;
+  const investigating = counts?.investigating;
+  // Missing or malformed counts are unknown, not a verified zero.
+  const openIssues = typeof open === "number" && typeof investigating === "number" &&
+    Number.isSafeInteger(open) && Number.isSafeInteger(investigating) &&
+    open >= 0 && investigating >= 0 && Number.isSafeInteger(open + investigating)
+    ? open + investigating
     : null;
   const latestTitle = issues.status === "fulfilled" ? issues.value[0]?.title : undefined;
   const title = latestTitle ?? (issues.status === "fulfilled" && openIssues === 0

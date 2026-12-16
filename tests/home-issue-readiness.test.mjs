@@ -124,6 +124,12 @@ test("show a real zero only when stats know it; failed sources do not claim heal
     [unavailable, immediate(active), /3 open.*Issue details unavailable/, /running cleanly/],
     [immediate([]), immediate(active), /3 open.*Issue details unavailable/, /running cleanly/],
     [unavailable, unavailable, /Unavailable.*Issue details unavailable/, /0 open|running cleanly/],
+    [immediate([]), immediate({ open: null, investigating: null }), /Unavailable/, /0 open|running cleanly/],
+    [immediate([]), immediate({}), /Unavailable/, /NaN open|running cleanly/],
+    [immediate([]), immediate({ open: -1, investigating: 1 }), /Unavailable/, /0 open|running cleanly/],
+    [immediate([]), immediate({ open: 0.5, investigating: 0 }), /Unavailable/, /0.5 open|running cleanly/],
+    [immediate([]), immediate({ open: "0", investigating: "0" }), /Unavailable/, /00? open|running cleanly/],
+    [immediate([]), immediate({ open: Number.MAX_SAFE_INTEGER, investigating: 1 }), /Unavailable/, /9007199254740992 open|running cleanly/],
   ];
   for (const [list, stats, wanted, notWanted] of cases) {
     const { HomePage } = harness({ list, stats });
@@ -135,4 +141,22 @@ test("show a real zero only when stats know it; failed sources do not claim heal
     assert.doesNotMatch(textOf(card), /Private backend diagnostic/);
     assert.match(textOf(page), /Number of conversations/);
   }
+});
+
+test("a long issue and its loading placeholder keep the same bounded visual slot and full title", async () => {
+  const fullTitle = "X".repeat(200);
+  const { HomePage } = harness({ list: immediate([{ title: fullTitle }]), stats: immediate(active) });
+  const page = await HomePage();
+  const issueBoundary = find(page, (el) => el.type === Suspense);
+  const fallback = render(issueBoundary.props.fallback);
+  const card = render(await render(issueBoundary.props.children));
+  const loadingTitle = find(fallback, (el) => el.type === "p");
+  const issueTitle = find(card, (el) => el.type === "p");
+  assert.equal(issueTitle.props.className, loadingTitle.props.className);
+  for (const className of ["line-clamp-2", "h-[3.25em]", "[overflow-wrap:anywhere]"]) {
+    assert.ok(issueTitle.props.className.split(" ").includes(className));
+  }
+  assert.equal(issueTitle.props.title, fullTitle);
+  assert.equal(textOf(issueTitle), fullTitle);
+  assert.equal(find(card, (el) => el.props.href === "/issues").type, "Link");
 });

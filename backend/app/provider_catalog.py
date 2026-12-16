@@ -22,6 +22,7 @@ class KnownProvider:
     host: str
     models: tuple[str, ...] = ()
     docs_url: str | None = None
+    verification_default_model: str | None = None
 
 
 def _known(
@@ -32,6 +33,7 @@ def _known(
     kind: str = "llm",
     models: tuple[str, ...] = (),
     docs_url: str | None = None,
+    verification_default_model: str | None = None,
 ) -> KnownProvider:
     return KnownProvider(
         id=id,
@@ -41,6 +43,7 @@ def _known(
         host=urlsplit(endpoint).hostname or "",
         models=models,
         docs_url=docs_url,
+        verification_default_model=verification_default_model,
     )
 
 
@@ -58,7 +61,8 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
         "groq",
         "Groq",
         "https://api.groq.com/openai/v1",
-        models=("openai/gpt-oss-120b", "llama-3.3-70b-versatile"),
+        models=("openai/gpt-oss-20b", "openai/gpt-oss-120b"),
+        verification_default_model="openai/gpt-oss-20b",
     ),
     _known(
         "openrouter",
@@ -104,6 +108,8 @@ def _entry(provider: KnownProvider) -> dict[str, object]:
         "models": list(provider.models),
         "docs_url": provider.docs_url,
         "known": True,
+        "verify_and_connect": provider.verification_default_model is not None,
+        "default_model": provider.verification_default_model,
     }
 
 
@@ -116,7 +122,20 @@ def _generic_entry(host: str) -> dict[str, object]:
         "models": [],
         "docs_url": None,
         "known": False,
+        "verify_and_connect": False,
+        "default_model": None,
     }
+
+
+def verification_preset(provider_id: str) -> KnownProvider | None:
+    return next(
+        (
+            provider
+            for provider in KNOWN_PROVIDERS
+            if provider.id == provider_id and provider.verification_default_model is not None
+        ),
+        None,
+    )
 
 
 def catalog_for(settings: Settings) -> list[dict[str, object]]:

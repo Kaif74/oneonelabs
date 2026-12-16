@@ -115,6 +115,8 @@ def test_catalog_endpoint_shape(client, monkeypatch):
             "models",
             "docs_url",
             "known",
+            "verify_and_connect",
+            "default_model",
         }
         assert provider["known"] is True
 

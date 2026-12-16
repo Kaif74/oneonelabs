@@ -20,7 +20,7 @@ Legend:
 | Guardrails | available | `guardrails:read`, `guardrails:write` | CRUD. |
 | Tools and attachments | available | `tools:read`, `tools:write` | CRUD plus `PUT /tools/{id}/agents` attachment. |
 | Provider connection bindings | available | `connections:read`, `connections:write` | Read connections/events and bind existing ones. Credentials are never returned or accepted. |
-| Provider connection credentials | interactive-only | — | `POST /provider-connections`, rotate, test, revoke are unclassified and denied to scoped keys. |
+| Provider connection credentials | restricted | — | `POST /provider-connections/verify-and-connect` requires an interactive administrator and denies all API keys. Legacy create, rotate, test and revoke remain unclassified and denied to scoped keys. |
 | Scripted tests | available | `tests:read`, `tests:write`, `tests:run` | Create/edit and execute against draft or published target with fixtures. |
 | Publishing releases | available | `agents:publish` | Reuses `capture_config`/`AgentRelease`; immutable releases. |
 | Webhook subscriptions and delivery | available | `webhooks:read`, `webhooks:write` | Event discovery, subscriptions, durable tests and lifecycle history, attempts, and replay. |

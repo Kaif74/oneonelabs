@@ -45,7 +45,13 @@ from app.schemas import (
 from app.security import decrypt_secret
 from app.services import unique_conversation_id
 from app.speech_text import VOICE_REPLY_INSTRUCTION
-from app.tools import ToolArgumentError, ToolConfigError, execute_tool
+from app.tools import (
+    ToolArgumentError,
+    ToolConfigError,
+    execute_tool,
+    preview_end_call_parameters,
+    run_preview_end_call,
+)
 from app.workflow_engine import (
     advance_state,
     initial_state,
@@ -367,20 +373,21 @@ def start_session(
     record_admission(runtime, admission, now=now)
     session.add(conversation)
     session.add(runtime)
-    from app.webhook_delivery import enqueue_lifecycle
+    if not runtime.preview:
+        from app.webhook_delivery import enqueue_lifecycle
 
-    enqueue_lifecycle(
-        session,
-        "conversation.started",
-        runtime.id,
-        {
-            "conversation_id": conversation.id,
-            "agent_id": conversation.agent_id,
-            "agent_name": conversation.agent_name,
-            "channel": conversation.channel,
-            "user_name": conversation.user_name,
-        },
-    )
+        enqueue_lifecycle(
+            session,
+            "conversation.started",
+            runtime.id,
+            {
+                "conversation_id": conversation.id,
+                "agent_id": conversation.agent_id,
+                "agent_name": conversation.agent_name,
+                "channel": conversation.channel,
+                "user_name": conversation.user_name,
+            },
+        )
     if commit:
         session.commit()
     else:
@@ -423,6 +430,33 @@ def _available_tools(session: Session, agent_id: str) -> list[Tool]:
     return [tool for tool in tools if not tool.agent_ids or agent_id in tool.agent_ids]
 
 
+def _preview_tools(session: Session, agent: Agent) -> list[Tool]:
+    """Use only the pinned local End tool, without loading webhook credentials."""
+    snapshot = current_config.get() or {}
+    for item in snapshot.get("tools", []):
+        if item.get("kind") != "system" or item.get("name") != "end_call":
+            continue
+        tool_status = session.exec(
+            select(Tool.status).where(
+                Tool.id == item["id"], Tool.workspace_id == agent.workspace_id
+            )
+        ).first()
+        if tool_status is not None and tool_status != "disabled":
+            return [
+                Tool(
+                    id=item["id"],
+                    workspace_id=agent.workspace_id,
+                    name="end_call",
+                    kind="system",
+                    method="-",
+                    description="End this local Preview after the caller confirms they are done.",
+                    parameters=preview_end_call_parameters(),
+                    status=tool_status,
+                )
+            ]
+    return []
+
+
 def _tool_definitions(tools: list[Tool]) -> list[dict[str, Any]]:
     definitions = []
     for tool in tools:
@@ -446,7 +480,30 @@ def _run_tool(
     conversation_id: str,
     arguments: dict[str, Any],
     elapsed: float,
+    *,
+    interactive_preview: bool,
 ) -> tuple[RuntimeToolEvent, dict[str, Any]]:
+    if interactive_preview:
+        result = run_preview_end_call(tool, arguments)
+        return (
+            RuntimeToolEvent(
+                call_id=0,
+                tool_id=tool.id,
+                name=tool.name,
+                status="success",
+                latency_ms=0,
+                result=result,
+            ),
+            _transcript_item(
+                "tool",
+                json.dumps(result),
+                elapsed,
+                tool_name=tool.name,
+                tool_status="success",
+                latency_ms=0,
+            ),
+        )
+
     call = execute_tool(
         session,
         tool,
@@ -690,6 +747,7 @@ def generate_reply(
     closing_guidance: Callable[[list[RuntimeToolEvent]], str] | None = None,
     *,
     delivery_note: str | None = None,
+    interactive_preview: bool,
 ) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
     settings = get_settings()
     from app.provider_connections import runtime_connection
@@ -714,7 +772,10 @@ def generate_reply(
             "No LLM provider is configured. Set ONEONE_LLM_BASE_URL and ONEONE_LLM_MODEL."
         )
 
-    tools = _available_tools(session, agent.id)
+    if interactive_preview:
+        tools = _preview_tools(session, agent)
+    else:
+        tools = _available_tools(session, agent.id)
     tool_lookup = {tool.name: tool for tool in tools}
     messages = _provider_messages(
         agent, transcript, citations, instructions, delivery_note=delivery_note
@@ -783,7 +844,15 @@ def generate_reply(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": json.dumps({"error": f"Unknown tool '{name}'"}),
+                        "content": json.dumps(
+                            {
+                                "error": (
+                                    "This tool is unavailable in Preview. External tools are off."
+                                    if interactive_preview
+                                    else f"Unknown tool '{name}'"
+                                )
+                            }
+                        ),
                     }
                 )
                 continue
@@ -803,7 +872,15 @@ def generate_reply(
             if check_cancelled:
                 check_cancelled()
             try:
-                event, item = _run_tool(session, tool, agent, conversation_id, arguments, elapsed)
+                event, item = _run_tool(
+                    session,
+                    tool,
+                    agent,
+                    conversation_id,
+                    arguments,
+                    elapsed,
+                    interactive_preview=interactive_preview,
+                )
             except (ToolArgumentError, ToolConfigError) as exc:
                 messages.append(
                     {
@@ -896,6 +973,13 @@ def _process_message(
         instructions: list[str] = []
         if session.info.get("voice_output"):
             instructions.append(VOICE_REPLY_INSTRUCTION)
+        # Trusted evaluation runners already intercept tool calls with fixtures.
+        interactive_preview = runtime.preview and evaluation_policy.get() is None
+        if interactive_preview:
+            instructions.append(
+                "External tools are off in this preview. Never claim to have used an external "
+                "tool or completed an action on an external system."
+            )
         procedures_prompt = _procedures_prompt(_agent_procedures(session, agent.id))
         if procedures_prompt:
             instructions.append(procedures_prompt)
@@ -938,6 +1022,7 @@ def _process_message(
             check_cancelled,
             closing_guidance,
             delivery_note=delivery_note if isinstance(delivery_note, str) else None,
+            interactive_preview=interactive_preview,
         )
         logger.info(
             "turn generate ms=%.0f session=%s",
@@ -1041,7 +1126,7 @@ def end_session(
     runtime.ended_at = now
     runtime.updated_at = now
     session.add(runtime)
-    if conversation is not None:
+    if conversation is not None and not runtime.preview:
         from app.webhook_delivery import enqueue_lifecycle
 
         enqueue_lifecycle(

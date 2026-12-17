@@ -20,6 +20,7 @@ function loadWorklet(deviceRate) {
   const messages = [];
   const sandbox = {
     sampleRate: deviceRate,
+    currentTime: 0,
     AudioWorkletProcessor: class {
       constructor() {
         this.port = { postMessage: (message) => messages.push(message), onmessage: null };
@@ -318,4 +319,78 @@ test("the terminal drain reports the queue depth at drain", () => {
   const result = runFixture({ delayMs: 0 });
   const drained = result.messages.find((m) => m.state === "drained");
   assert.equal(drained.queueDepthSamples, 0);
+});
+
+for (const deviceRate of [44100, 48000]) {
+  const packets = pcmPackets(50, 320).map((p) => ({ ...p, rate: 16000 }));
+  test(`16 kHz PCM on ${deviceRate} Hz: starts like device-rate floats and preserves the tail`, () => {
+    const pcm = runFixture({ packets, sourceRate: 16000, deviceRate });
+    const floats = floatPackets(50, deviceRate / 50, 0.25).map((p) => ({ ...p, rate: deviceRate }));
+    const control = runFixture({ packets: floats, sourceRate: 16000, deviceRate });
+    assert.ok(Math.abs(pcm.firstAudioMs - control.firstAudioMs) < 3,
+      `PCM ${pcm.firstAudioMs} ms vs device-rate ${control.firstAudioMs} ms`);
+    assert.equal(pcm.silenceMs, 0);
+    assert.equal(pcm.messages.find((m) => m.state === "drained")?.playedSamples, 16000);
+  });
+
+  test(`16 kHz PCM on ${deviceRate} Hz: delivery gaps are counted for exactly the silence rendered, including interpolation residue`, () => {
+    const result = runFixture({ packets, delayMs: 300, sourceRate: 16000, deviceRate });
+    const stalls = result.messages.filter((m) => m.type === "underrun");
+    assert.ok(result.silenceMs > 100, "gap must be audible in this fixture");
+    const from = result.output.findIndex((x) => x !== 0);
+    const to = result.output.findLastIndex((x) => x !== 0);
+    let gaps = 0;
+    for (let i = from + 1; i <= to; i++)
+      if (!result.output[i] && result.output[i - 1]) gaps++;
+    assert.ok(gaps > 0);
+    assert.equal(stalls.length, gaps, "one report per actual internal gap");
+    // Recovery fade starts with a single zero. Counters should otherwise
+    // account for every unrenderable device frame, including partial quanta.
+    const reportedMs = stalls.reduce((sum, e) => sum + e.underrunMs, 0);
+    assert.ok(Math.abs(reportedMs - result.silenceMs) < 0.06 + gaps * 1000 / deviceRate);
+    assert.ok(stalls.every((e) => e.playbackId === "reply-1"));
+  });
+}
+
+test("future replies do not satisfy the current reply's startup duration", () => {
+  const { proc, messages } = loadWorklet(48000);
+  const send = (data) => proc.port.onmessage({ data });
+  send({ type: "begin", playbackId: "first", sourceRate: 16000 });
+  send({ type: "pcm", chunk: new Int16Array(320).fill(1000).buffer, rate: 16000 });
+  send({ type: "begin", playbackId: "next", sourceRate: 16000 });
+  send({ type: "pcm", chunk: new Int16Array(3200).fill(5000).buffer, rate: 16000 });
+  const out = new Float32Array(128);
+  proc.process([], [[out]]);
+  assert.ok(out.every((s) => s === 0));
+  assert.ok(!messages.some((m) => m.type === "underrun" || m.first));
+  // Preemption drops both the active and prequeued reply; stale in-flight
+  // packets cannot play until a fresh begin.
+  send({ type: "stop" });
+  send({ type: "pcm", chunk: new Int16Array(3200).fill(5000).buffer, rate: 16000 });
+  proc.process([], [[out]]);
+  assert.ok(out.every((s) => s === 0));
+  send({ type: "begin", playbackId: "new", sourceRate: 16000 });
+  send({ type: "pcm", chunk: new Int16Array(1280).fill(-2000).buffer, rate: 16000 });
+  send({ type: "finish" });
+  const frames = new Float32Array(4000);
+  proc.process([], [[frames]]);
+  assert.ok(frames.some((s) => s < 0));
+  assert.ok(frames.every((s) => s <= 0), "no stale positive samples");
+  assert.equal(messages.find((m) => m.state === "drained")?.playbackId, "new");
+});
+
+test("stop during an interpolation stall accounts for the gap exactly once", () => {
+  const { proc, messages } = loadWorklet(48000);
+  const send = (data) => proc.port.onmessage({ data });
+  send({ type: "begin", playbackId: "a", sourceRate: 16000 });
+  send({ type: "pcm", chunk: new Int16Array(1280).fill(4096).buffer, rate: 16000 });
+  const samples = new Float32Array(4800);
+  proc.process([], [[samples]]);
+  send({ type: "stop" });
+  proc.process([], [[new Float32Array(480)]]);
+  send({ type: "stop" });
+  const stalls = messages.filter((m) => m.type === "underrun");
+  assert.equal(stalls.length, 1);
+  assert.ok(Math.abs(stalls[0].underrunMs - samples.filter((s) => !s).length / 48) < 0.001);
+  assert.equal(messages.filter((m) => m.state === "stopped").length, 1);
 });

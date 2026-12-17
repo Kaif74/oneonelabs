@@ -401,6 +401,9 @@ test("diagnostics expose a stable clock offset, underruns and drain queue depth"
   player.beginReply("reply-1");
   player.play(chunk(480));
   player.finish();
+  FakeAudioWorkletNode.instances[0].port.onmessage({
+    data: { type: "progress", state: "playing", first: true, playbackId: "reply-1", renderTimeSeconds: 0.5 },
+  });
   // The worklet owns the terminal drain; report it on the worklet port.
   FakeAudioWorkletNode.instances[0].port.onmessage({
     data: {
@@ -539,5 +542,49 @@ test("a stale drain after the next beginReply never emits a second summary", asy
   });
   await tick();
   assert.equal(summaries.length, 0);
+  player.close();
+});
+
+test("a late resampler is adopted on the next reply, never midstream", async () => {
+  const gate = deferred();
+  const player = createPcmPlayer(16000, { loadResampler: () => gate.promise });
+  await tick();
+  const node = FakeAudioWorkletNode.instances[0];
+  player.beginReply("first");
+  player.play(chunk(320));
+  gate.resolve(HalfResampler);
+  await tick();
+  player.play(chunk(320));
+  assert.equal(player.diagnostics().resampling, "linear");
+  player.stop();
+  player.beginReply("next");
+  player.play(chunk(320));
+  assert.equal(player.diagnostics().resampling, "band-limited");
+  const messages = node.messages.map((entry) => entry.message).filter((m) => m.type === "pcm");
+  assert.deepEqual(messages.map((m) => m.format ?? "pcm16"), ["pcm16", "pcm16", "f32"]);
+  player.close();
+});
+
+test("first render uses the current reply's rendered quantum, not enqueue or callback arrival", async () => {
+  let wall = 1000, audioClock = 0;
+  const player = createPcmPlayer(16000, { now: () => wall, audioClock: () => audioClock });
+  const summaries = [];
+  player.onSummary = (s) => summaries.push(s);
+  await tick();
+  const port = FakeAudioWorkletNode.instances[0].port;
+  player.beginReply("next");
+  wall += 10; audioClock += 0.010;
+  player.play(chunk(1600));
+  assert.equal(player.diagnostics().timingSource, "proxy");
+  port.onmessage({ data: { type: "progress", state: "playing", first: true,
+    playbackId: "stale", renderTimeSeconds: 0.01 } });
+  assert.equal(player.diagnostics().timingSource, "proxy", "ignore stale progress");
+  wall = 1140; audioClock = 0.14;
+  port.onmessage({ data: { type: "progress", state: "playing", first: true,
+    playbackId: "next", renderTimeSeconds: 0.08 } });
+  player.finish();
+  port.onmessage({ data: { type: "progress", state: "drained", playbackId: "next", revision: 1 } });
+  assert.equal(summaries[0].firstRenderMs, 80);
+  assert.equal(summaries[0].timingSource, "aligned");
   player.close();
 });

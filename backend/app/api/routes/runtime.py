@@ -463,7 +463,9 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
         await _close_browser_socket(websocket, 4404)
         return
     if not readiness.ready:
-        await websocket.send_json({"type": "error", "detail": readiness.detail})
+        await websocket.send_json(
+            {"type": "error", "code": readiness.code, "detail": readiness.detail}
+        )
         await _close_browser_socket(websocket, 4403)
         return
 
@@ -486,7 +488,11 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
             config = None
         if config is None:
             await websocket.send_json(
-                {"type": "error", "detail": "The assigned speech connection is unavailable"}
+                {
+                    "type": "error",
+                    "code": "speech_unavailable",
+                    "detail": "The assigned speech connection is unavailable",
+                }
             )
             await _close_browser_socket(websocket, 4403)
             return
@@ -508,8 +514,8 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
 
     try:
         payload = await run_in_threadpool(_load_for_websocket, engine, session_id, workspace_id)
-    except LookupError as exc:
-        await websocket.send_json({"type": "error", "detail": str(exc)})
+    except LookupError:
+        await websocket.send_json({"type": "error", "detail": "Runtime session not found"})
         await _close_browser_socket(websocket, 4404)
         return
 
@@ -561,7 +567,7 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
 
     try:
         await pipeline.start()
-    except Exception as exc:  # noqa: BLE001 - startup failures are reported to the client
+    except Exception:  # noqa: BLE001 - keep internal error details off the browser socket
         voice_metrics.increment(
             "voice.provider.errors",
             provider="local",
@@ -569,7 +575,11 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
             channel="browser",
             execution_mode="local",
         )
-        await emit({"type": "error", "detail": f"Audio pipeline failed to start: {exc}"})
+        await emit({
+            "type": "error",
+            "code": "audio_pipeline_failed",
+            "detail": "Audio pipeline failed to start",
+        })
         await _close_browser_socket(websocket, 1011)
         return
 

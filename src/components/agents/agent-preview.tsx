@@ -30,6 +30,7 @@ import {
   type MicrophoneCapture,
   type PcmPlayer,
 } from "@/lib/audio-client";
+import { causeText, closeHint, voiceCause, voiceEngineLabel, type VoiceCause } from "@/lib/preview-voice-diagnostics";
 import { recordPlaybackSummary } from "@/lib/voice-timeline";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -45,6 +46,9 @@ type StartupStep = "readiness" | "microphone" | "runtime" | "handshake";
 
 const PREVIEW_SETUP_MS = 20_000;
 const PREVIEW_READY_MS = 8_000;
+// Browsers normally dispatch close directly after error. Bound recovery for
+// runtimes that report failure but never complete their close handshake.
+const PREVIEW_SOCKET_CLOSE_MS = 500;
 const PREVIEW_DRAIN_MS = 15_000;
 // The worker relay may wait up to five seconds for a terminal response.
 const PREVIEW_END_ACK_MS = 6_000;
@@ -59,6 +63,8 @@ type PreviewAttempt = {
   readyTimer?: number;
   drainTimer?: number;
   endAckTimer?: number;
+  socketErrorTimer?: number;
+  voiceCause?: VoiceCause;
   endSent?: boolean;
   endFallbackStarted?: boolean;
   sessionId?: string;
@@ -71,15 +77,6 @@ type PreviewAttempt = {
   pendingStop?: string;
   messagePending?: boolean;
 };
-
-function engineLabel(provider: string): string {
-  if (provider.startsWith("deepgram-aura")) return "Deepgram Aura";
-  if (provider === "deepgram-flux") return "Deepgram Flux";
-  if (provider.startsWith("deepgram-")) return `Deepgram ${provider.slice("deepgram-".length)}`;
-  if (provider === "ffmpeg-whisper") return "local Whisper";
-  if (provider === "ffmpeg-flite") return "local Flite";
-  return provider;
-}
 
 const previewContext = React.createContext<{
   openPreview: () => void;
@@ -124,7 +121,7 @@ export function AgentPreviewProvider({
     deviceRate?: number;
   } | null>(null);
   const [effectiveModel, setEffectiveModel] = React.useState(agent.llmModel);
-  const [issue, setIssue] = React.useState<{ message: string; settings?: boolean } | null>(null);
+  const [issue, setIssue] = React.useState<{ message: string; settings?: boolean; closeCode?: number } | null>(null);
   const [startupStep, setStartupStep] = React.useState<StartupStep>("runtime");
   const [audioNeedsGesture, setAudioNeedsGesture] = React.useState(false);
   const [staleAudio, setStaleAudio] = React.useState(false);
@@ -163,6 +160,7 @@ export function AgentPreviewProvider({
     if (attemptRef.current === attempt) attemptRef.current = null;
     clearStartupTimers(attempt);
     window.clearTimeout(attempt.drainTimer);
+    window.clearTimeout(attempt.socketErrorTimer);
     window.clearTimeout(attempt.endAckTimer);
     attempt.controller.abort();
     const socket = attempt.socket;
@@ -216,6 +214,7 @@ export function AgentPreviewProvider({
 
   function beginManualEnd(attempt: PreviewAttempt) {
     attempt.phase = "ending";
+    window.clearTimeout(attempt.socketErrorTimer);
     attempt.liveAudio = false;
     attempt.controller.abort();
     stopMicrophone(attempt);
@@ -254,7 +253,7 @@ export function AgentPreviewProvider({
     setStartupStep(step);
   }
 
-  function failAttempt(attempt: PreviewAttempt, message: string, settings = false) {
+  function failAttempt(attempt: PreviewAttempt, message: string, settings = false, closeCode?: number) {
     if (attemptRef.current !== attempt) return;
     const wasReady = attempt.phase !== "opening";
     disposeAttempt(attempt);
@@ -262,7 +261,7 @@ export function AgentPreviewProvider({
     setSpeaking(false);
     setAudioNeedsGesture(false);
     setStaleAudio(false);
-    setIssue({ message, settings });
+    setIssue({ message, settings, closeCode });
     setCallState(wasReady ? "ended" : "idle");
   }
 
@@ -398,7 +397,7 @@ export function AgentPreviewProvider({
       }
 
       if (payload.type === "audio.ready" || payload.type === "session.ready") {
-        if (attempt.phase !== "opening") return;
+        if (attempt.phase !== "opening" || attempt.socketErrorTimer !== undefined) return;
         if (payload.session?.id !== id || payload.session.preview !== true ||
             payload.session.agent_id !== agent.id || payload.protocol !== "oneone.runtime.v1" ||
             (attempt.audio !== (payload.type === "audio.ready")) ||
@@ -413,17 +412,27 @@ export function AgentPreviewProvider({
         if (payload.type === "audio.ready") {
           attempt.playbackFeedback = payload.playback_feedback === true;
           attempt.playbackSummary = payload.playback_summary === true;
-          setVoiceEngine({ stt: payload.stt_provider, tts: payload.tts_provider });
+          setVoiceEngine({ stt: voiceEngineLabel(payload.stt_provider), tts: voiceEngineLabel(payload.tts_provider) });
           setAudioNeedsGesture(attempt.player?.isRunning() !== true);
         }
         setCallState("live");
         return;
       }
       if (attempt.phase === "opening") {
-        if (payload.type === "error") failAttempt(attempt, "The runtime could not open this preview. Check the agent’s connections, then try again.", true);
+        if (payload.type === "error") {
+          if (!attempt.audio) {
+            failAttempt(attempt, "The runtime could not open this preview. Check the agent’s connections, then try again.", true);
+          } else {
+            clearStartupTimers(attempt);
+            rememberVoiceError(payload);
+            // Opening errors are terminal. Give the CloseEvent a short bounded
+            // chance to supply its numeric code, without waiting for readiness.
+            waitForClose();
+          }
+        }
         return;
       }
-      if (attempt.phase === "terminal" && ["assistant.started", "assistant.delta", "assistant.completed", "transcript.user"].includes(payload.type)) {
+      if (attempt.phase === "terminal" && ["error", "assistant.started", "assistant.delta", "assistant.completed", "transcript.user"].includes(payload.type)) {
         return;
       }
       if (payload.type === "assistant.started") {
@@ -497,11 +506,21 @@ export function AgentPreviewProvider({
         handleTerminal(attempt, true);
       } else if (payload.type === "error") {
         clearReply();
-        setIssue({ message: "The runtime could not complete that request. Try again or end the preview." });
+        if (attempt.audio) rememberVoiceError(payload);
+        else setIssue({ message: "The runtime could not complete that request. Try again or end the preview." });
       }
     };
 
-    function disconnected() {
+    function rememberVoiceError(event: { code?: string; detail?: string }) {
+      attempt.voiceCause ??= voiceCause(event.code, event.detail);
+      setIssue({ message: attempt.voiceCause ? causeText(attempt.voiceCause) : "The voice runtime could not complete that request." });
+    }
+    function waitForClose() {
+      if (attempt.socketErrorTimer === undefined) {
+        attempt.socketErrorTimer = window.setTimeout(disconnected, PREVIEW_SOCKET_CLOSE_MS);
+      }
+    }
+    function disconnected(code?: number) {
       if (!isCurrent()) return;
       if (attempt.phase === "terminal") {
         attempt.socket = undefined;
@@ -511,7 +530,10 @@ export function AgentPreviewProvider({
       const message = attempt.phase === "opening"
         ? "The preview connection closed before it was ready. Start a new preview or switch modes."
         : `${attempt.audio ? "Browser voice" : "Text preview"} disconnected. Your transcript is below. Start a new preview to continue.`;
-      failAttempt(attempt, message);
+      const known = !attempt.audio ? undefined : attempt.voiceCause
+        ? `First error reported in this preview: ${causeText(attempt.voiceCause)}`
+        : closeHint(code);
+      failAttempt(attempt, known ? `${message} ${known}` : message, false, attempt.audio ? code : undefined);
     }
     socket.onclose = (event) => {
       if (attempt.socket === socket && attempt.phase === "ending") {
@@ -521,14 +543,17 @@ export function AgentPreviewProvider({
         else fallbackManualEnd(attempt);
         return;
       }
-      disconnected();
+      disconnected(event.code);
     };
     socket.onerror = () => {
       if (attempt.socket === socket && attempt.phase === "ending") {
         fallbackManualEnd(attempt);
         return;
       }
-      disconnected();
+      if (!isCurrent()) return;
+      // Browser error events carry no cause; the subsequent close has the code.
+      if (attempt.audio) waitForClose();
+      else disconnected();
     };
   }
 
@@ -587,7 +612,8 @@ export function AgentPreviewProvider({
         if (attemptRef.current !== attempt) return;
         if (readiness.llm_model) setEffectiveModel(readiness.llm_model);
         if (!readiness.ready) {
-          failAttempt(attempt, readiness.detail ?? "This draft is not ready for browser voice. Check its provider connections.", true);
+          const reason = voiceCause(readiness.code);
+          failAttempt(attempt, reason ? causeText(reason) : "This draft is not ready for browser voice. Check its provider connections.", true);
           return;
         }
 
@@ -759,7 +785,7 @@ export function AgentPreviewProvider({
                 </div>
                 <SheetDescription className="mt-1 text-xs text-muted-foreground">
                   {canStartPreview
-                    ? "Preview uses the current saved draft. It can use provider quota, save a transcript, and run real tools or webhooks. Fixture tests are separate."
+                    ? "Preview uses the saved draft and can use provider quota and save a transcript. External tools and workspace lifecycle webhooks are disabled. Fixture tests are separate."
                     : "You can view this draft, but your workspace role can’t start a preview. Ask a workspace admin if you need access."}
                 </SheetDescription>
               </div>
@@ -836,7 +862,7 @@ export function AgentPreviewProvider({
                 {issue && (
                   <div role={issue.message === "Preview setup canceled." ? "status" : "alert"}
                     className="space-y-2 rounded-lg border border-warning/25 bg-warning-soft p-2 text-xs text-warning">
-                    <p>{issue.message}</p>
+                    <p>{issue.message}{issue.closeCode !== undefined && ` (Socket close ${issue.closeCode})`}</p>
                     {issue.settings && (
                       <Link href="/settings?section=providers" onClick={reset} className="font-medium underline">Open AI connections</Link>
                     )}
@@ -902,8 +928,8 @@ export function AgentPreviewProvider({
               </form>
             )}
             <div className="border-t border-border px-5 py-3 text-xs text-muted-foreground">
-              {callState === "live" && audioMode && voiceEngine
-                ? `${engineLabel(voiceEngine.stt)} listening · ${engineLabel(voiceEngine.tts)} speaking${voiceEngine.sampleRate ? ` · ${voiceEngine.sampleRate / 1000} kHz playback` : ""}`
+              {canStartPreview && audioMode && voiceEngine && (callState === "live" || callState === "ended")
+                ? `${callState === "ended" ? "Last preview: " : ""}Recognition: ${voiceEngine.stt} · Speech: ${voiceEngine.tts}${voiceEngine.sampleRate ? ` · ${voiceEngine.sampleRate / 1000} kHz playback` : ""}`
                 : `Configured text model: ${effectiveModel}`}
             </div>
           </div>

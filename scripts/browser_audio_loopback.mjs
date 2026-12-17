@@ -99,7 +99,7 @@ function makeFixtureServer(assets, WebSocketServer) {
       response.writeHead(404, { "Cache-Control": "no-store" }).end();
       return;
     }
-    const csp = `default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'self' ws://${authority}; worker-src 'self'`;
+    const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ws://${authority}; worker-src 'self'`;
     response.writeHead(200, {
       "Cache-Control": "no-store",
       "Content-Type": request.url === "/" ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8",
@@ -299,6 +299,7 @@ function verdict(result, network) {
     network.frames.length >= 3 && audio.syntheticMediaRequests === 1 && audio.nonzeroCapture &&
     audio.events.join(",") === "audio.ready,audio.started,audio.completed" &&
     audio.pcm16Mono16k && audio.replyBytes === replyBytes && audio.player === "worklet" &&
+    audio.resampling === (audio.deviceRate === rate ? "device-rate" : "band-limited") &&
     audio.drainedSamples >= replyPacketSamples * replyPackets &&
     audio.firstPcmReceivedMs != null && audio.firstGraphProgressMs != null &&
     audio.firstGraphProgressMs >= audio.firstPcmReceivedMs && audio.trackAfterStop === "ended" &&

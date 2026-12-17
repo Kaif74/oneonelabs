@@ -11,9 +11,9 @@ Timing API (frozen for the coordinator's live loop):
 * ``finish() -> str`` flushes everything left at a turn boundary.
 * ``reset()`` discards pending text (use when a turn is cancelled).
 * ``deadline`` is a monotonic timestamp in seconds, or ``None`` when nothing is
-  being held (so a caller can sleep until it).
+  speakable is being held (so a caller can sleep until it).
 * ``release_due(now) -> str`` returns a safe phrase when ``now >= deadline`` and
-  ``""`` otherwise. Every call advances or clears ``deadline``, so a caller that
+  ``""`` otherwise. Each expired poll advances or clears ``deadline``, so a caller that
   polls cannot busy-loop even when there is no releasable text yet.
 """
 
@@ -43,7 +43,7 @@ _MAX_PENDING = 512
 _MAX_PHRASE = 220
 
 # Time budget before the first phrase may be released mid-sentence, and the
-# budget for each following pause. Chosen so a stalled model still produces
+# budget for each following phrase. Slow and continuously streaming models produce
 # useful speech quickly without chopping normal sentences too aggressively.
 _FIRST_PHRASE_BUDGET_SECONDS = 0.20
 _PAUSE_BUDGET_SECONDS = 0.35
@@ -190,18 +190,25 @@ def _word_cuts(text: str) -> list[int]:
     return cuts
 
 
-def _releasable(chunk: str) -> bool:
+def _releasable(chunk: str, *, timed: bool = False) -> bool:
     """True when *chunk* can be spoken on its own without sounding chopped."""
     stripped = chunk.rstrip()
     if not stripped:
         return False
+    # Do not turn slow, punctuation-free model output into one-word TTS bursts.
+    if timed and len(stripped.split(maxsplit=1)) < 2:
+        return False
     if stripped.endswith(".") and not _period_ends_sentence(stripped, len(stripped) - 1):
         return False
     word = stripped.split()[-1].strip(".,;:!?()[]{}\"'“”‘’—–")
+    # A timed cut just after a number can strand a unit, an area code or
+    # another number group. Wait for a following word or a real sentence end.
+    if timed and any(ch.isdigit() for ch in word) and not any(ch.isalpha() for ch in word):
+        return False
     return word.lower() not in _DANGLING_WORDS
 
 
-def _safe_cut(text: str, cap: int) -> int:
+def _safe_cut(text: str, cap: int, *, timed: bool = False) -> int:
     """Pick the largest releasable clause then word boundary at or below *cap*."""
     clause = [
         i + 1
@@ -209,11 +216,11 @@ def _safe_cut(text: str, cap: int) -> int:
         if ch in _CLAUSE_CHARS and i + 1 < len(text) and text[i + 1] == " "
     ]
     for position in sorted(set(clause), reverse=True):
-        if position <= cap and _releasable(text[:position]):
+        if _releasable(text[:position], timed=timed):
             return _include_spaces(text, position)
     words = sorted({c for c in _word_cuts(text) if c <= cap}, reverse=True)
     for position in words:
-        if _releasable(text[:position]):
+        if _releasable(text[:position], timed=timed):
             return position
     return 0
 
@@ -232,7 +239,7 @@ def _timed_release_index(text: str) -> int:
     end = _sentence_end(text)
     if end and end <= _MAX_PHRASE:
         return _include_spaces(text, end)
-    return _safe_cut(text, min(len(text), _MAX_PHRASE))
+    return _safe_cut(text, min(len(text), _MAX_PHRASE), timed=True)
 
 
 class StreamingSpeechText:
@@ -252,6 +259,7 @@ class StreamingSpeechText:
         self._pause_budget = pause_budget
         self._deadline: float | None = None
         self._released = False
+        self._waiting_for_boundary = False
 
     @property
     def deadline(self) -> float | None:
@@ -268,28 +276,44 @@ class StreamingSpeechText:
         ready, self._pending = self._pending[:end], self._pending[end:]
         return speech_text(ready)
 
-    def _hold(self, now: float) -> None:
-        if not (self._buffer or self._pending):
+    def _arm_budget(self, now: float) -> None:
+        # A partial word starts the clock but never itself becomes a release
+        # boundary. Whitespace or a pending markup/URL alone is not speech.
+        if not self._buffer.strip() and (
+            not self._pending
+            or _INCOMPLETE_LINK.search(self._pending)
+            or not speech_text(self._pending).strip()
+        ):
             self._deadline = None
-            return
-        budget = self._pause_budget if self._released else self._first_phrase_budget
-        self._deadline = now + budget
+            self._waiting_for_boundary = False
+        elif self._deadline is None:
+            budget = self._pause_budget if self._released else self._first_phrase_budget
+            self._deadline = now + budget
 
-    def _note_release(self, now: float) -> None:
+    def _take_phrase(self, index: int, now: float) -> str:
+        ready, self._buffer = self._buffer[:index], self._buffer[index:]
         self._released = True
-        self._hold(now)
+        self._deadline = None
+        self._waiting_for_boundary = False
+        self._arm_budget(now)
+        return ready
 
     def push(self, text: str) -> str:
-        """Collect spoken text until a sentence or a long phrase is ready."""
-        self._buffer += self._take_clean_text(text)
+        """Release finished sentences first, including when a delta races the timer."""
+        clean = self._take_clean_text(text)
+        self._buffer += clean
         now = self._clock()
         index = _release_index(self._buffer, _MAX_PHRASE)
-        if not index:
-            self._hold(now)
-            return ""
-        ready, self._buffer = self._buffer[:index], self._buffer[index:]
-        self._note_release(now)
-        return ready
+        if index:
+            return self._take_phrase(index, now)
+        self._arm_budget(now)
+        # A busy model can win every async wait, including the one at the
+        # deadline. Enforce the same budget on the event path as on the timer.
+        if self._deadline is not None and (
+            now >= self._deadline or (clean and self._waiting_for_boundary)
+        ):
+            return self._take_due_phrase(now)
+        return ""
 
     def release_due(self, now: float | None = None) -> str:
         """Release a safe phrase once the time budget expires.
@@ -301,15 +325,18 @@ class StreamingSpeechText:
             now = self._clock()
         if self._deadline is None or now < self._deadline:
             return ""
+        return self._take_due_phrase(now)
+
+    def _take_due_phrase(self, now: float) -> str:
         index = _timed_release_index(self._buffer)
         if not index:
-            # Nothing safely releasable (e.g. one long unbroken token): wait,
-            # but move the deadline so the caller does not busy-loop.
-            self._deadline = now + self._pause_budget
+            # Sleep between timer polls, but the budget has already expired:
+            # accept the next complete, safe phrase as soon as it arrives.
+            self._waiting_for_boundary = True
+            if self._deadline is None or now >= self._deadline:
+                self._deadline = now + self._pause_budget
             return ""
-        ready, self._buffer = self._buffer[:index], self._buffer[index:]
-        self._note_release(now)
-        return ready
+        return self._take_phrase(index, now)
 
     def finish(self) -> str:
         ready = self._buffer + speech_text(self._pending)
@@ -325,3 +352,4 @@ class StreamingSpeechText:
         self._buffer = self._pending = ""
         self._deadline = None
         self._released = False
+        self._waiting_for_boundary = False

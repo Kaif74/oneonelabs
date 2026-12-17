@@ -76,3 +76,12 @@ test("a denied role immediately loses controls, transcript and composer even wit
   assert.equal(find(denied, node => node.type === "form"), undefined);
   assert.equal(find(denied, node => node.props["aria-label"] === "Transcript section"), undefined);
 });
+
+
+test("the saved-draft Preview explains the actual action boundary", () => {
+  const { AgentPreviewProvider } = load("components/agents/agent-preview.tsx");
+  const preview = AgentPreviewProvider({ agent: { id: "fixture" }, canStartPreview: true });
+  assert.match(content(preview), /can use provider quota and save a transcript/);
+  assert.match(content(preview), /External tools and workspace lifecycle webhooks are disabled/);
+  assert.doesNotMatch(content(preview), /run real tools or webhooks/);
+});

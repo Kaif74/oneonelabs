@@ -200,9 +200,9 @@ class WhisperSTTProcessor(FrameProcessor):
             return
         try:
             text = await asyncio.to_thread(transcribe_pcm, frame.audio, frame.sample_rate)
-        except Exception as exc:  # noqa: BLE001 - surface audio failures to the client
+        except Exception:  # noqa: BLE001 - do not publish local processor errors
             if self._on_error is not None:
-                await self._on_error(f"Transcription failed: {exc}")
+                await self._on_error("Speech recognition failed")
             return
         if not text.strip():
             return
@@ -273,8 +273,10 @@ class RuntimeReplyProcessor(FrameProcessor):
         await self._emit({"type": "assistant.started"})
         try:
             reply = await asyncio.to_thread(run_runtime_turn, self._engine, self._session_id, text)
-        except Exception as exc:  # noqa: BLE001 - report runtime failures over the socket
-            await self._emit({"type": "error", "detail": str(exc)})
+        except Exception:  # noqa: BLE001 - send only a bounded stage diagnostic
+            await self._emit(
+                {"type": "error", "code": "turn_failed", "detail": "Agent turn failed"}
+            )
             return
 
         for chunk in stream_chunks(reply["message"]["text"]):
@@ -317,8 +319,10 @@ class FliteTTSProcessor(FrameProcessor):
             return
         try:
             audio = await asyncio.to_thread(synthesize_pcm, text, self._voice, self._sample_rate)
-        except Exception as exc:  # noqa: BLE001 - report synthesis failures over the socket
-            await self._emit({"type": "error", "detail": f"Speech synthesis failed: {exc}"})
+        except Exception:  # noqa: BLE001 - send only a bounded stage diagnostic
+            await self._emit(
+                {"type": "error", "code": "tts_failed", "detail": "Speech synthesis failed"}
+            )
             return
         if not audio or frame.generation != self._playback.generation:
             return
@@ -427,7 +431,9 @@ class LocalAudioPipeline:
                         max_utterance_ms=settings.vad_max_utterance_ms,
                     ),
                     WhisperSTTProcessor(
-                        on_error=lambda detail: emit({"type": "error", "detail": detail})
+                        on_error=lambda detail: emit(
+                            {"type": "error", "code": "stt_failed", "detail": detail}
+                        )
                     ),
                     RuntimeReplyProcessor(
                         engine=engine,

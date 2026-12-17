@@ -55,7 +55,7 @@ def test_injected_stt_failure_exposes_stage_and_fails_the_turn(monkeypatch):
             await io.wait_until(
                 lambda: io.typed("assistant.started"), label="turn started"
             )
-            fake.push_stt({"type": "Error"})
+            fake.push_stt({"type": "Error", "description": "PRIVATE_FIXTURE_DETAIL"})
             # A provider error cancels the in-flight turn; it is a failure, never
             # a barge-in cancellation or a completion.
             await io.wait_until(
@@ -63,6 +63,9 @@ def test_injected_stt_failure_exposes_stage_and_fails_the_turn(monkeypatch):
                 label="turn failure",
             )
             await _drain_transport(io)
+            assert io.typed("error")[-1] == {
+                "type": "error", "code": "stt_failed", "detail": "Speech recognition failed"
+            }
 
     asyncio.run(run())
     assert (
@@ -86,12 +89,17 @@ def test_injected_tts_flush_warning_fails_the_turn(monkeypatch):
             )
             # Aura rejects a flush with a Warning; that is a TTS provider
             # failure mid-turn, not a caller barge-in.
-            fake.push_tts_event({"type": "Warning", "description": "Flush failed"})
+            fake.push_tts_event(
+                {"type": "Warning", "description": "Flush failed PRIVATE_FIXTURE_DETAIL"}
+            )
             await io.wait_until(
                 lambda: counter_value(reader, "voice.turn.failures") == 1,
                 label="turn failure",
             )
             await _drain_transport(io)
+            assert io.typed("error")[-1] == {
+                "type": "error", "code": "tts_failed", "detail": "Speech synthesis failed"
+            }
 
     asyncio.run(run())
     assert (

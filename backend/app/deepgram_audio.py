@@ -47,6 +47,15 @@ from app.voice_turns import VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
 
+
+class _RecognitionFailure(RuntimeError):
+    """The receive loop observed a recognition-side failure."""
+
+
+class _SynthesisFailure(RuntimeError):
+    """The receive loop observed a synthesis-side failure."""
+
+
 #: Terminal outcome -> counter suffix and structured event suffix. Exactly one
 #: is recorded per turn, in ``finally``.
 _OUTCOME_COUNTER = {
@@ -1038,7 +1047,7 @@ async def stream_deepgram(
                                 **metric_labels,
                             )
                             provider_failure = True
-                            raise RuntimeError("Speech recognition failed")
+                            raise _RecognitionFailure("Speech recognition failed")
                         if kind == "TurnInfo":
                             text = event.get("transcript")
                             text = text.strip() if isinstance(text, str) else ""
@@ -1124,9 +1133,9 @@ async def stream_deepgram(
                             **metric_labels,
                         )
                         provider_failure = True
-                        raise RuntimeError("Speech recognition failed")
+                        raise _RecognitionFailure("Speech recognition failed")
                 provider_failure = True
-                raise RuntimeError("Speech recognition disconnected")
+                raise _RecognitionFailure("Speech recognition disconnected")
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
@@ -1232,7 +1241,7 @@ async def stream_deepgram(
                             **metric_labels,
                         )
                         provider_failure = True
-                        raise RuntimeError("Speech synthesis failed")
+                        raise _SynthesisFailure("Speech synthesis failed")
                     elif kind == "Warning" and aura and "flush" in raw.lower():
                         voice_metrics.increment(
                             "voice.provider.errors",
@@ -1241,9 +1250,9 @@ async def stream_deepgram(
                             **metric_labels,
                         )
                         provider_failure = True
-                        raise RuntimeError("Speech synthesis flush rejected")
+                        raise _SynthesisFailure("Speech synthesis flush rejected")
                 provider_failure = True
-                raise RuntimeError("Speech synthesis disconnected")
+                raise _SynthesisFailure("Speech synthesis disconnected")
 
             async def run_turn_body(text):
                 nonlocal turn_started_at, turn_counter, interrupted_reply, active_turn_id
@@ -1570,18 +1579,20 @@ async def stream_deepgram(
     except asyncio.CancelledError:
         close_reason = "cancelled"
         raise
-    except Exception:
+    except Exception as exc:
         close_reason = "error"
-        logger.exception(
-            "Deepgram speech connection failed session=%s workspace=%s voice=%s",
-            session_id,
-            workspace_id,
-            locals().get("voice", ""),
-        )
+        # Keep provider exceptions, request URLs and assignment IDs out of
+        # diagnostics. Older worker relays only forward the fixed detail.
+        if isinstance(exc, _RecognitionFailure):
+            code, detail = "stt_failed", "Speech recognition failed"
+        elif isinstance(exc, _SynthesisFailure):
+            code, detail = "tts_failed", "Speech synthesis failed"
+        else:
+            code = "speech_connection_failed"
+            detail = "Voice connection failed; check the assigned providers"
+        logger.warning("Speech session failed: %s", code)
         try:
-            await emit(
-                {"type": "error", "detail": "Voice connection failed; check the assigned providers"}
-            )
+            await emit({"type": "error", "code": code, "detail": detail})
         except Exception:
             pass
     finally:

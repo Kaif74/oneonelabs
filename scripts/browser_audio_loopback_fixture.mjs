@@ -98,7 +98,10 @@ async function happyPath() {
       socket.send(chunk);
     }, rate);
     await reply;
-    outcome.player = player.diagnostics().player;
+    const diagnostics = player.diagnostics();
+    outcome.player = diagnostics.player;
+    outcome.deviceRate = diagnostics.deviceRate;
+    outcome.resampling = diagnostics.resampling;
     capture.stop();
     capture = null;
     outcome.trackAfterStop = source.track.readyState;

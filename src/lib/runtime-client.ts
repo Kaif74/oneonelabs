@@ -142,7 +142,7 @@ export type RuntimeEvent =
       session: RuntimeSession | { id: string; status: RuntimeSessionStatus };
     }
   | { type: "pong" }
-  | { type: "error"; detail: string };
+  | { type: "error"; detail: string; code?: string };
 
 const API_BASE = "/api/v1";
 

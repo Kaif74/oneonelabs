@@ -197,6 +197,8 @@ export interface PlaybackDiagnostics {
   deviceRate: number;
   sourceRate: number;
   overruns: number;
+  /** Conversion path selected for this reply; local-only, not a wire metric. */
+  resampling: "band-limited" | "linear" | "device-rate" | "browser" | "pending";
   /** Render stalls for the current reply. */
   underruns: number;
   /** Summed stalled duration for the current reply, in milliseconds. */
@@ -294,6 +296,7 @@ interface WorkletMessage {
   playbackId?: string | null;
   playedSamples?: number;
   first?: boolean;
+  renderTimeSeconds?: number;
   revision?: number;
   droppedSamples?: number;
   queuedSeconds?: number;
@@ -307,18 +310,15 @@ function loadResamplerModule(): Promise<VoiceResamplerCtor | null> {
   if (!resamplerModule) {
     resamplerModule = Promise.resolve().then(async () => {
       try {
-        // Indirect runtime import keeps the bundler from resolving a public
-        // asset that only exists on the combined branch.
-        const runtimeImport = new Function("u", "return import(u)") as (
-          url: string
-        ) => Promise<Record<string, unknown>>;
-        const mod = await runtimeImport("/voice-resampler.js");
-        const candidate =
-          (mod.VoiceResampler as VoiceResamplerCtor | undefined) ??
-          (mod.default as VoiceResamplerCtor | undefined) ??
-          ((mod.default as { VoiceResampler?: VoiceResamplerCtor } | undefined)
-            ?.VoiceResampler);
-        return typeof candidate === "function" ? candidate : null;
+        // The public asset registers a constructor in this realm. Import
+        // its fixed same-origin URL natively: no eval or CSP relaxation.
+        const url = "/voice-resampler.js";
+        await import(/* webpackIgnore: true */ url);
+        const candidate = (globalThis as { VoiceResampler?: unknown }).VoiceResampler;
+        if (typeof candidate !== "function" ||
+            typeof candidate.prototype?.process !== "function" ||
+            typeof candidate.prototype?.reset !== "function") return null;
+        return candidate as VoiceResamplerCtor;
       } catch {
         return null;
       }
@@ -452,6 +452,8 @@ export function createPcmPlayer(
   let replyEpoch = 0;
   let resamplerCtor: VoiceResamplerCtor | null = null;
   let bridge: ResamplerBridge | null = null;
+  let replyResampler: VoiceResamplerCtor | null | undefined;
+  let resampling: PlaybackDiagnostics["resampling"] = "pending";
   // Player diagnostics for the current reply.
   let replyUnderruns = 0;
   let replyUnderrunMs = 0;
@@ -501,6 +503,7 @@ export function createPcmPlayer(
           : "proxy";
       return {
         player: mode,
+        resampling: mode === "buffer" ? "browser" : resampling,
         deviceRate,
         sourceRate: sampleRate,
         overruns,
@@ -542,9 +545,17 @@ export function createPcmPlayer(
   }
 
   // Sample the clock offset once when this reply first produces audio.
-  function noteFirstRender() {
-    if (offsetAtFirstRender === null) offsetAtFirstRender = measureClockOffset();
-    if (replyFirstRenderAtMs === null) replyFirstRenderAtMs = nowFn();
+  function noteFirstRender(renderTimeSeconds?: number) {
+    if (replyFirstRenderAtMs !== null) return;
+    offsetAtFirstRender = measureClockOffset();
+    const observedAt = nowFn();
+    const aligned = offsetAtCreate !== null && offsetAtFirstRender !== null &&
+      Math.abs(offsetAtFirstRender - offsetAtCreate) <= clockStabilityMs;
+    // If clocks cannot be aligned, message receipt is a proxy, never enqueue time.
+    replyFirstRenderAtMs = aligned && offsetAtFirstRender !== null &&
+      renderTimeSeconds !== undefined && Number.isFinite(renderTimeSeconds)
+        ? Math.min(observedAt, renderTimeSeconds * 1000 + offsetAtFirstRender)
+        : observedAt;
   }
 
   // Build and emit the reply's single terminal summary. Idempotent per reply.
@@ -589,6 +600,8 @@ export function createPcmPlayer(
     replyDroppedSamples = 0;
     replySummarySent = false;
     bridge?.reset();
+    replyResampler = undefined;
+    resampling = "pending";
     pending.length = 0;
     pendingSamples = 0;
     if (mode === "worklet" && worklet) {
@@ -640,16 +653,20 @@ export function createPcmPlayer(
 
   function routeToWorklet(chunk: ArrayBuffer, rate: number) {
     if (!worklet) return;
-    noteFirstRender();
     const usable = chunk.byteLength - (chunk.byteLength % 2);
-    if (resamplerCtor && usable >= 2 && rate !== deviceRate) {
+    // Never change converters half way through a reply when an optional
+    // module arrives late. The next reply may use the newly loaded module.
+    if (replyResampler === undefined) replyResampler = resamplerCtor;
+    if (replyResampler && usable >= 2 && rate !== deviceRate) {
+      resampling = "band-limited";
       if (!bridge || bridge.rate !== rate) {
-        bridge = new ResamplerBridge(resamplerCtor, rate, deviceRate);
+        bridge = new ResamplerBridge(replyResampler, rate, deviceRate);
       }
       const output = bridge.push(new Int16Array(chunk, 0, usable / 2));
       if (output && output.length) postFloat(output);
       return;
     }
+    resampling = rate === deviceRate ? "device-rate" : "linear";
     workletPending = true;
     revision += 1;
     pendingRevision = revision;
@@ -661,7 +678,6 @@ export function createPcmPlayer(
 
   function postFloat(output: Float32Array) {
     if (!worklet) return;
-    noteFirstRender();
     workletPending = true;
     revision += 1;
     pendingRevision = revision;
@@ -725,6 +741,10 @@ export function createPcmPlayer(
 
   function handleWorkletMessage(message: WorkletMessage) {
     if (message.type === "progress") {
+      if (message.state === "playing" && message.first && replyActive &&
+          (message.playbackId ?? null) === playbackId) {
+        noteFirstRender(message.renderTimeSeconds);
+      }
       if (message.state === "drained" || message.state === "stopped") {
         if (message.queueDepthSamples !== undefined) {
           replyQueueDepthSamples = message.queueDepthSamples;

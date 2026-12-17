@@ -37,6 +37,9 @@ class VoicePlayback extends AudioWorkletProcessor {
   reset() {
     this.queue = [];
     this.available = 0;
+    // Unlike queuedSeconds (the cap across active + following replies), only
+    // audio belonging to this reply can satisfy its startup/recovery lead.
+    this.activeQueuedSeconds = 0;
     this.offset = 0;
     this.phase = 0;
     this.playing = false;
@@ -103,6 +106,7 @@ class VoicePlayback extends AudioWorkletProcessor {
       if (!samples.length) return;
       this.queue.push({ samples, format, rate: data.rate || sampleRate });
       this.available += samples.length;
+      this.activeQueuedSeconds += samples.length / (data.rate || sampleRate);
       this.finished = false;
       if (data.revision != null) this.revision = data.revision;
       if (data.playbackId != null) this.playbackId = data.playbackId;
@@ -152,8 +156,9 @@ class VoicePlayback extends AudioWorkletProcessor {
         break;
       }
       if (!this.playing) {
-        const lead = (this.started ? RECOVERY_SECONDS : STARTUP_SECONDS) * sampleRate;
-        if (!this.finished && this.available < lead) break;
+        const lead = this.started ? RECOVERY_SECONDS : STARTUP_SECONDS;
+        const remainingSeconds = this.activeQueuedSeconds - this.phase / this.queue[0].rate;
+        if (!this.finished && remainingSeconds + 1e-9 < lead) break;
         // Resuming after a stall ends the stall; report it once.
         this.flushUnderrun();
         this.playing = true;
@@ -191,7 +196,9 @@ class VoicePlayback extends AudioWorkletProcessor {
       while (remaining > 0) {
         const headLength = this.queue[0].samples.length;
         const consumed = Math.min(remaining, headLength - this.offset);
-        this.queuedSeconds = Math.max(0, this.queuedSeconds - consumed / this.queue[0].rate);
+        const seconds = consumed / this.queue[0].rate;
+        this.queuedSeconds = Math.max(0, this.queuedSeconds - seconds);
+        this.activeQueuedSeconds = Math.max(0, this.activeQueuedSeconds - seconds);
         this.offset += consumed;
         remaining -= consumed;
         if (this.offset === headLength) {
@@ -205,7 +212,8 @@ class VoicePlayback extends AudioWorkletProcessor {
       if (!this.firstReported) {
         this.firstReported = true;
         this.framesSinceReport = 0;
-        this.report("playing", { first: true });
+        // This is graph render time, not arrival at the physical speaker.
+        this.report("playing", { first: true, renderTimeSeconds: currentTime + (index - 1) / sampleRate });
       } else if (this.framesSinceReport >= this.progressFrames) {
         this.framesSinceReport = 0;
         this.report("playing", { first: false });
@@ -218,7 +226,9 @@ class VoicePlayback extends AudioWorkletProcessor {
     }
     // A started reply that ran out of data mid-stream is a render stall; count
     // the device frames it left silent this quantum.
-    if (this.started && !this.finished && !this.available && index < frames) {
+    // A residual sample may be waiting for its interpolation neighbour, or
+    // recovery may still be buffering. Both leave real output frames silent.
+    if (this.started && !this.finished && index < frames) {
       this.pendingUnderrunFrames += frames - index;
     }
     if (!this.available && this.following.length) {

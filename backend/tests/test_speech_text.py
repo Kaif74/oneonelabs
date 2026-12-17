@@ -265,3 +265,96 @@ def test_whole_sentence_and_streamed_input_are_equivalent():
     assert streamed.requests > whole.requests
     assert streamed.first_phrase_seconds < 0.6
     assert whole.first_phrase_seconds == 0.0
+
+
+def test_first_and_subsequent_budgets_do_not_slide_with_deltas():
+    clock = FakeClock(start=0.0)
+    formatter = StreamingSpeechText(clock=clock)
+    assert formatter.push("Try ") == ""
+    clock.now = 0.10
+    assert formatter.push("this ") == ""
+    clock.now = 0.15
+    assert formatter.push("answer ") == ""
+    assert formatter.deadline == pytest.approx(0.20)
+    assert formatter.release_due(0.20) == "Try this answer "
+    assert formatter.deadline is None
+    clock.now = 0.25
+    assert formatter.push("another ") == ""
+    clock.now = 0.40
+    assert formatter.push("complete ") == ""
+    clock.now = 0.50
+    assert formatter.push("phrase ") == ""
+    assert formatter.deadline == pytest.approx(0.60)
+    assert formatter.release_due(0.60) == "another complete phrase "
+    assert not formatter.finish()
+
+
+def test_expired_budget_waits_for_meaningful_words_not_a_new_budget():
+    clock = FakeClock(start=0.0)
+    formatter = StreamingSpeechText(clock=clock)
+    assert not formatter.push("how ")
+    clock.now = 0.20
+    assert not formatter.release_due()
+    assert formatter.deadline > clock.now  # not a polling loop when no cut is safe
+    clock.now = 0.21
+    next_poll = formatter.deadline
+    assert not formatter.push("to ")
+    assert formatter.deadline == next_poll
+    clock.now = 0.22
+    assert formatter.push("begin ") == "how to begin "
+    assert formatter.finish() == ""
+
+
+def test_deadline_preserves_split_fragments_and_prefers_complete_sentence():
+    clock = FakeClock(start=0.0)
+    formatter = StreamingSpeechText(clock=clock)
+    parts = [formatter.push("Please check with Dr.")]
+    clock.now = 0.20
+    parts.append(formatter.push(" Patel about $5."))
+    clock.now = 0.30
+    parts.append(formatter.push("50 and [this "))
+    clock.now = 0.65
+    parts.append(formatter.push("guide](https://example.com/a.b) now. Next "))
+    parts.append(formatter.finish())
+    assert "".join(parts) == "Please check with Dr. Patel about $5.50 and this guide now. Next "
+    assert not any(part.rstrip().endswith(("Dr.", "$5.", "this")) for part in parts)
+    assert any(part.rstrip().endswith("now.") for part in parts)
+
+
+def test_cancelled_overdue_fragment_never_speaks_in_next_turn():
+    clock = FakeClock(start=0.0)
+    formatter = StreamingSpeechText(clock=clock)
+    formatter.push("Dr.")
+    clock.now = 0.21
+    assert not formatter.release_due()
+    formatter.reset()
+    assert formatter.deadline is None
+    assert not formatter.release_due(10_000)
+    assert formatter.push("A fresh reply ") == ""
+    assert formatter.deadline == pytest.approx(0.41)
+    assert formatter.finish() == "A fresh reply "
+
+
+def test_timer_does_not_split_a_grouped_number_or_arm_on_an_omitted_url():
+    clock = FakeClock(start=0.0)
+    formatter = StreamingSpeechText(clock=clock)
+    assert not formatter.push("https://example.org/schedule")
+    assert formatter.deadline is None
+    assert not formatter.push(" ")
+    assert formatter.deadline is None
+    clock.now = 0.1
+    assert not formatter.push("Please call this number (555) ")
+    clock.now = 0.31
+    assert formatter.release_due().strip() == "Please call this number"
+    assert formatter.finish().strip() == "(555)"
+
+
+@pytest.mark.parametrize("racing_delta", ["", " ", " extra"])
+def test_short_safe_phrase_is_not_starved_by_a_delta_at_the_deadline(racing_delta):
+    clock = FakeClock(start=0.0)
+    formatter = StreamingSpeechText(clock=clock)
+    assert not formatter.push("Call tomorrow ")
+    clock.now = 0.20
+    assert formatter.push(racing_delta).strip() == "Call tomorrow"
+    assert not formatter.release_due()
+    assert formatter.finish().strip() == racing_delta.strip()

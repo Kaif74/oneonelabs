@@ -199,6 +199,12 @@ def test_end_call_finalizes_and_releases_lease(client, monkeypatch, provider_htt
         ws.send_json({"type": "end", "outcome": "Preview ended"})
         _drain_until_close(ws)
     _assert_finalized(client, session_id)
+    session = client.get(f"/api/v1/runtime/sessions/{session_id}").json()
+    review = client.get(f"/api/v1/conversations/{session['conversation_id']}")
+    assert review.status_code == 200, review.text
+    # This path normal-closes without a JSON ack. The explicit outcome must
+    # be persisted before disconnect cleanup can apply a default.
+    assert review.json()["outcome"] == "Preview ended"
 
 
 def test_client_disconnect_finalizes_and_releases_lease(client, monkeypatch, provider_http):

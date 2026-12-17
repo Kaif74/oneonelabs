@@ -195,7 +195,7 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button variant="secondary" size="sm" onClick={openPreview}>
+        <Button variant="secondary" size="sm" aria-label="Open agent preview" onClick={openPreview}>
           <PhoneCall className="size-3.5" />
           <span className="hidden sm:inline">Preview</span>
         </Button>

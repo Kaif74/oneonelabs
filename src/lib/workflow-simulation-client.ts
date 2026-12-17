@@ -21,7 +21,7 @@ export type TurnInput = { id: number; callerText: string; outcomes: ToolFixtureI
 export type SimulationSource =
   | { kind: "saved_draft" }
   | { kind: "published_release"; release_id: string };
-type SimulationRequest = {
+export type SimulationRequest = {
   source: SimulationSource;
   turns: Array<{
     caller_text: string;
@@ -151,7 +151,7 @@ function isOneOf<T extends string>(value: unknown, options: readonly T[]): value
   return typeof value === "string" && options.some((option) => option === value);
 }
 
-function isTraceId(value: unknown): value is string {
+export function isTraceId(value: unknown): value is string {
   return typeof value === "string" &&
     (opaqueTraceId.test(value) || (traceId.test(value) && !longDigits.test(value)));
 }
@@ -160,7 +160,7 @@ function validNullableTraceId(value: unknown): value is string | null {
   return value === null || isTraceId(value);
 }
 
-function isResult(value: unknown, source: SimulationSource): value is SimulationResult {
+export function isSimulationResult(value: unknown, source: SimulationSource): value is SimulationResult {
   if (!value || typeof value !== "object") return false;
   const result = value as SimulationResult;
   if (result.source !== source.kind || result.schema_version !== 2 ||
@@ -186,7 +186,7 @@ export async function simulateSavedWorkflow(agentId: string, body: SimulationReq
   const result = await request<unknown>(`/agents/${encodeURIComponent(agentId)}/workflow/simulate`, {
     method: "POST", body, timeoutMs: 12_000,
   });
-  if (!isResult(result, body.source) || result.turns.length > body.turns.length ||
+  if (!isSimulationResult(result, body.source) || result.turns.length > body.turns.length ||
       (result.status === "input_exhausted" && result.turns.length !== body.turns.length)) {
     throw new FixtureInputError("The runtime did not confirm the exact workflow version. Check the selection and run it again.");
   }

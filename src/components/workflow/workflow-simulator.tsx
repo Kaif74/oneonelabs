@@ -2,13 +2,14 @@
 
 import * as React from "react";
 import { GitBranch, Plus, Trash2 } from "lucide-react";
+import { SavedRoutingTests } from "./saved-routing-tests";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { listAgentReleases, type PublishedRelease } from "@/lib/agent-publication";
 import {
   buildSimulationRequest, simulateSavedWorkflow, simulationErrorMessage, SIMULATION_LIMITS,
-  type ScalarInput, type SimulationResult, type SimulationSource, type ToolFixtureInput, type TurnInput,
+  type ScalarInput, type SimulationRequest, type SimulationResult, type SimulationSource, type ToolFixtureInput, type TurnInput,
 } from "@/lib/workflow-simulation-client";
 
 const selectStyle = "h-9 w-full min-w-0 rounded-lg border border-border bg-surface px-2 text-xs";
@@ -132,7 +133,7 @@ function OutcomeEditor({ outcome, number, onChange, onRemove, nextId }: {
   );
 }
 
-function SimulationTrace({ result, resultRef }: { result: SimulationResult; resultRef: React.RefObject<HTMLElement | null> }) {
+function SimulationTrace({ result, resultRef }: { result: SimulationResult; resultRef?: React.RefObject<HTMLElement | null> }) {
   return (
     <section ref={resultRef} tabIndex={-1} aria-label="Simulation result"
       className="space-y-3 rounded-lg border border-border bg-surface-subtle p-3 focus-visible:outline focus-visible:outline-2">
@@ -196,7 +197,8 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
   const [releaseChoices, setReleaseChoices] = React.useState<ReleaseChoices>({ state: "idle" });
   const [reloadCount, setReloadCount] = React.useState(0);
   const [turns, setTurns] = React.useState<TurnInput[]>([makeTurn(1)]);
-  const [result, setResult] = React.useState<SimulationResult | null>(null);
+  const [completed, setCompleted] = React.useState<{ result: SimulationResult; input: SimulationRequest } | null>(null);
+  const result = completed?.result ?? null;
   const [error, setError] = React.useState("");
   const [running, setRunning] = React.useState(false);
   const resultRef = React.useRef<HTMLElement | null>(null);
@@ -247,38 +249,39 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
     setReleaseId("");
     setReleaseChoices({ state: "idle" });
     setTurns([makeTurn(nextId())]);
-    setResult(null);
+    setCompleted(null);
     setError("");
   }
 
   function updateTurns(update: (before: TurnInput[]) => TurnInput[]) {
     setTurns(update);
-    setResult(null);
+    setCompleted(null);
     setError("");
   }
 
   function refreshReleases() {
     setReleaseId("");
-    setResult(null);
+    setCompleted(null);
     setError("");
     setReloadCount((count) => count + 1);
   }
 
   const releasePicked = releaseChoices.state === "ready" &&
     releaseChoices.releases.some((release) => release.id === releaseId);
-  const runDisabled = running || (sourceKind === "saved_draft" ? savedDraftUnavailable : !releasePicked);
+  const source: SimulationSource | null = sourceKind === "saved_draft"
+    ? (savedDraftUnavailable ? null : { kind: sourceKind })
+    : (releasePicked ? { kind: sourceKind, release_id: releaseId } : null);
+  const runDisabled = running || !source;
 
   async function run(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!allowed || runDisabled || runningRef.current) return;
+    if (!allowed || !source || runDisabled || runningRef.current) return;
     const id = generation.current;
     setError("");
-    setResult(null);
+    setCompleted(null);
     let input;
     try {
-      input = buildSimulationRequest(sourceKind === "saved_draft"
-        ? { kind: sourceKind }
-        : { kind: sourceKind, release_id: releaseId }, turns);
+      input = buildSimulationRequest(source, turns);
     } catch (cause) {
       setError(simulationErrorMessage(cause));
       return;
@@ -287,7 +290,7 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
     setRunning(true);
     try {
       const result = await simulateSavedWorkflow(agentId, input);
-      if (id === generation.current) setResult(result);
+      if (id === generation.current) setCompleted({ result, input });
     } catch (cause) {
       if (id === generation.current) setError(simulationErrorMessage(cause));
     } finally {
@@ -319,7 +322,7 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
               <div className={labelStyle}><label className="block" htmlFor={sourceControlId}>Workflow version</label>
                 <select id={sourceControlId} className={selectStyle} value={sourceKind} onChange={(event) => {
                   setSourceKind(event.target.value as SourceKind);
-                  setReleaseId(""); setResult(null); setError("");
+                  setReleaseId(""); setCompleted(null); setError("");
                 }}>
                   <option value="saved_draft">Saved draft</option>
                   <option value="published_release">Exact published release</option>
@@ -337,7 +340,7 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
                 <div className="space-y-2">
                   {releaseChoices.releases.length ? <div className={labelStyle}><label className="block" htmlFor={releaseControlId}>Published release</label>
                     <select id={releaseControlId} className={selectStyle} required value={releaseId} onChange={(event) => {
-                      setReleaseId(event.target.value); setResult(null); setError("");
+                      setReleaseId(event.target.value); setCompleted(null); setError("");
                     }}>
                       <option value="">Choose an exact release</option>
                       {releaseChoices.releases.map((release) => <option key={release.id} value={release.id}>{releaseLabel(release)}</option>)}
@@ -397,6 +400,9 @@ export function WorkflowSimulator({ agentId, allowed, dirtyDraft, savedDraftUnav
             {error && <p role="alert" className="text-xs text-danger">{error}</p>}
           </form>
           {result && <SimulationTrace result={result} resultRef={resultRef} />}
+          {open && <SavedRoutingTests key={agentId} agentId={agentId} source={source} busy={running}
+            baseline={completed?.result.status !== "transition_limit" ? completed : null}
+            renderTrace={(trace) => <SimulationTrace result={trace} />} />}
         </div>
       </SheetContent>
     </Sheet>

@@ -49,6 +49,7 @@ from app.models import (
     TestRun,
     Tool,
     WebhookEndpoint,
+    WorkflowRoutingTest,
     utcnow,
 )
 
@@ -313,6 +314,7 @@ _SECTIONS: tuple[tuple[str, Any, tuple[str, ...], Callable[[Any], Any]], ...] = 
     ("guardrails", Guardrail, ("created_at",), _dump),
     ("procedures", Procedure, ("created_at",), _dump),
     ("workflow", AgentWorkflow, ("created_at",), _dump),
+    ("workflow_routing_tests", WorkflowRoutingTest, ("created_at",), _dump),
     ("tools", Tool, ("created_at",), _tool_metadata),
     ("tests", AgentTest, ("created_at",), _dump),
     ("test_runs", TestRun, ("created_at",), _dump),

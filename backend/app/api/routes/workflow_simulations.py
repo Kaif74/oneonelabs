@@ -2,24 +2,35 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from sqlmodel import select
+from sqlmodel import Session, func, select
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import Message
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
-from app.models import Agent, AgentWorkflow
+from app.models import Agent, AgentWorkflow, WorkflowRoutingTest
 from app.publication import AgentRelease
+from app.workflow_routing_tests import (
+    MAX_SAVED_TESTS,
+    ExpectedTransition,
+    RoutingTestCreate,
+    RoutingTestRead,
+    RoutingTestResult,
+    RoutingTestRun,
+    check_assertion,
+)
 from app.workflow_simulation import (
     MAX_SIMULATION_BODY,
     PublishedRelease,
     SimulationError,
     SimulationRequest,
     SimulationResult,
+    SimulationTurn,
     simulate_routing,
 )
 
@@ -42,6 +53,14 @@ class _SimulationBodyRoute(APIRoute):
         run = super().get_route_handler()
 
         async def bounded(request: Request) -> Response:
+            if request.method not in {"POST", "PUT", "PATCH"}:
+                try:
+                    response = await run(request)
+                except HTTPException as exc:
+                    exc.headers = {**(exc.headers or {}), **_NO_STORE}
+                    raise
+                response.headers.update(_NO_STORE)
+                return response
             if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != (
                 "application/json"
             ):
@@ -119,17 +138,27 @@ def simulate_agent_workflow(
     admin: AdminDep,
 ) -> SimulationResult:
     """Evaluate saved v2 routing with synthetic caller and tool fixtures only."""
+    owned_agent_id, workspace_id = _agent_scope(session, admin, agent_id)
+    return _run_simulation(session, owned_agent_id, workspace_id, payload)
+
+
+def _agent_scope(
+    session: Session, admin: AdminDep, agent_id: str, *, lock: bool = False
+) -> tuple[str, str]:
     if admin.is_api_key:
         raise HTTPException(status_code=403, detail="An interactive admin session is required")
-    agent = session.exec(
-        select(Agent.id, Agent.workspace_id).where(
-            Agent.id == agent_id,
-            Agent.workspace_id == admin.workspace.id,
-        )
-    ).first()
+    query = select(Agent.id, Agent.workspace_id).where(
+        Agent.id == agent_id, Agent.workspace_id == admin.workspace.id
+    )
+    agent = session.exec(query.with_for_update() if lock else query).first()
     if agent is None:
         raise HTTPException(status_code=404, detail="Agent not found")
-    owned_agent_id, workspace_id = agent
+    return agent
+
+
+def _run_simulation(
+    session: Session, owned_agent_id: str, workspace_id: str, payload: SimulationRequest
+) -> SimulationResult:
     selected_release_id = None
 
     if isinstance(payload.source, PublishedRelease):
@@ -174,3 +203,109 @@ def simulate_agent_workflow(
         return simulate_routing(workflow, payload, selected_release_id=selected_release_id)
     except SimulationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+_CASES_PATH = "/{agent_id}/workflow/routing-tests"
+
+
+def _cases(workspace_id: str, agent_id: str):
+    return (
+        WorkflowRoutingTest.workspace_id == workspace_id,
+        WorkflowRoutingTest.agent_id == agent_id,
+    )
+
+
+def _case_or_404(
+    session: Session, workspace_id: str, agent_id: str, test_id: str
+) -> WorkflowRoutingTest:
+    row = session.exec(
+        select(WorkflowRoutingTest).where(
+            *_cases(workspace_id, agent_id), WorkflowRoutingTest.id == test_id
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Saved routing test not found")
+    return row
+
+
+def _read_case(row: WorkflowRoutingTest) -> RoutingTestRead:
+    return RoutingTestRead(
+        id=row.id,
+        created_at=row.created_at,
+        name=row.name,
+    )
+
+
+@router.get(_CASES_PATH, response_model=list[RoutingTestRead])
+def list_routing_tests(
+    agent_id: str, session: WorkspaceSessionDep, admin: AdminDep
+) -> list[RoutingTestRead]:
+    owned_agent_id, workspace_id = _agent_scope(session, admin, agent_id)
+    rows = session.exec(
+        select(WorkflowRoutingTest)
+        .where(*_cases(workspace_id, owned_agent_id))
+        .order_by(WorkflowRoutingTest.created_at.desc(), WorkflowRoutingTest.id)
+        .limit(MAX_SAVED_TESTS)
+    ).all()
+    return [_read_case(row) for row in rows]
+
+
+@router.post(_CASES_PATH, response_model=RoutingTestRead, status_code=201)
+def create_routing_test(
+    agent_id: str, payload: RoutingTestCreate, session: WorkspaceSessionDep, admin: AdminDep
+) -> RoutingTestRead:
+    owned_agent_id, workspace_id = _agent_scope(session, admin, agent_id, lock=True)
+    count = session.exec(
+        select(func.count())
+        .select_from(WorkflowRoutingTest)
+        .where(*_cases(workspace_id, owned_agent_id))
+    ).one()
+    if count >= MAX_SAVED_TESTS:
+        raise HTTPException(status_code=409, detail="This agent has too many saved routing tests")
+    row = WorkflowRoutingTest(
+        id=uuid4().hex,
+        workspace_id=workspace_id,
+        agent_id=owned_agent_id,
+        **payload.model_dump(mode="json"),
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return _read_case(row)
+
+
+@router.post(_CASES_PATH + "/{test_id}/run", response_model=RoutingTestResult)
+def run_routing_test(
+    agent_id: str,
+    test_id: str,
+    payload: RoutingTestRun,
+    session: WorkspaceSessionDep,
+    admin: AdminDep,
+) -> RoutingTestResult:
+    owned_agent_id, workspace_id = _agent_scope(session, admin, agent_id)
+    row = _case_or_404(session, workspace_id, owned_agent_id, test_id)
+    simulation = _run_simulation(
+        session,
+        owned_agent_id,
+        workspace_id,
+        SimulationRequest(
+            source=payload.source,
+            turns=[SimulationTurn.model_validate(turn) for turn in row.turns],
+        ),
+    )
+    return check_assertion(
+        [ExpectedTransition.model_validate(transition) for transition in row.expected_transitions],
+        row.expected_end_node_id,
+        simulation,
+    )
+
+
+@router.delete(_CASES_PATH + "/{test_id}", status_code=204)
+def delete_routing_test(
+    agent_id: str, test_id: str, session: WorkspaceSessionDep, admin: AdminDep
+) -> Response:
+    owned_agent_id, workspace_id = _agent_scope(session, admin, agent_id)
+    row = _case_or_404(session, workspace_id, owned_agent_id, test_id)
+    session.delete(row)
+    session.commit()
+    return Response(status_code=204)

@@ -23,6 +23,7 @@ from app.models import (
     RuntimeSession,
     TestRun,
     ToolCall,
+    WorkflowRoutingTest,
     utcnow,
 )
 from app.schemas import (
@@ -143,6 +144,10 @@ def _delete_agent_dependencies(session: Session, agent_id: str) -> None:
         select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)
     ).all():
         session.delete(workflow)
+    for routing_test in session.exec(
+        select(WorkflowRoutingTest).where(WorkflowRoutingTest.agent_id == agent_id)
+    ).all():
+        session.delete(routing_test)
     for guardrail in session.exec(select(Guardrail).where(Guardrail.agent_id == agent_id)).all():
         session.delete(guardrail)
     for procedure in session.exec(select(Procedure).where(Procedure.agent_id == agent_id)).all():

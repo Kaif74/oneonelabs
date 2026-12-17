@@ -54,3 +54,30 @@ The existing evaluator limits automatic per-turn and total transitions. Response
 are not cached. The endpoint does not create workflow, test, call, tool, release,
 or automation audit records. Standard session and key authentication can still
 update access timestamps; API keys and viewers cannot run the simulator.
+
+## Save a routing regression test
+
+Interactive workspace admins can save up to 50 synthetic cases per agent. Each
+case stores a name, caller turns and tool fixtures, the expected transitions in
+order (turn, edge ID, source node ID, target node ID), and the expected final
+node ID (which may be null). Use fictional input only: unlike the simulation
+response, the saved case retains the input in the workspace, including in its
+data export. List and create responses return only case metadata. Delete the
+case or its agent to remove it from the active workspace database. Saved
+routing cases are agent configuration, not subject to call-data purges.
+
+- `GET /api/v1/agents/{agent_id}/workflow/routing-tests` lists saved cases.
+- `POST /api/v1/agents/{agent_id}/workflow/routing-tests` saves
+  `{name, turns, expected_transitions, expected_end_node_id}` and returns case metadata.
+- `POST /api/v1/agents/{agent_id}/workflow/routing-tests/{test_id}/run` runs the
+  saved inputs against a `{source}` with the same saved draft or exact release
+  selector as simulation. It returns `passed`, the redacted `simulation`, and
+  `first_divergence`. The divergence gives the first differing edge's zero-based
+  index and expected/actual transition identities, or the final-node difference
+  when the transitions match. A run that reaches a transition limit cannot pass.
+- `DELETE /api/v1/agents/{agent_id}/workflow/routing-tests/{test_id}` deletes a case.
+
+This checks the recorded transitions and final node. It does not assert an
+End-versus-waiting status if the trace and node IDs are unchanged, and does not
+verify agent wording, audio, or tool execution. Runs do not mutate the case,
+workflow, or release, and do not create a call or run history.

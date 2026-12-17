@@ -1835,6 +1835,24 @@ class AgentWorkflow(SQLModel, table=True):
     )
 
 
+class WorkflowRoutingTest(SQLModel, table=True):
+    __tablename__ = "workflow_routing_tests"
+    __table_args__ = (
+        Index("ix_workflow_routing_tests_scope", "workspace_id", "agent_id"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, ondelete="CASCADE")
+    agent_id: str = Field(foreign_key="agents.id", max_length=64, ondelete="CASCADE")
+    name: str = Field(max_length=80)
+    turns: list[dict[str, Any]] = Field(sa_column=Column(JSON, nullable=False))
+    expected_transitions: list[dict[str, Any]] = Field(sa_column=Column(JSON, nullable=False))
+    expected_end_node_id: str | None = Field(default=None, max_length=64)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class EndUser(SQLModel, table=True):
     __tablename__ = "end_users"
 

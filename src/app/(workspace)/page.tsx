@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Suspense } from "react";
 import {
   ArrowUpRight,
   ChevronRight,
@@ -59,17 +60,80 @@ const outcomeVariant: Record<
   "Not qualified": "neutral",
 };
 
+function loadIssueCard() {
+  return Promise.allSettled([listIssues(), getIssueStats()] as const);
+}
+
+function NeedsAttentionCard({
+  loading = false,
+  openIssues = null,
+  title,
+}: {
+  loading?: boolean;
+  openIssues?: number | null;
+  title: string;
+}) {
+  return (
+    <Card aria-busy={loading || undefined} className="min-w-0 border-[#f0ddbd] bg-[#fffbf3]">
+      <CardContent className="flex items-start gap-3 p-4">
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#f0ddbd] bg-[#fff5e4] text-warning">
+          <CircleAlert className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold">Needs attention</h3>
+            <Badge variant={openIssues === null ? "neutral" : "warning"}>
+              {loading ? "Loading" : openIssues === null ? "Unavailable" : openIssues + " open"}
+            </Badge>
+          </div>
+          <p
+            className="mt-1 line-clamp-2 h-[3.25em] text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]"
+            title={loading ? undefined : title}
+          >
+            {title}
+          </p>
+          <Link
+            href="/issues"
+            className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-foreground hover:underline"
+          >
+            Review issues <ChevronRight className="size-3" />
+          </Link>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+async function NeedsAttention({ issuesForCard }: {
+  issuesForCard: ReturnType<typeof loadIssueCard>;
+}) {
+  const [issues, stats] = await issuesForCard;
+  const counts = stats.status === "fulfilled" ? stats.value : null;
+  const open = counts?.open;
+  const investigating = counts?.investigating;
+  // Missing or malformed counts are unknown, not a verified zero.
+  const openIssues = typeof open === "number" && typeof investigating === "number" &&
+    Number.isSafeInteger(open) && Number.isSafeInteger(investigating) &&
+    open >= 0 && investigating >= 0 && Number.isSafeInteger(open + investigating)
+    ? open + investigating
+    : null;
+  const latestTitle = issues.status === "fulfilled" ? issues.value[0]?.title : undefined;
+  const title = latestTitle ?? (issues.status === "fulfilled" && openIssues === 0
+    ? "No open issues. Your agents are running cleanly."
+    : "Issue details unavailable.");
+  return <NeedsAttentionCard openIssues={openIssues} title={title} />;
+}
+
 export default async function HomePage() {
-  const [analytics, agents, recent, issues, issueStats, { session }] = await Promise.all([
+  // Start the issue requests with the other Home data, but let only their card wait.
+  const issuesForCard = loadIssueCard();
+  const [analytics, agents, recent, { session }] = await Promise.all([
     getWorkspaceAnalytics(),
     listAgents(),
     listRecentConversations(5),
-    listIssues(),
-    getIssueStats(),
     getServerAuthSession(),
   ]);
   const summary = analytics.summary;
-  const openIssues = issueStats.open + issueStats.investigating;
   const workspaceName = session?.workspace.name ?? "Workspace";
   const firstName = session?.user.name.trim().split(/\s+/)[0] ?? "there";
   const totalConversations = summary.conversations;
@@ -266,28 +330,9 @@ export default async function HomePage() {
             </CardContent>
           </Card>
 
-          <Card className="border-[#f0ddbd] bg-[#fffbf3]">
-            <CardContent className="flex items-start gap-3 p-4">
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#f0ddbd] bg-[#fff5e4] text-warning">
-                <CircleAlert className="size-4" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold">Needs attention</h3>
-                  <Badge variant="warning">{openIssues} open</Badge>
-                </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                  {issues[0]?.title ?? "No open issues. Your agents are running cleanly."}
-                </p>
-                <Link
-                  href="/issues"
-                  className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-foreground hover:underline"
-                >
-                  Review issues <ChevronRight className="size-3" />
-                </Link>
-              </div>
-            </CardContent>
-          </Card>
+          <Suspense fallback={<NeedsAttentionCard loading title="Loading issue status…" />}>
+            <NeedsAttention issuesForCard={issuesForCard} />
+          </Suspense>
         </div>
       </div>
 

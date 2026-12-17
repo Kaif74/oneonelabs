@@ -1,6 +1,7 @@
 import { getServerAgent } from "@/lib/oneone-api-server";
 import { notFound } from "next/navigation";
 import { ConversationsView } from "@/components/conversations/conversations-view";
+import { deferOffscreenConversationTranscripts } from "@/lib/conversation-transcripts";
 import {
   listConversationsPage,
   parseConversationListFilters,
@@ -21,5 +22,5 @@ export default async function AgentConversationsPage({
     listConversationsPage(filters, agentId),
   ]);
   if (!agent) notFound();
-  return <ConversationsView page={page} filters={filters} agentId={agent.id} />;
+  return <ConversationsView page={deferOffscreenConversationTranscripts(page)} filters={filters} agentId={agent.id} />;
 }

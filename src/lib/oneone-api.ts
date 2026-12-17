@@ -2233,6 +2233,20 @@ export async function listConversations(agentId?: string): Promise<Conversation[
   return (await listConversationsPage(parseConversationListFilters({}), agentId, 100)).items;
 }
 
+export async function getConversationTranscript(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<TranscriptItem[]> {
+  const conversation = await request<ApiConversation>(
+    `/conversations/${encodeURIComponent(conversationId)}`,
+    { signal },
+  );
+  if (conversation.id !== conversationId) {
+    throw new ApiError("The requested conversation could not be verified", 502);
+  }
+  return conversation.transcript.map(mapTranscriptItem);
+}
+
 export async function listRecentConversations(limit: number, agentId?: string) {
   const query = new URLSearchParams({ limit: String(limit) });
   if (agentId) query.set("agent_id", agentId);

@@ -103,8 +103,11 @@ class SimulationTurn(_StrictRequest):
     tool_outcomes: list[ToolFixture] = Field(default_factory=list, max_length=MAX_OUTCOMES)
 
 
+SimulationSource = Annotated[SavedDraft | PublishedRelease, Field(discriminator="kind")]
+
+
 class SimulationRequest(_StrictRequest):
-    source: Annotated[SavedDraft | PublishedRelease, Field(discriminator="kind")]
+    source: SimulationSource
     turns: list[SimulationTurn] = Field(min_length=1, max_length=MAX_TURNS)
 
 

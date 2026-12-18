@@ -370,15 +370,15 @@ def _twilio_dial(
     status_url = f"{base}/api/v1/telephony/twilio/status"
     if call_id:
         status_url = f"{status_url}?{urlencode({'call_id': call_id})}"
-    payload: list[tuple[str, str]] = [
-        ("To", to_number),
-        ("From", number.number),
-        ("Url", voice_url),
-        ("StatusCallback", status_url),
-        ("StatusCallbackMethod", "POST"),
-    ]
-    for event in ("initiated", "ringing", "answered", "completed"):
-        payload.append(("StatusCallbackEvent", event))
+    # HTTPX expects a form mapping; list-valued fields become repeated keys.
+    payload = {
+        "To": to_number,
+        "From": number.number,
+        "Url": voice_url,
+        "StatusCallback": status_url,
+        "StatusCallbackMethod": "POST",
+        "StatusCallbackEvent": ["initiated", "ringing", "answered", "completed"],
+    }
     try:
         with _twilio_client() as client:
             response = client.post(

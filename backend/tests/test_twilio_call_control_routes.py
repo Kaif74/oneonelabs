@@ -6,6 +6,7 @@ is monkeypatched, and callback signatures are computed with the same helper the
 production code uses against a configured public base URL.
 """
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import select
 
@@ -307,6 +308,11 @@ def test_twilio_status_callback_dedup_and_absorption(
         headers=_sign(STATUS_URL, completed),
     )
     assert first.status_code == 204
+    report_path = "/api/v1/telephony/calls/call_status_route_test"
+    first_report = client.get(report_path).json()["voice_startup"]
+    assert first_report["state"] == "answered"
+    assert first_report["carrier_answered_at"]
+    assert first_report["voice_agent_ready_at"] is None
     repeat = client.post(
         "/api/v1/telephony/twilio/status",
         data=completed,
@@ -319,6 +325,7 @@ def test_twilio_status_callback_dedup_and_absorption(
         "/api/v1/telephony/twilio/status", data=late, headers=_sign(STATUS_URL, late)
     )
     assert late_response.status_code == 204
+    assert client.get(report_path).json()["voice_startup"] == first_report
 
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         call = session.get(Call, "call_status_route_test")
@@ -351,3 +358,58 @@ def test_twilio_status_callback_dedup_and_absorption(
         headers={"Content-Type": "application/json"},
     )
     assert not_form.status_code == 415
+
+
+
+@pytest.mark.parametrize("status", ["no-answer", "busy", "canceled"])
+def test_signed_nonconnection_and_replay_do_not_claim_voice_ready_or_release_twice(
+    client: TestClient, engine, monkeypatch, status
+) -> None:
+    _configure_public_base(monkeypatch)
+    _seed_verified_connection(engine)
+    sid = "CA_nonconnection"
+    call_id = "call_nonconnection"
+    reservation = "synthetic-reservation"
+    released = []
+    monkeypatch.setattr(
+        "app.outbound_calls.release_prepared_reservation_id",
+        lambda rid, workspace: released.append((rid, workspace)),
+    )
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        session.add(
+            Call(
+                id=call_id,
+                phone_number_id="pn_01",
+                direction="outbound",
+                status="in_progress",
+                outcome="Dialing",
+                provider_call_id=sid,
+                carrier_account_sid=ACCOUNT_SID,
+                voice_reservation_id=reservation,
+            )
+        )
+        session.commit()
+
+    report_path = f"/api/v1/telephony/calls/{call_id}"
+    callback = "/api/v1/telephony/twilio/status"
+    params = {"AccountSid": ACCOUNT_SID, "CallSid": sid, "CallStatus": status}
+    assert client.post(callback, data=params).status_code == 403
+    assert client.get(report_path).json()["voice_startup"]["state"] == "unobserved"
+    assert client.post(callback, data=params, headers=_sign(STATUS_URL, params)).status_code == 204
+    report = client.get(report_path).json()["voice_startup"]
+    assert report["state"] == "not_answered"
+    assert report["carrier_unanswered_at"]
+    assert report["carrier_answered_at"] is None
+    assert report["voice_agent_ready_at"] is None
+    assert client.post(callback, data=params, headers=_sign(STATUS_URL, params)).status_code == 204
+    assert released == [(reservation, DEMO_WORKSPACE_ID)]
+
+    contradictory = {**params, "CallStatus": "in-progress"}
+    assert client.post(
+        callback, data=contradictory, headers=_sign(STATUS_URL, contradictory)
+    ).status_code == 204
+    summary = client.get(report_path).json()
+    assert summary["status"] == "missed"
+    assert summary["voice_startup"] == report
+    listing = client.get("/api/v1/telephony/calls").json()["items"]
+    assert next(row for row in listing if row["id"] == call_id)["voice_startup"] == report

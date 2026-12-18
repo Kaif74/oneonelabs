@@ -979,3 +979,21 @@ to the faster `300`/`1000` values. Tune `ONEONE_SILERO_VAD_MIN_SILENCE_MS` (defa
 `ONEONE_SILERO_VAD_ENABLED=false` if needed. The turn logs report
 `turn retrieval`, `turn pre-llm`, `voice turn first delta`, and `voice tts first audio`
 so operators can see where latency is spent.
+
+### Reading Twilio AI startup in the call log
+
+The Twilio call log separates carrier connection from AI readiness. A
+signature-verified carrier status of `in-progress` or `completed`, or an
+authorized Media Stream start, is evidence that the carrier connected. A person,
+IVR, or voicemail may have answered. Only `audio.ready` from the authorized
+voice runtime proves the AI engine was ready. It does not prove the greeting
+played or that anyone heard the agent. Verified no-answer, busy and canceled
+outcomes are reported as not connected. Calls with no observation remain unknown,
+including historical rows; no backfill is inferred.
+
+The call API reports the same state and optional local observation timestamps
+under `voice_startup`. Media observations are saved during normal session
+finalization, not in the startup path. They may be absent while a call is active
+or if a process exits before finalizing. Duplicate receipts do not advance the
+first observation and late, contradictory events do not reopen a call. These
+fields do not change capacity, timeouts, retries, or hangup behavior.

@@ -185,6 +185,8 @@ export interface PhoneNumber {
 export type CallDirection = "inbound" | "outbound";
 export type CallStatus = "in_progress" | "completed" | "missed" | "voicemail" | "failed";
 
+export type TwilioVoiceStartupState = "unobserved" | "not_answered" | "answered" | "agent_ready";
+
 export interface PhoneCall {
   id: string;
   phoneNumberId: string;
@@ -202,6 +204,7 @@ export interface PhoneCall {
   summary: string;
   recordingUrl: string;
   conversationId: string | null;
+  voiceStartup?: TwilioVoiceStartupState;
   startedAt: string;
 }
 

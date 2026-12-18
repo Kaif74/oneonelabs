@@ -693,6 +693,13 @@ class CallTransferRead(BaseModel):
     updated_at: datetime | None = None
 
 
+class TwilioVoiceStartupRead(BaseModel):
+    state: Literal["unobserved", "not_answered", "answered", "agent_ready"]
+    carrier_answered_at: datetime | None
+    carrier_unanswered_at: datetime | None
+    voice_agent_ready_at: datetime | None
+
+
 class CallRead(BaseModel):
     id: str
     phone_number_id: str
@@ -712,6 +719,7 @@ class CallRead(BaseModel):
     conversation_id: str | None
     provider_call_id: str = ""
     carrier_request_state: str = "none"
+    voice_startup: TwilioVoiceStartupRead | None = None
     transfer: CallTransferRead | None = None
     started_at: datetime
     ended_at: datetime | None

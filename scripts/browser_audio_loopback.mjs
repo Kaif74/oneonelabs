@@ -5,7 +5,8 @@ import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, access } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -43,10 +44,10 @@ function bounded(promise, ms, label, signal) {
   });
 }
 
-function runControl() {
+function runControl(deadlineMs = RUN_DEADLINE_MS) {
   const controller = new AbortController();
   const timer = setTimeout(
-    () => controller.abort(new Error("Whole browser fixture deadline exceeded")), RUN_DEADLINE_MS,
+    () => controller.abort(new Error("Whole browser fixture deadline exceeded")), deadlineMs,
   );
   const signals = new Map(["SIGINT", "SIGTERM"].map((name) => [
     name, () => controller.abort(new Error(`Browser fixture interrupted by ${name}`)),
@@ -146,7 +147,7 @@ function makeFixtureServer(assets, WebSocketServer) {
   };
 }
 
-function chromeLaunch(binary, profile, port, noSandbox) {
+function chromeLaunch(binary, profile, port, noSandbox, extraFlags = []) {
   // Keep loader, temp, locale and home settings; do not pass arbitrary app
   // or cloud credential environment variables to the browser.
   const envKeys = new Set([
@@ -164,7 +165,7 @@ function chromeLaunch(binary, profile, port, noSandbox) {
     `--proxy-server=http://${host}:${port}`, "--proxy-bypass-list=127.0.0.1;localhost",
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
     "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-    `--user-data-dir=${profile}`, ...(noSandbox ? ["--no-sandbox"] : []), "about:blank",
+    `--user-data-dir=${profile}`, ...(noSandbox ? ["--no-sandbox"] : []), ...extraFlags, "about:blank",
   ], {
     stdio: ["ignore", "ignore", "pipe"],
     env,
@@ -274,7 +275,7 @@ async function poll(read, signal, timeout = 8_000) {
   throw new Error("The local browser fixture did not finish");
 }
 
-async function collect(devtools, port, signal) {
+async function collect(devtools, port, signal, resultTimeoutMs = 14_000) {
   const evaluate = async (expression) => {
     const result = await devtools.send("Runtime.evaluate", { expression, returnByValue: true });
     return result.result.value;
@@ -289,7 +290,7 @@ async function collect(devtools, port, signal) {
   for (const type of ["mousePressed", "mouseReleased"]) {
     await devtools.send("Input.dispatchMouseEvent", { type, ...position, button: "left", clickCount: 1 });
   }
-  return { browser: version.product, ...(await poll(() => evaluate("window.fixtureResult"), signal, 14_000)) };
+  return { browser: version.product, ...(await poll(() => evaluate("window.fixtureResult"), signal, resultTimeoutMs)) };
 }
 
 function verdict(result, network) {
@@ -386,8 +387,12 @@ async function main() {
   await run(binary, ts, WebSocketServer);
 }
 
-try {
-  await main();
-} catch (error) {
-  report("fail", { reason: error instanceof Error ? error.message : "Local browser fixture failed" });
+export { chromeLaunch, collect, connectDevtools, localPort, runControl, stopBrowser };
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    await main();
+  } catch (error) {
+    report("fail", { reason: error instanceof Error ? error.message : "Local browser fixture failed" });
+  }
 }

@@ -873,3 +873,45 @@ def test_real_httpx_local_header_error_sends_no_bytes_or_raw_diagnostic(monkeypa
     assert marker not in caplog.text
     assert connects == [("fixture.example.test", 80)]
     assert writes == []
+
+
+@pytest.mark.parametrize("has_more", [False, True])
+def test_stripe_first_page_summary_survives_authorized_api_and_export(
+    client, anonymous_client, monkeypatch, has_more,
+):
+    marker = "synthetic-stripe-readback-marker"
+    item = _create_integration(client, "stripe", {"secret_key": marker})
+    calls = []
+    _install_fake_http(monkeypatch, {
+        "https://api.stripe.com/v1/customers?limit=100": {
+            "data": [{"id": "synthetic-customer"}], "has_more": has_more,
+        },
+    }, calls)
+    path = f"/api/v1/integrations/{item['id']}"
+    suffix = " (more available)" if has_more else ""
+    expected = f"Stripe: 1 customers on the first page{suffix}"
+    sync = client.post(f"{path}/sync")
+    assert sync.status_code == 200
+    assert sync.json()["sync"]["summary"] == expected
+    assert sync.json()["integration"]["config"]["last_sync"]["summary"] == expected
+    assert marker not in sync.text
+
+    assert anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    ).status_code == 200
+    for reader in (client, anonymous_client):
+        stored = reader.get(f"{path}/sync")
+        assert stored.status_code == 200
+        assert stored.json()["sync"]["summary"] == expected
+        assert stored.json()["sync"]["counts"] == {"customers": 1}
+        listing = reader.get("/api/v1/integrations")
+        found = next(row for row in listing.json()["items"] if row["id"] == item["id"])
+        assert found["config"]["last_sync"]["summary"] == expected
+        assert marker not in stored.text and marker not in listing.text
+
+    export = client.get("/api/v1/data/export")
+    assert export.status_code == 200
+    exported = next(row for row in export.json()["integrations"] if row["id"] == item["id"])
+    assert exported["config"]["last_sync"]["summary"] == expected
+    assert marker not in export.text
+    assert len(calls) == 1

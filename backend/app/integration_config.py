@@ -60,7 +60,7 @@ _SAFE_SUMMARY_SHAPES = re.compile(
     r"|Salesforce: [0-9]+ contacts"
     r"|Zendesk: [0-9]+ tickets and [0-9]+ users"
     r"|Intercom: [0-9]+ contacts"
-    r"|Stripe: [0-9]+ customers(?: \(more available\))?"
+    r"|Stripe: [0-9]+ customers on the first page(?: \(more available\))?"
     r"|Notion: [0-9]+ pages and [0-9]+ users"
     r"|Health check succeeded in [0-9]+ ms"
 )

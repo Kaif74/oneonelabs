@@ -15,6 +15,7 @@ from sqlmodel import Session
 
 from app.audio import audio_available
 from app.core.config import Settings, get_settings
+from app.model_labels import preview_model_label
 from app.provider_connections import runtime_connection
 
 AUDIO_DISABLED = "audio_disabled"
@@ -65,14 +66,17 @@ def preview_readiness(
 
     llm_connection_id = llm.id if llm is not None else None
     speech_connection_id = speech.id if speech is not None else None
-    # The model that actually runs: the bound connection's model, else the
-    # installation default when it is enabled.
-    bound_model = llm.model if llm is not None else None
+    # Readiness describes configuration, not a successful model request.
+    bound_model = preview_model_label(llm.model) if llm is not None else None
     installation_model = (
-        (settings.llm_model or None)
+        preview_model_label(settings.llm_model, api_key=settings.llm_api_key)
         if settings.allow_installation_llm and settings.llm_configured
         else None
     )
+    # A bound failure must not be presented as an installation fallback.
+    effective_model = bound_model if llm is not None else installation_model
+    if llm_error:
+        effective_model = None
 
     if not settings.audio_enabled:
         return VoiceReadiness(
@@ -82,7 +86,7 @@ def preview_readiness(
             llm_connection_id,
             speech_connection_id,
             False,
-            bound_model or installation_model,
+            effective_model,
         )
 
     if llm_error:
@@ -119,7 +123,6 @@ def preview_readiness(
                 None,
             )
 
-    effective_model = bound_model or installation_model
     if speech_error:
         return VoiceReadiness(
             False,

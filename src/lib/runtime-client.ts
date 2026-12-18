@@ -94,6 +94,7 @@ export interface RuntimeReply {
   guardrails: RuntimeGuardrailEvent[];
   provider: RuntimeProvider;
   provider_error: string | null;
+  preview_requested_model?: string | null;
   took_ms: number;
   session_status: RuntimeSessionStatus;
   workflow_state: RuntimeWorkflowState;
@@ -205,7 +206,7 @@ export interface VoiceReadiness {
 export function getVoiceReadiness(agentId: string): Promise<VoiceReadiness> {
   return runtimeRequest<VoiceReadiness>(
     `/runtime/voice-readiness?agent_id=${encodeURIComponent(agentId)}`,
-    { method: "GET" }
+    { method: "GET", cache: "no-store" }
   );
 }
 

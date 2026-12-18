@@ -32,6 +32,7 @@ import {
 } from "@/lib/audio-client";
 import { causeText, closeHint, voiceCause, voiceEngineLabel, type VoiceCause } from "@/lib/preview-voice-diagnostics";
 import { recordPlaybackSummary } from "@/lib/voice-timeline";
+import { previewModelSetup, previewModelText, safePreviewModel, type PreviewModelSetup } from "@/lib/preview-model";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -120,7 +121,8 @@ export function AgentPreviewProvider({
     player?: "worklet" | "buffer" | "pending";
     deviceRate?: number;
   } | null>(null);
-  const [effectiveModel, setEffectiveModel] = React.useState(agent.llmModel);
+  const [modelSetup, setModelSetup] = React.useState<PreviewModelSetup>({ kind: "unchecked" });
+  const [requestedModel, setRequestedModel] = React.useState<string | null>(null);
   const [issue, setIssue] = React.useState<{ message: string; settings?: boolean; closeCode?: number } | null>(null);
   const [startupStep, setStartupStep] = React.useState<StartupStep>("runtime");
   const [audioNeedsGesture, setAudioNeedsGesture] = React.useState(false);
@@ -131,6 +133,7 @@ export function AgentPreviewProvider({
   const messageRef = React.useRef<HTMLInputElement | null>(null);
   const mutedRef = React.useRef(false);
   const stopSequenceRef = React.useRef(0);
+  const modelCheckRef = React.useRef(0);
 
   React.useEffect(() => {
     if (callState !== "live") return;
@@ -150,6 +153,26 @@ export function AgentPreviewProvider({
     const attempt = attemptRef.current;
     if (attempt) leaveAttempt(attempt);
   }, []);
+
+  async function checkModelSetup() {
+    const check = ++modelCheckRef.current;
+    setModelSetup({ kind: "checking" });
+    try {
+      const readiness = await getVoiceReadiness(agent.id);
+      if (check === modelCheckRef.current) setModelSetup(previewModelSetup(readiness));
+      return readiness;
+    } catch (error) {
+      if (check === modelCheckRef.current) setModelSetup({ kind: "failed" });
+      throw error;
+    }
+  }
+
+  React.useEffect(() => {
+    if (!open || !canStartPreview) return;
+    void checkModelSetup().catch(() => undefined);
+    // A later start or closed sheet must not display this older result.
+    return () => { modelCheckRef.current++; };
+  }, [open, canStartPreview, agent.id]);
 
   function clearStartupTimers(attempt: PreviewAttempt) {
     window.clearTimeout(attempt.startupTimer);
@@ -308,6 +331,9 @@ export function AgentPreviewProvider({
     setIssue(null);
     setAudioNeedsGesture(false);
     setVoiceEngine(null);
+    modelCheckRef.current++;
+    setModelSetup({ kind: "unchecked" });
+    setRequestedModel(null);
   }
 
   // A refreshed workspace role can revoke access without remounting this
@@ -456,6 +482,9 @@ export function AgentPreviewProvider({
           setIssue({ message: "The runtime returned an incomplete reply." });
           return;
         }
+        if (payload.session_id === id) {
+          setRequestedModel(safePreviewModel(payload.preview_requested_model));
+        }
         setMessages((current) => [
           ...current,
           {
@@ -586,6 +615,7 @@ export function AgentPreviewProvider({
     setSpeaking(false);
     setAudioNeedsGesture(false);
     setVoiceEngine(null);
+    setRequestedModel(null);
     setStaleAudio(false);
     mutedRef.current = false;
     setMuted(false);
@@ -597,6 +627,7 @@ export function AgentPreviewProvider({
     }, PREVIEW_SETUP_MS);
 
     try {
+      if (!attempt.audio) void checkModelSetup().catch(() => undefined);
       if (attempt.audio) {
         let player: PcmPlayer;
         try {
@@ -608,10 +639,9 @@ export function AgentPreviewProvider({
         attempt.player = player;
         activateOutput(attempt);
 
-        const readiness = await getVoiceReadiness(agent.id);
+        const readiness = await checkModelSetup();
         if (attemptRef.current !== attempt) return;
-        if (readiness.llm_model) setEffectiveModel(readiness.llm_model);
-        if (!readiness.ready) {
+        if (readiness.ready !== true) {
           const reason = voiceCause(readiness.code);
           failAttempt(attempt, reason ? causeText(reason) : "This draft is not ready for browser voice. Check its provider connections.", true);
           return;
@@ -719,8 +749,11 @@ export function AgentPreviewProvider({
     const attempt = attemptRef.current;
     if (!attempt || attempt.phase === "ending" || attempt.phase === "terminal") return;
     const canceled = attempt.phase === "opening";
-    if (canceled) disposeAttempt(attempt);
-    else beginManualEnd(attempt);
+    if (canceled) {
+      disposeAttempt(attempt);
+      modelCheckRef.current++;
+      setModelSetup((setup) => setup.kind === "checking" ? { kind: "unchecked" } : setup);
+    } else beginManualEnd(attempt);
     clearReply();
     setSpeaking(false);
     setStaleAudio(false);
@@ -927,11 +960,21 @@ export function AgentPreviewProvider({
                 </Button>
               </form>
             )}
-            <div className="border-t border-border px-5 py-3 text-xs text-muted-foreground">
-              {canStartPreview && audioMode && voiceEngine && (callState === "live" || callState === "ended")
-                ? `${callState === "ended" ? "Last preview: " : ""}Recognition: ${voiceEngine.stt} · Speech: ${voiceEngine.tts}${voiceEngine.sampleRate ? ` · ${voiceEngine.sampleRate / 1000} kHz playback` : ""}`
-                : `Configured text model: ${effectiveModel}`}
-            </div>
+            {canStartPreview && (
+              <section className="space-y-1 border-t border-border px-5 py-3 text-xs text-muted-foreground"
+                aria-label="Preview setup">
+                <p aria-live="polite" className="break-words">{previewModelText(modelSetup, requestedModel)}</p>
+                {audioMode && voiceEngine && (callState === "live" || callState === "ended") ? (
+                  <p>
+                    {callState === "ended" ? "Last preview voice" : "Active voice"}:
+                    {" Recognition: "}{voiceEngine.stt} · Speech: {voiceEngine.tts}
+                    {voiceEngine.sampleRate ? <> · {voiceEngine.sampleRate / 1000} kHz playback</> : null}
+                  </p>
+                ) : audioMode && modelSetup.kind === "checked" && !modelSetup.voiceReady ? (
+                  <p>Browser voice unavailable</p>
+                ) : null}
+              </section>
+            )}
           </div>
         </SheetContent>
       </Sheet>

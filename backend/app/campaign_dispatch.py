@@ -2787,8 +2787,8 @@ def cleanup_dispatch_records(
 ) -> dict[str, int]:
     """Remove expired request records and terminal job/attempt history.
 
-    Ambiguous attempts are retained until reconciled. Calls are never deleted by
-    campaign retention; only dispatch bookkeeping is removed.
+    Unresolved attempts and their jobs stay until reconciled. Calls are never
+    deleted by campaign retention; only dispatch bookkeeping is removed.
     """
 
     current = now or utcnow()
@@ -2807,6 +2807,7 @@ def cleanup_dispatch_records(
     record_cutoff = current - timedelta(days=max(1, record_days))
     counts = {"runs": 0, "jobs": 0, "attempts": 0}
 
+    begin_sqlite_write(session)
     stale_jobs = session.exec(
         select(CampaignDispatchJob).where(
             CampaignDispatchJob.status.in_(TERMINAL_JOB_STATUSES),
@@ -2819,22 +2820,49 @@ def cleanup_dispatch_records(
                     OutboundCampaign.status == "paused",
                 ).exists(),
             ),
+            # A carrier review can remain blocked even in a running campaign.
+            ~select(CampaignAttempt.id).where(
+                CampaignAttempt.workspace_id == CampaignDispatchJob.workspace_id,
+                CampaignAttempt.job_id == CampaignDispatchJob.id,
+                CampaignAttempt.status == ACCOUNT_CONFLICT_REVIEW,
+            ).exists(),
         )
+        .order_by(CampaignDispatchJob.id)
+        .with_for_update(skip_locked=True)
     ).all()
     job_ids = [job.id for job in stale_jobs]
     if job_ids:
-        attempts = session.exec(
-            select(CampaignAttempt).where(
-                CampaignAttempt.job_id.in_(job_ids),
-                CampaignAttempt.status.in_(TERMINAL_ATTEMPT_STATUSES),
-            )
+        # Callbacks and reconciliation may already be locking a child. Never
+        # wait on that child while holding its parent or delete the parent
+        # based on a stale child state. Limit both checks to the selected tenant
+        # jobs; FK key-share conflicts with the parent locks prevent new links.
+        child_ids = session.exec(
+            select(CampaignAttempt.id, CampaignAttempt.job_id)
+            .where(CampaignAttempt.job_id.in_(job_ids))
         ).all()
+        attempts = session.exec(
+            select(CampaignAttempt)
+            .where(CampaignAttempt.job_id.in_(job_ids))
+            .order_by(CampaignAttempt.id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        ).all()
+        locked_ids = {attempt.id for attempt in attempts}
+        kept_jobs = {child.job_id for child in child_ids if child.id not in locked_ids}
+        kept_jobs.update(
+            attempt.job_id for attempt in attempts
+            if attempt.status not in TERMINAL_ATTEMPT_STATUSES
+        )
         for attempt in attempts:
-            session.delete(attempt)
-        counts["attempts"] = len(attempts)
+            if attempt.job_id not in kept_jobs:
+                session.delete(attempt)
+                counts["attempts"] += 1
+        # Explicitly delete children before their non-cascading parent FK.
+        session.flush()
         for job in stale_jobs:
-            session.delete(job)
-        counts["jobs"] = len(stale_jobs)
+            if job.id not in kept_jobs:
+                session.delete(job)
+                counts["jobs"] += 1
         session.flush()
 
     stale_runs = session.exec(

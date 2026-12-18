@@ -703,8 +703,8 @@ workspace + campaign + action + key. A replay with the same request payload retu
 the stored response and `replayed=true`; a different payload returns `409`
 `idempotency_conflict`. Request rows are retained for
 `ONEONE_CAMPAIGN_REQUEST_RETENTION_DAYS` (default 7). Terminal job/attempt history is
-retained for `ONEONE_CAMPAIGN_RECORD_RETENTION_DAYS` (default 365); ambiguous attempts
-and their calls are retained until an operator resolves them.
+retained for `ONEONE_CAMPAIGN_RECORD_RETENTION_DAYS` (default 365); unresolved attempts, their dispatch jobs and their calls are kept until an operator
+resolves the review; record retention can then remove the dispatch bookkeeping.
 
 ### Capacity
 

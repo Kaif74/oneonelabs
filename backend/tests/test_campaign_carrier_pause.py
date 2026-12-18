@@ -12,7 +12,13 @@ from sqlmodel import Session, SQLModel, select
 
 from app import call_control, campaign_dispatch
 from app.call_control import apply_dial_accepted
-from app.campaign_dispatch import claim_job, pause_campaign, process_job, sync_attempt_for_call
+from app.campaign_dispatch import (
+    claim_job,
+    cleanup_dispatch_records,
+    pause_campaign,
+    process_job,
+    sync_attempt_for_call,
+)
 from app.carrier import (
     CarrierAccountRejectedError,
     CarrierAmbiguousError,
@@ -614,4 +620,55 @@ def test_late_rejection_conflict_does_not_steal_a_newer_in_flight_lease(
         json={"resolution": "cancelled", "note": "fixture"},
     )
     assert response.status_code == 409
+    assert len(posts) == 1
+
+
+def test_retention_keeps_unresolved_carrier_review_job_after_resume(
+    signed_client, sqlite_file_engine, mock_twilio, monkeypatch,
+):
+    client, send = signed_client
+    engine = sqlite_file_engine
+    replies, posts, _ = mock_twilio
+    first, second = _enqueue_signed_test_jobs(client, engine)
+    replies.append(httpx.Response(401, json={"code": 20003}))
+    assert _run(first, engine)["status"] == "blocked"
+    call_id = _carrier_call_from_form(posts[0])
+    assert send(call_id).status_code == 204
+    assert client.post(f"{PATH}/resume").json()["status"] == "running"
+    old_after_cutoff = FIXED_NOW + timedelta(days=5)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(CampaignDispatchJob, first)
+        job.updated_at = FIXED_NOW
+        attempt_id = job.attempt_id
+        assert job.status == "blocked"
+        assert session.get(CampaignAttempt, attempt_id).status == "review"
+        session.add(job)
+        session.commit()
+        counts = cleanup_dispatch_records(
+            session, now=old_after_cutoff, record_retention_days=1, request_retention_days=1000,
+        )
+        assert (counts["jobs"], counts["attempts"]) == (0, 0)
+        assert session.get(CampaignDispatchJob, first) is not None
+        assert session.get(CampaignAttempt, attempt_id).status == "review"
+
+    monkeypatch.setattr(campaign_dispatch, "utcnow", lambda: old_after_cutoff)
+    closed = client.post(
+        f"{PATH}/attempts/{attempt_id}/reconcile",
+        json={"resolution": "cancelled", "note": "reviewed fixture carrier receipt"},
+    )
+    assert closed.status_code == 200, closed.text
+    after_close_cutoff = old_after_cutoff + timedelta(days=2)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        before_cutoff = cleanup_dispatch_records(
+            session, now=old_after_cutoff, record_retention_days=1, request_retention_days=1000,
+        )
+        assert before_cutoff["jobs"] == 0
+        removed = cleanup_dispatch_records(
+            session, now=after_close_cutoff, record_retention_days=1, request_retention_days=1000,
+        )
+        assert (removed["jobs"], removed["attempts"]) == (1, 1)
+        assert session.get(CampaignDispatchJob, first) is None
+        assert session.get(CampaignAttempt, attempt_id) is None
+        assert session.get(Call, call_id).provider_call_id == FIRST_SID
+        assert session.get(CampaignDispatchJob, second).status == "queued"
     assert len(posts) == 1

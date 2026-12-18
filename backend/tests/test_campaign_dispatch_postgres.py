@@ -250,3 +250,76 @@ def test_concurrent_provider_holds_keep_first_reason_and_existing_call_state(cal
         assert pending.claim_token is None and pending.lease_expires_at is None
         assert session.get(CampaignDispatchJob, "job1").status == "accepted"
         assert session.get(CampaignDispatchJob, "job2").status == "accepted"
+
+
+def test_review_attempt_parent_survives_retention_then_closes(callback_postgres):
+    engine = callback_postgres
+    _seed_callbacks(engine, consent_hold=False)
+    with TenantSession(engine, workspace_id="ws") as session:
+        job = session.get(CampaignDispatchJob, "job1")
+        job.status = "blocked"
+        job.updated_at = NOW
+        attempt = session.get(CampaignAttempt, job.attempt_id)
+        attempt_id = attempt.id
+        attempt.call_id = "call1"
+        attempt.status = campaign_dispatch.ACCOUNT_CONFLICT_REVIEW
+        call = session.get(Call, "call1")
+        call.status = "failed"
+        call.carrier_request_state = campaign_dispatch.ACCOUNT_REJECTION_CONFLICT
+        call.provider_call_id = "CA" + "1" * 32
+        contact = session.get(CampaignContact, attempt.contact_id)
+        contact.status = "ambiguous"
+        session.add_all([job, attempt, call, contact])
+        session.commit()
+
+        aged = NOW + timedelta(days=5)
+        counts = campaign_dispatch.cleanup_dispatch_records(
+            session, now=aged, record_retention_days=1,
+        )
+        assert (counts["jobs"], counts["attempts"]) == (0, 0)
+        assert session.get(CampaignDispatchJob, "job1") is not None
+        result = campaign_dispatch.reconcile_attempt(
+            session, session.get(CampaignAttempt, attempt_id), resolution="cancelled", now=aged,
+        )
+        assert result["status"] == "cancelled"
+
+        counts = campaign_dispatch.cleanup_dispatch_records(
+            session, now=aged + timedelta(days=2), record_retention_days=1,
+        )
+        assert (counts["jobs"], counts["attempts"]) == (1, 1)
+        assert session.get(CampaignDispatchJob, "job1") is None
+        assert session.get(CampaignAttempt, attempt_id) is None
+        assert session.get(Call, "call1") is not None
+
+
+def test_retention_skips_parent_with_concurrently_locked_attempt(callback_postgres):
+    engine = callback_postgres
+    _seed_callbacks(engine, consent_hold=False)
+    with TenantSession(engine, workspace_id="ws") as session:
+        job = session.get(CampaignDispatchJob, "job1")
+        job.status = "blocked"
+        job.updated_at = NOW
+        attempt = session.get(CampaignAttempt, job.attempt_id)
+        attempt_id = attempt.id
+        attempt.status = "cancelled"
+        session.add_all([job, attempt])
+        session.commit()
+    aged = NOW + timedelta(days=5)
+
+    with TenantSession(engine, workspace_id="ws") as worker:
+        worker.get(CampaignAttempt, attempt_id, with_for_update=True)
+        with TenantSession(engine, workspace_id="ws") as sweep:
+            sweep.connection().exec_driver_sql("SET LOCAL lock_timeout = '600ms'")
+            counts = campaign_dispatch.cleanup_dispatch_records(
+                sweep, now=aged, record_retention_days=1,
+            )
+            assert (counts["jobs"], counts["attempts"]) == (0, 0)
+            assert sweep.get(CampaignDispatchJob, "job1") is not None
+        worker.rollback()
+
+    with TenantSession(engine, workspace_id="ws") as sweep:
+        counts = campaign_dispatch.cleanup_dispatch_records(
+            sweep, now=aged, record_retention_days=1,
+        )
+        assert (counts["jobs"], counts["attempts"]) == (1, 1)
+        assert sweep.get(Call, "call1") is not None

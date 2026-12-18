@@ -74,7 +74,7 @@ import type {
   WorkflowValidationIssue,
   WorkspaceAnalytics,
 } from "./types";
-import type { CampaignCsvMapping, CampaignCsvPreview } from "./campaign-csv-preview";
+import type { CampaignCsvConsent, CampaignCsvMapping, CampaignCsvPreview } from "./campaign-csv-preview";
 
 export const API_BASE = (
   typeof window === "undefined"
@@ -3148,6 +3148,26 @@ export async function previewCampaignContactsCsv(
     `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/preview`,
     { method: "POST", formData, timeoutMs: 60_000, signal }
   );
+}
+
+export type MappedCampaignCsvReceipt = CampaignContactImportResult & {
+  campaignConsent: CampaignCsvConsent;
+};
+
+export async function importMappedCampaignContactsCsv(
+  campaignId: string,
+  file: File,
+  mapping: CampaignCsvMapping,
+): Promise<MappedCampaignCsvReceipt> {
+  const formData = new FormData();
+  formData.append("file", file, "contacts.csv");
+  formData.append("mapping", JSON.stringify(mapping));
+  formData.append("confirm", "true");
+  const data = await request<ApiCampaignContactImportResult & { campaign_consent: CampaignCsvConsent }>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/mapped`,
+    { method: "POST", formData, timeoutMs: 60_000 },
+  );
+  return { ...mapCampaignContactImport(data), campaignConsent: data.campaign_consent };
 }
 
 export async function listCampaignContacts(

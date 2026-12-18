@@ -1,0 +1,179 @@
+"""Mapped CSV commit keeps the existing contact safety checks and legacy upload."""
+
+import json
+
+from fastapi.testclient import TestClient
+from starlette.formparsers import MultiPartParser
+
+from app.core.db import TenantSession
+from app.models import DoNotCallEntry
+from tests.conftest import ACME_WORKSPACE_ID
+from tests.test_campaign_csv_preflight import _state
+from tests.test_developer_api import bearer, create_key
+
+COLS = json.dumps({"phone": "Dial target", "name": "Display name"})
+CONTACTS = "/api/v1/campaigns/camp_mapped_fixture/contacts"
+PREVIEW = f"{CONTACTS}/import/preview"
+IMPORT = f"{CONTACTS}/import/mapped"
+CSV = (
+    b"phone,Dial target,Display name,Ignore\n"
+    b"2025550162,+1 (202) 555-0102,Fictional opt-out,sensitive-unmapped-marker\n"
+    b"2025550163,(202) 555-0103,Fictional already present,unused\n"
+    b'2025550164,202-555-0104,"Fictional\nrecipient",unused\n'
+    b"2025550165,2025550104,Fictional duplicate,unused\n"
+    b"2025550166,2.025550105e9,Fictional invalid,unused\n"
+    b"2025550167,2025550107,Fictional malformed,unused,extra\n"
+)
+
+
+def _prepare(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/campaigns",
+        json={
+            "id": "camp_mapped_fixture",
+            "name": "Synthetic mapped CSV",
+            "agent_id": "hotel-reservation-agent",
+            "consent_confirmed": True,
+            "consent_source": "Fictional approved list",
+        },
+    )
+    assert response.status_code == 201, response.text
+
+
+def _request(
+    client: TestClient,
+    route: str,
+    *,
+    confirm: str | None = None,
+    csv: bytes = CSV,
+    columns: str = COLS,
+    headers: dict[str, str] | None = None,
+):
+    data = {"mapping": columns}
+    if confirm is not None:
+        data["confirm"] = confirm
+    return client.post(
+        route, data=data, files={"file": ("fixture.csv", csv, "text/csv")}, headers=headers
+    )
+
+
+def test_mapped_import_checks_fresh_state_without_granting_consent_or_dispatching(
+    client: TestClient, engine, monkeypatch,
+) -> None:
+    _prepare(client)
+
+    def no_dispatch(*args, **kwargs):
+        raise AssertionError("Import must never enqueue or call a carrier")
+
+    monkeypatch.setattr("app.campaign_dispatch._publish", no_dispatch)
+    monkeypatch.setattr("app.campaign_dispatch.dial_prepared_call", no_dispatch)
+    original = _state(engine)
+    preview = _request(client, PREVIEW)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["legacy_import_matches_mapping"] is False
+    assert preview.json()["passes_contact_checks"] == 3
+    assert preview.json()["invalid_rows"] == 2
+    assert preview.json()["campaign_consent"] == "confirmed"
+    assert _state(engine) == original
+    assert _request(client, IMPORT).status_code == 422
+    assert _request(client, IMPORT, confirm="false").status_code == 422
+    assert _state(engine) == original
+
+    # The preview is not permission to re-use old DNC, consent or duplicate decisions.
+    assert client.post(
+        "/api/v1/campaigns/dnc",
+        json={"phone": "+1 (202) 555-0102", "reason": "Fictional opt-out"},
+    ).status_code == 201
+    assert client.post(
+        CONTACTS, json={"contacts": [{"phone": "2025550103", "name": "Preserve original name"}]},
+    ).status_code == 201
+    assert client.patch(CONTACTS.removesuffix("/contacts"), json={
+        "consent_confirmed": False,
+    }).status_code == 200
+    with TenantSession(engine, workspace_id=ACME_WORKSPACE_ID) as session:
+        session.add(DoNotCallEntry(phone="2025550104", reason="Other fictional workspace"))
+        session.commit()
+    existing = client.get(CONTACTS).json()["items"][0]
+    withdrawn = client.post(f"{CONTACTS}/{existing['id']}/consent", json={
+        "consent_confirmed": False,
+    })
+    assert withdrawn.status_code == 200, withdrawn.text
+    before = _state(engine)
+
+    response = _request(client, IMPORT, confirm="true")
+    assert response.status_code == 201, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "imported": 2, "skipped": 2, "invalid": 2, "dnc": 1, "total": 3,
+        "campaign_consent": "consent_withdrawn",
+    }
+    assert "sensitive-unmapped-marker" not in response.text
+    persisted = {
+        contact["phone"]: contact for contact in client.get(CONTACTS).json()["items"]
+    }
+    assert list(sorted(persisted)) == ["2025550102", "2025550103", "2025550104"]
+    assert persisted["2025550102"]["status"] == "dnc"
+    assert persisted["2025550103"]["name"] == "Preserve original name"
+    assert persisted["2025550104"]["name"] == "Fictional\nrecipient"
+    assert persisted["2025550104"]["status"] == "pending"
+    assert persisted["2025550102"]["consent_confirmed"] is None
+    assert persisted["2025550104"]["consent_confirmed"] is None
+    assert persisted["2025550103"] == withdrawn.json()
+    after = _state(engine)
+    for key in before.keys() - {"CampaignContact", "OutboundCampaign"}:
+        assert after[key] == before[key]
+    campaign = client.get(CONTACTS.removesuffix("/contacts")).json()
+    assert campaign["status"] == "draft"
+    assert campaign["consent_confirmed"] is False
+    assert campaign["start_date"] is None
+
+    repeated = _request(client, IMPORT, confirm="true")
+    assert repeated.status_code == 201, repeated.text
+    assert repeated.json()["imported"] == 0
+    assert repeated.json()["total"] == 3
+    # Legacy alias endpoint still supports its original form and response.
+    legacy = client.post(
+        f"{CONTACTS}/import",
+        files={"file": (
+            "legacy.csv", b"to_number,full_name\n2025550109,Legacy fixture\n", "text/csv"
+        )},
+    )
+    assert legacy.status_code == 201, legacy.text
+    assert legacy.json() == {"imported": 1, "skipped": 0, "invalid": 0, "dnc": 0, "total": 4}
+
+
+def test_mapped_import_rejects_bad_mapping_credentials_and_other_workspaces(
+    client: TestClient, viewer_client: TestClient, engine,
+) -> None:
+    _prepare(client)
+    legacy = create_key(client, key_type="role", role="admin", name="Fixture legacy key")
+    scoped = create_key(
+        client, key_type="scoped", scopes=["campaigns:write"], name="Fixture scoped key"
+    )
+    initial = _state(engine)
+    for actor, headers in [
+        (viewer_client, None),
+        (client, bearer(legacy["secret"])),
+        (client, bearer(scoped["secret"])),
+    ]:
+        rejected = _request(actor, IMPORT, confirm="true", headers=headers)
+        assert rejected.status_code == 403, rejected.text
+    invalid = _request(client, IMPORT, confirm="true", columns='{"phone":"unknown private column"}')
+    assert invalid.status_code == 422
+    assert "unknown private column" not in invalid.text
+    assert _state(engine) == initial
+    assert client.post(
+        "/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID}
+    ).status_code == 200
+    assert _request(client, IMPORT, confirm="true").status_code == 404
+    assert _state(engine) == initial
+
+
+def test_mapped_import_body_is_bounded_before_multipart_parsing(client: TestClient, monkeypatch):
+    def reject_parse(*args, **kwargs):
+        raise AssertionError("Oversized upload reached the multipart reader")
+
+    monkeypatch.setattr(MultiPartParser, "parse", reject_parse)
+    response = _request(client, IMPORT, confirm="true", csv=b"a" * 2_000_000)
+    assert response.status_code == 413, response.text
+    assert response.headers["cache-control"] == "no-store"

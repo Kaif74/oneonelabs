@@ -13,6 +13,7 @@ from pathlib import Path
 
 import anyio
 import httpx
+
 from tests.test_byok import AGENT, BASE, ORIGIN, create_connection, start, ticket
 
 _GREETING = "Welcome to the fictional help desk."

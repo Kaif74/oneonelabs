@@ -16,8 +16,9 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Sequence
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import partial
 from typing import Protocol
 from urllib.parse import urlencode
@@ -25,6 +26,7 @@ from urllib.parse import urlencode
 from anyio import CancelScope
 from fastapi import WebSocket
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app import telemetry, voice_metrics, voice_playback_metrics
 from app.core.config import get_settings
@@ -54,6 +56,52 @@ class _RecognitionFailure(RuntimeError):
 
 class _SynthesisFailure(RuntimeError):
     """The receive loop observed a synthesis-side failure."""
+
+
+class _FailureStage(StrEnum):
+    BROWSER_RECEIVE = "browser.receive"
+    BROWSER_PCM = "browser.pcm"
+    BROWSER_CONTROL = "browser.control"
+    PROVIDER_RESOLVE = "provider.resolve"
+    STT_CONNECT = "stt.connect"
+    STT_READ = "stt.read"
+    STT_WRITE = "stt.write"
+    STT_KEEPALIVE = "stt.keepalive"
+    TTS_CONNECT = "tts.connect"
+    TTS_READ = "tts.read"
+    TTS_WRITE = "tts.write"
+    GREETING_SPEAK = "greeting.speak"
+    GREETING_FLUSH = "greeting.flush"
+    SESSION = "session"
+
+
+@dataclass(frozen=True)
+class _SessionFailure:
+    stage: _FailureStage
+    category: str
+    provider_close_code: int | None = None
+
+
+def _failure_details(stage: _FailureStage, exc: Exception) -> _SessionFailure:
+    # Never format the exception. Provider reason strings and HTTP responses
+    # can contain customer data; only fixed categories and a close number pass.
+    if isinstance(exc, ConnectionClosed):
+        upstream = stage.value.startswith(("stt.", "tts.", "greeting."))
+        code = exc.rcvd.code if upstream and exc.rcvd is not None else None
+        return _SessionFailure(
+            stage,
+            "socket_closed",
+            int(code) if isinstance(code, int) and 1000 <= code <= 4999 else None,
+        )
+    if isinstance(exc, InvalidStatus):
+        return _SessionFailure(stage, "handshake_rejected")
+    if isinstance(exc, TimeoutError):
+        return _SessionFailure(stage, "timeout")
+    if isinstance(exc, ValueError):
+        return _SessionFailure(stage, "invalid_data")
+    if isinstance(exc, OSError):
+        return _SessionFailure(stage, "io_error")
+    return _SessionFailure(stage, "unexpected")
 
 
 #: Terminal outcome -> counter suffix and structured event suffix. Exactly one
@@ -501,9 +549,41 @@ async def stream_deepgram(
         else settings.voice_worker_idle_timeout_seconds
     )
 
-    async def send_provider(socket, message):
-        async with asyncio.timeout(5):
-            await socket.send(message)
+    first_failure: _SessionFailure | None = None
+
+    def remember_failure(failure: _SessionFailure) -> None:
+        nonlocal first_failure
+        # Capture at the failing operation, not when iterating the unordered
+        # set of completed tasks or when cancelled siblings unwind.
+        if first_failure is None:
+            first_failure = failure
+
+    @contextmanager
+    def observe_failure(stage: _FailureStage):
+        try:
+            yield
+        except (TurnCancelled, VoiceOwnershipLost):
+            raise
+        except Exception as exc:
+            remember_failure(_failure_details(stage, exc))
+            raise
+
+    async def send_provider(socket, message, stage: _FailureStage):
+        with observe_failure(stage):
+            async with asyncio.timeout(5):
+                await socket.send(message)
+
+    async def provider_messages(socket, stage: _FailureStage):
+        with observe_failure(stage):
+            async for message in socket:
+                yield message
+
+    def provider_event(raw, stage: _FailureStage):
+        with observe_failure(stage):
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                raise ValueError("Provider control frame must be an object")
+            return event
 
     async def check_provider_access():
         if guard is not None:
@@ -662,22 +742,24 @@ async def stream_deepgram(
         }
     )
     try:
-        address = await asyncio.to_thread(public_address, "api.deepgram.com")
+        with observe_failure(_FailureStage.PROVIDER_RESOLVE):
+            address = await asyncio.to_thread(public_address, "api.deepgram.com")
         async with AsyncExitStack() as sockets:
 
-            def open_socket(url):
-                return sockets.enter_async_context(
-                    connect(
-                        url,
-                        additional_headers=headers,
-                        open_timeout=10,
-                        max_size=128_000,
-                        max_queue=8,
-                        proxy=None,
-                        host=address,
-                        compression=None,
+            async def open_socket(url, stage: _FailureStage):
+                with observe_failure(stage):
+                    return await sockets.enter_async_context(
+                        connect(
+                            url,
+                            additional_headers=headers,
+                            open_timeout=10,
+                            max_size=128_000,
+                            max_queue=8,
+                            proxy=None,
+                            host=address,
+                            compression=None,
+                        )
                     )
-                )
 
             # STT and TTS sockets open in parallel, so this is an STT-first proxy
             # for the combined connect stage (spec lists it under the shared open).
@@ -689,8 +771,8 @@ async def stream_deepgram(
                 execution_mode=execution_mode,
             ):
                 async with asyncio.TaskGroup() as setup:
-                    recognition = setup.create_task(open_socket(stt_url))
-                    synthesis = setup.create_task(open_socket(tts_url))
+                    recognition = setup.create_task(open_socket(stt_url, _FailureStage.STT_CONNECT))
+                    synthesis = setup.create_task(open_socket(tts_url, _FailureStage.TTS_CONNECT))
                     session_data = setup.create_task(
                         asyncio.to_thread(load_payload, engine, session_id, workspace_id)
                     )
@@ -739,7 +821,7 @@ async def stream_deepgram(
                 if terminal_reply.is_set():
                     audio_drained.set()
 
-            async def flush_tts(*, terminal=False):
+            async def flush_tts(*, terminal=False, stage: _FailureStage = _FailureStage.TTS_WRITE):
                 nonlocal pending_flushes, unflushed_tts
                 if unflushed_tts and aura:
                     while aura_flushes:
@@ -754,7 +836,7 @@ async def stream_deepgram(
                 if unflushed_tts:
                     unflushed_tts = False
                     pending_flushes += 1
-                    await send_provider(tts, json.dumps({"type": "Flush"}))
+                    await send_provider(tts, json.dumps({"type": "Flush"}), stage)
                 elif pending_flushes == 0:
                     await announce_audio_completed()
                 if terminal:
@@ -823,7 +905,7 @@ async def stream_deepgram(
                 event["generation"] = reply_generation
                 await emit(event)
                 if synthesizing:
-                    await send_provider(tts, json.dumps(interrupt_message))
+                    await send_provider(tts, json.dumps(interrupt_message), _FailureStage.TTS_WRITE)
                 if source is not None:
                     voice_metrics.increment(
                         "voice.interruptions",
@@ -907,25 +989,29 @@ async def stream_deepgram(
                 audio_bytes = 0
                 flux_pcm = bytearray()
                 while True:
-                    message = await asyncio.wait_for(io.receive(), timeout=receive_timeout)
+                    with observe_failure(_FailureStage.BROWSER_RECEIVE):
+                        message = await asyncio.wait_for(io.receive(), timeout=receive_timeout)
                     if message["type"] == "websocket.disconnect":
                         close_reason = "disconnected"
                         return
                     if message.get("bytes") is not None:
                         audio = message["bytes"]
-                        if not audio or len(audio) % 2 or len(audio) > 32_000:
-                            raise ValueError("Invalid PCM frame")
-                        audio_bytes += len(audio)
-                        if audio_bytes > 32_000 * (time.monotonic() - transport_started + 2):
-                            raise ValueError("Audio frames exceed real-time input rate")
+                        with observe_failure(_FailureStage.BROWSER_PCM):
+                            if not audio or len(audio) % 2 or len(audio) > 32_000:
+                                raise ValueError("Invalid PCM frame")
+                            audio_bytes += len(audio)
+                            if audio_bytes > 32_000 * (time.monotonic() - transport_started + 2):
+                                raise ValueError("Audio frames exceed real-time input rate")
                         await check_provider_access()
                         if flux_stt:
                             flux_pcm.extend(audio)
                             while len(flux_pcm) >= 2560:  # 80 ms of 16 kHz mono PCM16.
-                                await send_provider(stt, bytes(flux_pcm[:2560]))
+                                await send_provider(
+                                    stt, bytes(flux_pcm[:2560]), _FailureStage.STT_WRITE
+                                )
                                 del flux_pcm[:2560]
                         else:
-                            await send_provider(stt, audio)
+                            await send_provider(stt, audio, _FailureStage.STT_WRITE)
                         if gate is not None:
                             transition = await asyncio.to_thread(gate.push, audio)
                             if transition == "start":
@@ -934,14 +1020,17 @@ async def stream_deepgram(
                                 # Local Silero end-of-speech: force the final
                                 # transcript now instead of waiting for
                                 # Deepgram's slower fallback endpointing.
-                                await send_provider(stt, json.dumps({"type": "Finalize"}))
+                                await send_provider(
+                                    stt, json.dumps({"type": "Finalize"}), _FailureStage.STT_WRITE
+                                )
                         continue
-                    raw = message.get("text") or ""
-                    if len(raw) > 16_000:
-                        raise ValueError("Control frame too large")
-                    command = json.loads(raw)
-                    if not isinstance(command, dict):
-                        raise ValueError("Control frame must be an object")
+                    with observe_failure(_FailureStage.BROWSER_CONTROL):
+                        raw = message.get("text") or ""
+                        if len(raw) > 16_000:
+                            raise ValueError("Control frame too large")
+                        command = json.loads(raw)
+                        if not isinstance(command, dict):
+                            raise ValueError("Control frame must be an object")
                     kind = command.get("type")
                     if kind == "end":
                         close_reason = "ended"
@@ -980,8 +1069,9 @@ async def stream_deepgram(
                                 )
                     elif kind == "user_message":
                         text = command.get("text", "")
-                        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
-                            raise ValueError("Invalid caller text")
+                        with observe_failure(_FailureStage.BROWSER_CONTROL):
+                            if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
+                                raise ValueError("Invalid caller text")
                         await interrupt(source="user_message")
                         turns.admit(text, new_utterance=True)
 
@@ -1035,8 +1125,8 @@ async def stream_deepgram(
                     previous_words.clear()
                     interim_barge_in = False
 
-                async for raw in stt:
-                    event = json.loads(raw)
+                async for raw in provider_messages(stt, _FailureStage.STT_READ):
+                    event = provider_event(raw, _FailureStage.STT_READ)
                     kind = event.get("type")
                     if flux_stt:
                         if kind in {"Error", "FatalError"}:
@@ -1047,6 +1137,9 @@ async def stream_deepgram(
                                 **metric_labels,
                             )
                             provider_failure = True
+                            remember_failure(
+                                _SessionFailure(_FailureStage.STT_READ, "provider_error")
+                            )
                             raise _RecognitionFailure("Speech recognition failed")
                         if kind == "TurnInfo":
                             text = event.get("transcript")
@@ -1133,15 +1226,17 @@ async def stream_deepgram(
                             **metric_labels,
                         )
                         provider_failure = True
+                        remember_failure(_SessionFailure(_FailureStage.STT_READ, "provider_error"))
                         raise _RecognitionFailure("Speech recognition failed")
                 provider_failure = True
+                remember_failure(_SessionFailure(_FailureStage.STT_READ, "stream_ended"))
                 raise _RecognitionFailure("Speech recognition disconnected")
 
             async def receive_tts():
                 nonlocal suppress_audio, speaking, pending_flushes, unflushed_tts
                 nonlocal provider_failure
                 partial_sample = b""
-                async for raw in tts:
+                async for raw in provider_messages(tts, _FailureStage.TTS_READ):
                     if isinstance(raw, bytes):
                         if not suppress_audio and not terminal_playback_stopped:
                             # WebSocket messages can split a little-endian PCM16 sample.
@@ -1192,7 +1287,7 @@ async def stream_deepgram(
                             for offset in range(0, len(raw), 32_000):
                                 await send_audio(raw[offset : offset + 32_000])
                         continue
-                    event = json.loads(raw)
+                    event = provider_event(raw, _FailureStage.TTS_READ)
                     kind = event.get("type")
                     if (
                         kind == "SpeechStarted"
@@ -1241,6 +1336,7 @@ async def stream_deepgram(
                             **metric_labels,
                         )
                         provider_failure = True
+                        remember_failure(_SessionFailure(_FailureStage.TTS_READ, "provider_error"))
                         raise _SynthesisFailure("Speech synthesis failed")
                     elif kind == "Warning" and aura and "flush" in raw.lower():
                         voice_metrics.increment(
@@ -1250,8 +1346,10 @@ async def stream_deepgram(
                             **metric_labels,
                         )
                         provider_failure = True
+                        remember_failure(_SessionFailure(_FailureStage.TTS_READ, "provider_error"))
                         raise _SynthesisFailure("Speech synthesis flush rejected")
                 provider_failure = True
+                remember_failure(_SessionFailure(_FailureStage.TTS_READ, "stream_ended"))
                 raise _SynthesisFailure("Speech synthesis disconnected")
 
             async def run_turn_body(text):
@@ -1297,7 +1395,11 @@ async def stream_deepgram(
                         if current_reply is not None and current_reply.tts_request_at is None:
                             # First ``Speak`` marks the synthesis request boundary.
                             current_reply.tts_request_at = time.monotonic()
-                        await send_provider(tts, json.dumps({"type": "Speak", "text": piece}))
+                        await send_provider(
+                            tts,
+                            json.dumps({"type": "Speak", "text": piece}),
+                            _FailureStage.TTS_WRITE,
+                        )
 
                 await emit({
                     "type": "transcript.user", "text": text, "final": True, "turn_id": turn_id,
@@ -1495,7 +1597,9 @@ async def stream_deepgram(
             async def keepalive():
                 while True:
                     await asyncio.sleep(5)
-                    await send_provider(stt, json.dumps({"type": "KeepAlive"}))
+                    await send_provider(
+                        stt, json.dumps({"type": "KeepAlive"}), _FailureStage.STT_KEEPALIVE
+                    )
 
             async def finish_terminal_reply():
                 nonlocal close_reason
@@ -1552,8 +1656,12 @@ async def stream_deepgram(
                 begin_reply("greeting")
                 note_spoken(greeting)
                 unflushed_tts = True
-                await send_provider(tts, json.dumps({"type": "Speak", "text": greeting}))
-                await flush_tts()
+                await send_provider(
+                    tts,
+                    json.dumps({"type": "Speak", "text": greeting}),
+                    _FailureStage.GREETING_SPEAK,
+                )
+                await flush_tts(stage=_FailureStage.GREETING_FLUSH)
             tasks = [
                 asyncio.create_task(f())
                 for f in (
@@ -1590,7 +1698,16 @@ async def stream_deepgram(
         else:
             code = "speech_connection_failed"
             detail = "Voice connection failed; check the assigned providers"
-        logger.warning("Speech session failed: %s", code)
+        failure = first_failure or _failure_details(_FailureStage.SESSION, exc)
+        provider_close = (
+            f" provider_close_code={failure.provider_close_code}"
+            if failure.provider_close_code is not None
+            else ""
+        )
+        logger.warning(
+            "Speech session failed: %s stage=%s category=%s%s",
+            code, failure.stage, failure.category, provider_close,
+        )
         try:
             await emit({"type": "error", "code": code, "detail": detail})
         except Exception:

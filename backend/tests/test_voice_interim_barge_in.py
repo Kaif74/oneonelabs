@@ -17,6 +17,7 @@ def provider_http(monkeypatch):
     """Pin provider host resolution so endpoint validation is deterministic."""
 
     monkeypatch.setattr("app.provider_connections.public_address", lambda _: "93.184.216.34")
+    monkeypatch.setattr("app.deepgram_audio.public_address", lambda _: "93.184.216.34")
     return []
 
 

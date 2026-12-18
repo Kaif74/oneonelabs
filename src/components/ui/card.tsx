@@ -14,7 +14,7 @@ export function CardHeader({ className, ...props }: React.HTMLAttributes<HTMLDiv
   return <div className={cn("flex items-start justify-between gap-4 p-5", className)} {...props} />;
 }
 
-export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+export function CardTitle({ className, ...props }: React.ComponentPropsWithRef<"h3">) {
   return (
     <h3
       className={cn("text-[13px] font-semibold tracking-[-0.01em] text-foreground", className)}

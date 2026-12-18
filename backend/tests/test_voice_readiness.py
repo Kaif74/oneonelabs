@@ -290,3 +290,38 @@ def test_preview_model_labels_do_not_render_urls_or_credentials():
     assert preview_model_label("https://provider.invalid/model") is None
     assert preview_model_label("sk-fictional-key-xyz") is None
     assert preview_model_label("arbitrary-credential", api_key="arbitrary-credential") is None
+
+
+def test_bound_model_label_excludes_own_custom_credential_or_unreadable_ciphertext(
+    client, engine, provider_http,
+):
+    credential = "SyntheticCustomWorkspaceMarker42"
+    llm = create_connection(client, key=credential)
+    speech = create_connection(client, "speech")
+    _bind(client, llm=llm["id"], speech=speech["id"])
+    path = f"/api/v1/runtime/voice-readiness?agent_id={AGENT}"
+
+    def read():
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert credential not in response.text
+        payload = response.json()
+        assert payload["ready"] is True and payload["code"] is None
+        return payload
+
+    assert read()["llm_model"] == "test-model"
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, llm["id"])
+        assert record is not None
+        record.model = "lab/" + credential
+        session.commit()
+    assert read()["llm_model"] is None
+
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, llm["id"])
+        assert record is not None
+        record.model = "lab/other-model"
+        record.credentials_encrypted = "unreadable-synthetic-ciphertext"
+        session.commit()
+    assert read()["llm_model"] is None

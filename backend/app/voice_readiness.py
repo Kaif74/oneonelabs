@@ -16,7 +16,9 @@ from sqlmodel import Session
 from app.audio import audio_available
 from app.core.config import Settings, get_settings
 from app.model_labels import preview_model_label
+from app.models import ProviderConnection
 from app.provider_connections import runtime_connection
+from app.security import decrypt_secret
 
 AUDIO_DISABLED = "audio_disabled"
 LLM_MISSING = "llm_missing"
@@ -50,6 +52,19 @@ def _resolve(session: Session, agent_id: str, kind: str):
         return None, str(exc) or "unavailable"
 
 
+def _bound_model_label(connection: ProviderConnection | None) -> str | None:
+    if connection is None:
+        return None
+    # A custom provider credential pasted into the adjacent model field can
+    # look like a valid model ID. Check locally and fail closed for the display
+    # only; this must not add a health request or change readiness gating.
+    try:
+        api_key = decrypt_secret(connection.credentials_encrypted)
+    except RuntimeError:
+        return None
+    return preview_model_label(connection.model, api_key=api_key) if api_key else None
+
+
 def preview_readiness(
     session: Session,
     agent_id: str,
@@ -67,7 +82,7 @@ def preview_readiness(
     llm_connection_id = llm.id if llm is not None else None
     speech_connection_id = speech.id if speech is not None else None
     # Readiness describes configuration, not a successful model request.
-    bound_model = preview_model_label(llm.model) if llm is not None else None
+    bound_model = _bound_model_label(llm)
     installation_model = (
         preview_model_label(settings.llm_model, api_key=settings.llm_api_key)
         if settings.allow_installation_llm and settings.llm_configured

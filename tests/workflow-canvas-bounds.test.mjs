@@ -9,7 +9,18 @@ new Function("exports", ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
 ).outputText)(exports);
 
-const { getRenderableWorkflowNodes, getWorkflowCanvasBounds, WORKFLOW_NODE_WIDTH, WORKFLOW_NODE_HEIGHT } = exports;
+const {
+  getRenderableWorkflowNodes,
+  getWorkflowCanvasBounds,
+  getWorkflowCanvasLayout,
+  getWorkflowFitZoom,
+  getWorkflowGraphBounds,
+  getWorkflowScrollForCenter,
+  getWorkflowViewCenter,
+  getWorkflowZoomStep,
+  WORKFLOW_NODE_WIDTH,
+  WORKFLOW_NODE_HEIGHT,
+} = exports;
 const fixture = (count) => Array.from({ length: count }, (_, i) => ({
   x: 36 + (i % 6) * 235, y: 40 + Math.floor(i / 6) * 112,
 }));
@@ -63,4 +74,65 @@ test("extreme imported coordinates use nearby paint positions without mutating t
   assert.deepEqual(getWorkflowCanvasBounds(shown), { minX: 0, minY: 0, width: 1480, height: 660 });
   assert.equal(extreme.x, -50_000_000);
   assert.equal(extreme.y, 50_000_000);
+});
+
+
+test("fit ignores the minimum workspace, avoiding an unnecessary zoom-out for a small graph", () => {
+  const viewport = { width: 360, height: 660 };
+  const nodes = [{ x: 1200, y: 880 }];
+  const graph = getWorkflowGraphBounds(nodes);
+  assert.deepEqual(graph, { minX: 1176, minY: 856, width: 248, height: 162 });
+  assert.ok(getWorkflowFitZoom(getWorkflowCanvasBounds(nodes), viewport) < 1);
+  assert.equal(getWorkflowFitZoom(graph, viewport), 1);
+  const layout = getWorkflowCanvasLayout(graph, viewport, 1);
+  assert.equal(layout.offsetX, 56);
+  assert.equal(layout.offsetY, 249);
+  assert.equal(layout.width, viewport.width);
+  assert.equal(layout.height, viewport.height);
+});
+
+test("mobile fit includes every card across large or negative coordinates", () => {
+  const ordinary = fixture(240);
+  const nodes = [...ordinary, { x: -2400, y: -1375 }, { x: 5000, y: 8200 }];
+  const bounds = getWorkflowGraphBounds(nodes);
+  for (const viewport of [{ width: 343, height: 660 }, { width: 970, height: 660 }]) {
+    const zoom = getWorkflowFitZoom(bounds, viewport);
+    const layout = getWorkflowCanvasLayout(bounds, viewport, zoom);
+    assert.equal(layout.width, viewport.width);
+    assert.equal(layout.height, viewport.height);
+    for (const { x, y } of nodes) {
+      const left = (x - bounds.minX) * zoom + layout.offsetX;
+      const top = (y - bounds.minY) * zoom + layout.offsetY;
+      assert.ok(left >= 16 && top >= 16);
+      assert.ok(left + WORKFLOW_NODE_WIDTH * zoom <= viewport.width - 16);
+      assert.ok(top + WORKFLOW_NODE_HEIGHT * zoom <= viewport.height - 16);
+    }
+  }
+});
+
+test("extreme sparse graphs can fit below the manual limit and zoom back in", () => {
+  const nodes = [{ x: -90_000, y: -90_000 }, { x: 90_000, y: 90_000 }];
+  const fit = getWorkflowFitZoom(getWorkflowGraphBounds(nodes), { width: 320, height: 660 });
+  assert.ok(fit > 0 && fit < 0.01);
+  assert.equal(getWorkflowZoomStep(fit, -1, fit), fit);
+  assert.equal(getWorkflowZoomStep(fit, 1, fit), fit * 1.25);
+  assert.equal(getWorkflowZoomStep(0.25, -1, 0.5), 0.25);
+  assert.equal(getWorkflowZoomStep(1.9, 1, 0.5), 2);
+});
+
+test("zoom keeps the visible world center across a shifted origin", () => {
+  const nodes = [{ x: -900, y: -120 }, { x: 2000, y: 1800 }];
+  const viewport = { width: 800, height: 660 };
+  const workspace = getWorkflowCanvasBounds(nodes);
+  const start = getWorkflowCanvasLayout(workspace, viewport, 1);
+  const center = getWorkflowViewCenter(start, viewport, { x: 1000, y: 550 });
+  const next = getWorkflowCanvasLayout(workspace, viewport, 1.25);
+  const scroll = getWorkflowScrollForCenter(center, next, viewport);
+  assert.deepEqual(getWorkflowViewCenter(next, viewport, scroll), center);
+  assert.deepEqual(getWorkflowScrollForCenter({ x: -9999, y: -9999 }, next, viewport), { x: 0, y: 0 });
+});
+
+test("empty or not measured fit returns the default workspace and zoom", () => {
+  assert.deepEqual(getWorkflowGraphBounds([]), getWorkflowCanvasBounds([]));
+  assert.equal(getWorkflowFitZoom(getWorkflowGraphBounds([]), { width: 0, height: 0 }), 1);
 });

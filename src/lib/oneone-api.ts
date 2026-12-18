@@ -3138,12 +3138,14 @@ export async function previewCampaignContactsCsv(
   campaignId: string,
   file: File,
   mapping: CampaignCsvMapping,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { requestReceipt?: boolean } = {},
 ): Promise<CampaignCsvPreview> {
   const formData = new FormData();
   // The endpoint does not use the original filename. Avoid sending that metadata.
   formData.append("file", file, "contacts.csv");
   formData.append("mapping", JSON.stringify(mapping));
+  if (options.requestReceipt) formData.append("review", "true");
   return request<CampaignCsvPreview>(
     `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/preview`,
     { method: "POST", formData, timeoutMs: 60_000, signal }
@@ -3158,11 +3160,13 @@ export async function importMappedCampaignContactsCsv(
   campaignId: string,
   file: File,
   mapping: CampaignCsvMapping,
+  reviewReceipt: string,
 ): Promise<MappedCampaignCsvReceipt> {
   const formData = new FormData();
   formData.append("file", file, "contacts.csv");
   formData.append("mapping", JSON.stringify(mapping));
   formData.append("confirm", "true");
+  formData.append("review_receipt", reviewReceipt);
   const data = await request<ApiCampaignContactImportResult & { campaign_consent: CampaignCsvConsent }>(
     `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/mapped`,
     { method: "POST", formData, timeoutMs: 60_000 },

@@ -3,11 +3,15 @@
 import json
 
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 from starlette.formparsers import MultiPartParser
 
+from app.auth import hash_password
+from app.campaign_csv_review import CSV_REVIEW_TTL_SECONDS
 from app.core.db import TenantSession
-from app.models import DoNotCallEntry
-from tests.conftest import ACME_WORKSPACE_ID
+from app.models import DoNotCallEntry, User, WorkspaceMember
+from app.seed import DEMO_WORKSPACE_ID
+from tests.conftest import ACME_WORKSPACE_ID, OWNER_EMAIL, TEST_PASSWORD
 from tests.test_campaign_csv_preflight import _state
 from tests.test_developer_api import bearer, create_key
 
@@ -45,6 +49,8 @@ def _request(
     route: str,
     *,
     confirm: str | None = None,
+    receipt: str | None = None,
+    review: bool = False,
     csv: bytes = CSV,
     columns: str = COLS,
     headers: dict[str, str] | None = None,
@@ -52,9 +58,23 @@ def _request(
     data = {"mapping": columns}
     if confirm is not None:
         data["confirm"] = confirm
+    if review:
+        data["review"] = "true"
+    if receipt is not None:
+        data["review_receipt"] = receipt
     return client.post(
         route, data=data, files={"file": ("fixture.csv", csv, "text/csv")}, headers=headers
     )
+
+
+def test_confirmation_without_a_trusted_review_receipt_cannot_import(
+    client: TestClient, engine,
+) -> None:
+    _prepare(client)
+    before = _state(engine)
+    denied = _request(client, IMPORT, confirm="true")
+    assert denied.status_code == 409
+    assert _state(engine) == before
 
 
 def test_mapped_import_checks_fresh_state_without_granting_consent_or_dispatching(
@@ -68,15 +88,17 @@ def test_mapped_import_checks_fresh_state_without_granting_consent_or_dispatchin
     monkeypatch.setattr("app.campaign_dispatch._publish", no_dispatch)
     monkeypatch.setattr("app.campaign_dispatch.dial_prepared_call", no_dispatch)
     original = _state(engine)
-    preview = _request(client, PREVIEW)
+    preview = _request(client, PREVIEW, review=True)
     assert preview.status_code == 200, preview.text
+    receipt = preview.json()["review_receipt"]
+    assert isinstance(receipt, str) and receipt
     assert preview.json()["legacy_import_matches_mapping"] is False
     assert preview.json()["passes_contact_checks"] == 3
     assert preview.json()["invalid_rows"] == 2
     assert preview.json()["campaign_consent"] == "confirmed"
     assert _state(engine) == original
-    assert _request(client, IMPORT).status_code == 422
-    assert _request(client, IMPORT, confirm="false").status_code == 422
+    assert _request(client, IMPORT, receipt=receipt).status_code == 422
+    assert _request(client, IMPORT, confirm="false", receipt=receipt).status_code == 422
     assert _state(engine) == original
 
     # The preview is not permission to re-use old DNC, consent or duplicate decisions.
@@ -100,7 +122,7 @@ def test_mapped_import_checks_fresh_state_without_granting_consent_or_dispatchin
     assert withdrawn.status_code == 200, withdrawn.text
     before = _state(engine)
 
-    response = _request(client, IMPORT, confirm="true")
+    response = _request(client, IMPORT, confirm="true", receipt=receipt)
     assert response.status_code == 201, response.text
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {
@@ -127,7 +149,10 @@ def test_mapped_import_checks_fresh_state_without_granting_consent_or_dispatchin
     assert campaign["consent_confirmed"] is False
     assert campaign["start_date"] is None
 
-    repeated = _request(client, IMPORT, confirm="true")
+    repeated = _request(
+        client, IMPORT, confirm="true", receipt=receipt,
+        columns=json.dumps({"phone": " DIAL target  ", "name": "DISPLAY name"}),
+    )
     assert repeated.status_code == 201, repeated.text
     assert repeated.json()["imported"] == 0
     assert repeated.json()["total"] == 3
@@ -158,7 +183,10 @@ def test_mapped_import_rejects_bad_mapping_credentials_and_other_workspaces(
     ]:
         rejected = _request(actor, IMPORT, confirm="true", headers=headers)
         assert rejected.status_code == 403, rejected.text
-    invalid = _request(client, IMPORT, confirm="true", columns='{"phone":"unknown private column"}')
+    invalid = _request(
+        client, IMPORT, confirm="true",
+        columns='{"phone":"unknown private column","unsupported":"private value"}',
+    )
     assert invalid.status_code == 422
     assert "unknown private column" not in invalid.text
     assert _state(engine) == initial
@@ -177,3 +205,109 @@ def test_mapped_import_body_is_bounded_before_multipart_parsing(client: TestClie
     response = _request(client, IMPORT, confirm="true", csv=b"a" * 2_000_000)
     assert response.status_code == 413, response.text
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_mapped_import_rejects_tampered_bytes_columns_receipts_and_expiration(
+    client: TestClient, engine, monkeypatch,
+) -> None:
+    _prepare(client)
+    now = 1_900_000_000
+    monkeypatch.setattr("app.campaign_csv_review.time", lambda: now)
+    review = _request(client, PREVIEW, review=True)
+    assert review.status_code == 200, review.text
+    receipt = review.json()["review_receipt"]
+    snapshot = _state(engine)
+    wrong_tag = receipt[:-1] + ("0" if receipt[-1] != "0" else "1")
+    for overrides in (
+        {"receipt": wrong_tag},
+        {"receipt": receipt, "csv": CSV.replace(b"Fictional opt-out", b"Originally not reviewed")},
+        {"receipt": receipt, "columns": json.dumps({"phone": "phone", "name": "Display name"})},
+        {"receipt": receipt, "csv": CSV.replace(b"\n", b"\r\n")},
+    ):
+        denied = _request(client, IMPORT, confirm="true", **overrides)
+        assert denied.status_code == 409
+        assert receipt not in denied.text and "Originally not reviewed" not in denied.text
+    now += CSV_REVIEW_TTL_SECONDS
+    assert _request(client, IMPORT, confirm="true", receipt=receipt).status_code == 409
+    assert _state(engine) == snapshot
+
+
+def test_receipt_cannot_be_reused_by_a_different_campaign_operator_or_session(
+    client: TestClient, anonymous_client: TestClient, engine,
+) -> None:
+    _prepare(client)
+    review = _request(client, PREVIEW, review=True)
+    assert review.status_code == 200, review.text
+    receipt = review.json()["review_receipt"]
+    another = client.post("/api/v1/campaigns", json={
+        "id": "camp_another_fixture", "name": "Second synthetic campaign",
+        "agent_id": "hotel-reservation-agent",
+    })
+    assert another.status_code == 201, another.text
+
+    # The same operator in a new session and a different operator in the same
+    # workspace must each preview independently.
+    assert anonymous_client.post("/api/v1/auth/login", json={
+        "email": OWNER_EMAIL, "password": TEST_PASSWORD,
+    }).status_code == 200
+    assert _request(
+        anonymous_client, IMPORT, confirm="true", receipt=receipt,
+    ).status_code == 409
+    with Session(engine) as session:
+        session.add(User(
+            id="csv_other_operator", email="csv-other@example.invalid",
+            name="Fictional other operator", avatar_color="blue",
+            password_hash=hash_password(TEST_PASSWORD),
+        ))
+        session.flush()
+        session.add(WorkspaceMember(
+            id="csv_other_membership", workspace_id=DEMO_WORKSPACE_ID,
+            user_id="csv_other_operator", role="admin",
+        ))
+        session.commit()
+    assert anonymous_client.post("/api/v1/auth/login", json={
+        "email": "csv-other@example.invalid", "password": TEST_PASSWORD,
+    }).status_code == 200
+    before = _state(engine)
+    assert _request(
+        anonymous_client, IMPORT, confirm="true", receipt=receipt,
+    ).status_code == 409
+    assert _request(
+        client, IMPORT.replace("camp_mapped_fixture", "camp_another_fixture"),
+        confirm="true", receipt=receipt,
+    ).status_code == 409
+    assert _state(engine) == before
+
+    switch = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switch.status_code == 200, switch.text
+    agent = client.post("/api/v1/agents", json={"name": "Fictional different workspace"})
+    assert agent.status_code == 201, agent.text
+    another_workspace = client.post("/api/v1/campaigns", json={
+        "id": "camp_other_workspace", "name": "Fictional different workspace",
+        "agent_id": agent.json()["id"],
+    })
+    assert another_workspace.status_code == 201, another_workspace.text
+    before = _state(engine)
+    denied = _request(
+        client, IMPORT.replace("camp_mapped_fixture", "camp_other_workspace"),
+        confirm="true", receipt=receipt,
+    )
+    assert denied.status_code == 409
+    assert _state(engine) == before
+
+
+def test_read_only_preview_still_works_without_a_review_signing_key(
+    client: TestClient, engine, monkeypatch,
+) -> None:
+    from app import campaign_csv_review
+
+    _prepare(client)
+    no_key = campaign_csv_review.get_settings().model_copy(update={"secret_key": ""})
+    monkeypatch.setattr(campaign_csv_review, "get_settings", lambda: no_key)
+    before = _state(engine)
+    plain = _request(client, PREVIEW, review=True)
+    assert plain.status_code == 200, plain.text
+    assert "review_receipt" not in plain.json()
+    fake = "csv1.9999999999." + "a" * 64
+    assert _request(client, IMPORT, confirm="true", receipt=fake).status_code == 409
+    assert _state(engine) == before

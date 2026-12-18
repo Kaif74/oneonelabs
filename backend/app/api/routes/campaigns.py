@@ -19,6 +19,12 @@ from sqlmodel import Session, select
 
 from app.api.campaign_csv_limit import CsvMappedImportBodyLimitRoute, CsvPreviewBodyLimitRoute
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
+from app.auth import Principal
+from app.campaign_csv_review import (
+    CsvReviewScope,
+    issue_csv_review_receipt,
+    verify_csv_review_receipt,
+)
 from app.campaign_dispatch import (
     CampaignDispatchError,
     EnqueuedDispatch,
@@ -43,6 +49,7 @@ from app.campaign_import_preview import (
     CsvPreflightResult,
     campaign_csv_consent,
     mapped_campaign_csv_rows,
+    parse_campaign_csv_mapping,
     preview_campaign_csv,
 )
 from app.compliance import normalize_phone
@@ -401,6 +408,17 @@ async def import_contacts_csv(
     return _import_contacts(session, campaign, rows)
 
 
+def _csv_review_scope(campaign: OutboundCampaign, principal: Principal) -> CsvReviewScope:
+    if principal.session_id is None:
+        raise HTTPException(status_code=403, detail="An interactive session is required")
+    return CsvReviewScope(
+        workspace_id=campaign.workspace_id,
+        campaign_id=campaign.id,
+        operator_id=principal.user.id,
+        session_id=principal.session_id,
+    )
+
+
 def preview_campaign_csv_import(
     campaign_id: str,
     session: WorkspaceSessionDep,
@@ -408,6 +426,7 @@ def preview_campaign_csv_import(
     response: Response,
     file: Annotated[UploadFile, File()],
     mapping: Annotated[str, Form()],
+    review: Annotated[str | None, Form()] = None,
 ) -> CsvPreflightResult:
     """Inspect the CSV without importing contacts, changing consent or queuing work."""
 
@@ -422,7 +441,12 @@ def preview_campaign_csv_import(
     campaign = get_campaign_or_404(session, campaign_id)
     try:
         raw = file.file.read(MAX_CSV_BYTES + 1)
-        result = preview_campaign_csv(session, campaign, raw, mapping)
+        columns = parse_campaign_csv_mapping(mapping)
+        result = preview_campaign_csv(session, campaign, raw, columns)
+        if review == "true":
+            result.review_receipt = issue_csv_review_receipt(
+                _csv_review_scope(campaign, principal), raw, columns
+            )
     except CsvPreflightError as exc:
         raise HTTPException(
             status_code=exc.status_code, detail=str(exc), headers=headers,
@@ -454,6 +478,7 @@ def import_mapped_campaign_csv(
     file: Annotated[UploadFile, File()],
     mapping: Annotated[str, Form()],
     confirm: Annotated[str | None, Form()] = None,
+    review_receipt: Annotated[str | None, Form()] = None,
 ) -> MappedCsvImportResult:
     """Save a confirmed mapping, without changing consent or scheduling work."""
 
@@ -465,9 +490,13 @@ def import_mapped_campaign_csv(
             raise HTTPException(
                 status_code=422, detail="Confirm the mapped import to save contacts"
             )
-        raw = file.file.read(MAX_CSV_BYTES + 1)
-        rows, invalid = mapped_campaign_csv_rows(raw, mapping)
         campaign = get_campaign_or_404(session, campaign_id)
+        raw = file.file.read(MAX_CSV_BYTES + 1)
+        columns = parse_campaign_csv_mapping(mapping)
+        verify_csv_review_receipt(
+            review_receipt, _csv_review_scope(campaign, principal), raw, columns
+        )
+        rows, invalid = mapped_campaign_csv_rows(raw, columns)
         # Review current policy again, not the preview's receipt. Import itself
         # never grants consent; existing per-contact and dispatch checks remain.
         consent = campaign_csv_consent(campaign)

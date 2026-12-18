@@ -49,6 +49,7 @@ function mappedImportError(error: unknown): string {
     if (error.status === 401 || error.status === 403) return "Sign in as a workspace operator to import contacts.";
     if (error.status === 404) return "This campaign is no longer available in this workspace.";
     if (error.status === 413) return "Choose a smaller CSV, then preview it again before importing.";
+    if (error.status === 409) return "The review expired or no longer matches. Run the preview again before importing.";
     if (error.status === 422) return "Check the selected columns and preview the CSV again.";
   }
   return "Could not confirm the import. Refresh the contacts and preview again before retrying.";
@@ -159,7 +160,9 @@ export function CampaignCsvPreflight({
     resetReview();
     const mapping = { phone: phone.name, name: name?.name ?? null };
     try {
-      const preview = await previewCampaignContactsCsv(campaignId, file, mapping, controller.signal);
+      const preview = await previewCampaignContactsCsv(
+        campaignId, file, mapping, controller.signal, { requestReceipt: true },
+      );
       if (!controller.signal.aborted) setReviewed({ file, mapping, result: preview });
     } catch (cause) {
       if (!controller.signal.aborted) setError(previewError(cause));
@@ -170,13 +173,14 @@ export function CampaignCsvPreflight({
   }
 
   async function confirmMappedImport() {
-    if (!confirming || !reviewed || request.current || writeInFlight.current) return;
+    const proof = reviewed?.result.review_receipt;
+    if (!confirming || !reviewed || !proof || request.current || writeInFlight.current) return;
     writeInFlight.current = true;
     setSaving(true);
     onWritePending(true);
     setError("");
     try {
-      setReceipt(await importMappedCampaignContactsCsv(campaignId, reviewed.file, reviewed.mapping));
+      setReceipt(await importMappedCampaignContactsCsv(campaignId, reviewed.file, reviewed.mapping, proof));
     } catch (cause) {
       setError(mappedImportError(cause));
       return;
@@ -332,9 +336,13 @@ export function CampaignCsvPreflight({
                   onClick={() => void confirmMappedImport()}>{saving ? "Importing…" : "Confirm mapped import"}</Button>
               </div>
             </div>
-          ) : <Button type="button" variant="outline" size="sm" onClick={() => setConfirming(true)}>
+          ) : result.review_receipt ? <Button
+            type="button" variant="outline" size="sm" onClick={() => setConfirming(true)}
+          >
             Review mapped import
-          </Button>}
+          </Button> : <p className="text-xs text-muted-foreground">
+            This preview is read-only. Mapped import is unavailable right now.
+          </p>}
         </div>
       ) : null}
       {receipt && <div role="status" className="space-y-1 rounded-md border border-border bg-surface p-3 text-xs">

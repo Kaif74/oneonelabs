@@ -66,6 +66,7 @@ class CsvPreflightResult(BaseModel):
     legacy_import_matches_mapping: bool
     sample_issues: list[CsvRowIssue]
     omitted_issues: int
+    review_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,7 @@ class _ParsedRow:
     name: str = ""
 
 
-def _parse_mapping(raw: str) -> CsvFieldMapping:
+def parse_campaign_csv_mapping(raw: str) -> CsvFieldMapping:
     if len(raw.encode("utf-8")) > MAX_MAPPING_BYTES:
         raise CsvPreflightError("The field mapping is too large")
     try:
@@ -156,9 +157,11 @@ def _parse_csv(
     return rows, _legacy_import_matches(headers, phone_index=phone_index, name_index=name_index)
 
 
-def mapped_campaign_csv_rows(raw: bytes, mapping_json: str) -> tuple[list[tuple[str, str]], int]:
+def mapped_campaign_csv_rows(
+    raw: bytes, mapping: CsvFieldMapping
+) -> tuple[list[tuple[str, str]], int]:
     """Recheck the submitted bytes and headers; never trust a prior preview result."""
-    rows, _ = _parse_csv(raw, _parse_mapping(mapping_json), keep_names=True)
+    rows, _ = _parse_csv(raw, mapping, keep_names=True)
     contacts = [(row.phone, row.name) for row in rows if row.phone is not None]
     return contacts, len(rows) - len(contacts)
 
@@ -183,11 +186,11 @@ def preview_campaign_csv(
     session: Session,
     campaign: OutboundCampaign,
     raw: bytes,
-    mapping_json: str,
+    mapping: CsvFieldMapping,
 ) -> CsvPreflightResult:
     """Classify distinct new contacts. This is never consent or dispatch authorization."""
 
-    rows, same_mapping = _parse_csv(raw, _parse_mapping(mapping_json))
+    rows, same_mapping = _parse_csv(raw, mapping)
     uploaded = {row.phone for row in rows if row.phone is not None}
     existing = _matching_phones(
         session,

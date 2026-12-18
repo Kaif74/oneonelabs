@@ -91,6 +91,22 @@ line and every span.
 - A failed worker admission shows a gateway **admission** span and a worker
   **session** span sharing the same `trace_id`.
 
+## Browser Voice disconnects
+
+Look for `Speech session failed:` in the process running the Deepgram session:
+`backend` for inline Browser Voice, or the serving voice worker for worker-backed
+sessions. The warning includes the first observed failure's `stage` and
+`category`. For example, `stage=greeting.flush category=socket_closed` points to
+the outbound synthesis flush after readiness, while `stage=browser.pcm
+category=invalid_data` points to microphone frame validation, not Deepgram.
+
+Other stages distinguish browser receive/control, provider DNS
+(`provider.resolve`), recognition (`stt.*`), synthesis (`tts.*`), and
+unclassified session failures (`session`). An optional
+`provider_close_code` is the received upstream close number, not the close code
+shown in the browser. The warning does not include provider reason strings,
+credentials, URLs, transcripts, or audio. A normal End does not emit it.
+
 ## Alerts and response
 
 Alert rules live in `deploy/dashboards/prometheus/voice-alerts.yml` (group

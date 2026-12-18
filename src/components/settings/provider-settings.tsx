@@ -6,7 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
-  createProviderConnection, DEEPGRAM_ENDPOINT, getAgentConnections, getProviderCatalog, GROQ_ENDPOINT,
+  createProviderConnection, DEEPGRAM_ENDPOINT, ELEVENLABS_DEFAULT_VOICE, getAgentConnections,
+  getProviderCatalog, GROQ_ENDPOINT,
   isVerifiablePreset,
   listConnectionModels, previewProviderModels, rotateProviderConnection,
   saveAgentConnections, saveConnectionModels, testProviderConnection, verificationErrorMessage,
@@ -18,7 +19,9 @@ import { ApiError } from "@/lib/oneone-api";
 import type { AgentDirectoryEntry } from "@/lib/types";
 
 const selectClass = "h-9 w-full rounded-lg border border-border bg-surface px-3 text-xs";
-const emptyBinding: AgentConnections = { llm_connection_id: null, speech_connection_id: null };
+const emptyBinding: AgentConnections = {
+  llm_connection_id: null, speech_connection_id: null, tts_connection_id: null,
+};
 
 function connectionStatus(record: ProviderConnection): string {
   if (record.status === "revoked") return "Revoked";
@@ -124,12 +127,15 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
   const [connectionError, setConnectionError] = React.useState("");
   const focusKeyAfterFailure = React.useRef(false);
   const [verifying, setVerifying] = React.useState(false);
-  const [verified, setVerified] = React.useState<{ label: string; model: string } | null>(null);
+  const [verified, setVerified] = React.useState<{ label: string; model: string; voice?: string } | null>(null);
   const hasAvailableProviders = providerCatalog &&
     (providerCatalog.allow_custom || providerCatalog.providers.length > 0);
   const canAddConnection = providerSetupAllowed && hasAvailableProviders;
   const selectedEntry = providerCatalog?.providers.find((entry) => entry.id === provider);
   const verifiable = isVerifiablePreset(selectedEntry) ? selectedEntry : undefined;
+  const isElevenLabs = verifiable?.id === "elevenlabs";
+  const previewTts = connections.filter((record) => record.kind === "tts" &&
+    record.has_credentials && record.status === "connected");
   const modelCatalogProvider = verifiable ? null : modelCatalogProviderFor(selectedEntry);
   // Custom providers and generic allowlisted hosts need an editable endpoint;
   // registry entries keep the hidden prefilled endpoint.
@@ -169,7 +175,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
         const first = preset ?? (!next.allow_custom ? next.providers[0] : undefined);
         if (first) {
           setProvider(first.id);
-          setKind(first.kind);
+          setKind(first.kind === "speech" ? "speech" : "llm");
           setEndpoint(first.endpoint);
           setModel(preset?.default_model ?? "");
         }
@@ -261,7 +267,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
     if (catalogPending.current || busy) return;
     const entry = providerCatalog?.providers.find((item) => item.id === next);
     setProvider(next);
-    setKind(entry ? entry.kind : "llm");
+    setKind(entry?.kind === "speech" ? "speech" : "llm");
     setEndpoint(entry ? entry.endpoint : "https://api.openai.com/v1");
     clearKey();
     setCatalog(null);
@@ -288,9 +294,14 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
           const result = await verifyAndConnectProvider(verifiable, apiKey.trim(), {
             name: name.trim() || undefined,
             model: model.trim() || undefined,
+            voice: isElevenLabs ? voice.trim() || undefined : undefined,
           });
           updateConnection(result.connection);
-          setVerified({ label: verifiable.label, model: result.verification.model });
+          setVerified({
+            label: verifiable.label,
+            model: result.verification.model,
+            voice: result.verification.capability === "tts" ? result.verification.voice : undefined,
+          });
         } finally {
           setVerifying(false);
         }
@@ -302,7 +313,9 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
       }
       setName(""); setCatalog(null); setModel(verifiable?.default_model ?? ""); setVoice("");
     },
-    verifiable ? "Verified a non-streaming text response and saved the connection." : "Connection configured. Check access before assigning it to an agent.",
+    isElevenLabs ? "Checked voice access and saved the ElevenLabs connection."
+      : verifiable ? "Verified a non-streaming text response and saved the connection."
+        : "Connection configured. Check access before assigning it to an agent.",
     verifiable ? verificationErrorMessage : () =>
       "Could not save the connection. Check the endpoint, model, and key, then try again.",
     (message) => {
@@ -315,14 +328,14 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <Card>
       <CardHeader><CardTitle>Provider connections</CardTitle>
-        <CardDescription>Use your own LLM and Deepgram accounts. One Deepgram key covers speech recognition and synthesis. Workspace owners and admins manage credentials. Provider usage is billed directly to you.</CardDescription>
+        <CardDescription>Use your own provider accounts. Deepgram handles recognition and default synthesis. ElevenLabs is optional for Browser Voice Preview only. Workspace owners and admins manage credentials. Provider usage is billed directly to you.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {loading ? <p role="status">Loading connections…</p> : !data ? (
           <Button size="sm" variant="outline" onClick={() => { setError(""); setLoadFailed(false); }}>Retry loading connections</Button>
         ) : connections.length === 0 ? <p className="text-xs text-muted-foreground">Add your first connection below.</p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><p className="text-sm font-medium">{record.name}</p><p className="text-xs text-muted-foreground">{record.model}{record.kind === "speech" && ` · ${record.voice}`} · {connectionStatus(record)}</p></div>
+            <div><p className="text-sm font-medium">{record.name}</p><p className="text-xs text-muted-foreground">{record.model}{record.kind !== "llm" && ` · ${record.voice}`} · {connectionStatus(record)}</p></div>
             <div className="flex gap-2">
               {([GROQ_ENDPOINT, DEEPGRAM_ENDPOINT].includes(record.endpoint)) && (
                 <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials}
@@ -394,7 +407,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
               <label htmlFor={providerSelectId} className="block">Provider type</label>
               <select id={providerSelectId} className={selectClass} value={provider} onChange={(event) => selectProvider(event.target.value)}>
                 {providerCatalog?.providers.map((entry) => (
-                  <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind === "llm" ? "text model" : "speech"})</option>
+                  <option key={entry.id} value={entry.id}>{entry.label} ({entry.kind === "llm" ? "text model" : entry.kind === "tts" ? "preview synthesis" : "speech"})</option>
                 ))}
                 {providerCatalog?.allow_custom && <option value="custom">Custom provider (advanced)</option>}
               </select>
@@ -410,7 +423,9 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
             {verifiable ? (
               <>
                 <p id={keyHintId} className="break-words text-xs text-muted-foreground sm:col-span-2">
-                  Check <code>{model || verifiable.default_model}</code> at {verifiable.endpoint} with one small, non-streaming text request before saving. This does not test live agents, streaming, voice, or tools. Provider usage may be billed.
+                  {isElevenLabs
+                    ? "Checks access to the selected ElevenLabs voice before saving. No speech is generated by this check. Use a key with voice read and text-to-speech permissions."
+                    : <>Check <code>{model || verifiable.default_model}</code> at {verifiable.endpoint} with one small, non-streaming text request before saving. This does not test live agents, streaming, voice, or tools. Provider usage may be billed.</>}
                 </p>
                 <details key={verifiable.id} className="rounded-lg border border-border p-2 sm:col-span-2">
                   <summary className="cursor-pointer rounded px-1 text-xs font-medium focus-visible:outline focus-visible:outline-2">Advanced options</summary>
@@ -419,11 +434,15 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
                       <Input value={name} placeholder={verifiable.label} maxLength={120} onChange={(e) => setName(e.target.value)} />
                     </label>
                     <div className="space-y-1 text-xs">
-                      <label htmlFor={modelListId} className="block">Text model</label>
+                      <label htmlFor={modelListId} className="block">{isElevenLabs ? "Synthesis model" : "Text model"}</label>
                       <select id={modelListId} className={selectClass} value={model} onChange={(e) => setModel(e.target.value)}>
                         {[...new Set(verifiable.models)].map((option) => <option key={option} value={option}>{option}</option>)}
                       </select>
                     </div>
+                    {isElevenLabs && <label className="space-y-1 text-xs">Voice ID (optional)
+                      <Input value={voice} placeholder={ELEVENLABS_DEFAULT_VOICE} maxLength={20}
+                        pattern="[A-Za-z0-9]{20}" onChange={(event) => setVoice(event.target.value)} />
+                    </label>}
                   </div>
                 </details>
               </>
@@ -474,18 +493,33 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
           </fieldset>
           {connectionError && <p id={connectionErrorId} role="alert" className="mt-2 text-sm text-destructive">{connectionError}</p>}
           <div role="status" className="mt-2 text-xs text-muted-foreground">
-            {verifying ? "Checking the provider’s text response…" : verified &&
-              <>Verified one non-streaming {verified.label} text response with {verified.model}. Connection saved, not assigned to an agent.</>}
+            {verifying ? (isElevenLabs ? "Checking voice access…" : "Checking the provider’s text response…") : verified &&
+              (verified.voice
+                ? <>Checked access to {verified.label} voice {verified.voice}. Synthesis was not tested. Connection saved, not assigned to an agent.</>
+                : <>Verified one non-streaming {verified.label} text response with {verified.model}. Connection saved, not assigned to an agent.</>)}
           </div>
         </form>}
-        <p className="text-xs text-muted-foreground">An agent’s voice override takes precedence over the speech connection’s default. Model changes apply to new previews. Publish a new release to apply them to live agents.</p>
+        <p className="text-xs text-muted-foreground">When using Deepgram synthesis, the agent’s voice override takes precedence over the speech connection’s default. Model changes apply to new previews. Publish a new release to apply Deepgram changes to live agents.</p>
       </CardContent>
     </Card>
     <Card><CardHeader><CardTitle>Agent providers</CardTitle><CardDescription>Assign connections, then open the agent preview for a conversation.</CardDescription></CardHeader>
       <CardContent><form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); void perform(() => saveAgentConnections(agentId, binding), "Agent connections saved"); }}>
         <label className="text-xs">Agent<select className={selectClass} disabled={busy} value={agentId} onChange={(e) => setAgentId(e.target.value)}><option value="">Choose agent</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-        {(["llm", "speech"] as const).map((providerKind) => <label className="text-xs" key={providerKind}>{providerKind === "llm" ? "LLM connection" : "Speech connection"}<select className={selectClass} disabled={!agentId || bindingLoading || busy} value={binding[`${providerKind}_connection_id`] ?? ""} onChange={(e) => setBinding((prev) => ({ ...prev, [`${providerKind}_connection_id`]: e.target.value || null }))}><option value="">Unassigned</option>{connections.filter((record) => record.kind === providerKind).map((record) => <option key={record.id} value={record.id}>{record.name} ({record.status})</option>)}</select></label>)}
-        <div><Button type="submit" disabled={!agentId || busy || bindingLoading}>Save agent providers</Button></div>
+        {(["llm", "speech"] as const).map((providerKind) => <label className="text-xs" key={providerKind}>{providerKind === "llm" ? "LLM connection" : "Speech recognition (Deepgram)"}<select className={selectClass} disabled={!agentId || bindingLoading || busy} value={binding[`${providerKind}_connection_id`] ?? ""} onChange={(e) => setBinding((prev) => ({ ...prev, [`${providerKind}_connection_id`]: e.target.value || null }))}><option value="">Unassigned</option>{connections.filter((record) => record.kind === providerKind).map((record) => <option key={record.id} value={record.id}>{record.name} ({record.status})</option>)}</select></label>)}
+        <label className="text-xs">Browser Voice synthesis
+          <select className={selectClass} disabled={!agentId || bindingLoading || busy}
+            value={binding.tts_connection_id ?? ""}
+            onChange={(event) => setBinding((prev) => ({ ...prev, tts_connection_id: event.target.value || null }))}>
+            <option value="">Use Deepgram (default)</option>
+            {binding.tts_connection_id && !previewTts.some((record) => record.id === binding.tts_connection_id) &&
+              <option value={binding.tts_connection_id}>Current ElevenLabs connection is unavailable</option>}
+            {previewTts.map((record) => <option key={record.id} value={record.id}>{record.name} ({record.voice})</option>)}
+          </select>
+        </label>
+        <p className="text-xs text-muted-foreground">
+          ElevenLabs needs a Deepgram recognition connection. This override applies only to private Browser Voice Preview, not phone calls or public widgets.
+        </p>
+        <div><Button type="submit" disabled={!agentId || busy || bindingLoading || (!!binding.tts_connection_id && !binding.speech_connection_id)}>Save agent providers</Button></div>
       </form></CardContent>
     </Card>
   </div>;

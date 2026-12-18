@@ -2,7 +2,8 @@
 
 The runtime only speaks the OpenAI-compatible ``POST {base}/chat/completions``
 contract, so every LLM entry is an OpenAI-compatible base URL. Deepgram is the
-only speech entry. The catalog is filtered to the hosts the deployment
+recognition connection; ElevenLabs is an optional preview synthesizer. The
+catalog is filtered to the hosts the deployment
 administrator has enabled, with any unrecognized allowed host offered as a
 generic OpenAI-compatible entry.
 """
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from app.core.config import Settings
+from app.elevenlabs_tts import ELEVENLABS_ENDPOINT, ELEVENLABS_MODEL
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,15 @@ KNOWN_PROVIDERS: tuple[KnownProvider, ...] = (
         "https://api.deepgram.com",
         kind="speech",
         models=("nova-3",),
+    ),
+    _known(
+        "elevenlabs",
+        "ElevenLabs",
+        ELEVENLABS_ENDPOINT,
+        kind="tts",
+        models=(ELEVENLABS_MODEL,),
+        docs_url="https://elevenlabs.io/docs/api-reference/text-to-speech/stream",
+        verification_default_model=ELEVENLABS_MODEL,
     ),
 )
 

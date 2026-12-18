@@ -176,7 +176,7 @@ def voice_readiness(
     get_agent_or_404(session, agent_id)
     from app.voice_readiness import preview_readiness
 
-    return preview_readiness(session, agent_id)
+    return preview_readiness(session, agent_id, include_browser_tts=True)
 
 
 @router.post("/sessions", response_model=RuntimeSessionRead, status_code=status.HTTP_201_CREATED)
@@ -483,7 +483,9 @@ async def _stream_audio(websocket: WebSocket, session_id: str, workspace_id: str
             return
 
         try:
-            config = await run_in_threadpool(speech_config, engine, session_id, workspace_id)
+            config = await run_in_threadpool(
+                speech_config, engine, session_id, workspace_id, browser_preview=True
+            )
         except (ValueError, RuntimeError):
             config = None
         if config is None:

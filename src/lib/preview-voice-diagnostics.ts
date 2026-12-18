@@ -54,6 +54,7 @@ export function voiceEngineLabel(provider: string) {
   if (provider === "ffmpeg-flite") return "local Flite";
   if (provider === "deepgram-flux" || provider === "deepgram-flux-general-en" || provider === "deepgram-flux-general-multi") return "Deepgram Flux";
   if (provider === "deepgram-aura-2") return "Deepgram Aura 2";
+  if (provider === "elevenlabs") return "ElevenLabs Flash v2.5";
   if (provider === "deepgram-nova-3" || provider.startsWith("deepgram-nova-3-")) return "Deepgram Nova 3";
   if (provider === "deepgram-nova-2" || provider.startsWith("deepgram-nova-2-")) return "Deepgram Nova 2";
   return "unidentified engine";

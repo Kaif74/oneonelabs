@@ -139,8 +139,7 @@ class Settings(BaseSettings):
     login_max_attempts: int = 8
     login_window_seconds: int = 300
     redis_url: str = ""
-    # Public provider hosts allowed for BYOK LLM connections (plus the Deepgram
-    # speech host, which is independently pinned by the speech adapter). Every
+    # Public provider hosts allowed for BYOK text and speech connections. Every
     # host must still resolve to a public address and be reached over HTTPS/443.
     # Operators can tighten or extend this with ONEONE_PROVIDER_ALLOWED_HOSTS.
     provider_allowed_hosts: list[str] = [
@@ -162,6 +161,7 @@ class Settings(BaseSettings):
         "api.cohere.com",
         "generativelanguage.googleapis.com",
         "api.deepgram.com",
+        "api.elevenlabs.io",
     ]
     # Self-hosted/dev escape hatch: accept any public HTTPS provider host instead
     # of requiring an allowlist entry. The host must still resolve to a public

@@ -680,6 +680,7 @@ async def _voice_socket(websocket: WebSocket, state: VoiceWorkerState) -> None:
                     state.engine,
                     claims.session_id,
                     claims.workspace_id,
+                    browser_preview=channel != "carrier",
                 )
             except (ValueError, RuntimeError, LookupError):
                 config = None

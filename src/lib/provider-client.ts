@@ -4,7 +4,7 @@ import type { AuthSession } from "./auth-types";
 export interface ProviderConnection {
   id: string;
   name: string;
-  kind: "llm" | "speech";
+  kind: "llm" | "speech" | "tts";
   endpoint: string;
   model: string;
   voice: string;
@@ -16,6 +16,7 @@ export interface ProviderConnection {
 export interface AgentConnections {
   llm_connection_id: string | null;
   speech_connection_id: string | null;
+  tts_connection_id?: string | null;
 }
 
 export interface ModelOption {
@@ -32,7 +33,7 @@ export interface ProviderModelCatalog {
 export interface ProviderCatalogEntry {
   id: string;
   label: string;
-  kind: "llm" | "speech";
+  kind: "llm" | "speech" | "tts";
   endpoint: string;
   models: string[];
   docs_url: string | null;
@@ -48,22 +49,26 @@ export interface ProviderCatalog {
   allow_custom: boolean;
 }
 
-export type VerifiablePreset = ProviderCatalogEntry & { id: "groq"; default_model: string };
+export type VerifiablePreset = ProviderCatalogEntry & { id: "groq" | "elevenlabs"; default_model: string };
 
 export function canUseProviderSetup(session?: Pick<AuthSession, "authMode" | "role"> | null): boolean {
   return session?.authMode === "session" && (session.role === "owner" || session.role === "admin");
 }
 
 export function isVerifiablePreset(entry?: ProviderCatalogEntry): entry is VerifiablePreset {
-  return !!entry && entry.known === true && entry.kind === "llm" &&
-    entry.verify_and_connect === true && entry.id === "groq" &&
+  return !!entry && entry.known === true &&
+    entry.verify_and_connect === true &&
+    ((entry.id === "groq" && entry.kind === "llm") ||
+      (entry.id === "elevenlabs" && entry.kind === "tts" && entry.endpoint === ELEVENLABS_ENDPOINT)) &&
     typeof entry.default_model === "string" && entry.default_model.trim().length > 0 &&
     Array.isArray(entry.models) && entry.models.includes(entry.default_model);
 }
 
 type VerifyConnectionResult = {
   connection: ProviderConnection;
-  verification: { state: "verified"; capability: "llm"; mode: "inference"; model: string };
+  verification:
+    | { state: "verified"; capability: "llm"; mode: "inference"; model: string }
+    | { state: "verified"; capability: "tts"; mode: "voice_metadata"; model: string; voice: string };
 };
 
 export function verificationErrorMessage(error: unknown): string {
@@ -73,6 +78,7 @@ export function verificationErrorMessage(error: unknown): string {
     switch (error.code) {
       case "provider_auth_rejected": return "The provider rejected this key. Paste a valid key with access to this model.";
       case "provider_model_unavailable": return "This key cannot use the selected model. Choose a model your provider project can access.";
+      case "provider_voice_unavailable": return "This key cannot access that voice ID. Check the ID and ElevenLabs key permissions.";
       case "provider_model_unsupported": return "This model is not available for verification. Choose a listed model or refresh the provider list.";
       case "provider_rate_limited": return "The provider limited the request. Check your provider quota and try again.";
       case "provider_unavailable":
@@ -96,6 +102,8 @@ export function verificationErrorMessage(error: unknown): string {
 
 export const GROQ_ENDPOINT = "https://api.groq.com/openai/v1";
 export const DEEPGRAM_ENDPOINT = "https://api.deepgram.com";
+export const ELEVENLABS_ENDPOINT = "https://api.elevenlabs.io";
+export const ELEVENLABS_DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb";
 const base = "/provider-connections";
 export const getProviderCatalog = () =>
   request<ProviderCatalog>(`${base}/catalog`);
@@ -118,7 +126,7 @@ export const createProviderConnection = (body: {
 export async function verifyAndConnectProvider(
   preset: VerifiablePreset,
   api_key: string,
-  options: { model?: string; name?: string },
+  options: { model?: string; name?: string; voice?: string },
 ): Promise<VerifyConnectionResult> {
   // Pin even the displayed catalog default. A server rollout could select a
   // different default between the catalog read and the billed verification.
@@ -126,16 +134,22 @@ export async function verifyAndConnectProvider(
   if (!preset.models.includes(expectedModel)) {
     throw new ApiError("Model is not in the verified catalog", 422, "provider_model_unsupported");
   }
+  const expectedVoice = preset.id === "elevenlabs"
+    ? options.voice?.trim() || ELEVENLABS_DEFAULT_VOICE
+    : undefined;
   const result = await request<VerifyConnectionResult | null>(`${base}/verify-and-connect`, {
     method: "POST",
-    body: { provider: preset.id, api_key, model: expectedModel, name: options.name },
+    body: { provider: preset.id, api_key, model: expectedModel, name: options.name, voice: expectedVoice },
   });
   const verification = result?.verification;
   const connection = result?.connection;
-  if (verification?.state !== "verified" || verification.capability !== "llm" ||
-    verification.mode !== "inference" || verification.model !== expectedModel ||
+  const matchesProbe = expectedVoice
+    ? verification?.capability === "tts" && verification.mode === "voice_metadata" &&
+      verification.voice === expectedVoice && connection?.voice === expectedVoice
+    : verification?.capability === "llm" && verification.mode === "inference";
+  if (verification?.state !== "verified" || !matchesProbe || verification.model !== expectedModel ||
     !connection || typeof connection.id !== "string" || !connection.id ||
-    connection.kind !== "llm" || connection.model !== expectedModel ||
+    connection.kind !== preset.kind || connection.model !== expectedModel ||
     connection.endpoint !== preset.endpoint || connection.has_credentials !== true) {
     throw new ApiError("Verification could not be confirmed", 0);
   }

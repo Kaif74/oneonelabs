@@ -23,6 +23,7 @@ LLM_UNAVAILABLE = "llm_unavailable"
 LLM_UNCONFIGURED = "llm_unconfigured"
 SPEECH_MISSING = "speech_missing"
 SPEECH_UNAVAILABLE = "speech_unavailable"
+TTS_UNAVAILABLE = "tts_unavailable"
 
 _ASSIGNMENT_HINT = "Assign providers in Settings > AI connections."
 
@@ -54,6 +55,7 @@ def preview_readiness(
     agent_id: str,
     *,
     settings: Settings | None = None,
+    include_browser_tts: bool = False,
 ) -> VoiceReadiness:
     """Report whether the agent can start a voice preview and why not."""
 
@@ -130,6 +132,18 @@ def preview_readiness(
             False,
             effective_model,
         )
+    if include_browser_tts:
+        tts, tts_error = _resolve(session, agent_id, "tts")
+        if tts_error or (tts is not None and speech is None):
+            return VoiceReadiness(
+                False,
+                TTS_UNAVAILABLE,
+                "Check the assigned ElevenLabs voice access and Deepgram recognition connection.",
+                llm_connection_id,
+                speech_connection_id,
+                False,
+                effective_model,
+            )
     if speech is None and not local_fallback:
         return VoiceReadiness(
             False,

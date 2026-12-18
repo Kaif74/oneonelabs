@@ -1846,7 +1846,10 @@ class WorkflowRoutingTest(SQLModel, table=True):
     agent_id: str = Field(foreign_key="agents.id", max_length=64, ondelete="CASCADE")
     name: str = Field(max_length=80)
     turns: list[dict[str, Any]] = Field(sa_column=Column(JSON, nullable=False))
-    expected_transitions: list[dict[str, Any]] = Field(sa_column=Column(JSON, nullable=False))
+    # Legacy array, or a JSON object containing the array and an opt-in terminal outcome.
+    expected_transitions: list[dict[str, Any]] | dict[str, Any] = Field(
+        sa_column=Column(JSON, nullable=False)
+    )
     expected_end_node_id: str | None = Field(default=None, max_length=64)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False)

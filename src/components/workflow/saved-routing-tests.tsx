@@ -4,12 +4,17 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
-  createRoutingTest, deleteRoutingTest, listRoutingTests, runRoutingTest,
-  routingTestErrorMessage, type RoutingTest, type RoutingTestRun,
+  createRoutingTest, deleteRoutingTest, isRoutingTerminalStatus, listRoutingTests, runRoutingTest,
+  routingTestErrorMessage, type RoutingTerminalStatus, type RoutingTest, type RoutingTestRun,
 } from "@/lib/workflow-routing-tests-client";
 import type { SimulationRequest, SimulationResult, SimulationSource } from "@/lib/workflow-simulation-client";
 
 type Baseline = { input: SimulationRequest; result: SimulationResult };
+
+const terminalLabel: Record<RoutingTerminalStatus, string> = {
+  end_reached: "Reached an End node",
+  input_exhausted: "Still waiting when the fixture ended",
+};
 
 function formatDivergence(divergence: NonNullable<RoutingTestRun["first_divergence"]>): string {
   if (divergence.edge_index === null) {
@@ -32,6 +37,7 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
   const [error, setError] = React.useState("");
   const [version, reload] = React.useReducer((count: number) => count + 1, 0);
   const [name, setName] = React.useState("");
+  const [terminalOutcome, setTerminalOutcome] = React.useState<RoutingTerminalStatus | "">("");
   const [selection, setSelection] = React.useState("");
   const [pending, setPending] = React.useState(false);
   const [notice, setNotice] = React.useState("");
@@ -39,11 +45,14 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
   const [lastRun, setLastRun] = React.useState<{ id: string; sourceKey: string; result: RoutingTestRun } | null>(null);
   const inFlight = React.useRef(false);
   const nameId = React.useId();
+  const outcomeId = React.useId();
   const titleRef = React.useRef<HTMLHeadingElement | null>(null);
   const selectRef = React.useRef<HTMLSelectElement | null>(null);
   const selectId = React.useId();
   const sourceKey = source?.kind === "published_release" ? `published:${source.release_id}` : source?.kind;
   const activeRun = lastRun?.id === selection && lastRun.sourceKey === sourceKey ? lastRun.result : null;
+  const selectedTest = tests?.find((test) => test.id === selection);
+  const expectedOutcome = selectedTest?.expected_terminal_status;
 
   React.useEffect(() => {
     let active = true;
@@ -72,8 +81,10 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
             turn, edge_id, from_node_id, to_node_id,
           })),
           expected_end_node_id: baseline.result.final_node_id,
+          ...(terminalOutcome ? { expected_terminal_status: terminalOutcome } : {}),
         });
         setName("");
+        setTerminalOutcome("");
         setTests((current) => [saved, ...(current ?? []).filter((test) => test.id !== saved.id)]);
         setSelection(saved.id);
         setConfirmDelete(false);
@@ -105,7 +116,8 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
     <div>
       <h3 ref={titleRef} tabIndex={-1} className="text-sm font-semibold">Saved routing tests</h3>
       <p className="mt-1 text-xs text-muted-foreground">
-        Save a simulation’s fixture turns, branch order and final node as the expected route. Use fictional data only: fixtures are stored in this workspace.
+        Save a simulation’s fixture turns, branch order and final node as the expected route.
+        You can also check whether it finished or was still waiting. Use fictional data only: fixtures are stored in this workspace.
       </p>
     </div>
     {fetchError ? <div className="space-y-2">
@@ -116,6 +128,19 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
         <label htmlFor={nameId} className="block text-xs font-medium">Test name</label>
         <Input id={nameId} value={name} maxLength={80} required disabled={pending || busy}
           onChange={(event) => setName(event.target.value)} placeholder="Urgent caller before routine booking" />
+        <label htmlFor={outcomeId} className="block text-xs font-medium">Expected terminal outcome (optional)</label>
+        <select id={outcomeId} className="h-9 w-full min-w-0 rounded-lg border border-border bg-surface px-2 text-xs"
+          value={terminalOutcome} disabled={pending || busy}
+          onChange={(event) => {
+            const next = event.target.value;
+            setTerminalOutcome(isRoutingTerminalStatus(next) ? next : "");
+          }}>
+          <option value="">Don’t check the outcome</option>
+          <option value="end_reached">{terminalLabel.end_reached}</option>
+          <option value="input_exhausted">{terminalLabel.input_exhausted}</option>
+        </select>
+        {isRoutingTerminalStatus(baseline.result.status) &&
+          <p className="text-xs text-muted-foreground">Simulation outcome: {terminalLabel[baseline.result.status]}.</p>}
         <Button size="xs" type="submit" variant="outline" disabled={pending || busy || !name.trim()}>Save expected route</Button>
       </form> : <p className="text-xs text-muted-foreground">Run a simulation and review its route before saving it as a test.</p>}
       {tests.length ? <div className="space-y-2">
@@ -126,6 +151,9 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
           <option value="">Choose a saved test</option>
           {tests.map((test) => <option key={test.id} value={test.id}>{test.name}</option>)}
         </select>
+        {selectedTest && <p className="text-xs text-muted-foreground">
+          Expected terminal outcome: {expectedOutcome ? terminalLabel[expectedOutcome] : "Not checked"}
+        </p>}
         <div className="flex flex-wrap gap-2">
           <Button size="xs" variant="primary" disabled={pending || busy || !selection || !source}
             onClick={() => void act("run")}>Run saved test</Button>
@@ -144,8 +172,13 @@ export function SavedRoutingTests({ agentId, baseline, source, busy, renderTrace
     {activeRun && <><div role="status" className="space-y-1 rounded border border-border bg-surface-subtle p-2 text-xs">
       <p className="font-medium">{activeRun.simulation.status === "transition_limit"
         ? "Inconclusive: transition limit reached"
-        : activeRun.passed ? "Passed: route matched" : "Failed: route changed"}</p>
+        : activeRun.passed ? (expectedOutcome ? "Passed: route and outcome matched" : "Passed: route matched")
+        : activeRun.terminal_mismatch ? "Failed: terminal outcome changed" : "Failed: route changed"}</p>
       {activeRun.first_divergence && <p className="break-all">{formatDivergence(activeRun.first_divergence)}</p>}
+      {activeRun.terminal_mismatch && <p>
+        Expected: {terminalLabel[activeRun.terminal_mismatch.expected]}.
+        Actual: {terminalLabel[activeRun.terminal_mismatch.actual]}.
+      </p>}
       <p className="break-all">Actual final node: {activeRun.simulation.final_node_id ?? "none"}</p>
       <p className="break-all text-muted-foreground">
         {activeRun.simulation.source === "saved_draft" ? "Saved draft at run time" : `Release ${activeRun.simulation.release_id}`}

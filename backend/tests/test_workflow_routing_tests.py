@@ -146,6 +146,114 @@ def test_persists_assertion_and_detects_first_changed_edge(client, engine, monke
     assert client.post(path, json={"source": DRAFT}).status_code == 404
 
 
+def test_saved_terminal_expectation_detects_end_vs_waiting_on_the_same_route(
+    client, engine, monkeypatch
+):
+    nodes, edges = _graph()
+    saved = _save(client, nodes, edges)
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        session.add(
+            AgentRelease(
+                id=RELEASE,
+                agent_id=AGENT,
+                label="fictional pinned End",
+                digest="a" * 64,
+                snapshot={"workflow": saved},
+                created_by="usr_inni",
+            )
+        )
+        session.commit()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A terminal outcome assertion must not call a live service")
+
+    monkeypatch.setattr("app.runtime._post_completion", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    legacy = _create(client)
+    ends = _create(client, name="Require End", expected_terminal_status="end_reached")
+    waits = _create(client, name="Require waiting", expected_terminal_status="input_exhausted")
+    assert ends["expected_terminal_status"] == "end_reached"
+    assert waits["expected_terminal_status"] == "input_exhausted"
+    assert "expected_terminal_status" not in legacy
+    assert {case["id"]: case for case in client.get(TESTS).json()} == {
+        case["id"]: case for case in (legacy, ends, waits)
+    }
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(WorkflowRoutingTest, legacy["id"]).expected_transitions == (
+            _payload()["expected_transitions"]
+        )
+        assert session.get(WorkflowRoutingTest, ends["id"]).expected_transitions == {
+            "expected_transitions": _payload()["expected_transitions"],
+            "expected_terminal_status": "end_reached",
+        }
+
+    exported = client.get(f"{API}/data/export")
+    assert exported.status_code == 200, exported.text
+    exported_cases = {case["id"]: case for case in exported.json()["workflow_routing_tests"]}
+    assert "expected_terminal_status" not in exported_cases[legacy["id"]]
+    assert exported_cases[ends["id"]]["expected_terminal_status"] == "end_reached"
+    for case in exported_cases.values():
+        assert case["expected_transitions"] == _payload()["expected_transitions"]
+
+    def run(case, source):
+        response = client.post(f"{TESTS}/{case['id']}/run", json={"source": source})
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert "private fixture" not in response.text
+        return response.json()
+
+    published = {"kind": "published_release", "release_id": RELEASE}
+    release_run = run(ends, published)
+    assert release_run["passed"] is True
+    assert release_run["first_divergence"] is None
+    assert "terminal_mismatch" not in release_run
+    assert release_run["simulation"]["status"] == "end_reached"
+    assert release_run["simulation"]["release_id"] == RELEASE
+
+    # The last step keeps its ID and incoming route but it now waits for input.
+    waiting_nodes = [
+        {**node, "kind": "agent", "config": {}} if node["id"] == "success" else node
+        for node in nodes
+    ]
+    _save(client, waiting_nodes, edges)
+    before = _state(engine)
+    changed = run(ends, DRAFT)
+    assert changed["passed"] is False
+    assert changed["first_divergence"] is None
+    assert changed["terminal_mismatch"] == {
+        "expected": "end_reached",
+        "actual": "input_exhausted",
+    }
+    assert changed["simulation"]["transitions"] == release_run["simulation"]["transitions"]
+    assert changed["simulation"]["final_node_id"] == release_run["simulation"]["final_node_id"]
+    assert changed["simulation"]["workflow_digest"] != release_run["simulation"]["workflow_digest"]
+    assert run(waits, DRAFT)["passed"] is True
+    assert run(legacy, DRAFT)["passed"] is True
+    assert run(waits, published)["terminal_mismatch"] == {
+        "expected": "input_exhausted",
+        "actual": "end_reached",
+    }
+    assert run(ends, published) == release_run
+    assert _state(engine) == before
+
+    # A branch change still reports the first changed edge ahead of the outcome.
+    edited = deepcopy(edges)
+    next(edge for edge in edited if edge["id"] == "book-early")["priority"] = 0
+    _save(client, waiting_nodes, edited)
+    branch_mismatch = run(ends, DRAFT)
+    assert branch_mismatch["first_divergence"]["edge_index"] == 1
+    assert branch_mismatch["first_divergence"]["actual_edge_id"] == "book-early"
+    assert "terminal_mismatch" not in branch_mismatch
+
+
+@pytest.mark.parametrize("invalid", ["transition_limit", "private-invalid-status", {}])
+def test_invalid_expected_terminal_status_is_not_saved_or_echoed(client, invalid):
+    response = client.post(TESTS, json=_payload(expected_terminal_status=invalid))
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "Invalid workflow simulation input"}
+    assert client.get(TESTS).json() == []
+
+
 def test_scope_and_interactive_admin_only(client, viewer_client, engine):
     case = _create(client)
     path = f"{TESTS}/{case['id']}"
@@ -204,7 +312,9 @@ def test_terminal_only_mismatch_and_transition_limit():
     assert final_only.first_divergence.edge_index is None
     assert final_only.first_divergence.actual_end_node_id == "actual"
     incomplete = check_assertion(
-        [], "actual", result.model_copy(update={"status": "transition_limit"})
+        [], "actual", result.model_copy(update={"status": "transition_limit"}),
+        expected_terminal_status="end_reached",
     )
     assert not incomplete.passed
     assert incomplete.first_divergence is None
+    assert incomplete.terminal_mismatch is None

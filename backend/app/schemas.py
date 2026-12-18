@@ -1899,6 +1899,7 @@ class AgentWorkflowRead(BaseModel):
     id: str
     agent_id: str
     schema_version: int = 1
+    revision: int
     nodes: list[dict[str, Any]]
     edges: list[dict[str, Any]]
     validation_issues: list[WorkflowValidationIssueRead] = Field(default_factory=list)
@@ -1908,6 +1909,7 @@ class AgentWorkflowRead(BaseModel):
 
 class AgentWorkflowUpdate(BaseModel):
     schema_version: Literal[2] = 2
+    expected_revision: int | None = Field(default=None, ge=1, le=2_147_483_647)
     nodes: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
     edges: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
 

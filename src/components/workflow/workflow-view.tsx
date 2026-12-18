@@ -49,8 +49,16 @@ import { PageHeader } from "@/components/common/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/input";
-import { getAgentWorkflow, listTools, updateAgentWorkflow, type Workflow } from "@/lib/oneone-api";
+import { ApiError, getAgentWorkflow, listTools, updateAgentWorkflow, type Workflow } from "@/lib/oneone-api";
 import {
   isWorkflowStepInstructionKey,
   readWorkflowStepInstructions,
@@ -494,10 +502,13 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getServerSnapshot);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const [discardOpen, setDiscardOpen] = React.useState(false);
+  const [discarding, setDiscarding] = React.useState(false);
   const { loading, saving, error } = state;
   const { nodes = EMPTY_WORKFLOW_NODES, edges = EMPTY_WORKFLOW_EDGES, schemaVersion = 1, validationIssues: issues = [] } = state.workflow ?? {};
   const ready = Boolean(state.workflow) && !loading;
   const saved = !state.dirty;
+  const conflicted = error?.kind === "conflict";
   const instructionsId = React.useId();
   const toolId = React.useId();
 
@@ -691,8 +702,12 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   }
 
   async function save() {
-    const result = await editor.save((draft) => updateAgentWorkflow(agentId, draft.nodes, draft.edges));
-    if (activeEditor.current !== editor || result.kind === "ignored") return;
+    const result = await editor.save(
+      (draft) => updateAgentWorkflow(agentId, draft.nodes, draft.edges, draft.revision),
+      (cause) => cause instanceof ApiError &&
+        cause.status === 409 && cause.code === "workflow_revision_conflict",
+    );
+    if (activeEditor.current !== editor || result.kind === "ignored" || result.kind === "conflict") return;
     if (result.kind === "failed") {
       toast.error("Could not save the workflow", { description: result.message });
       return;
@@ -708,6 +723,44 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
       toast.warning("Workflow saved with validation errors", { description: errors[0].message });
     } else {
       toast.success("Workflow saved");
+    }
+  }
+
+  function downloadLocalDraft() {
+    const current = editor.getSnapshot().workflow;
+    if (!current) return;
+    const body = JSON.stringify({
+      schema_version: current.schemaVersion,
+      expected_revision: current.revision,
+      nodes: current.nodes,
+      edges: current.edges,
+    }, null, 2);
+    const url = URL.createObjectURL(new Blob([body], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "workflow-unsaved-draft.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  async function discardLocalDraft() {
+    if (discarding) return;
+    setDiscarding(true);
+    try {
+      const loaded = await editor.discardConflict(() => getAgentWorkflow(agentId));
+      if (activeEditor.current !== editor) return;
+      if (loaded) {
+        setDiscardOpen(false);
+        toast.success("Latest saved workflow loaded");
+      } else {
+        toast.error("Your unsaved draft changed. Nothing was discarded.");
+      }
+    } catch {
+      if (activeEditor.current === editor) {
+        toast.error("Could not load the latest workflow. Your edits are still here.");
+      }
+    } finally {
+      if (activeEditor.current === editor) setDiscarding(false);
     }
   }
 
@@ -786,7 +839,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
               variant="primary"
               size="sm"
               onClick={() => void save()}
-              disabled={!ready || saving || saved}
+              disabled={!ready || saving || saved || conflicted}
             >
               {saving ? (
                 <Loader2 className="size-3.5 animate-spin" />
@@ -799,7 +852,46 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
         }
       />
 
-      {error ? (
+      {conflicted ? (
+        <div className="mb-4 space-y-2 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
+          <p role="alert">
+            A newer version of this workflow was saved. Your unsaved edits are still in this tab.
+            Open the saved workflow in another tab to reapply your changes, or download a copy.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" size="xs" asChild>
+              <a href={`/agents/${encodeURIComponent(agentId)}/workflow`} target="_blank" rel="noopener">
+                Open latest in new tab
+              </a>
+            </Button>
+            <Button variant="secondary" size="xs" onClick={downloadLocalDraft}>
+              Download unsaved draft
+            </Button>
+            <Button variant="ghost" size="xs" onClick={() => setDiscardOpen(true)}>
+              Discard and load latest
+            </Button>
+          </div>
+          <Dialog open={discardOpen} onOpenChange={(open) => { if (!discarding) setDiscardOpen(open); }}>
+            <DialogContent size="sm">
+              <DialogHeader>
+                <DialogTitle>Discard unsaved workflow edits?</DialogTitle>
+                <DialogDescription>
+                  This replaces the changes in this tab with the latest saved workflow.
+                  Download your unsaved draft first if you want to keep a copy.
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button variant="secondary" size="sm" onClick={() => setDiscardOpen(false)} disabled={discarding}>
+                  Keep editing
+                </Button>
+                <Button variant="danger" size="sm" onClick={() => void discardLocalDraft()} disabled={discarding}>
+                  {discarding ? "Loading…" : "Discard and load"}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        </div>
+      ) : error ? (
         <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[11px] text-danger">
           <span role="alert">
             {error.kind === "save" ? "Your edits are still here. " : "Could not load the workflow. "}

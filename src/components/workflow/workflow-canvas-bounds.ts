@@ -59,3 +59,88 @@ export function getWorkflowCanvasBounds(nodes: readonly CanvasPosition[]) {
 
   return { minX, minY, width: maxX - minX, height: maxY - minY };
 }
+
+
+export const WORKFLOW_DEFAULT_ZOOM = 1;
+export const WORKFLOW_MAX_ZOOM = 2;
+const MANUAL_MIN_ZOOM = 0.25;
+const ZOOM_STEP = 1.25;
+const FIT_VIEW_PADDING = 16;
+
+type ViewportSize = Readonly<{ width: number; height: number }>;
+type CanvasBounds = ReturnType<typeof getWorkflowCanvasBounds>;
+
+// Fit the graph, not the minimum-size workspace around it. Use the same
+// render positions as the drawing so imported nodes and their edges agree.
+export function getWorkflowGraphBounds(nodes: readonly CanvasPosition[]): CanvasBounds {
+  if (!nodes.length) return getWorkflowCanvasBounds(nodes);
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const { x, y } of nodes) {
+    minX = Math.min(minX, Math.floor(x - CONTENT_PADDING));
+    minY = Math.min(minY, Math.floor(y - CONTENT_PADDING));
+    maxX = Math.max(maxX, Math.ceil(x + WORKFLOW_NODE_WIDTH + CONTENT_PADDING));
+    maxY = Math.max(maxY, Math.ceil(y + WORKFLOW_NODE_HEIGHT + LEGEND_CLEARANCE));
+  }
+
+  return { minX, minY, width: maxX - minX, height: maxY - minY };
+}
+
+export function getWorkflowFitZoom(bounds: CanvasBounds, viewport: ViewportSize) {
+  const shortest = Math.min(viewport.width, viewport.height);
+  if (shortest <= 0) return WORKFLOW_DEFAULT_ZOOM;
+  const padding = Math.min(FIT_VIEW_PADDING, shortest / 4);
+  return Math.min(
+    WORKFLOW_DEFAULT_ZOOM,
+    (viewport.width - 2 * padding) / bounds.width,
+    (viewport.height - 2 * padding) / bounds.height,
+  );
+}
+
+export function getWorkflowZoomStep(zoom: number, direction: -1 | 1, fitZoom: number) {
+  const minZoom = Math.min(MANUAL_MIN_ZOOM, fitZoom);
+  return Math.max(minZoom, Math.min(WORKFLOW_MAX_ZOOM, zoom * (direction > 0 ? ZOOM_STEP : 1 / ZOOM_STEP)));
+}
+
+export function getWorkflowCanvasLayout(bounds: CanvasBounds, viewport: ViewportSize, zoom: number) {
+  const width = bounds.width * zoom;
+  const height = bounds.height * zoom;
+  return {
+    width: Math.max(viewport.width, width),
+    height: Math.max(viewport.height, height),
+    offsetX: Math.max(0, (viewport.width - width) / 2),
+    offsetY: Math.max(0, (viewport.height - height) / 2),
+    minX: bounds.minX,
+    minY: bounds.minY,
+    zoom,
+  };
+}
+
+type CanvasLayout = ReturnType<typeof getWorkflowCanvasLayout>;
+
+export function getWorkflowViewCenter(
+  layout: CanvasLayout,
+  viewport: ViewportSize,
+  scroll: CanvasPosition,
+): CanvasPosition {
+  return {
+    x: layout.minX + (scroll.x + viewport.width / 2 - layout.offsetX) / layout.zoom,
+    y: layout.minY + (scroll.y + viewport.height / 2 - layout.offsetY) / layout.zoom,
+  };
+}
+
+export function getWorkflowScrollForCenter(
+  center: CanvasPosition,
+  layout: CanvasLayout,
+  viewport: ViewportSize,
+): CanvasPosition {
+  return {
+    x: Math.max(0, Math.min(layout.width - viewport.width,
+      (center.x - layout.minX) * layout.zoom + layout.offsetX - viewport.width / 2)),
+    y: Math.max(0, Math.min(layout.height - viewport.height,
+      (center.y - layout.minY) * layout.zoom + layout.offsetY - viewport.height / 2)),
+  };
+}

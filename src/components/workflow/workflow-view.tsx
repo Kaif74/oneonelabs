@@ -23,6 +23,13 @@ import { toast } from "sonner";
 import {
   getRenderableWorkflowNodes,
   getWorkflowCanvasBounds,
+  getWorkflowCanvasLayout,
+  getWorkflowFitZoom,
+  getWorkflowGraphBounds,
+  getWorkflowScrollForCenter,
+  getWorkflowViewCenter,
+  getWorkflowZoomStep,
+  WORKFLOW_DEFAULT_ZOOM,
   WORKFLOW_NODE_HEIGHT as NODE_HEIGHT,
   WORKFLOW_NODE_WIDTH as NODE_WIDTH,
 } from "./workflow-canvas-bounds";
@@ -54,6 +61,36 @@ import {
 } from "@/lib/workflow-draft";
 import { cn } from "@/lib/utils";
 import { WorkflowSimulator } from "./workflow-simulator";
+
+const EMPTY_WORKFLOW_NODES: WorkflowNode[] = [];
+const EMPTY_WORKFLOW_EDGES: WorkflowEdge[] = [];
+const EMPTY_CANVAS_VIEWPORT = { width: 0, height: 0 };
+const DEFAULT_CANVAS_VIEW = { mode: "manual", zoom: WORKFLOW_DEFAULT_ZOOM } as const;
+type CanvasView = { mode: "manual"; zoom: number } | { mode: "fit" };
+
+function CanvasSurface({ bounds, layout, children }: {
+  bounds: ReturnType<typeof getWorkflowCanvasBounds>;
+  layout: ReturnType<typeof getWorkflowCanvasLayout>;
+  children: React.ReactNode;
+}) {
+  return (
+    // Clip the unscaled paint layer; only its scaled footprint should scroll.
+    <div className="relative overflow-hidden" style={{ width: layout.width, height: layout.height }}>
+      <div
+        className="absolute origin-top-left"
+        style={{
+          left: layout.offsetX,
+          top: layout.offsetY,
+          width: bounds.width,
+          height: bounds.height,
+          transform: `scale(${layout.zoom})`,
+        }}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
 
 const CALLER_TEXT_OPERATORS: CallerTextOperator[] = [
   "contains",
@@ -451,11 +488,14 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   const activeEditor = React.useRef<typeof editor | null>(null);
   const canvasScrollport = React.useRef<HTMLDivElement>(null);
   const initiallyPositionedAgent = React.useRef<string | null>(null);
+  const pendingZoomCenter = React.useRef<{ x: number; y: number } | null>(null);
+  const [viewport, setViewport] = React.useState(EMPTY_CANVAS_VIEWPORT);
+  const [camera, setCamera] = React.useState<{ agentId: string; view: CanvasView } | null>(null);
   const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getServerSnapshot);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const { loading, saving, error } = state;
-  const { nodes = [], edges = [], schemaVersion = 1, validationIssues: issues = [] } = state.workflow ?? {};
+  const { nodes = EMPTY_WORKFLOW_NODES, edges = EMPTY_WORKFLOW_EDGES, schemaVersion = 1, validationIssues: issues = [] } = state.workflow ?? {};
   const ready = Boolean(state.workflow) && !loading;
   const saved = !state.dirty;
   const instructionsId = React.useId();
@@ -487,10 +527,36 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   }, [agentId]);
 
   const selected = nodes.find((node) => node.id === selectedId) ?? nodes[0] ?? null;
-  const canvasNodes = getRenderableWorkflowNodes(nodes);
-  const nodeById = Object.fromEntries(canvasNodes.map((node) => [node.id, node]));
-  const canvasBounds = getWorkflowCanvasBounds(canvasNodes);
+  const canvasNodes = React.useMemo(() => getRenderableWorkflowNodes(nodes), [nodes]);
+  const nodeById = React.useMemo(() => new Map(canvasNodes.map((node) => [node.id, node])), [canvasNodes]);
+  const workspaceBounds = React.useMemo(() => getWorkflowCanvasBounds(canvasNodes), [canvasNodes]);
+  const graphBounds = React.useMemo(() => getWorkflowGraphBounds(canvasNodes), [canvasNodes]);
   const outgoing = selected ? edges.filter((edge) => edge.from === selected.id) : [];
+  const canvasView = camera?.agentId === agentId && canvasNodes.length ? camera.view : DEFAULT_CANVAS_VIEW;
+  const fitZoom = getWorkflowFitZoom(graphBounds, viewport);
+  const canvasZoom = canvasView.mode === "fit" ? fitZoom : canvasView.zoom;
+  const canvasBounds = canvasView.mode === "fit" ? graphBounds : workspaceBounds;
+  const canvasLayout = getWorkflowCanvasLayout(canvasBounds, viewport, canvasZoom);
+  const canZoomOut = getWorkflowZoomStep(canvasZoom, -1, fitZoom) < canvasZoom;
+  const canZoomIn = getWorkflowZoomStep(canvasZoom, 1, fitZoom) > canvasZoom;
+  const zoomLabel = canvasZoom < 0.01 ? "<1%" : `${Math.round(canvasZoom * 100)}%`;
+
+  React.useLayoutEffect(() => {
+    const scrollport = canvasScrollport.current;
+    if (!ready || !scrollport) return;
+    function measure() {
+      if (!scrollport) return;
+      const width = scrollport.clientWidth;
+      const height = scrollport.clientHeight;
+      setViewport((current) => (
+        current.width === width && current.height === height ? current : { width, height }
+      ));
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(scrollport);
+    return () => observer.disconnect();
+  }, [ready]);
 
   React.useLayoutEffect(() => {
     const scrollport = canvasScrollport.current;
@@ -498,17 +564,44 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
     if (!ready || !scrollport || !entry || initiallyPositionedAgent.current === agentId) return;
     initiallyPositionedAgent.current = agentId;
 
-    // Imported coordinates can shift the stage origin. Reveal the entry once
-    // if it would start outside the viewport; do not steal later scroll.
-    const x = entry.x - canvasBounds.minX;
-    const y = entry.y - canvasBounds.minY;
+    // Reveal an offscreen entry on first load only. Later edits and navigation
+    // stay in the view selected by the user.
+    const x = entry.x - workspaceBounds.minX;
+    const y = entry.y - workspaceBounds.minY;
     if (x < scrollport.scrollLeft || x + NODE_WIDTH > scrollport.scrollLeft + scrollport.clientWidth) {
       scrollport.scrollLeft = Math.max(0, x - 24);
     }
     if (y < scrollport.scrollTop || y + NODE_HEIGHT > scrollport.scrollTop + scrollport.clientHeight) {
       scrollport.scrollTop = Math.max(0, y - 24);
     }
-  }, [agentId, canvasBounds.minX, canvasBounds.minY, canvasNodes, ready]);
+  }, [agentId, canvasNodes, ready, workspaceBounds]);
+
+  React.useLayoutEffect(() => {
+    const scrollport = canvasScrollport.current;
+    const center = pendingZoomCenter.current;
+    if (!scrollport || !center) return;
+    pendingZoomCenter.current = null;
+    const size = { width: scrollport.clientWidth, height: scrollport.clientHeight };
+    const position = getWorkflowScrollForCenter(
+      center, getWorkflowCanvasLayout(canvasBounds, size, canvasZoom), size,
+    );
+    scrollport.scrollLeft = position.x;
+    scrollport.scrollTop = position.y;
+  }, [canvasBounds, canvasZoom]);
+
+  function zoomCanvas(direction: -1 | 1) {
+    const scrollport = canvasScrollport.current;
+    if (!scrollport || !canvasNodes.length) return;
+    const zoom = getWorkflowZoomStep(canvasZoom, direction, fitZoom);
+    if (zoom === canvasZoom) return;
+    const size = { width: scrollport.clientWidth, height: scrollport.clientHeight };
+    pendingZoomCenter.current = getWorkflowViewCenter(
+      getWorkflowCanvasLayout(canvasBounds, size, canvasZoom),
+      size,
+      { x: scrollport.scrollLeft, y: scrollport.scrollTop },
+    );
+    setCamera({ agentId, view: { mode: "manual", zoom } });
+  }
 
   function setNodes(update: (current: WorkflowNode[]) => WorkflowNode[]) {
     editor.edit((state) => ({ ...state, nodes: update(state.nodes) }));
@@ -636,7 +729,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
 
   function duplicateSelected() {
     if (!selected) return;
-    const position = nodeById[selected.id] ?? selected;
+    const position = nodeById.get(selected.id) ?? selected;
     const node: WorkflowNode = {
       ...selected,
       id: `${selected.kind}_${Math.random().toString(36).slice(2, 8)}`,
@@ -751,7 +844,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                     {issue.edgeId ? ` · edge ${issue.edgeId}` : ""}
                   </p>
                 </div>
-                {issue.nodeId && nodeById[issue.nodeId] ? (
+                {issue.nodeId && nodeById.has(issue.nodeId) ? (
                   <Button
                     variant="ghost"
                     size="xs"
@@ -782,13 +875,38 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                   <Redo2 className="size-3.5" />
                 </Button>
                 <span className="mx-1 h-4 w-px bg-border" />
-                <Button variant="ghost" size="icon-sm" aria-label="Zoom out" disabled>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Zoom out"
+                  disabled={!canvasNodes.length || !canZoomOut}
+                  onClick={() => zoomCanvas(-1)}
+                >
                   <Minus className="size-3.5" />
                 </Button>
-                <span className="w-10 text-center font-mono text-[10px] text-muted-foreground">
-                  100%
-                </span>
-                <Button variant="ghost" size="icon-sm" aria-label="Fit view" disabled>
+                <output
+                  aria-label="Canvas zoom"
+                  className="w-10 text-center font-mono text-[10px] text-muted-foreground"
+                >
+                  {zoomLabel}
+                </output>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Zoom in"
+                  disabled={!canvasNodes.length || !canZoomIn}
+                  onClick={() => zoomCanvas(1)}
+                >
+                  <Plus className="size-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Fit view"
+                  aria-pressed={canvasView.mode === "fit" && canvasNodes.length > 0}
+                  disabled={!canvasNodes.length}
+                  onClick={() => setCamera({ agentId, view: { mode: "fit" } })}
+                >
                   <Maximize2 className="size-3.5" />
                 </Button>
               </div>
@@ -808,8 +926,11 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
             </div>
             <div
               ref={canvasScrollport}
-              className="dot-grid relative overflow-auto bg-[#fbfaf7]"
-              style={{ maxHeight: 660 }}
+              role="region"
+              aria-label="Workflow canvas"
+              tabIndex={canvasNodes.length ? 0 : undefined}
+              className="dot-grid relative overflow-auto bg-[#fbfaf7] [overflow-anchor:none]"
+              style={{ height: canvasNodes.length ? 660 : undefined }}
             >
               {nodes.length === 0 ? (
                 <div className="flex min-h-[420px] flex-col items-center justify-center gap-2 p-10 text-center">
@@ -824,7 +945,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                   </Button>
                 </div>
               ) : (
-                <div className="relative" style={{ width: canvasBounds.width, height: canvasBounds.height }}>
+                <CanvasSurface bounds={canvasBounds} layout={canvasLayout}>
                   <svg
                     className="pointer-events-none absolute inset-0"
                     width={canvasBounds.width}
@@ -846,8 +967,8 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                       </marker>
                     </defs>
                     {edges.map((edge) => {
-                      const source = nodeById[edge.from];
-                      const target = nodeById[edge.to];
+                      const source = nodeById.get(edge.from);
+                      const target = nodeById.get(edge.to);
                       if (!source || !target) return null;
                       const path = edgePath(source, target);
                       const label = edgeDisplayLabel(edge);
@@ -941,7 +1062,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                     <span className="font-medium text-foreground">Pipecat flow</span> · tool calls
                     stream inline with the conversation
                   </div>
-                </div>
+                </CanvasSurface>
               )}
             </div>
           </Card>

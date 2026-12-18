@@ -1761,8 +1761,8 @@ function DncDialog({
             )}
           </div>
           <p className="text-[10px] leading-relaxed text-muted-foreground">
-            Entries are deduped by number. Syncing with a regulatory list keeps existing manual
-            opt-outs intact.
+            New entries are saved as digits. Different formatting does not create a second
+            entry for the same number.
           </p>
         </DialogBody>
         <DialogFooter>

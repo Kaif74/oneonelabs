@@ -84,6 +84,10 @@ def test_preview_checks_contacts_and_consent_without_writes_or_echo(
         == 201
     )
     assert (
+        client.post("/api/v1/campaigns/dnc", json={"phone": "415.555.0193"}).status_code
+        == 409
+    )
+    assert (
         client.patch(
             CAMPAIGN,
             json={"consent_confirmed": True, "consent_source": "Synthetic consent"},

@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 from typing import Annotated
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from fastapi import (
     status,
 )
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.api.campaign_csv_limit import CsvPreviewBodyLimitRoute
@@ -42,7 +44,7 @@ from app.campaign_import_preview import (
     CsvPreflightResult,
     preview_campaign_csv,
 )
-from app.compliance import normalize_phone
+from app.compliance import is_on_dnc, normalize_phone
 from app.models import (
     Agent,
     Call,
@@ -704,13 +706,15 @@ def list_dnc_entries(
     filters = []
     if q and q.strip():
         term = f"%{q.strip().lower()}%"
-        filters.append(
-            or_(
-                func.lower(DoNotCallEntry.phone).like(term),
-                func.lower(DoNotCallEntry.reason).like(term),
-                func.lower(DoNotCallEntry.source).like(term),
-            )
-        )
+        matching = [
+            func.lower(DoNotCallEntry.phone).like(term),
+            func.lower(DoNotCallEntry.reason).like(term),
+            func.lower(DoNotCallEntry.source).like(term),
+        ]
+        if re.fullmatch(r"[+\d().\s-]+", q.strip()) and (phone := normalize_phone(q)):
+            # A formatted phone query should still find new canonical rows.
+            matching.append(DoNotCallEntry.phone.like(f"%{phone}%"))
+        filters.append(or_(*matching))
 
     total = session.exec(
         select(func.count()).select_from(DoNotCallEntry).where(*filters)
@@ -732,12 +736,14 @@ def list_dnc_entries(
 
 @router.post("/dnc", response_model=DncEntryRead, status_code=status.HTTP_201_CREATED)
 def create_dnc_entry(payload: DncEntryCreate, session: WorkspaceSessionDep) -> DncEntryRead:
-    phone = payload.phone.strip()
-    existing = session.exec(
-        select(DoNotCallEntry).where(func.lower(DoNotCallEntry.phone) == phone.lower())
-    ).first()
-    if existing is not None:
-        raise HTTPException(status_code=409, detail=f"'{phone}' is already on the DNC list")
+    phone = normalize_phone(payload.phone)
+    if not phone:
+        raise HTTPException(status_code=422, detail="The phone number must contain digits")
+
+    duplicate_detail = "This number is already on the do-not-call list"
+    # Recognize legacy formatted entries without rewriting or removing them.
+    if is_on_dnc(session, phone):
+        raise HTTPException(status_code=409, detail=duplicate_detail)
 
     entry = DoNotCallEntry(
         phone=phone,
@@ -745,7 +751,19 @@ def create_dnc_entry(payload: DncEntryCreate, session: WorkspaceSessionDep) -> D
         source=payload.source.strip() or "Manual",
     )
     session.add(entry)
-    session.commit()
+    try:
+        # The existing unique (workspace_id, phone) constraint protects
+        # simultaneous writes now that new entries use the same key.
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        concurrent_entry = session.exec(
+            select(DoNotCallEntry.id).where(DoNotCallEntry.phone == phone)
+        ).first()
+        if concurrent_entry is not None:
+            raise HTTPException(status_code=409, detail=duplicate_detail) from exc
+        raise
+
     session.refresh(entry)
     return DncEntryRead.model_validate(entry, from_attributes=True)
 

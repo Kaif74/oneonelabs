@@ -43,6 +43,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -62,6 +63,7 @@ from app.call_control import (
     mark_call_failed,
 )
 from app.carrier import (
+    CarrierAccountRejectedError,
     CarrierAmbiguousError,
     CarrierRequestError,
     CarrierUnavailableError,
@@ -980,8 +982,9 @@ def _abort_attempt(
     retryable: bool,
     now: datetime,
     terminal: bool = False,
+    preserve_due: bool = False,
 ) -> str:
-    """Undo an attempt that provably never reached the carrier request."""
+    """Undo a counted attempt when there is definite evidence no dial occurred."""
 
     job = _locked_dispatch_job(session, job_id)
     attempt = session.exec(
@@ -1012,7 +1015,7 @@ def _abort_attempt(
         session.add(attempt)
     if contact is not None:
         was_first_attempt = contact.attempts == 1
-        retry_at = None
+        retry_at = job.eligible_at if preserve_due and not was_first_attempt else None
         if retryable:
             retry_at = now + timedelta(
                 seconds=_settings().campaign_capacity_retry_seconds
@@ -1634,6 +1637,36 @@ def process_job(
             session.commit()
             return {"status": "blocked", "reason": "phone_number"}
 
+        # Lock the claim before the campaign, matching the pause path. The
+        # bulk hold may not have seen a job enqueued concurrently. A refreshed
+        # campaign check at the boundary makes that job honor the pause too.
+        owned = _locked_dispatch_job(session, job_id)
+        boundary_at = now or utcnow()
+        if (
+            owned is None
+            or owned.status != "claimed"
+            or owned.claim_token != token
+            or owned.lease_expires_at is None
+            or _as_utc(owned.lease_expires_at) <= _as_utc(boundary_at)
+        ):
+            return {"status": "cancelled", "reason": "claim_invalidated"}
+        job = owned
+        _lock_campaign_state(session, campaign)
+        if campaign.status == "paused":
+            _block_job(
+                session, job, reason=campaign.pause_reason or "campaign_paused",
+                now=boundary_at, error="Campaign is paused",
+            )
+            session.commit()
+            return {"status": "blocked", "reason": "campaign_not_running"}
+        if campaign.status != "running":
+            _cancel_job(
+                session, job, reason="campaign_not_running",
+                now=boundary_at, error="Campaign is not running",
+            )
+            session.commit()
+            return {"status": "cancelled", "reason": "campaign_not_running"}
+
         last_attempt_number = (
             session.exec(
                 select(func.max(CampaignAttempt.attempt_number)).where(
@@ -1826,6 +1859,48 @@ def process_job(
                 now=current,
             )
             return {"status": status, "reason": "carrier_unavailable"}
+        except CarrierAccountRejectedError as exc:
+            failure_at = now or utcnow()
+            observed = _observed_carrier_result(session, prepared.call, failure_at)
+            if observed is not None:
+                return observed
+            owned = _locked_dispatch_job(session, job_id)
+            if (
+                owned is None
+                or owned.status != "dialing"
+                or owned.claim_token != token
+                or owned.attempt_id != attempt_id
+            ):
+                # A completed or reconciled attempt belongs to the newer owner.
+                # Do not use a stale receipt to rewrite it or the campaign.
+                session.rollback()
+                return {"status": "cancelled", "reason": "claim_invalidated"}
+            pause_campaign(
+                session,
+                campaign,
+                reason=exc.reason,
+                now=failure_at,
+                commit=False,
+                running_only=True,
+            )
+            # Save the failed Call, campaign hold, and uncounted attempt
+            # together, before runtime cleanup (which commits separately).
+            mark_call_failed(session, prepared.call, "Carrier account rejected")
+            status = _abort_attempt(
+                session,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                contact_id=contact.id,
+                campaign_id=campaign.id,
+                error=str(exc),
+                reason=exc.reason,
+                retryable=False,
+                now=failure_at,
+                preserve_due=True,
+            )
+            discard_prepared_call(session, prepared, outcome="Carrier account rejected")
+            session.commit()
+            return {"status": status, "reason": exc.reason}
         except CarrierRequestError as exc:
             observed = _observed_carrier_result(session, prepared.call, now or utcnow())
             if observed is not None:
@@ -1902,36 +1977,47 @@ def pause_campaign(
     now: datetime | None = None,
     block_pending: bool = True,
     commit: bool = True,
+    running_only: bool = False,
 ) -> dict[str, int]:
     """Hold pre-dial jobs in place, preserving their deadlines and history.
 
     The guarded update cannot overwrite a job that crossed the dialing boundary
     after the pause began. Explicit deletion uses cancellation instead.
+    A carrier hold never overwrites a concurrent operator or automated pause.
     """
-    current = now or utcnow()
-    with session.no_autoflush:
-        pending = session.execute(
-            update(CampaignDispatchJob)
-            .where(
-                CampaignDispatchJob.campaign_id == campaign.id,
-                CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
-            )
-            .values(
-                status="blocked" if block_pending else "cancelled",
-                claim_token=None,
-                claimed_by=None,
-                lease_expires_at=None,
-                pause_reason=reason[:40],
-                last_error="Campaign paused",
-                updated_at=current,
-            )
-        )
 
-    campaign.status = "paused"
-    campaign.pause_reason = reason[:40]
-    campaign.paused_at = current
-    campaign.updated_at = current
-    session.add(campaign)
+    current = now or utcnow()
+    with (session.begin_nested() if running_only else nullcontext()) as guard:
+        with session.no_autoflush:
+            pending = session.execute(
+                update(CampaignDispatchJob)
+                .where(
+                    CampaignDispatchJob.workspace_id == campaign.workspace_id,
+                    CampaignDispatchJob.campaign_id == campaign.id,
+                    CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
+                )
+                .values(
+                    status="blocked" if block_pending else "cancelled",
+                    claim_token=None,
+                    claimed_by=None,
+                    lease_expires_at=None,
+                    pause_reason=reason[:40],
+                    last_error="Campaign paused",
+                    updated_at=current,
+                )
+            )
+        if guard is not None:
+            # Pending job locks precede the campaign lock, as at the worker's
+            # dialing boundary. Roll back provisional holds if another pause won.
+            _lock_campaign_state(session, campaign)
+            if campaign.status != "running":
+                guard.rollback()
+                return {"jobs": 0}
+        campaign.status = "paused"
+        campaign.pause_reason = reason[:40]
+        campaign.paused_at = current
+        campaign.updated_at = current
+        session.add(campaign)
     if commit:
         session.commit()
     return {"jobs": pending.rowcount}

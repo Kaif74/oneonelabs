@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import re
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -41,6 +42,20 @@ class CarrierUnavailableError(CarrierError):
 
 class CarrierRequestError(CarrierError):
     """The carrier rejected the call request."""
+
+
+CarrierAccountRejection = Literal["carrier_authentication", "carrier_account_inactive"]
+
+
+class CarrierAccountRejectedError(CarrierRequestError):
+    """The carrier explicitly denied a dial because of account-level access."""
+
+    def __init__(self, reason: CarrierAccountRejection):
+        self.reason = reason
+        super().__init__({
+            "carrier_authentication": "Twilio rejected the account credentials or permissions",
+            "carrier_account_inactive": "Twilio reported that the account is inactive",
+        }[reason])
 
 
 class CarrierAmbiguousError(CarrierRequestError):
@@ -346,6 +361,26 @@ def installation_twilio_credentials() -> TwilioCredentials | None:
     )
 
 
+def _twilio_dial_rejection(response: httpx.Response) -> CarrierRequestError:
+    # 20005 confirms an inactive account (which can include billing).
+    # 401 means invalid/missing credentials. A bare 403 can instead be
+    # destination-specific, so require Twilio's typed permission-denial code.
+    status = response.status_code
+    code = None
+    if status in {400, 401, 402, 403}:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and type(body.get("code")) is int:
+            code = body["code"]
+    if code == 20005:
+        return CarrierAccountRejectedError("carrier_account_inactive")
+    if status == 401 or (status == 403 and code == 20003):
+        return CarrierAccountRejectedError("carrier_authentication")
+    return CarrierRequestError(f"Twilio rejected the dial request (HTTP {status})")
+
+
 def _twilio_dial(
     number: PhoneNumber,
     to_number: str,
@@ -396,9 +431,7 @@ def _twilio_dial(
             "the call may have been placed"
         )
     if response.status_code >= 400:
-        raise CarrierRequestError(
-            f"Twilio rejected the dial request (HTTP {response.status_code})"
-        )
+        raise _twilio_dial_rejection(response)
     try:
         body = response.json()
     except ValueError as exc:

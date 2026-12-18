@@ -724,6 +724,15 @@ worker slots.
 * License denial pauses the campaign with `pause_reason="license"` and blocks pending
   work. Renewal requires an explicit authorized `resume`; the worker then rechecks
   consent, DNC, window, capacity and license before the next dial.
+* A Twilio dial explicitly rejected for account access (HTTP 401 or HTTP 403
+  with error 20003) or an inactive account (error 20005) pauses only that campaign
+  with the reason "carrier authentication" or "carrier account inactive". Check
+  the selected number's carrier connection, permissions, and account/billing status
+  before manually resuming. Pending jobs keep their due times; the rejected request
+  stays in history but does not spend a contact attempt. Accepted or ambiguous calls
+  stay untouched. Generic destination/permission errors, throttles, timeouts, and
+  5xx responses do not trigger this hold. No credential change or recovery task
+  resumes a campaign automatically.
 * Restore quarantine marks active dispatch jobs `blocked` with
   `pause_reason="restore_review"`, active attempts ambiguous, matching contacts
   ambiguous, and running campaigns paused. Restored jobs never dial until an operator

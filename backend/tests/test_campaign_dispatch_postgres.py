@@ -3,7 +3,7 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from queue import Queue
 from threading import Event
 from uuid import uuid4
@@ -181,3 +181,72 @@ def test_concurrent_final_callbacks_reconcile_campaign(
     assert blocked, "overlapping callbacks did not serialize their progress checks"
     assert emitted == ([] if consent_hold else ["campaign.completed"])
 
+
+
+def test_concurrent_provider_holds_keep_first_reason_and_existing_call_state(callback_postgres):
+    engine = callback_postgres
+    _seed_callbacks(engine, consent_hold=True)
+    due = NOW + timedelta(minutes=60)
+    with Session(engine) as session:
+        pending = session.get(CampaignDispatchJob, "job3")
+        pending.status = "claimed"
+        pending.eligible_at = due
+        pending.claim_token = "worker-owned"
+        pending.lease_expires_at = due
+        session.add(pending)
+        session.commit()
+
+    first_held = Event()
+    release_first = Event()
+    second_pid: Queue[int] = Queue()
+
+    def hold(*, first):
+        with TenantSession(engine, workspace_id="ws") as session:
+            campaign = session.get(OutboundCampaign, "campaign")
+            assert campaign.status == "running"
+            if not first:
+                second_pid.put(session.exec(select(func.pg_backend_pid())).one())
+            result = campaign_dispatch.pause_campaign(
+                session,
+                campaign,
+                reason="carrier_authentication" if first else "carrier_account_inactive",
+                now=NOW if first else NOW + timedelta(seconds=1),
+                commit=False,
+                running_only=True,
+            )
+            if first:
+                first_held.set()
+                assert release_first.wait(10)
+            session.commit()
+            return result["jobs"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(hold, first=True)
+        blocked = False
+        try:
+            assert first_held.wait(10)
+            second = pool.submit(hold, first=False)
+            pid = second_pid.get(timeout=10)
+            deadline = time.monotonic() + 5
+            with engine.connect() as observer:
+                while not blocked and time.monotonic() < deadline:
+                    blocked = bool(observer.exec_driver_sql(
+                        "SELECT pg_blocking_pids(%s)", (pid,),
+                    ).scalar_one())
+                    if not blocked:
+                        time.sleep(0.025)
+        finally:
+            release_first.set()
+        assert blocked, "the two provider holds did not overlap"
+        assert first.result(timeout=10) == 1
+        assert second.result(timeout=10) == 0
+
+    with Session(engine) as session:
+        campaign = session.get(OutboundCampaign, "campaign")
+        assert (campaign.status, campaign.pause_reason) == ("paused", "carrier_authentication")
+        assert campaign.paused_at == NOW
+        pending = session.get(CampaignDispatchJob, "job3")
+        assert pending.status == "blocked" and pending.eligible_at == due
+        assert pending.claim_token is None and pending.lease_expires_at is None
+        assert session.get(CampaignDispatchJob, "job1").status == "accepted"
+        assert session.get(CampaignDispatchJob, "job2").status == "accepted"

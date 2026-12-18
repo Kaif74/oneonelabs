@@ -169,6 +169,23 @@ export function OutboundView({
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [dialTarget, setDialTarget] = React.useState<Campaign | null>(null);
   const [contactsTarget, setContactsTarget] = React.useState<Campaign | null>(null);
+  const campaignActions = React.useRef(new Map<string, HTMLButtonElement>());
+  const contactsOpener = React.useRef<string | null>(null);
+  const reportOpener = React.useRef<string | null>(null);
+  const createOpener = React.useRef<HTMLButtonElement | null>(null);
+  const outboundHeading = React.useRef<HTMLSpanElement>(null);
+
+  function restoreDialogFocus(event: Event, opener: HTMLButtonElement | null | undefined) {
+    // These controlled dialogs do not have a Radix DialogTrigger. The campaign
+    // menu item also unmounts, so use its persistent Campaign actions button.
+    event.preventDefault();
+    if (document.activeElement?.closest('[role="dialog"], [role="alertdialog"]')) return;
+    if (opener?.isConnected) {
+      opener.focus({ preventScroll: true });
+      if (document.activeElement === opener) return;
+    }
+    outboundHeading.current?.focus();
+  }
 
   const filtered = campaigns.filter(
     (campaign) => tab === "all" || campaign.status === tab
@@ -353,7 +370,7 @@ export function OutboundView({
   return (
     <PageShell>
       <PageHeader
-        title="Outbound"
+        title={<span ref={outboundHeading} tabIndex={-1}>Outbound</span>}
         description="Launch compliant outbound calling campaigns with imported contacts, retries, and calling windows."
         actions={
           <>
@@ -374,7 +391,14 @@ export function OutboundView({
             >
               <Download className="size-3.5" /> Import template
             </Button>
-            <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={(event) => {
+                createOpener.current = event.currentTarget;
+                setCreateOpen(true);
+              }}
+            >
               <Plus className="size-3.5" /> New campaign
             </Button>
           </>
@@ -542,15 +566,25 @@ export function OutboundView({
                             type="button"
                             className="grid size-7 place-items-center rounded-md text-muted-foreground transition hover:bg-surface-strong hover:text-foreground"
                             aria-label="Campaign actions"
+                            ref={(button) => {
+                              if (button) campaignActions.current.set(campaign.id, button);
+                              else campaignActions.current.delete(campaign.id);
+                            }}
                           >
                             <MoreHorizontal className="size-4" />
                           </button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
-                          <DropdownMenuItem onSelect={() => openReport(campaign)}>
+                          <DropdownMenuItem onSelect={() => {
+                            reportOpener.current = campaign.id;
+                            void openReport(campaign);
+                          }}>
                             <ArrowUpRight className="size-3.5" /> View report
                           </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => setContactsTarget(campaign)}>
+                          <DropdownMenuItem onSelect={() => {
+                            contactsOpener.current = campaign.id;
+                            setContactsTarget(campaign);
+                          }}>
                             <Users className="size-3.5" /> Contacts & imports
                           </DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => setDialTarget(campaign)}>
@@ -734,6 +768,7 @@ export function OutboundView({
       <NewCampaignDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
+        onCloseAutoFocus={(event) => restoreDialogFocus(event, createOpener.current)}
         agents={agentItems}
         onCreate={addCampaign}
       />
@@ -745,6 +780,9 @@ export function OutboundView({
         onOpenChange={(open) => {
           if (!open) setReportCampaign(null);
         }}
+        onCloseAutoFocus={(event) => restoreDialogFocus(
+          event, campaignActions.current.get(reportOpener.current ?? ""),
+        )}
       />
 
       <DncDialog
@@ -765,6 +803,9 @@ export function OutboundView({
         canPreviewCsv={canPreviewCsv}
         busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setContactsTarget(null)}
+        onCloseAutoFocus={(event) => restoreDialogFocus(
+          event, campaignActions.current.get(contactsOpener.current ?? ""),
+        )}
         onChanged={refreshCampaigns}
         onRun={runBatch}
       />
@@ -835,11 +876,13 @@ function DialDialog({
 function NewCampaignDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   agents,
   onCreate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus: (event: Event) => void;
   agents: Agent[];
   onCreate: (
     input: Parameters<typeof createCampaign>[0],
@@ -913,7 +956,7 @@ function NewCampaignDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>New outbound campaign</DialogTitle>
           <DialogDescription>
@@ -1113,6 +1156,7 @@ function CampaignContactsDialog({
   canPreviewCsv,
   busy,
   onOpenChange,
+  onCloseAutoFocus,
   onChanged,
   onRun,
 }: {
@@ -1120,6 +1164,7 @@ function CampaignContactsDialog({
   canPreviewCsv: boolean;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus: (event: Event) => void;
   onChanged: () => Promise<void>;
   onRun: (campaign: Campaign) => Promise<void>;
 }) {
@@ -1263,7 +1308,7 @@ function CampaignContactsDialog({
 
   return (
     <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent className="sm:max-w-2xl" onCloseAutoFocus={onCloseAutoFocus}>
         {campaign ? (
           <>
             <DialogHeader>
@@ -1528,15 +1573,17 @@ function CampaignReportDialog({
   calls,
   loading,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   campaign: Campaign | null;
   calls: CampaignCall[];
   loading: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus: (event: Event) => void;
 }) {
   return (
     <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent className="sm:max-w-2xl" onCloseAutoFocus={onCloseAutoFocus}>
         {campaign ? (
           <>
             <DialogHeader>

@@ -722,7 +722,7 @@ def test_postgres_campaign_scope_purge_cancels_parked_worker_and_preserves_calls
 
         response = pg_env.client.post(
             "/api/v1/data/purge",
-            json={"confirmation": pg_env.workspace_name, "scope": "campaigns"},
+            json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "campaigns"},
         )
         assert response.status_code == 200, response.text
     finally:
@@ -836,7 +836,7 @@ def test_postgres_all_scope_purge_cancels_parked_worker_and_leaves_no_orphans(
     try:
         response = pg_env.client.post(
             "/api/v1/data/purge",
-            json={"confirmation": pg_env.workspace_name, "scope": "all"},
+            json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "all"},
         )
         assert response.status_code == 200, response.text
     finally:
@@ -988,7 +988,7 @@ def test_postgres_full_purge_leaves_no_orphaned_recording_policy(pg_env) -> None
 
     response = pg_env.client.post(
         "/api/v1/data/purge",
-        json={"confirmation": pg_env.workspace_name, "scope": "all"},
+        json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "all"},
     )
     assert response.status_code == 200, response.text
 
@@ -1045,7 +1045,7 @@ def test_postgres_webhook_purge_discards_pre_cutoff_work_and_delivers_new_events
     monkeypatch.setattr(data_routes, "utcnow", lambda: PURGE_NOW)
     response = pg_env.client.post(
         "/api/v1/data/purge",
-        json={"confirmation": pg_env.workspace_name, "scope": "all"},
+        json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "all"},
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -1151,7 +1151,7 @@ def test_postgres_webhook_purge_locks_jobs_before_counting_in_flight_work(
     monkeypatch.setattr(data_routes, "utcnow", lambda: PURGE_NOW)
     response = pg_env.client.post(
         "/api/v1/data/purge",
-        json={"confirmation": pg_env.workspace_name, "scope": "all"},
+        json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "all"},
     )
     assert response.status_code == 200, response.text
     assert checked
@@ -1197,7 +1197,7 @@ def test_postgres_in_flight_webhook_send_is_exposed_and_stale_after_purge(
         monkeypatch.setattr(data_routes, "utcnow", lambda: PURGE_NOW)
         response = pg_env.client.post(
             "/api/v1/data/purge",
-            json={"confirmation": pg_env.workspace_name, "scope": "all"},
+            json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "all"},
         )
         assert response.status_code == 200, response.text
         assert response.json()["dispositions"]["webhook_in_flight"] == 1
@@ -1307,7 +1307,7 @@ def test_postgres_knowledge_purge_schedules_recoverable_source_cleanup(pg_env, m
 
     response = pg_env.client.post(
         "/api/v1/data/purge",
-        json={"confirmation": pg_env.workspace_name, "scope": "knowledge"},
+        json={"confirmation": f"PURGE {pg_env.workspace_name}", "scope": "knowledge"},
     )
     assert response.status_code == 200, response.text
     deleted = response.json()["deleted"]

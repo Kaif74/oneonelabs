@@ -501,7 +501,7 @@ ACME_TEXT = "AcmeSecret9753lynx must survive another workspace's purge."
 def _purge_knowledge_scope(client: TestClient) -> dict:
     response = client.post(
         "/api/v1/data/purge",
-        json={"scope": "knowledge", "confirmation": "Inni's workspace"},
+        json={"scope": "knowledge", "confirmation": "PURGE Inni's workspace"},
     )
     assert response.status_code == 200, response.text
     return response.json()

@@ -51,7 +51,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Field, Input } from "@/components/ui/input";
+import { Field, Input, Label } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -97,11 +97,11 @@ import {
   getDataRetention,
   purgeWorkspaceData,
   updateDataRetention,
+  type DataRetentionWithPurgeConfirmation,
 } from "@/lib/oneone-data";
 import type {
   DataPurgeResult,
   DataPurgeScope,
-  DataRetention,
   WebhookDelivery,
   WebhookEndpoint,
   WebhookEventInfo,
@@ -535,7 +535,7 @@ const purgeScopes: {
 ];
 
 function DataSettings() {
-  const [retention, setRetention] = React.useState<DataRetention | null>(null);
+  const [retention, setRetention] = React.useState<DataRetentionWithPurgeConfirmation | null>(null);
   const [retentionDays, setRetentionDays] = React.useState("90");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -549,7 +549,7 @@ function DataSettings() {
   const [purgeOpen, setPurgeOpen] = React.useState(false);
   const [lastPurge, setLastPurge] = React.useState<DataPurgeResult | null>(null);
 
-  const apply = React.useCallback((next: DataRetention) => {
+  const apply = React.useCallback((next: DataRetentionWithPurgeConfirmation) => {
     setRetention(next);
     setRetentionDays(String(next.retentionDays));
     setRecordingEnabled(next.recordingEnabled);
@@ -642,6 +642,7 @@ function DataSettings() {
   }
 
   async function handlePurge(input: {
+    workspaceId: string;
     confirmation: string;
     scope: DataPurgeScope;
   }): Promise<DataPurgeResult | null> {
@@ -835,6 +836,7 @@ function DataSettings() {
           <Button
             variant="danger"
             size="sm"
+            disabled={!retention.purgeConfirmationPhrase}
             onClick={() => setPurgeOpen(true)}
           >
             <Trash2 className="size-3.5" /> Purge data
@@ -845,9 +847,14 @@ function DataSettings() {
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-danger" />
           <div className="text-[10px] leading-relaxed text-danger">
             Workspace members, users, API keys, agents, tools, and workspace settings are never
-            deleted. Every purge requires the confirmation phrase shown in the dialog.
+            deleted. Every purge requires the exact confirmation phrase shown in the dialog.
           </div>
         </div>
+        {!retention.purgeConfirmationPhrase ? (
+          <p className="text-xs text-muted-foreground">
+            Purge confirmation is unavailable. Reload Settings after updating the backend.
+          </p>
+        ) : null}
         <div className="grid gap-2 sm:grid-cols-2">
           {purgeScopes.map((scope) => (
             <div key={scope.value} className="rounded-lg border border-border px-3 py-2.5">
@@ -871,9 +878,12 @@ function DataSettings() {
       </Panel>
 
       <PurgeDataDialog
+        key={retention.workspaceId}
         open={purgeOpen}
         onOpenChange={setPurgeOpen}
+        workspaceId={retention.workspaceId}
         workspaceName={retention.workspaceName}
+        confirmationPhrase={retention.purgeConfirmationPhrase}
         onPurge={handlePurge}
       />
     </div>
@@ -883,13 +893,18 @@ function DataSettings() {
 function PurgeDataDialog({
   open,
   onOpenChange,
+  workspaceId,
   workspaceName,
+  confirmationPhrase,
   onPurge,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  workspaceId: string;
   workspaceName: string;
+  confirmationPhrase: string | null;
   onPurge: (input: {
+    workspaceId: string;
     confirmation: string;
     scope: DataPurgeScope;
   }) => Promise<DataPurgeResult | null>;
@@ -905,10 +920,8 @@ function PurgeDataDialog({
     }
   }, [open]);
 
-  const expected = `PURGE ${workspaceName}`;
-  const normalized = confirmation.trim().toLowerCase();
-  const matches =
-    normalized === workspaceName.trim().toLowerCase() || normalized === expected.toLowerCase();
+  const inputId = React.useId();
+  const matches = confirmationPhrase !== null && confirmation === confirmationPhrase;
 
   return (
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
@@ -924,6 +937,7 @@ function PurgeDataDialog({
           <Field label="Scope">
             <Select
               value={scope}
+              disabled={busy}
               onValueChange={(value) => setScope(value as DataPurgeScope)}
             >
               <SelectTrigger>
@@ -941,20 +955,30 @@ function PurgeDataDialog({
           <p className="text-[10px] leading-relaxed text-muted-foreground">
             {purgeScopes.find((option) => option.value === scope)?.detail}
           </p>
-          <Field
-            label="Type the confirmation phrase"
-            description={`Type ${expected} to continue.`}
-          >
+          <div>
+            <Label htmlFor={inputId}>Type the confirmation phrase</Label>
             <Input
+              id={inputId}
               value={confirmation}
               onChange={(event) => setConfirmation(event.target.value)}
-              placeholder={expected}
+              aria-describedby={inputId + "-instructions " + inputId + "-phrase"}
+              placeholder={confirmationPhrase ?? ""}
               autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={busy}
             />
-          </Field>
-          <div className="rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 font-mono text-[10px] text-danger">
-            {expected}
+            <p id={inputId + "-instructions"} className="mt-1.5 text-xs text-muted-foreground">
+              Type the phrase exactly as shown, including capital letters.
+            </p>
           </div>
+          <code
+            id={inputId + "-phrase"}
+            className="block break-words rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger"
+          >
+            {confirmationPhrase}
+          </code>
         </DialogBody>
         <DialogFooter>
           <Button
@@ -972,7 +996,7 @@ function PurgeDataDialog({
             onClick={() => {
               if (busy || !matches) return;
               setBusy(true);
-              void onPurge({ confirmation: confirmation.trim(), scope })
+              void onPurge({ workspaceId, confirmation, scope })
                 .then((result) => {
                   if (result) onOpenChange(false);
                 })

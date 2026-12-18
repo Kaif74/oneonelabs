@@ -604,6 +604,7 @@ interface ApiCampaign {
 }
 
 interface ApiCampaignStats {
+  workspace_timezone?: string;
   total: number;
   active: number;
   scheduled: number;
@@ -2916,6 +2917,7 @@ export async function getCampaignStats(): Promise<CampaignStats> {
     avgConnectRate: data.avg_connect_rate,
     meetingsBooked: data.meetings_booked,
     dncEntries: data.dnc_entries,
+    workspaceTimezone: data.workspace_timezone ?? null,
   };
 }
 

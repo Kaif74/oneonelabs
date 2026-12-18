@@ -530,6 +530,7 @@ export interface CampaignStats {
   avgConnectRate: number;
   meetingsBooked: number;
   dncEntries: number;
+  workspaceTimezone: string | null;
 }
 
 export interface CampaignCall {

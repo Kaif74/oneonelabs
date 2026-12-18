@@ -1173,6 +1173,7 @@ class CampaignStats(BaseModel):
     avg_connect_rate: float
     meetings_booked: int
     dnc_entries: int
+    workspace_timezone: str
 
 
 class CampaignCallRead(BaseModel):

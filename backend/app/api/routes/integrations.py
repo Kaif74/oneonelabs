@@ -2,10 +2,18 @@ from datetime import datetime
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Response, status
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from sqlmodel import select
 
 from app.api.deps import WorkspaceSessionDep
+from app.integration_config import (
+    CREDENTIAL_FORMAT_ERROR,
+    MISPLACED_CREDENTIALS,
+    config_has_misplaced_credentials,
+    encode_integration_credentials,
+    public_integration_config,
+    public_last_sync,
+)
 from app.integrations import (
     IntegrationCheckError,
     integration_readiness,
@@ -50,7 +58,7 @@ def _read(integration: Integration) -> IntegrationRead:
         provider=integration.provider,
         name=integration.name,
         status=integration.status,
-        config=integration.config,
+        config=public_integration_config(integration.config or {}, integration.provider),
         has_credentials=readiness.has_credentials,
         readiness=IntegrationReadiness(ready=readiness.ready, reason=readiness.reason),
         last_synced_at=integration.last_synced_at,
@@ -60,13 +68,26 @@ def _read(integration: Integration) -> IntegrationRead:
 
 
 def _last_sync(integration: Integration) -> IntegrationSyncSummary | None:
-    raw = (integration.config or {}).get("last_sync")
-    if not isinstance(raw, dict):
-        return None
+    summary = public_last_sync((integration.config or {}).get("last_sync"), integration.provider)
+    return IntegrationSyncSummary.model_validate(summary) if summary else None
+
+
+def _validated_config(config: dict) -> dict:
+    if config_has_misplaced_credentials(config):
+        raise HTTPException(status_code=400, detail=MISPLACED_CREDENTIALS)
+    # A POST/PATCH client cannot author or replace the server's last-sync record.
+    return {key: value for key, value in config.items() if key != "last_sync"}
+
+
+def _encrypt_credentials(credentials: dict[str, str]) -> str:
     try:
-        return IntegrationSyncSummary.model_validate(raw)
-    except ValidationError:
-        return None
+        return encrypt_secret(encode_integration_credentials(credentials))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=CREDENTIAL_FORMAT_ERROR) from None
+    except RuntimeError:
+        raise HTTPException(
+            status_code=400, detail="Secure integration credential storage is not configured.",
+        ) from None
 
 
 @router.get("", response_model=IntegrationList)
@@ -81,17 +102,13 @@ def list_integrations(session: WorkspaceSessionDep) -> IntegrationList:
 def create_integration(
     payload: IntegrationCreate, session: WorkspaceSessionDep
 ) -> IntegrationRead:
-    try:
-        encrypted = encrypt_secret(
-            "\n".join(f"{key}={value}" for key, value in payload.credentials.items())
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    config = _validated_config(payload.config)
+    encrypted = _encrypt_credentials(payload.credentials)
     integration = Integration(
         id=f"int_{uuid4().hex}",
         provider=payload.provider.strip().lower(),
         name=payload.name.strip(),
-        config=payload.config,
+        config=config,
         credentials_encrypted=encrypted,
         # Credentials are stored but not verified until the connection test runs.
         status="disconnected",
@@ -185,15 +202,18 @@ def update_integration(
             detail="Run the connection test to mark an integration as connected",
         )
     credentials = data.pop("credentials", None)
+    config = data.pop("config", None)
+    if config is not None:
+        public_settings = _validated_config(config)
+        previous = (integration.config or {}).get("last_sync")
+        if previous is not None:
+            public_settings["last_sync"] = previous
+        data["config"] = public_settings
+    encrypted = _encrypt_credentials(credentials) if credentials is not None else None
     for field, value in data.items():
         setattr(integration, field, value)
-    if credentials is not None:
-        try:
-            integration.credentials_encrypted = encrypt_secret(
-                "\n".join(f"{key}={value}" for key, value in credentials.items())
-            )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if encrypted is not None:
+        integration.credentials_encrypted = encrypted
         # New credentials invalidate the previous verification.
         integration.status = "disconnected"
     integration.updated_at = utcnow()

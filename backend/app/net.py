@@ -8,6 +8,7 @@ destinations unless the deployment explicitly opts in with
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from urllib.parse import urlparse
 
@@ -44,6 +45,41 @@ def ensure_http_url(url: str, *, label: str = "URL") -> str:
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise UrlPolicyError(f"{label} must be an absolute http(s) URL")
     return url
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.IGNORECASE)
+
+
+def ensure_http_authority(url: str, *, label: str) -> None:
+    """Validate an integration destination's authority without DNS or a client."""
+    try:
+        parsed = urlparse(url)
+        authority = parsed.netloc
+        host = parsed.hostname or ""
+        port = parsed.port
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not host
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)
+            or parsed.username is not None
+            or "\\" in authority
+            or "%" in host
+            or authority.endswith(":")
+            or port == 0
+        ):
+            raise ValueError
+        if authority.startswith("["):
+            if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", authority):
+                raise ValueError
+            ipaddress.IPv6Address(host)
+        else:
+            hostname = host.removesuffix(".").encode("idna").decode("ascii")
+            if len(hostname) > 253 or not all(
+                _DNS_LABEL.fullmatch(part) for part in hostname.split(".")
+            ):
+                raise ValueError
+    except ValueError:
+        raise UrlPolicyError(f"{label} must be an absolute http(s) URL") from None
 
 
 def ensure_allowed_url(

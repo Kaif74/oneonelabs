@@ -23,8 +23,16 @@ from urllib.parse import urlencode
 import httpx
 
 from app.core.config import get_settings
+from app.integration_config import (
+    CREDENTIAL_FORMAT_ERROR,
+    MISPLACED_CREDENTIALS,
+    SLACK_PUBLIC_ERRORS,
+    config_has_misplaced_credentials,
+    credential_has_control,
+    url_has_credentials,
+)
 from app.models import Integration
-from app.net import UrlPolicyError, ensure_allowed_url
+from app.net import UrlPolicyError, ensure_allowed_url, ensure_http_authority
 from app.security import decrypt_secret
 
 _TIMEOUT_SECONDS = 10.0
@@ -115,11 +123,17 @@ def _config_text(config: dict[str, object], name: str) -> str:
 
 def _provider_token(provider: str, credentials: dict[str, str]) -> str:
     aliases, label = _TOKEN_INPUTS[provider]
-    return _required(_pick(credentials, *aliases), label)
+    return _bearer_value(_required(_pick(credentials, *aliases), label))
+
+
+def _bearer_value(value: str) -> str:
+    if value and (not value.isascii() or credential_has_control(value)):
+        raise IntegrationCheckError(CREDENTIAL_FORMAT_ERROR)
+    return value
 
 
 def _bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
+    return {"Authorization": f"Bearer {_bearer_value(token)}"}
 
 
 def _basic(username: str, secret: str) -> dict[str, str]:
@@ -150,8 +164,15 @@ def _request(
     try:
         with httpx.Client(timeout=_TIMEOUT_SECONDS) as client:
             response = client.request(method, url, headers=headers, json=json_body)
-    except httpx.HTTPError as exc:
-        raise IntegrationCheckError(f"Could not reach {provider}: {exc}") from exc
+    except httpx.TimeoutException:
+        raise IntegrationCheckError(f"{provider} did not respond in time.") from None
+    except (httpx.InvalidURL, httpx.LocalProtocolError, UnicodeError):
+        # The client may put a rejected header or a URL in its exception text.
+        raise IntegrationCheckError(
+            f"{provider} request could not be sent. Check the saved connection settings."
+        ) from None
+    except httpx.HTTPError:
+        raise IntegrationCheckError(f"Could not reach {provider}.") from None
     return _json(response, provider)
 
 
@@ -200,9 +221,10 @@ def _nested_count(payload: dict[str, object], key: str) -> int:
 
 def _slack_ok(payload: dict[str, object]) -> None:
     if not payload.get("ok"):
-        raise IntegrationCheckError(
-            f"Slack rejected the token: {payload.get('error', 'unknown error')}"
-        )
+        error = payload.get("error")
+        if isinstance(error, str) and error in SLACK_PUBLIC_ERRORS:
+            raise IntegrationCheckError(f"Slack rejected the token: {error}")
+        raise IntegrationCheckError("Slack rejected the token. Check the credentials and scopes.")
 
 
 def _salesforce_target(
@@ -210,10 +232,13 @@ def _salesforce_target(
 ) -> tuple[str, str]:
     instance_url = _pick(credentials, "instance_url") or _config_text(config, "instance_url")
     instance_url = _required(instance_url, "Salesforce instance_url").rstrip("/")
-    token = _required(
+    token = _bearer_value(_required(
         _pick(credentials, "access_token", "token"), "Salesforce access token"
-    )
+    ))
     try:
+        if url_has_credentials(instance_url):
+            raise IntegrationCheckError(MISPLACED_CREDENTIALS)
+        ensure_http_authority(instance_url, label="Salesforce instance URL")
         ensure_allowed_url(
             instance_url,
             allow_private=get_settings().allow_private_webhooks,
@@ -242,7 +267,10 @@ def _zendesk_target(
 def _custom_url(config: dict[str, object], *, resolve_dns: bool = True) -> str:
     url = _config_text(config, "health_url") or _config_text(config, "test_url")
     url = _required(url, "config.health_url")
+    if url_has_credentials(url):
+        raise IntegrationCheckError(MISPLACED_CREDENTIALS)
     try:
+        ensure_http_authority(url, label="Integration health URL")
         ensure_allowed_url(
             url,
             allow_private=get_settings().allow_private_webhooks,
@@ -258,7 +286,7 @@ def _check_slack(config: dict[str, object], credentials: dict[str, str]) -> str:
     token = _provider_token("slack", credentials)
     payload = _post("https://slack.com/api/auth.test", _bearer(token), "Slack")
     _slack_ok(payload)
-    return f"Authenticated as {payload.get('team', 'workspace')}"
+    return "Slack accepted the token"
 
 
 def _check_hubspot(config: dict[str, object], credentials: dict[str, str]) -> str:
@@ -303,11 +331,15 @@ def _check_notion(config: dict[str, object], credentials: dict[str, str]) -> str
     return "Notion API accepted the token"
 
 
+def _custom_token(credentials: dict[str, str]) -> str:
+    return _bearer_value(_pick(credentials, "token", "api_key", "access_token"))
+
+
 def _check_custom(config: dict[str, object], credentials: dict[str, str]) -> str:
     url = _custom_url(config)
-    token = _pick(credentials, "token", "api_key", "access_token")
+    token = _custom_token(credentials)
     _get(url, _bearer(token) if token else {}, "The integration endpoint")
-    return f"Health check succeeded for {url}"
+    return "Health check succeeded"
 
 
 _CHECKERS: dict[str, Callable[[dict[str, object], dict[str, str]], str]] = {
@@ -462,7 +494,7 @@ def _sync_custom(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, int]]:
     url = _custom_url(config)
-    token = _pick(credentials, "token", "api_key", "access_token")
+    token = _custom_token(credentials)
     started = time.perf_counter()
     _get(url, _bearer(token) if token else {}, "The integration endpoint")
     latency_ms = max(0, round((time.perf_counter() - started) * 1000))
@@ -498,7 +530,8 @@ def _inspect_inputs(integration: Integration) -> _IntegrationInputs:
             bool(integration.credentials_encrypted),
         ))
     try:
-        credentials = parse_credentials(decrypt_secret(integration.credentials_encrypted))
+        raw = decrypt_secret(integration.credentials_encrypted)
+        credentials = parse_credentials(raw)
     except RuntimeError:
         return _IntegrationInputs(provider, config, {}, IntegrationReadinessState(
             False,
@@ -508,6 +541,10 @@ def _inspect_inputs(integration: Integration) -> _IntegrationInputs:
     has_credentials = any(credentials.values())
     reason = None
     try:
+        if credential_has_control(raw.replace("\n", "")):
+            raise IntegrationCheckError(CREDENTIAL_FORMAT_ERROR)
+        if config_has_misplaced_credentials(config):
+            raise IntegrationCheckError(MISPLACED_CREDENTIALS)
         if provider in _TOKEN_INPUTS:
             _provider_token(provider, credentials)
         elif provider == "salesforce":
@@ -517,6 +554,7 @@ def _inspect_inputs(integration: Integration) -> _IntegrationInputs:
         else:
             # Custom and webhook health checks intentionally permit no auth.
             _custom_url(config, resolve_dns=False)
+            _custom_token(credentials)
     except IntegrationCheckError as exc:
         reason = str(exc)
     return _IntegrationInputs(

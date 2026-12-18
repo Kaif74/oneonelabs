@@ -29,6 +29,7 @@ from sqlmodel import select
 
 from app.core.config import Settings, get_settings
 from app.core.db import TenantSession, get_engine
+from app.integration_config import public_integration_config
 from app.models import (
     Agent,
     AgentTest,
@@ -228,7 +229,7 @@ def _integration_metadata(integration: Integration) -> dict[str, Any]:
         "provider": integration.provider,
         "name": integration.name,
         "status": integration.status,
-        "config": _redact(integration.config),
+        "config": public_integration_config(integration.config or {}, integration.provider),
         "has_credentials": bool(integration.credentials_encrypted),
         "last_synced_at": integration.last_synced_at,
         "created_at": integration.created_at,

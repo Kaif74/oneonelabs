@@ -468,7 +468,7 @@ export function IntegrationsView({ canManage }: { canManage: boolean }) {
                 placeholder="Salesforce production"
               />
             </Field>
-            <Field label="Config" description="Optional JSON object.">
+            <Field label="Config" description="Optional public JSON. Put secrets under Credentials.">
               <Textarea
                 value={form.config}
                 onChange={(event) =>

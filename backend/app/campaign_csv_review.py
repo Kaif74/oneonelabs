@@ -11,8 +11,8 @@ from app.campaign_import_preview import CsvFieldMapping, CsvPreflightError
 from app.core.config import get_settings
 
 CSV_REVIEW_TTL_SECONDS = 5 * 60
-_PURPOSE = b"oneone:campaign-csv-review:v1\x00"
-_RECEIPT = re.compile(r"csv1\.([0-9]{1,12})\.([a-f0-9]{64})")
+_PURPOSE = b"oneone:campaign-csv-review:v2\x00"
+_RECEIPT = re.compile(r"csv2\.([0-9]{1,12})\.([a-f0-9]{64})")
 _REVIEW_AGAIN = "Run the preview again for this exact CSV and mapping before importing"
 
 
@@ -20,6 +20,7 @@ _REVIEW_AGAIN = "Run the preview again for this exact CSV and mapping before imp
 class CsvReviewScope:
     workspace_id: str
     campaign_id: str
+    campaign_created_at: str
     operator_id: str
     session_id: str
 
@@ -28,10 +29,11 @@ def _tag(
     key: bytes, expires: int, scope: CsvReviewScope, raw: bytes, mapping: CsvFieldMapping
 ) -> str:
     # Same header equivalence as the parser. Do not put the digest, mapping,
-    # workspace, operator, or session identifiers in the returned receipt.
+    # campaign generation, workspace, operator, or session identifiers in the receipt.
     context = json.dumps(
         [
-            expires, scope.workspace_id, scope.campaign_id, scope.operator_id, scope.session_id,
+            expires, scope.workspace_id, scope.campaign_id, scope.campaign_created_at,
+            scope.operator_id, scope.session_id,
             hashlib.sha256(raw).hexdigest(),
             mapping.phone.strip().casefold(),
             mapping.name.strip().casefold() if mapping.name is not None else None,
@@ -50,7 +52,7 @@ def issue_csv_review_receipt(
         # Keep read-only preview available without allowing unsigned imports.
         return None
     expires = int(time()) + CSV_REVIEW_TTL_SECONDS
-    return f"csv1.{expires}.{_tag(secret.encode('utf-8'), expires, scope, raw, mapping)}"
+    return f"csv2.{expires}.{_tag(secret.encode('utf-8'), expires, scope, raw, mapping)}"
 
 
 def verify_csv_review_receipt(

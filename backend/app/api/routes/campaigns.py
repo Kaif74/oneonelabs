@@ -14,12 +14,12 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, update
 from sqlmodel import Session, select
 
 from app.api.campaign_csv_limit import CsvMappedImportBodyLimitRoute, CsvPreviewBodyLimitRoute
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
-from app.auth import Principal
+from app.auth import Principal, as_utc
 from app.campaign_csv_review import (
     CsvReviewScope,
     issue_csv_review_receipt,
@@ -414,6 +414,8 @@ def _csv_review_scope(campaign: OutboundCampaign, principal: Principal) -> CsvRe
     return CsvReviewScope(
         workspace_id=campaign.workspace_id,
         campaign_id=campaign.id,
+        # Normalize the immutable creation timestamp as returned by either DB.
+        campaign_created_at=as_utc(campaign.created_at).isoformat(timespec="microseconds"),
         operator_id=principal.user.id,
         session_id=principal.session_id,
     )
@@ -497,6 +499,23 @@ def import_mapped_campaign_csv(
             review_receipt, _csv_review_scope(campaign, principal), raw, columns
         )
         rows, invalid = mapped_campaign_csv_rows(raw, columns)
+        # Hold this exact generation through commit, also on SQLite where
+        # SELECT FOR UPDATE is ignored. A recycled ID must not inherit imports.
+        guard = session.exec(
+            update(OutboundCampaign)
+            .where(
+                OutboundCampaign.id == campaign.id,
+                OutboundCampaign.workspace_id == campaign.workspace_id,
+                OutboundCampaign.created_at == campaign.created_at,
+            )
+            .values(updated_at=OutboundCampaign.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if guard.rowcount != 1:
+            raise HTTPException(
+                status_code=409, detail="Campaign changed. Run the preview again before importing"
+            )
+        session.refresh(campaign)
         # Review current policy again, not the preview's receipt. Import itself
         # never grants consent; existing per-contact and dispatch checks remain.
         consent = campaign_csv_consent(campaign)

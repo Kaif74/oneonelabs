@@ -1,6 +1,7 @@
 """Mapped CSV commit keeps the existing contact safety checks and legacy upload."""
 
 import json
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 from sqlmodel import Session
@@ -9,7 +10,7 @@ from starlette.formparsers import MultiPartParser
 from app.auth import hash_password
 from app.campaign_csv_review import CSV_REVIEW_TTL_SECONDS
 from app.core.db import TenantSession
-from app.models import DoNotCallEntry, User, WorkspaceMember
+from app.models import DoNotCallEntry, OutboundCampaign, User, WorkspaceMember
 from app.seed import DEMO_WORKSPACE_ID
 from tests.conftest import ACME_WORKSPACE_ID, OWNER_EMAIL, TEST_PASSWORD
 from tests.test_campaign_csv_preflight import _state
@@ -220,6 +221,7 @@ def test_mapped_import_rejects_tampered_bytes_columns_receipts_and_expiration(
     wrong_tag = receipt[:-1] + ("0" if receipt[-1] != "0" else "1")
     for overrides in (
         {"receipt": wrong_tag},
+        {"receipt": receipt.replace("csv2.", "csv1.", 1)},
         {"receipt": receipt, "csv": CSV.replace(b"Fictional opt-out", b"Originally not reviewed")},
         {"receipt": receipt, "columns": json.dumps({"phone": "phone", "name": "Display name"})},
         {"receipt": receipt, "csv": CSV.replace(b"\n", b"\r\n")},
@@ -308,6 +310,91 @@ def test_read_only_preview_still_works_without_a_review_signing_key(
     plain = _request(client, PREVIEW, review=True)
     assert plain.status_code == 200, plain.text
     assert "review_receipt" not in plain.json()
-    fake = "csv1.9999999999." + "a" * 64
+    fake = "csv2.9999999999." + "a" * 64
     assert _request(client, IMPORT, confirm="true", receipt=fake).status_code == 409
     assert _state(engine) == before
+
+
+def test_receipt_cannot_import_into_a_recreated_campaign_with_the_same_id(
+    client: TestClient, engine, monkeypatch,
+) -> None:
+    def no_dispatch(*args, **kwargs):
+        raise AssertionError("Fictional generation test must not enqueue or dial")
+
+    monkeypatch.setattr("app.campaign_dispatch._publish", no_dispatch)
+    monkeypatch.setattr("app.campaign_dispatch.dial_prepared_call", no_dispatch)
+    _prepare(client)
+    campaign_url = CONTACTS.removesuffix("/contacts")
+    initial = client.get(campaign_url).json()
+    reviewed = _request(client, PREVIEW, review=True)
+    assert reviewed.status_code == 200, reviewed.text
+    old_receipt = reviewed.json()["review_receipt"]
+
+    removed = client.delete(campaign_url)
+    assert removed.status_code == 204, removed.text
+    _prepare(client)
+    replacement = client.get(campaign_url).json()
+    assert replacement["id"] == initial["id"]
+    assert replacement["created_at"] != initial["created_at"]
+    before = _state(engine)
+
+    denied = _request(client, IMPORT, confirm="true", receipt=old_receipt)
+    assert denied.status_code == 409
+    assert denied.headers["cache-control"] == "no-store"
+    assert client.get(CONTACTS).json()["items"] == []
+    assert _state(engine) == before
+
+    renewed = _request(client, PREVIEW, review=True)
+    assert renewed.status_code == 200, renewed.text
+    # A consent update on this same campaign changes updated_at, not its
+    # generation. The receipt still works but does not confer consent.
+    assert client.patch(campaign_url, json={"consent_confirmed": False}).status_code == 200
+    imported = _request(client, IMPORT, confirm="true", receipt=renewed.json()["review_receipt"])
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["campaign_consent"] == "consent_withdrawn"
+    assert imported.json()["imported"] == 3
+    assert all(row["consent_confirmed"] is None for row in client.get(CONTACTS).json()["items"])
+    after = _state(engine)
+    for key in before.keys() - {"CampaignContact", "OutboundCampaign"}:
+        assert after[key] == before[key]
+
+
+def test_mapped_import_rechecks_generation_at_the_contact_write_boundary(
+    client: TestClient, engine, monkeypatch,
+) -> None:
+    from app.api.routes import campaigns
+
+    _prepare(client)
+    campaign_id = "camp_mapped_fixture"
+    review = _request(client, PREVIEW, review=True)
+    assert review.status_code == 200, review.text
+    original_parser = campaigns.mapped_campaign_csv_rows
+    after_replacement = None
+
+    def replace_during_parse(raw, mapping):
+        nonlocal after_replacement
+        parsed = original_parser(raw, mapping)
+        # Run a deterministic fixture replacement after the receipt check,
+        # but before the import transaction attempts contact writes.
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            campaign = session.get(OutboundCampaign, campaign_id)
+            assert campaign is not None
+            newer = OutboundCampaign(
+                id=campaign.id,
+                agent_id=campaign.agent_id,
+                name="Fictional second generation",
+                created_at=campaign.created_at + timedelta(seconds=1),
+            )
+            session.delete(campaign)
+            session.flush()
+            session.add(newer)
+            session.commit()
+        after_replacement = _state(engine)
+        return parsed
+
+    monkeypatch.setattr(campaigns, "mapped_campaign_csv_rows", replace_during_parse)
+    response = _request(client, IMPORT, confirm="true", receipt=review.json()["review_receipt"])
+    assert response.status_code == 409, response.text
+    assert after_replacement is not None
+    assert _state(engine) == after_replacement
+    assert client.get(CONTACTS).json()["items"] == []

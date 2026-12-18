@@ -194,6 +194,56 @@ def test_campaign_lifecycle(client: TestClient) -> None:
     assert copied_delete.status_code == 204
 
 
+def test_duplicate_campaign_starts_with_no_contacts(client: TestClient) -> None:
+    campaign_path = "/api/v1/campaigns"
+    source_path = f"{campaign_path}/camp_04"
+    imported = client.post(
+        f"{source_path}/contacts",
+        json={
+            "contacts": [
+                {"phone": "+1 202-555-0101", "name": "Fixture One"},
+                {"phone": "+1 202-555-0102", "name": "Fixture Two"},
+            ]
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["total"] == 2
+    source = client.get(source_path).json()
+    source_audience = client.get(f"{source_path}/contacts").json()
+    old_stats = client.get(f"{campaign_path}/stats").json()
+    assert source["contacts"] == source_audience["total"] == 2
+
+    response = client.post(f"{source_path}/duplicate")
+    assert response.status_code == 201, response.text
+    copy = response.json()
+    copy_path = f"{campaign_path}/{copy['id']}"
+    assert copy["id"] != source["id"]
+    assert copy["status"] == "draft"
+    assert copy["contacts"] == copy["completed"] == 0
+    assert copy["start_date"] is None
+    for setting in (
+        "agent_id", "calling_window_start", "calling_window_end",
+        "max_attempts", "retry_delays_minutes",
+    ):
+        assert copy[setting] == source[setting]
+
+    reloaded = client.get(copy_path).json()
+    copied_audience = client.get(f"{copy_path}/contacts").json()
+    assert reloaded["contacts"] == copied_audience["total"] == 0
+    assert copied_audience["items"] == []
+    listing = client.get(campaign_path, params={"q": copy["name"]}).json()
+    assert [(item["id"], item["contacts"]) for item in listing["items"]] == [
+        (copy["id"], 0)
+    ]
+    new_stats = client.get(f"{campaign_path}/stats").json()
+    assert new_stats["total"] == old_stats["total"] + 1
+    assert new_stats["contacts"] == old_stats["contacts"]
+    dispatch = client.get(f"{copy_path}/dispatch").json()
+    assert dispatch["jobs"] == dispatch["attempts"] == []
+    assert client.get(source_path).json() == source
+    assert client.get(f"{source_path}/contacts").json() == source_audience
+
+
 def test_campaign_dial_logs_call_and_updates_progress(
     client: TestClient, engine, monkeypatch
 ) -> None:

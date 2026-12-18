@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
+from dataclasses import dataclass
 
 from app import voice_metrics
 
@@ -20,6 +21,15 @@ MERGED = "merged"
 DUPLICATE = "duplicate"
 EMPTY = "empty"
 DROPPED = "dropped"
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceTurn:
+    """Caller input and its timing, bound for the lifetime of this turn."""
+
+    text: str
+    admitted_at: float
+    provider_eos_at: float | None = None
 
 
 class VoiceTurnQueue:
@@ -35,7 +45,7 @@ class VoiceTurnQueue:
         self._maxsize = max(1, maxsize)
         self._dedupe_seconds = max(0.0, dedupe_seconds)
         self._max_chars = max(1, max_chars)
-        self._turns: deque[tuple[str, float]] = deque()
+        self._turns: deque[VoiceTurn] = deque()
         self._last: tuple[str, float] | None = None
         self._ready = asyncio.Event()
         self.last_wait_seconds = 0.0
@@ -55,14 +65,19 @@ class VoiceTurnQueue:
             return False
         cleaned = " ".join(text.split())
         current = time.monotonic() if now is None else now
-        return any(queued == cleaned for queued, _ in self._turns) or (
+        return any(queued.text == cleaned for queued in self._turns) or (
             self._last is not None
             and self._last[0] == cleaned
             and current - self._last[1] <= self._dedupe_seconds
         )
 
     def admit(
-        self, text: str, *, new_utterance: bool = False, now: float | None = None
+        self,
+        text: str,
+        *,
+        new_utterance: bool = False,
+        now: float | None = None,
+        provider_eos_at: float | None = None,
     ) -> str:
         """Queue a caller turn, de-duplicate a provider repeat, or merge.
 
@@ -81,33 +96,36 @@ class VoiceTurnQueue:
             return DUPLICATE
         self._last = (cleaned, now)
         if len(self._turns) >= self._maxsize:
-            queued, admitted_at = self._turns[-1]
-            merged = f"{queued} {cleaned}"
+            queued = self._turns[-1]
+            merged = f"{queued.text} {cleaned}"
             if len(merged) <= self._max_chars:
-                self._turns[-1] = (merged, admitted_at)
+                # Keep the original queue age. The final provider boundary
+                # describes combined speech; mixed typed/speech input has none.
+                eos_at = provider_eos_at if queued.provider_eos_at is not None else None
+                self._turns[-1] = VoiceTurn(merged, queued.admitted_at, eos_at)
                 return MERGED
             # The new speech is longer than the limit together with the stale
             # turn, so keep the newest words instead of failing the session.
-            self._turns[-1] = (cleaned[-self._max_chars :], now)
+            self._turns[-1] = VoiceTurn(cleaned[-self._max_chars :], now, provider_eos_at)
             return DROPPED
-        self._turns.append((cleaned, now))
+        self._turns.append(VoiceTurn(cleaned, now, provider_eos_at))
         self._ready.set()
         return QUEUED
 
-    async def get(self) -> str:
+    async def get(self) -> VoiceTurn:
         """Wait for and pop the oldest admitted turn."""
 
         while not self._turns:
             self._ready.clear()
             await self._ready.wait()
-        text, admitted_at = self._turns.popleft()
-        self.last_wait_seconds = max(0.0, time.monotonic() - admitted_at)
+        turn = self._turns.popleft()
+        self.last_wait_seconds = max(0.0, time.monotonic() - turn.admitted_at)
         # Reuse the existing measurement: one record per dispatched turn, no
         # second timer and no labels (the queue is provider- and channel-agnostic).
         voice_metrics.record_duration("voice.turn.queue_wait.duration", self.last_wait_seconds)
         if not self._turns:
             self._ready.clear()
-        return text
+        return turn
 
 
 __all__ = [
@@ -116,5 +134,6 @@ __all__ = [
     "EMPTY",
     "MERGED",
     "QUEUED",
+    "VoiceTurn",
     "VoiceTurnQueue",
 ]

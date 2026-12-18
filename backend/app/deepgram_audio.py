@@ -43,7 +43,7 @@ from app.voice_barge_in import delivery_note, interruption_decision_label
 from app.voice_ownership import VoiceOwnershipLost
 from app.voice_protocol import VoiceProtocolError, playback_summary_from_command
 from app.voice_readiness import preview_readiness
-from app.voice_turns import VoiceTurnQueue
+from app.voice_turns import VoiceTurn, VoiceTurnQueue
 
 logger = logging.getLogger("oneone.deepgram")
 
@@ -458,7 +458,6 @@ async def stream_deepgram(
     # Set when an STT/TTS socket reports an error or disconnects while a turn is
     # running; the cancellation that follows is a failure, not a barge-in.
     provider_failure = False
-    last_provider_eos_at: float | None = None
     session_ref_value = telemetry.session_ref(session_id)
     # Every stage metric carries the transport it came from, so the dashboard's
     # channel/execution_mode selectors can slice one transport at a time.
@@ -514,8 +513,10 @@ async def stream_deepgram(
         async with lock:
             await asyncio.wait_for(io.send_json(event), timeout=5)
 
-    def begin_reply(turn_id: str | None = None) -> _ReplyState:
-        nonlocal current_reply, previous_reply, last_provider_eos_at
+    def begin_reply(
+        turn_id: str | None = None, *, provider_eos_at: float | None = None
+    ) -> _ReplyState:
+        nonlocal current_reply, previous_reply
         if current_reply is not None and not current_reply.stopped:
             previous_reply = current_reply
         current_reply = _ReplyState(
@@ -524,10 +525,8 @@ async def stream_deepgram(
             created_at=time.monotonic(),
             turn_id=turn_id,
             summary_event=asyncio.Event(),
-            provider_eos_at=last_provider_eos_at,
+            provider_eos_at=provider_eos_at,
         )
-        # Each reply owns the EOS cue that admitted its turn, never a stale one.
-        last_provider_eos_at = None
         return current_reply
 
     def note_spoken(text: str) -> None:
@@ -998,7 +997,7 @@ async def stream_deepgram(
                 async def admit_final(
                     text: str, *, eos_event_at: float | None = None
                 ) -> None:
-                    nonlocal last_provider_eos_at, last_word_seen_at
+                    nonlocal last_word_seen_at
                     word_seen_at = last_word_seen_at
                     last_word_seen_at = None
                     new_utterance = speech_active
@@ -1008,7 +1007,6 @@ async def stream_deepgram(
                         return
                     admitted_at = time.monotonic()
                     if eos_event_at is not None:
-                        last_provider_eos_at = eos_event_at
                         if word_seen_at is not None:
                             # Proxy: last locally observed word -> final transcript.
                             voice_metrics.record_duration(
@@ -1024,7 +1022,9 @@ async def stream_deepgram(
                         )
                     if not interim_barge_in:
                         await interrupt(source="caller_final")
-                    turns.admit(text, new_utterance=new_utterance)
+                    turns.admit(
+                        text, new_utterance=new_utterance, provider_eos_at=eos_event_at
+                    )
 
                 async def finish_nova_utterance(*, eos_event_at: float | None = None) -> None:
                     nonlocal nova_pending_end, nova_closed_end, interim_barge_in
@@ -1254,7 +1254,7 @@ async def stream_deepgram(
                 provider_failure = True
                 raise _SynthesisFailure("Speech synthesis disconnected")
 
-            async def run_turn_body(text):
+            async def run_turn_body(turn: VoiceTurn):
                 nonlocal turn_started_at, turn_counter, interrupted_reply, active_turn_id
                 nonlocal provider_failure
                 await asyncio.wait_for(interrupt_done.wait(), timeout=5)
@@ -1282,7 +1282,8 @@ async def stream_deepgram(
                 turn_id = f"t{turn_counter}"
                 active_turn_id = turn_id
                 provider_failure = False
-                begin_reply(turn_id)
+                begin_reply(turn_id, provider_eos_at=turn.provider_eos_at)
+                text = turn.text
                 started_at = time.monotonic()
                 turn_started_at = started_at
                 first_delta_at: float | None = None
@@ -1417,7 +1418,7 @@ async def stream_deepgram(
                             await asyncio.gather(pending, return_exceptions=True)
                 return True
 
-            async def run_turn(text):
+            async def run_turn(turn: VoiceTurn):
                 # One root trace per turn, linked to the gateway admission
                 # context; ``playback_id`` stays on the reply it was created for.
                 with telemetry.span(
@@ -1434,7 +1435,7 @@ async def stream_deepgram(
                     voice_metrics.increment("voice.turn.attempts", **metric_labels)
                     outcome = None
                     try:
-                        if not await run_turn_body(text):
+                        if not await run_turn_body(turn):
                             outcome = "failure"
                         else:
                             outcome = "completion"
@@ -1479,7 +1480,7 @@ async def stream_deepgram(
                             )
                             if turn_task in done and not turn_task.cancelled():
                                 turn_task.result()
-                        text = await pending
+                        turn = await pending
                         if turn_task:
                             # Cancellation closes the model request, then releases the
                             # runtime lock before the follow-up tries to acquire it.
@@ -1490,7 +1491,7 @@ async def stream_deepgram(
                         if not pending.done():
                             pending.cancel()
                     if not terminal_reply.is_set():
-                        turn_task = asyncio.create_task(run_turn(text))
+                        turn_task = asyncio.create_task(run_turn(turn))
 
             async def keepalive():
                 while True:

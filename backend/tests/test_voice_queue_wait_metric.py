@@ -12,7 +12,7 @@ def test_queue_wait_is_recorded_once_from_the_existing_measurement():
     async def run():
         queue.admit("hello")
         await asyncio.sleep(0.02)
-        assert await queue.get() == "hello"
+        assert (await queue.get()).text == "hello"
 
     asyncio.run(run())
     assert histogram_count(reader, "voice.turn.queue_wait.duration") == 1

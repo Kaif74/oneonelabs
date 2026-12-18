@@ -30,6 +30,7 @@ import {
   type MicrophoneCapture,
   type PcmPlayer,
 } from "@/lib/audio-client";
+import { PREVIEW_SETUP_MS, armPreviewReadyDeadline } from "@/lib/preview-ready-deadline";
 import { causeText, closeHint, voiceCause, voiceEngineLabel, type VoiceCause } from "@/lib/preview-voice-diagnostics";
 import { recordPlaybackSummary } from "@/lib/voice-timeline";
 import { Button } from "@/components/ui/button";
@@ -44,8 +45,6 @@ import {
 
 type StartupStep = "readiness" | "microphone" | "runtime" | "handshake";
 
-const PREVIEW_SETUP_MS = 20_000;
-const PREVIEW_READY_MS = 8_000;
 // Browsers normally dispatch close directly after error. Bound recovery for
 // runtimes that report failure but never complete their close handshake.
 const PREVIEW_SOCKET_CLOSE_MS = 500;
@@ -358,9 +357,10 @@ export function AgentPreviewProvider({
 
   async function connectSocket(id: string, attempt: PreviewAttempt) {
     setStep(attempt, "handshake");
-    attempt.readyTimer = window.setTimeout(() => {
+    const onReadyTimeout = () => {
       failAttempt(attempt, "The preview connection did not become ready. Start a new preview or switch modes.");
-    }, PREVIEW_READY_MS);
+    };
+    armPreviewReadyDeadline(attempt, "ticket", window, onReadyTimeout);
     const { ticket, protocol } = await createConnectionTicket(id, attempt.audio);
     if (attemptRef.current !== attempt) return;
     const socket = new WebSocket(
@@ -369,6 +369,7 @@ export function AgentPreviewProvider({
     );
     socket.binaryType = "arraybuffer";
     attempt.socket = socket;
+    armPreviewReadyDeadline(attempt, "socket", window, onReadyTimeout);
     const isCurrent = () => attemptRef.current === attempt && attempt.socket === socket;
 
     socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {

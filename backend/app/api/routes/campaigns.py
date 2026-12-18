@@ -3,6 +3,7 @@ import io
 from typing import Annotated
 from uuid import uuid4
 
+import sqlalchemy as sa
 from fastapi import (
     APIRouter,
     File,
@@ -14,7 +15,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import func, or_, update
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.campaign_csv_limit import CsvMappedImportBodyLimitRoute, CsvPreviewBodyLimitRoute
@@ -502,7 +503,7 @@ def import_mapped_campaign_csv(
         # Hold this exact generation through commit, also on SQLite where
         # SELECT FOR UPDATE is ignored. A recycled ID must not inherit imports.
         guard = session.exec(
-            update(OutboundCampaign)
+            sa.update(OutboundCampaign)
             .where(
                 OutboundCampaign.id == campaign.id,
                 OutboundCampaign.workspace_id == campaign.workspace_id,

@@ -139,6 +139,18 @@ def get_session() -> Generator[Session, None, None]:
         yield session
 
 
+def begin_sqlite_write(session: Session) -> None:
+    """Take SQLite's writer lock before an evidence read or guarded savepoint."""
+    if session.get_bind().dialect.name != "sqlite":
+        return
+    connection = session.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        # pysqlite's legacy transaction mode does not BEGIN on SELECT or
+        # SAVEPOINT. BEGIN IMMEDIATE also prevents a second writer from
+        # committing contradictory evidence between the read and the decision.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def _prepare_postgres(engine: Engine) -> None:
     if engine.dialect.name != "postgresql":
         return

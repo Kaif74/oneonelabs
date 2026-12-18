@@ -1162,6 +1162,7 @@ function CampaignContactsDialog({
     resolution: "no_call" | "call_placed" | "cancelled"
   ) {
     if (!campaign || reconcilingId !== null) return;
+    if (attempt.carrierRequestState === "reject_conflict" && resolution !== "cancelled") return;
     const providerCallId =
       resolution === "call_placed"
         ? (window.prompt(
@@ -1382,17 +1383,32 @@ function CampaignContactsDialog({
                           </span>
                           <Badge
                             variant={
-                              attempt.status === "ambiguous" ? "warning" : "neutral"
+                              attempt.status === "ambiguous" ||
+                              attempt.carrierRequestState === "reject_conflict"
+                                ? "warning"
+                                : "neutral"
                             }
                           >
-                            {attempt.status}
+                            {attempt.carrierRequestState === "reject_conflict"
+                              ? "Review carrier"
+                              : attempt.status}
                           </Badge>
                           {attempt.outcome ? (
                             <span className="truncate text-muted-foreground">
                               {attempt.outcome}
                             </span>
                           ) : null}
-                          {attempt.status === "ambiguous" ||
+                          {attempt.carrierRequestState === "reject_conflict" ? (
+                            <Button
+                              className="ml-auto"
+                              variant="ghost"
+                              size="xs"
+                              disabled={reconcilingId === attempt.id}
+                              onClick={() => void resolveAttempt(attempt, "cancelled")}
+                            >
+                              Close contact without redial
+                            </Button>
+                          ) : attempt.status === "ambiguous" ||
                           attempt.status === "dialing" ||
                           attempt.status === "claimed" ? (
                             <span className="ml-auto flex gap-1">

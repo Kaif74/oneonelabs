@@ -1,14 +1,18 @@
 """Account-level campaign holds using real HTTPX encoding and a fake carrier."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, timedelta
+from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from sqlmodel import select
+from sqlalchemy import create_engine
+from sqlmodel import Session, SQLModel, select
 
+from app import call_control, campaign_dispatch
 from app.call_control import apply_dial_accepted
-from app.campaign_dispatch import claim_job, process_job, sync_attempt_for_call
+from app.campaign_dispatch import claim_job, pause_campaign, process_job, sync_attempt_for_call
 from app.carrier import (
     CarrierAccountRejectedError,
     CarrierAmbiguousError,
@@ -16,6 +20,7 @@ from app.carrier import (
     DialResult,
     TwilioCredentials,
     place_outbound_call,
+    twilio_signature,
 )
 from app.core.config import get_settings
 from app.core.db import TenantSession
@@ -24,10 +29,18 @@ from app.models import (
     CampaignAttempt,
     CampaignContact,
     CampaignDispatchJob,
+    CarrierConnection,
+    CarrierEvent,
+    CarrierNumber,
     DoNotCallEntry,
+    OutboundCampaign,
     PhoneNumber,
+    RuntimeSession,
 )
-from tests.conftest import ACME_WORKSPACE_ID, DEMO_WORKSPACE_ID
+from app.security import encrypt_secret
+from app.seed import seed_demo_data, seed_telephony_data
+from tests.conftest import ACME_WORKSPACE_ID, DEMO_WORKSPACE_ID, seed_test_accounts
+from tests.conftest import client as authenticated_client
 from tests.test_campaign_dispatch import FIXED_NOW, HOTEL_AGENT, _patch_clock, _seed_campaign
 
 CAMPAIGN = "camp_dispatch"
@@ -300,3 +313,305 @@ def test_rejected_due_retry_preserves_the_deadline_and_attempt_budget(client, en
         assert contact.status == "dialed" and contact.attempts == 1
         assert _utc(contact.next_attempt_at) == due
         assert _utc(session.get(CampaignDispatchJob, job_id).eligible_at) == due
+
+
+@pytest.fixture()
+def sqlite_file_engine(tmp_path):
+    """A real shared file, so each simultaneous session sees its own transaction."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'carrier-hold.sqlite3'}")
+    try:
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            seed_test_accounts(session)
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+            seed_demo_data(session)
+            seed_telephony_data(session)
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def test_uncommitted_provider_hold_is_invisible_and_rolls_back(sqlite_file_engine):
+    engine = sqlite_file_engine
+    (contact_id,) = _seed_campaign(engine, agent_id=HOTEL_AGENT, phones=("2025550150",))
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as setup:
+        setup.add(CampaignDispatchJob(
+            id="rollback-queued", campaign_id=CAMPAIGN, contact_id=contact_id,
+            eligible_at=FIXED_NOW,
+        ))
+        setup.commit()
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as writer:
+        campaign = writer.get(OutboundCampaign, CAMPAIGN)
+        assert campaign.status == "running"
+        result = pause_campaign(
+            writer, campaign, reason="carrier_authentication", now=FIXED_NOW,
+            commit=False, running_only=True,
+        )
+        assert result == {"jobs": 1} and campaign.status == "paused"
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as reader:
+            assert (
+                writer.connection().connection.driver_connection
+                is not reader.connection().connection.driver_connection
+            )
+            assert reader.get(OutboundCampaign, CAMPAIGN).status == "running", "hold leaked"
+            assert reader.get(CampaignDispatchJob, "rollback-queued").status == "queued"
+        writer.rollback()
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as reader:
+        assert reader.get(OutboundCampaign, CAMPAIGN).pause_reason == ""
+        assert reader.get(CampaignDispatchJob, "rollback-queued").status == "queued"
+
+
+def test_worker_401_accounting_fault_rolls_back_hold_with_no_partial_state(
+    sqlite_file_engine, monkeypatch, mock_twilio,
+):
+    engine = sqlite_file_engine
+    replies, posts, _ = mock_twilio
+    _seed_campaign(engine, agent_id=HOTEL_AGENT, phones=("2025550151", "2025550152"))
+    client_scope = authenticated_client.__wrapped__(engine)
+    try:
+        client = next(client_scope)
+        response = client.post(f"{PATH}/run", json={"limit": 2})
+        assert response.status_code == 202, response.text
+        failed, sibling = response.json()["job_ids"]
+        seen_while_uncommitted = []
+
+        def fail_after_pause(writer, **_):
+            assert writer.get(OutboundCampaign, CAMPAIGN).status == "paused"
+            with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as reader:
+                seen_while_uncommitted.append((
+                    reader.get(OutboundCampaign, CAMPAIGN).status,
+                    reader.get(CampaignDispatchJob, sibling).status,
+                ))
+            raise RuntimeError("synthetic accounting failure")
+
+        monkeypatch.setattr("app.campaign_dispatch._abort_attempt", fail_after_pause)
+        replies.append(httpx.Response(401, json={"code": 20003}))
+        with pytest.raises(RuntimeError, match="synthetic accounting failure"):
+            _run(failed, engine)
+        assert len(posts) == 1
+        assert seen_while_uncommitted == [("running", "queued")], "partial campaign hold leaked"
+        assert client.get(PATH).json()["status"] == "running"
+        with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as reader:
+            assert reader.get(CampaignDispatchJob, sibling).status == "queued"
+            # Only pre-request state was already committed. No rejection state
+            # was saved, and this in-flight job is not safe to dial a second time.
+            job = reader.get(CampaignDispatchJob, failed)
+            assert job.status == "dialing"
+            attempt = reader.get(CampaignAttempt, job.attempt_id)
+            assert attempt.status == "dialing"
+            call = reader.get(Call, attempt.call_id)
+            assert call.status == "in_progress" and call.carrier_request_state == "pending"
+        assert _run(failed, engine)["reason"] == "not_claimable"
+        assert len(posts) == 1
+    finally:
+        client_scope.close()
+
+
+@pytest.fixture()
+def signed_client(sqlite_file_engine, mock_twilio):
+    engine = sqlite_file_engine
+    _, _, credentials = mock_twilio
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        session.add(CarrierConnection(
+            id="signed-fixture-account", name="Mock Twilio", account_ref=ACCOUNT,
+            credentials_encrypted=encrypt_secret(credentials.auth_token), status="verified",
+        ))
+        session.flush()
+        session.add(CarrierNumber(
+            id="signed-fixture-number", carrier_connection_id="signed-fixture-account",
+            phone_number_id="pn_01", account_sid=ACCOUNT, number_sid="PN" + "1" * 32,
+            normalized_number="4155550138", capabilities={"voice": True},
+        ))
+        session.commit()
+    scope = authenticated_client.__wrapped__(engine)
+    try:
+        client = next(scope)
+
+        def send(call_id, *, sid=FIRST_SID, status="in-progress", valid=True):
+            path = f"/api/v1/telephony/twilio/status?call_id={call_id}"
+            data = {"AccountSid": ACCOUNT, "CallSid": sid, "CallStatus": status}
+            signature = twilio_signature(
+                credentials.auth_token, "https://sandbox.example.test" + path, data,
+            )
+            return client.post(
+                path, data=data, headers={"X-Twilio-Signature": signature if valid else "invalid"},
+            )
+
+        yield client, send
+    finally:
+        scope.close()
+
+
+def _enqueue_signed_test_jobs(client, engine):
+    _seed_campaign(engine, agent_id=HOTEL_AGENT, phones=("2025550160", "2025550161"))
+    queued = client.post(f"{PATH}/run", json={"limit": 2})
+    assert queued.status_code == 202, queued.text
+    return queued.json()["job_ids"]
+
+
+def _carrier_call_from_form(data):
+    return parse_qs(urlsplit(data["StatusCallback"][0]).query)["call_id"][0]
+
+
+def test_signed_acceptance_before_account_rejection_keeps_runtime_and_siblings(
+    signed_client, sqlite_file_engine, mock_twilio,
+):
+    client, send = signed_client
+    engine = sqlite_file_engine
+    replies, posts, _ = mock_twilio
+    first, second = _enqueue_signed_test_jobs(client, engine)
+
+    def accepted_before_response(_req, data):
+        assert send(_carrier_call_from_form(data)).status_code == 204
+        return httpx.Response(401, json={"code": 20003})
+
+    replies.append(accepted_before_response)
+    assert _run(first, engine)["status"] == "accepted"
+    assert client.get(PATH).json()["status"] == "running"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        call = session.get(Call, _carrier_call_from_form(posts[0]))
+        assert (call.status, call.provider_call_id) == ("in_progress", FIRST_SID)
+        assert session.get(RuntimeSession, call.runtime_session_id).status == "active"
+        assert session.get(CampaignDispatchJob, first).status == "accepted"
+        assert session.get(CampaignDispatchJob, second).status == "queued"
+
+
+def test_late_signed_acceptance_blocks_only_pending_contact_and_is_deduplicated(
+    signed_client, sqlite_file_engine, mock_twilio,
+):
+    client, send = signed_client
+    engine = sqlite_file_engine
+    replies, posts, _ = mock_twilio
+    first, second = _enqueue_signed_test_jobs(client, engine)
+    replies.append(httpx.Response(401, json={"code": 20003}))
+    assert _run(first, engine)["status"] == "blocked"
+    call_id = _carrier_call_from_form(posts[0])
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        call = session.get(Call, call_id)
+        attempt_id = call.campaign_attempt_id
+        assert call.carrier_request_state == "account_rejected"
+
+    # A stale worker may already hold a pre-dial claim by the time the signed
+    # receipt arrives. The same-account evidence fences that claim, not others.
+    assert client.post(f"{PATH}/resume").json()["status"] == "running"
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert claim_job(
+            session, job_id=first, workspace_id=DEMO_WORKSPACE_ID,
+            worker_id="before-receipt", now=FIXED_NOW,
+        )
+    assert send(call_id, valid=False).status_code == 403
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(CampaignDispatchJob, first).status == "claimed"
+    assert send(call_id).status_code == 204
+    assert send(call_id).status_code == 204
+    assert send(call_id, sid=SECOND_SID, status="completed").status_code == 403
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        call = session.get(Call, call_id)
+        attempt = session.get(CampaignAttempt, attempt_id)
+        job = session.get(CampaignDispatchJob, first)
+        assert call.carrier_request_state == "reject_conflict"
+        assert call.provider_call_id == attempt.provider_call_id == FIRST_SID
+        assert call.status == "failed"  # do not reopen the locally ended runtime
+        assert attempt.status == "review"
+        assert job.status == "blocked" and job.claim_token is None and job.lease_expires_at is None
+        assert session.get(CampaignContact, attempt.contact_id).status == "ambiguous"
+        assert session.get(CampaignDispatchJob, second).status == "queued"
+        events = session.exec(select(CarrierEvent).where(CarrierEvent.call_id == call_id)).all()
+        assert len(events) == 1
+
+    assert _run(first, engine)["status"] == "blocked"
+    reconcile = f"{PATH}/attempts/{attempt_id}/reconcile"
+    refused = client.post(reconcile, json={"resolution": "no_call", "note": "contradicted by SID"})
+    assert refused.status_code == 409 and "carrier_rejection_conflict" in refused.text
+    resolved = client.post(reconcile, json={"resolution": "cancelled", "note": "verified fixture"})
+    assert resolved.status_code == 200, resolved.text
+    assert _run(first, engine)["status"] == "terminal"
+    assert len(posts) == 1
+
+
+def test_signed_callback_cannot_commit_inside_the_rejection_writer_window(
+    signed_client, sqlite_file_engine, mock_twilio, monkeypatch,
+):
+    client, send = signed_client
+    engine = sqlite_file_engine
+    replies, posts, _ = mock_twilio
+    first, second = _enqueue_signed_test_jobs(client, engine)
+    callback_entered, callback_acquired_write = Event(), Event()
+    initial_begin = call_control.begin_sqlite_write
+    initial_observe = campaign_dispatch._observed_carrier_result
+
+    def callback_begin(session):
+        callback_entered.set()
+        initial_begin(session)
+        callback_acquired_write.set()
+
+    monkeypatch.setattr(call_control, "begin_sqlite_write", callback_begin)
+    inflight = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def observe_then_race(session, call, when):
+            observed = initial_observe(session, call, when)
+            assert observed is None
+            inflight.append(pool.submit(send, call.id))
+            assert callback_entered.wait(4)
+            assert not callback_acquired_write.wait(0.15)
+            assert not inflight[0].done()
+            return observed
+
+        monkeypatch.setattr(campaign_dispatch, "_observed_carrier_result", observe_then_race)
+        replies.append(httpx.Response(401, json={"code": 20003}))
+        assert _run(first, engine)["status"] == "blocked"
+        signed = inflight[0].result(timeout=7)
+        assert signed.status_code == 204, signed.text
+    assert callback_acquired_write.is_set()
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        call = session.get(Call, _carrier_call_from_form(posts[0]))
+        assert call.carrier_request_state == "reject_conflict"
+        assert session.get(CampaignDispatchJob, second).status == "blocked"
+    assert client.get(PATH).json()["pause_reason"] == "carrier_authentication"
+    assert client.post(f"{PATH}/resume").json()["status"] == "running"
+    assert _run(first, engine)["status"] == "blocked"
+    assert len(posts) == 1
+
+
+def test_late_rejection_conflict_does_not_steal_a_newer_in_flight_lease(
+    signed_client, sqlite_file_engine, mock_twilio,
+):
+    client, send = signed_client
+    engine = sqlite_file_engine
+    replies, posts, _ = mock_twilio
+    first, _second = _enqueue_signed_test_jobs(client, engine)
+    replies.append(httpx.Response(401, json={"code": 20003}))
+    assert _run(first, engine)["status"] == "blocked"
+    assert client.post(f"{PATH}/resume").json()["status"] == "running"
+    call_id = _carrier_call_from_form(posts[0])
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(CampaignDispatchJob, first)
+        old = session.get(CampaignAttempt, job.attempt_id)
+        old_id = old.id
+        newer = CampaignAttempt(
+            campaign_id=job.campaign_id, contact_id=job.contact_id, job_id=job.id,
+            attempt_number=2, status="dialing", dialed_at=FIXED_NOW,
+        )
+        session.add(newer)
+        session.flush()
+        new_id = newer.id
+        job.attempt_id = new_id
+        job.status = "dialing"
+        job.claim_token = "new-lease-token"
+        job.lease_expires_at = FIXED_NOW + timedelta(minutes=3)
+        session.add(job)
+        session.commit()
+    assert send(call_id).status_code == 204
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        job = session.get(CampaignDispatchJob, first)
+        assert job.attempt_id == new_id and job.status == "dialing"
+        assert job.claim_token == "new-lease-token"
+        assert session.get(CampaignAttempt, old_id).status == "review"
+        assert session.get(CampaignAttempt, new_id).status == "dialing"
+    response = client.post(
+        f"{PATH}/attempts/{old_id}/reconcile",
+        json={"resolution": "cancelled", "note": "fixture"},
+    )
+    assert response.status_code == 409
+    assert len(posts) == 1

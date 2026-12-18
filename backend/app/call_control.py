@@ -32,7 +32,7 @@ from app.carrier import (
 )
 from app.compliance import normalize_phone
 from app.core.config import get_settings
-from app.core.db import TenantSession
+from app.core.db import TenantSession, begin_sqlite_write
 from app.licensing.admission import evaluate_admission
 from app.licensing.verify import LicenseDecision, decision_allows_admission
 from app.models import (
@@ -51,6 +51,8 @@ from app.security import decrypt_secret
 logger = logging.getLogger("oneone.call_control")
 
 ACTIVE_CALL_STATUS = "in_progress"
+ACCOUNT_REJECTED = "account_rejected"
+ACCOUNT_REJECTION_CONFLICT = "reject_conflict"
 TERMINAL_CALL_STATUSES = frozenset({"completed", "missed", "failed", "voicemail"})
 
 # Permitted target states from each existing application status. Terminal states
@@ -823,6 +825,9 @@ def record_status_callback(
     received_at = utcnow()
     event_key = status_event_key(account_sid, normalized)
     with Session(engine) as session:
+        # On SQLite a raw savepoint would otherwise commit the receipt before
+        # the call and dispatch rows, even when accounting later rolls back.
+        begin_sqlite_write(session)
         call = session.get(Call, call_id_hint) if call_id_hint else None
         if call is None:
             call = session.exec(
@@ -866,6 +871,9 @@ def record_status_callback(
             .with_for_update()
             .execution_options(populate_existing=True)
         ).one()
+        # While waiting for the row lock another callback may have associated
+        # a different carrier identity. Do not apply stale ownership evidence.
+        _validate_callback_call(session, locked, account, params)
         changed = apply_carrier_status(locked, normalized, received_at=received_at)
         session.add(locked)
         campaign_outcome = ""

@@ -732,7 +732,11 @@ worker slots.
   stays in history but does not spend a contact attempt. Accepted or ambiguous calls
   stay untouched. Generic destination/permission errors, throttles, timeouts, and
   5xx responses do not trigger this hold. No credential change or recovery task
-  resumes a campaign automatically.
+  resumes a campaign automatically. If a later signed callback reports a
+  call for the rejected attempt, the carrier ID is retained and that contact
+  is held for review. This does not reopen the closed runtime or take over a
+  newer in-flight worker. Review the carrier's record before cancelling the
+  held contact; the conflicting receipt cannot be treated as "no call placed".
 * Restore quarantine marks active dispatch jobs `blocked` with
   `pause_reason="restore_review"`, active attempts ambiguous, matching contacts
   ambiguous, and running campaigns paused. Restored jobs never dial until an operator

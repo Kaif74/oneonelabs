@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -75,6 +76,7 @@ import {
   updateWebhookEndpoint,
 } from "@/lib/oneone-api";
 import {
+  AuthApiError,
   createApiKey as createAuthApiKey,
   getApiKeyCatalog,
   getWorkspaceSettings,
@@ -137,10 +139,13 @@ const sections: {
   { id: "developer-api", label: "Developer API", icon: Code2, group: "Developers" },
 ];
 
-export function SettingsView({ initialSection, providerSetupAllowed }: {
+export function SettingsView({ initialSection, canManageCredentials }: {
   initialSection?: string;
-  providerSetupAllowed: boolean;
+  canManageCredentials: boolean;
 }) {
+  const router = useRouter();
+  // A different admin may have changed this session's workspace role.
+  const refreshCredentialAccess = React.useCallback(() => router.refresh(), [router]);
   const [active, setActive] = React.useState<SectionId>(
     () => sections.find(({ id }) => id === initialSection)?.id ?? "general",
   );
@@ -224,8 +229,10 @@ export function SettingsView({ initialSection, providerSetupAllowed }: {
         <div className="min-w-0">
           {active === "providers" ? (
             <ProviderSettings
+              key={String(canManageCredentials)}
               data={providerData}
-              providerSetupAllowed={providerSetupAllowed}
+              canManageCredentials={canManageCredentials}
+              onAccessDenied={refreshCredentialAccess}
               reload={reloadProviders}
               busy={providerBusy}
               runAction={runProviderAction}
@@ -236,7 +243,15 @@ export function SettingsView({ initialSection, providerSetupAllowed }: {
           {active === "members" ? <MembersSettings /> : null}
           {active === "billing" ? <BillingSettings /> : null}
           {active === "data" ? <DataSettings /> : null}
-          {active === "api-keys" ? <ApiKeysSettings /> : null}
+          {active === "api-keys" ? (
+            canManageCredentials ? <ApiKeysSettings onAccessDenied={refreshCredentialAccess} /> : (
+              <Panel title="API keys" description="Scoped credentials for the Developer API.">
+                <p className="text-xs text-muted-foreground">
+                  Only workspace owners and admins can manage API keys.
+                </p>
+              </Panel>
+            )
+          ) : null}
           {active === "webhooks" ? <WebhooksSettings /> : null}
           {active === "developer-api" ? <DeveloperApiSettings /> : null}
         </div>
@@ -1582,7 +1597,10 @@ function DeveloperApiSettings() {
   );
 }
 
-function ApiKeysSettings() {
+function ApiKeysSettings({ onAccessDenied }: { onAccessDenied: () => void }) {
+  const refreshIfForbidden = React.useCallback((cause: unknown) => {
+    if (cause instanceof AuthApiError && cause.status === 403) onAccessDenied();
+  }, [onAccessDenied]);
   const [keys, setKeys] = React.useState<ApiKey[]>(initialKeys);
   const [catalog, setCatalog] = React.useState<AuthApiKeyCatalog | null>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
@@ -1602,11 +1620,12 @@ function ApiKeysSettings() {
       setCatalog(scopeCatalog);
       setError(null);
     } catch (cause) {
+      refreshIfForbidden(cause);
       setError(cause instanceof Error ? cause.message : "Could not load API keys.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshIfForbidden]);
 
   React.useEffect(() => {
     void load();
@@ -1620,6 +1639,7 @@ function ApiKeysSettings() {
       setKeys((current) => current.filter((item) => item.id !== key.id));
       toast.success(`${key.name} revoked`);
     } catch (cause) {
+      refreshIfForbidden(cause);
       toast.error("Could not revoke the key", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
@@ -1639,6 +1659,7 @@ function ApiKeysSettings() {
         description: "Verify the new key, then revoke the old one.",
       });
     } catch (cause) {
+      refreshIfForbidden(cause);
       toast.error("Could not rotate the key", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
@@ -1665,6 +1686,7 @@ function ApiKeysSettings() {
       setCreateOpen(false);
       return true;
     } catch (cause) {
+      refreshIfForbidden(cause);
       toast.error("Could not create the key", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });

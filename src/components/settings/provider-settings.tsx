@@ -87,9 +87,10 @@ function modelCatalogProviderFor(entry: ProviderCatalogEntry | undefined): "groq
 
 export type ProviderSettingsData = { connections: ProviderConnection[]; agents: AgentDirectoryEntry[] };
 
-export function ProviderSettings({ data, providerSetupAllowed, reload, busy, runAction, updateConnection }: {
+export function ProviderSettings({ data, canManageCredentials, onAccessDenied, reload, busy, runAction, updateConnection }: {
   data: ProviderSettingsData | null;
-  providerSetupAllowed: boolean;
+  canManageCredentials: boolean;
+  onAccessDenied: () => void;
   reload: () => Promise<void>;
   busy: boolean;
   runAction: (action: () => Promise<void>) => Promise<void>;
@@ -127,7 +128,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
   const [verified, setVerified] = React.useState<{ label: string; model: string } | null>(null);
   const hasAvailableProviders = providerCatalog &&
     (providerCatalog.allow_custom || providerCatalog.providers.length > 0);
-  const canAddConnection = providerSetupAllowed && hasAvailableProviders;
+  const canAddConnection = canManageCredentials && hasAvailableProviders;
   const selectedEntry = providerCatalog?.providers.find((entry) => entry.id === provider);
   const verifiable = isVerifiablePreset(selectedEntry) ? selectedEntry : undefined;
   const modelCatalogProvider = verifiable ? null : modelCatalogProviderFor(selectedEntry);
@@ -160,7 +161,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
     return () => { current = false; };
   }, [agentId]);
   React.useEffect(() => {
-    if (!providerSetupAllowed) return;
+    if (!canManageCredentials) return;
     let current = true;
     void getProviderCatalog()
       .then((next) => {
@@ -177,7 +178,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
       })
       .catch(() => { if (current) setCatalogLoadFailed(true); });
     return () => { current = false; };
-  }, [catalogAttempt, providerSetupAllowed]);
+  }, [catalogAttempt, canManageCredentials]);
 
   React.useEffect(() => {
     if (!busy && connectionError && focusKeyAfterFailure.current) {
@@ -192,6 +193,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
     describeError?: (error: unknown) => string,
     reportError = setError,
   ) {
+    if (!canManageCredentials) return;
     return runAction(async () => {
       setError("");
       setVerified(null);
@@ -199,6 +201,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
         await action();
         toast.success(message);
       } catch (cause) {
+        if (cause instanceof ApiError && cause.status === 403) onAccessDenied();
         reportError(describeError?.(cause) ?? (cause instanceof Error ? cause.message : "Could not save provider settings"));
       }
     });
@@ -230,7 +233,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
   }
 
   async function loadCatalog(record?: ProviderConnection) {
-    if (catalogPending.current || busy) return;
+    if (!canManageCredentials || catalogPending.current || busy) return;
     catalogPending.current = true;
     setCatalogBusy(true);
     setError("");
@@ -249,7 +252,8 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
         setModel(available.stt.some(({ id }) => id === "nova-3") ? "nova-3" : "");
         setVoice(available.tts.some(({ id }) => id === "aura-2-asteria-en") ? "aura-2-asteria-en" : "");
       }
-    } catch {
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 403) onAccessDenied();
       setError("Could not load compatible models. Check the provider key and account permissions, then retry.");
     } finally {
       catalogPending.current = false;
@@ -320,19 +324,23 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
       <CardContent className="space-y-4">
         {loading ? <p role="status">Loading connections…</p> : !data ? (
           <Button size="sm" variant="outline" onClick={() => { setError(""); setLoadFailed(false); }}>Retry loading connections</Button>
-        ) : connections.length === 0 ? <p className="text-xs text-muted-foreground">Add your first connection below.</p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
+        ) : connections.length === 0 ? <p className="text-xs text-muted-foreground">
+          {canManageCredentials ? "Add your first connection below." : "No provider connections configured."}
+        </p> : connections.map((record) => <div key={record.id} className="space-y-2 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div><p className="text-sm font-medium">{record.name}</p><p className="text-xs text-muted-foreground">{record.model}{record.kind === "speech" && ` · ${record.voice}`} · {connectionStatus(record)}</p></div>
-            <div className="flex gap-2">
-              {([GROQ_ENDPOINT, DEEPGRAM_ENDPOINT].includes(record.endpoint)) && (
-                <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials}
-                  onClick={() => void loadCatalog(record)}>Change models</Button>
-              )}
-              <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials} onClick={() => void testConnection(record.id)}>Check access</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => { clearRotationKey(); setRotating(record.id); }}>Rotate key</Button>
-            </div>
+            {canManageCredentials && (
+              <div className="flex gap-2">
+                {([GROQ_ENDPOINT, DEEPGRAM_ENDPOINT].includes(record.endpoint)) && (
+                  <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials}
+                    onClick={() => void loadCatalog(record)}>Change models</Button>
+                )}
+                <Button size="sm" variant="outline" disabled={busy || catalogBusy || !record.has_credentials} onClick={() => void testConnection(record.id)}>Check access</Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => { clearRotationKey(); setRotating(record.id); }}>Rotate key</Button>
+              </div>
+            )}
           </div>
-          {editing?.id === record.id && (
+          {canManageCredentials && editing?.id === record.id && (
             <form className="grid gap-3 sm:grid-cols-2" onSubmit={(event) => {
               event.preventDefault();
               void perform(async () => {
@@ -358,7 +366,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
               </div>
             </form>
           )}
-          {rotating === record.id && <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault();
+          {canManageCredentials && rotating === record.id && <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault();
             const key = rotationInput.current?.value;
             if (busy || !key?.trim()) return;
             void perform(async () => {
@@ -372,7 +380,7 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
             <Button type="button" variant="outline" disabled={busy} onClick={() => { clearRotationKey(); setRotating(""); }}>Cancel</Button>
           </form>}
         </div>)}
-        {providerSetupAllowed && (catalogLoadFailed ? (
+        {canManageCredentials && (catalogLoadFailed ? (
           <div className="space-y-2">
             <p role="alert" className="text-sm text-destructive">Could not load enabled providers. Your saved connections are unchanged.</p>
             <Button size="sm" variant="outline" onClick={() => {
@@ -381,10 +389,10 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
             }}>Retry loading providers</Button>
           </div>
         ) : !providerCatalog && <p role="status" className="text-xs text-muted-foreground">Loading providers…</p>)}
-        {!providerSetupAllowed && (
-          <p className="text-xs text-muted-foreground">Only signed-in workspace owners and admins can add provider connections.</p>
+        {!canManageCredentials && (
+          <p className="text-xs text-muted-foreground">Only signed-in workspace owners and admins can manage provider connections.</p>
         )}
-        {providerSetupAllowed && providerCatalog && !hasAvailableProviders && (
+        {canManageCredentials && providerCatalog && !hasAvailableProviders && (
           <p className="text-xs text-muted-foreground">No providers are enabled for this deployment.</p>
         )}
         {canAddConnection && <form onSubmit={submitConnection}>
@@ -481,11 +489,11 @@ export function ProviderSettings({ data, providerSetupAllowed, reload, busy, run
         <p className="text-xs text-muted-foreground">An agent’s voice override takes precedence over the speech connection’s default. Model changes apply to new previews. Publish a new release to apply them to live agents.</p>
       </CardContent>
     </Card>
-    <Card><CardHeader><CardTitle>Agent providers</CardTitle><CardDescription>Assign connections, then open the agent preview for a conversation.</CardDescription></CardHeader>
+    <Card><CardHeader><CardTitle>Agent providers</CardTitle><CardDescription>{canManageCredentials ? "Assign connections, then open the agent preview for a conversation." : "View the connections assigned to each agent."}</CardDescription></CardHeader>
       <CardContent><form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); void perform(() => saveAgentConnections(agentId, binding), "Agent connections saved"); }}>
         <label className="text-xs">Agent<select className={selectClass} disabled={busy} value={agentId} onChange={(e) => setAgentId(e.target.value)}><option value="">Choose agent</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-        {(["llm", "speech"] as const).map((providerKind) => <label className="text-xs" key={providerKind}>{providerKind === "llm" ? "LLM connection" : "Speech connection"}<select className={selectClass} disabled={!agentId || bindingLoading || busy} value={binding[`${providerKind}_connection_id`] ?? ""} onChange={(e) => setBinding((prev) => ({ ...prev, [`${providerKind}_connection_id`]: e.target.value || null }))}><option value="">Unassigned</option>{connections.filter((record) => record.kind === providerKind).map((record) => <option key={record.id} value={record.id}>{record.name} ({record.status})</option>)}</select></label>)}
-        <div><Button type="submit" disabled={!agentId || busy || bindingLoading}>Save agent providers</Button></div>
+        {(["llm", "speech"] as const).map((providerKind) => <label className="text-xs" key={providerKind}>{providerKind === "llm" ? "LLM connection" : "Speech connection"}<select className={selectClass} disabled={!canManageCredentials || !agentId || bindingLoading || busy} value={binding[`${providerKind}_connection_id`] ?? ""} onChange={(e) => setBinding((prev) => ({ ...prev, [`${providerKind}_connection_id`]: e.target.value || null }))}><option value="">Unassigned</option>{connections.filter((record) => record.kind === providerKind).map((record) => <option key={record.id} value={record.id}>{record.name} ({record.status})</option>)}</select></label>)}
+        {canManageCredentials && <div><Button type="submit" disabled={!agentId || busy || bindingLoading}>Save agent providers</Button></div>}
       </form></CardContent>
     </Card>
   </div>;

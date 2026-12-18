@@ -24,6 +24,10 @@ export interface AuthSession {
   token?: string | null;
 }
 
+export function canManageWorkspaceCredentials(session?: Pick<AuthSession, "authMode" | "role"> | null): boolean {
+  return session?.authMode === "session" && (session.role === "owner" || session.role === "admin");
+}
+
 export interface WorkspaceSettings {
   id: string;
   name: string;

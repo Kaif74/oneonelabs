@@ -66,17 +66,17 @@ test("only the known, server-enabled Groq preset with a listed default supports 
   ]) assert.equal(client.isVerifiablePreset(preset), false);
 });
 
-test("provider setup requires an interactive owner or admin role", () => {
-  const { client } = harness();
+test("workspace credential management requires an interactive owner or admin role", () => {
+  const { canManageWorkspaceCredentials } = loadFile("auth-types");
   for (const role of ["owner", "admin"]) {
-    assert.equal(client.canUseProviderSetup({ authMode: "session", role }), true);
-    assert.equal(client.canUseProviderSetup({ authMode: "api_key", role }), false);
+    assert.equal(canManageWorkspaceCredentials({ authMode: "session", role }), true);
+    assert.equal(canManageWorkspaceCredentials({ authMode: "api_key", role }), false);
   }
   for (const session of [
     null, undefined, { authMode: "session" }, { role: "owner" },
     { authMode: "session", role: "member" }, { authMode: "session", role: "viewer" },
     { authMode: "session", role: "unknown" },
-  ]) assert.equal(client.canUseProviderSetup(session), false);
+  ]) assert.equal(canManageWorkspaceCredentials(session), false);
 });
 
 test("uses the supported POST with the shown default and never sends an endpoint or key in URL/headers", async () => {

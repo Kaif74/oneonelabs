@@ -51,11 +51,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
+  DialogBody,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { ApiError, getAgentWorkflow, listTools, updateAgentWorkflow, type Workflow } from "@/lib/oneone-api";
@@ -494,6 +497,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
 }) {
   const editor = React.useMemo(() => workflowEditorFor<Workflow>(draftScope), [draftScope]);
   const activeEditor = React.useRef<typeof editor | null>(null);
+  const workflowHeading = React.useRef<HTMLSpanElement>(null);
   const canvasScrollport = React.useRef<HTMLDivElement>(null);
   const initiallyPositionedAgent = React.useRef<string | null>(null);
   const pendingZoomCenter = React.useRef<{ x: number; y: number } | null>(null);
@@ -504,6 +508,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = React.useState(false);
   const [discarding, setDiscarding] = React.useState(false);
+  const [discardError, setDiscardError] = React.useState<string | null>(null);
   const { loading, saving, error } = state;
   const { nodes = EMPTY_WORKFLOW_NODES, edges = EMPTY_WORKFLOW_EDGES, schemaVersion = 1, validationIssues: issues = [] } = state.workflow ?? {};
   const ready = Boolean(state.workflow) && !loading;
@@ -743,8 +748,15 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
+  function changeDiscardOpen(open: boolean) {
+    if (discarding) return;
+    setDiscardError(null);
+    setDiscardOpen(open);
+  }
+
   async function discardLocalDraft() {
     if (discarding) return;
+    setDiscardError(null);
     setDiscarding(true);
     try {
       const loaded = await editor.discardConflict(() => getAgentWorkflow(agentId));
@@ -753,11 +765,11 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
         setDiscardOpen(false);
         toast.success("Latest saved workflow loaded");
       } else {
-        toast.error("Your unsaved draft changed. Nothing was discarded.");
+        setDiscardError("Your unsaved draft changed. Nothing was discarded.");
       }
     } catch {
       if (activeEditor.current === editor) {
-        toast.error("Could not load the latest workflow. Your edits are still here.");
+        setDiscardError("Could not load the latest workflow. Your edits are still here.");
       }
     } finally {
       if (activeEditor.current === editor) setDiscarding(false);
@@ -820,7 +832,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   return (
     <PageShell>
       <PageHeader
-        title="Workflow"
+        title={<span ref={workflowHeading} tabIndex={-1}>Workflow</span>}
         description="Edit step guidance, tool conditions, and how the call moves between nodes."
         actions={
           <div className="flex max-w-[calc(100vw-2.5rem)] flex-wrap items-center gap-2 sm:max-w-none">
@@ -858,21 +870,31 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
             A newer version of this workflow was saved. Your unsaved edits are still in this tab.
             Open the saved workflow in another tab to reapply your changes, or download a copy.
           </p>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="secondary" size="xs" asChild>
-              <a href={`/agents/${encodeURIComponent(agentId)}/workflow`} target="_blank" rel="noopener">
-                Open latest in new tab
-              </a>
-            </Button>
-            <Button variant="secondary" size="xs" onClick={downloadLocalDraft}>
-              Download unsaved draft
-            </Button>
-            <Button variant="ghost" size="xs" onClick={() => setDiscardOpen(true)}>
-              Discard and load latest
-            </Button>
-          </div>
-          <Dialog open={discardOpen} onOpenChange={(open) => { if (!discarding) setDiscardOpen(open); }}>
-            <DialogContent size="sm">
+          <Dialog open={discardOpen} onOpenChange={changeDiscardOpen}>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" size="xs" asChild>
+                <a href={`/agents/${encodeURIComponent(agentId)}/workflow`} target="_blank" rel="noopener">
+                  Open latest in new tab
+                </a>
+              </Button>
+              <Button variant="secondary" size="xs" onClick={downloadLocalDraft}>
+                Download unsaved draft
+              </Button>
+              <DialogTrigger asChild>
+                <Button variant="ghost" size="xs">Discard and load latest</Button>
+              </DialogTrigger>
+            </div>
+            <DialogContent
+              size="sm"
+              aria-busy={discarding}
+              onCloseAutoFocus={(event) => {
+                // A successful reload removes the conflict banner and trigger.
+                // A canceled recovery instead returns to the Radix trigger.
+                if (editor.getSnapshot().error?.kind === "conflict") return;
+                event.preventDefault();
+                workflowHeading.current?.focus();
+              }}
+            >
               <DialogHeader>
                 <DialogTitle>Discard unsaved workflow edits?</DialogTitle>
                 <DialogDescription>
@@ -880,11 +902,29 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                   Download your unsaved draft first if you want to keep a copy.
                 </DialogDescription>
               </DialogHeader>
+              {discardError ? (
+                <DialogBody>
+                  <p role="alert" className="text-xs text-danger">{discardError}</p>
+                </DialogBody>
+              ) : null}
               <DialogFooter>
-                <Button variant="secondary" size="sm" onClick={() => setDiscardOpen(false)} disabled={discarding}>
-                  Keep editing
-                </Button>
-                <Button variant="danger" size="sm" onClick={() => void discardLocalDraft()} disabled={discarding}>
+                <DialogClose asChild>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    aria-disabled={discarding}
+                    className="aria-disabled:opacity-45"
+                  >
+                    Keep editing
+                  </Button>
+                </DialogClose>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => void discardLocalDraft()}
+                  aria-disabled={discarding}
+                  className="aria-disabled:opacity-45"
+                >
                   {discarding ? "Loading…" : "Discard and load"}
                 </Button>
               </DialogFooter>

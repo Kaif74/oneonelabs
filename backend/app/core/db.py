@@ -12,6 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.auth import bootstrap_owner
 from app.core.config import get_settings
 from app.models import Tool, User
+from app.sqlite_local_upgrade import check_source_sqlite_startup
 from app.tool_secrets import migrate_tool_secrets, protect_tool
 
 logger = logging.getLogger("oneone.db")
@@ -165,6 +166,7 @@ def init_db() -> None:
     engine = get_engine()
     _prepare_postgres(engine)
     if settings.auto_create_tables:
+        check_source_sqlite_startup(engine)
         SQLModel.metadata.create_all(engine)
         _create_vector_index(engine)
 

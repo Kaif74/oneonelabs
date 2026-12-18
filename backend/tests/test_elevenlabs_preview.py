@@ -5,11 +5,7 @@ import json
 
 import httpx
 import pytest
-from app.elevenlabs_tts import (
-    ELEVENLABS_DEFAULT_VOICE,
-    ELEVENLABS_MODEL,
-    ElevenLabsPreviewTTS,
-)
+from anyio import CancelScope
 from sqlmodel import Session
 
 from app import elevenlabs_tts
@@ -20,7 +16,8 @@ from tests.test_byok import AGENT, BASE, ORIGIN, create_connection, start, ticke
 
 _KEY = "synthetic-elevenlabs-test-key"
 _PCM = b"\x10\x20" * 320
-_VOICE = ELEVENLABS_DEFAULT_VOICE
+_VOICE = elevenlabs_tts.ELEVENLABS_DEFAULT_VOICE
+_MODEL = elevenlabs_tts.ELEVENLABS_MODEL
 
 
 def _wire(monkeypatch, handle):
@@ -62,7 +59,7 @@ def test_elevenlabs_voice_probe_does_not_synthesize_and_saves_encrypted_key(
         "state": "verified",
         "capability": "tts",
         "mode": "voice_metadata",
-        "model": ELEVENLABS_MODEL,
+        "model": _MODEL,
         "voice": _VOICE,
     }
     [request] = captured
@@ -104,12 +101,12 @@ def test_preview_assignment_is_pinned_and_unavailable_tts_does_not_fall_back(
     new_session = start(client)
     assert "browser_tts" not in speech_config(engine, old_session, "ws_demo", browser_preview=True)
     assert "browser_tts" not in speech_config(engine, new_session, "ws_demo")
-    assert speech_config(engine, new_session, "ws_demo", browser_preview=True)["browser_tts"] == {
-        "api_key": _KEY,
-        "voice": _VOICE,
-        "model": ELEVENLABS_MODEL,
-    }
+    config = speech_config(engine, new_session, "ws_demo", browser_preview=True)["browser_tts"]
+    assert config["voice"] == _VOICE and config["model"] == _MODEL
+    assert _KEY not in repr(config) and config["read_api_key"]() == _KEY
     client.post(f"{BASE}/{tts['id']}/revoke").raise_for_status()
+    with pytest.raises(ValueError, match="assigned preview synthesis connection"):
+        config["read_api_key"]()
     with pytest.raises(RuntimeError, match="Assigned provider connection is unavailable"):
         speech_config(engine, new_session, "ws_demo", browser_preview=True)
     # Preview-only unavailability does not change the existing carrier config.
@@ -118,10 +115,12 @@ def test_preview_assignment_is_pinned_and_unavailable_tts_does_not_fall_back(
     assert not status["ready"] and status["code"] == "tts_unavailable"
 
 
-def test_authenticated_browser_preview_sends_elevenlabs_pcm_for_greeting_and_reply(
-    client, monkeypatch,
+@pytest.mark.parametrize("mutation", [None, "revoke", "rotate"])
+def test_authenticated_preview_streams_pcm_and_checks_the_same_key_between_requests(
+    client, monkeypatch, mutation,
 ):
     spoken = []
+    keys = []
     connected = []
 
     def handle(request):
@@ -129,9 +128,9 @@ def test_authenticated_browser_preview_sends_elevenlabs_pcm_for_greeting_and_rep
             return httpx.Response(200, json={"voice_id": _VOICE})
         assert request.url.path == f"/v1/text-to-speech/{_VOICE}/stream"
         assert request.url.params["output_format"] == "pcm_16000"
-        assert request.headers["xi-api-key"] == _KEY
+        keys.append(request.headers["xi-api-key"])
         body = json.loads(request.content)
-        assert body["model_id"] == ELEVENLABS_MODEL
+        assert body["model_id"] == _MODEL
         spoken.append(body["text"])
         return httpx.Response(200, content=_PCM, headers={"content-type": "audio/pcm"})
 
@@ -187,26 +186,46 @@ def test_authenticated_browser_preview_sends_elevenlabs_pcm_for_greeting_and_rep
         assert ready["type"] == "audio.ready"
         assert ready["stt_provider"] == "deepgram-nova-3"
         assert ready["tts_provider"] == "elevenlabs"
-        for index in range(2):
+        def read_reply(*, blocked=False):
             started = None
             heard = False
             for _ in range(14):
                 frame = ws.receive()
+                assert frame["type"] != "websocket.close", frame
                 if frame.get("bytes") == _PCM:
                     heard = True
                 if frame.get("text"):
                     event = json.loads(frame["text"])
-                    assert event["type"] != "error", event
+                    if event["type"] == "error":
+                        assert blocked and not heard, event
+                        assert event["code"] == "tts_failed"
+                        assert _KEY not in frame["text"]
+                        return
                     if event["type"] == "audio.started":
                         started = event
                     if event["type"] == "audio.completed":
                         break
-            assert heard and started and started["sample_rate"] == 16000
-            if index == 0:
-                ws.send_json({"type": "user_message", "text": "When do you open?"})
-        ws.send_json({"type": "end"})
+            assert not blocked and heard and started and started["sample_rate"] == 16000
+
+        read_reply()
+        if mutation == "revoke":
+            client.post(f"{BASE}/{tts['id']}/revoke").raise_for_status()
+        if mutation == "rotate":
+            client.post(
+                f"{BASE}/{tts['id']}/rotate", json={"api_key": "synthetic-rotated-key"},
+            ).raise_for_status()
+            # Re-verification alone must not silently rebind the old preview.
+            checked = client.post(f"{BASE}/{tts['id']}/test")
+            assert checked.status_code == 200 and checked.json()["status"] == "connected"
+        ws.send_json({"type": "user_message", "text": "When do you open?"})
+        read_reply(blocked=mutation is not None)
+        if mutation is None:
+            ws.send_json({"type": "end"})
     assert len(connected) == 1  # Never open the Deepgram TTS socket.
-    assert spoken == ["Welcome to OneOne.", "We open tomorrow at nine."]
+    assert spoken == (["Welcome to OneOne."] if mutation else [
+        "Welcome to OneOne.", "We open tomorrow at nine.",
+    ])
+    assert keys == [_KEY] * len(spoken)
 
 
 def test_clear_cancels_the_stream_drops_old_audio_and_accepts_next_reply(monkeypatch):
@@ -230,7 +249,9 @@ def test_clear_cancels_the_stream_drops_old_audio_and_accepts_next_reply(monkeyp
             return httpx.Response(200, headers={"content-type": "audio/pcm"}, **kwargs)
 
         _wire(monkeypatch, handle)
-        async with ElevenLabsPreviewTTS(api_key=_KEY, voice=_VOICE, model=ELEVENLABS_MODEL) as tts:
+        async with elevenlabs_tts.ElevenLabsPreviewTTS(
+            read_api_key=lambda: _KEY, voice=_VOICE, model=_MODEL,
+        ) as tts:
             await tts.send('{"type":"Speak","text":"Old."}')
             assert await asyncio.wait_for(anext(tts), 1) == old
             await tts.send('{"type":"Clear"}')
@@ -254,7 +275,9 @@ def test_provider_error_is_sanitized_and_stops_the_generation(monkeypatch, statu
             return httpx.Response(status, headers={"content-type": mime}, text=_KEY)
 
         _wire(monkeypatch, handle)
-        async with ElevenLabsPreviewTTS(api_key=_KEY, voice=_VOICE, model=ELEVENLABS_MODEL) as tts:
+        async with elevenlabs_tts.ElevenLabsPreviewTTS(
+            read_api_key=lambda: _KEY, voice=_VOICE, model=_MODEL,
+        ) as tts:
             await tts.send('{"type":"Speak","text":"First."}')
             await tts.send('{"type":"Speak","text":"Second."}')
             await tts.send('{"type":"Flush"}')
@@ -262,5 +285,78 @@ def test_provider_error_is_sanitized_and_stops_the_generation(monkeypatch, statu
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(tts), 0.05)
         assert len(captured) == 1
+
+    asyncio.run(exercise())
+
+
+
+def test_cancelled_preview_shields_transport_cleanup(monkeypatch):
+    async def exercise():
+        request_started = asyncio.Event()
+        stream_closed = asyncio.Event()
+        client_closed = asyncio.Event()
+        never = asyncio.Event()
+
+        class WaitingStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                request_started.set()
+                await never.wait()
+                yield _PCM
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                stream_closed.set()
+
+        class Client(httpx.AsyncClient):
+            async def aclose(self):
+                await asyncio.sleep(0)
+                await super().aclose()
+                client_closed.set()
+
+        def handle(_request):
+            return httpx.Response(
+                200, headers={"content-type": "audio/pcm"}, stream=WaitingStream()
+            )
+
+        monkeypatch.setattr(
+            elevenlabs_tts, "_client", lambda: Client(transport=httpx.MockTransport(handle))
+        )
+        with CancelScope() as scope:
+            async with elevenlabs_tts.ElevenLabsPreviewTTS(
+                read_api_key=lambda: _KEY, voice=_VOICE, model=_MODEL,
+            ) as tts:
+                await tts.send('{"type":"Speak","text":"Cancel this preview."}')
+                await asyncio.wait_for(request_started.wait(), 1)
+                scope.cancel()
+                await never.wait()
+        assert stream_closed.is_set()
+        assert client_closed.is_set()
+
+    asyncio.run(exercise())
+
+
+def test_transport_cleanup_has_a_deadline(monkeypatch):
+    async def exercise():
+        close_started = asyncio.Event()
+        close_cancelled = asyncio.Event()
+
+        class HangingClient:
+            async def aclose(self):
+                close_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    close_cancelled.set()
+
+        async def session():
+            async with elevenlabs_tts.ElevenLabsPreviewTTS(
+                read_api_key=lambda: _KEY, voice=_VOICE, model=_MODEL,
+            ):
+                pass
+
+        monkeypatch.setattr(elevenlabs_tts, "_client", HangingClient)
+        monkeypatch.setattr(elevenlabs_tts, "_TEARDOWN_SECONDS", 0.01)
+        await asyncio.wait_for(session(), 1)
+        assert close_started.is_set() and close_cancelled.is_set()
 
     asyncio.run(exercise())

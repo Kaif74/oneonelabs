@@ -20,19 +20,22 @@ from contextlib import AsyncExitStack, aclosing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
+from hashlib import sha256
 from typing import Protocol
 from urllib.parse import urlencode
 
 from anyio import CancelScope
 from fastapi import WebSocket
+from sqlalchemy.exc import SQLAlchemyError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app import telemetry, voice_metrics, voice_playback_metrics
 from app.core.config import get_settings
 from app.core.db import TenantSession
-from app.elevenlabs_tts import ELEVENLABS_SAMPLE_RATE, ElevenLabsPreviewTTS
+from app.elevenlabs_tts import ELEVENLABS_ENDPOINT, ELEVENLABS_SAMPLE_RATE, ElevenLabsPreviewTTS
 from app.execution_config import execution_config
+from app.models import ProviderConnection
 from app.provider_connections import runtime_connection
 from app.provider_models import FLUX_STT_MODELS, NOVA_STT_LANGUAGES
 from app.provider_network import public_address
@@ -413,6 +416,28 @@ class BrowserVoiceIO:
         return await self.websocket.receive()
 
 
+def _preview_tts_key(
+    engine, workspace_id: str, connection_id: str, credential_fingerprint: str
+) -> str:
+    # Release/preview metadata is pinned, but a workspace can withdraw access
+    # while a preview is open. Never swap in a rotated key mid-preview.
+    try:
+        with TenantSession(engine, workspace_id=workspace_id) as session:
+            row = session.get(ProviderConnection, connection_id)
+            if (
+                row is None
+                or row.kind != "tts"
+                or row.endpoint != ELEVENLABS_ENDPOINT
+                or row.status != "connected"
+                or not row.credentials_encrypted
+                or sha256(row.credentials_encrypted.encode()).hexdigest() != credential_fingerprint
+            ):
+                raise ValueError("The assigned preview synthesis connection changed")
+            return decrypt_secret(row.credentials_encrypted)
+    except (SQLAlchemyError, RuntimeError):
+        raise ValueError("The assigned preview synthesis connection is unavailable") from None
+
+
 def speech_config(
     engine, session_id: str, workspace_id: str, *, browser_preview: bool = False
 ) -> dict | None:
@@ -442,7 +467,13 @@ def speech_config(
         }
         if tts is not None:
             config["browser_tts"] = {
-                "api_key": decrypt_secret(tts.credentials_encrypted),
+                "read_api_key": partial(
+                    _preview_tts_key,
+                    engine,
+                    workspace_id,
+                    tts.id,
+                    sha256(tts.credentials_encrypted.encode()).hexdigest(),
+                ),
                 "model": tts.model,
                 "voice": tts.voice,
             }

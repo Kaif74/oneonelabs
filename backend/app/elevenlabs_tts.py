@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from contextlib import suppress
+from collections.abc import Callable
 
 import httpx
+from anyio import CancelScope, move_on_after
 
 from app.provider_network import AsyncPublicProviderTransport
 from app.provider_verification import ProviderProbeError, _require_success
@@ -23,6 +24,7 @@ ELEVENLABS_DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb"
 ELEVENLABS_VOICE_PATTERN = r"^[A-Za-z0-9]{20}$"
 ELEVENLABS_SAMPLE_RATE = 16_000
 _MAX_TEXT = 8_000
+_TEARDOWN_SECONDS = 2.0
 _MAX_AUDIO_BYTES = 32_000 * 60
 _PCM_TYPES = {"audio/pcm", "audio/x-pcm", "audio/raw", "application/octet-stream"}
 
@@ -73,8 +75,8 @@ async def probe_elevenlabs_voice(voice: str, api_key: str) -> None:
 class ElevenLabsPreviewTTS:
     """One ordered stream at a time; Clear cancels it and drops queued PCM."""
 
-    def __init__(self, *, api_key: str, voice: str, model: str):
-        self._api_key = api_key
+    def __init__(self, *, read_api_key: Callable[[], str], voice: str, model: str):
+        self._read_api_key = read_api_key
         self._voice = voice
         self._model = model
         self._generation = 0
@@ -93,12 +95,19 @@ class ElevenLabsPreviewTTS:
         return self
 
     async def __aexit__(self, *_exc) -> None:
-        if self._worker is not None:
-            self._worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._worker
-        if self._client is not None:
-            await self._client.aclose()
+        # The owning socket can use level cancellation. Don't let a cancelled
+        # preview skip HTTP transport cleanup, and don't wait indefinitely.
+        with CancelScope(shield=True):
+            try:
+                if self._worker is not None:
+                    self._worker.cancel()
+                    await asyncio.wait((self._worker,), timeout=_TEARDOWN_SECONDS)
+                    if self._worker.done() and not self._worker.cancelled():
+                        self._worker.exception()
+            finally:
+                if self._client is not None:
+                    with move_on_after(_TEARDOWN_SECONDS):
+                        await self._client.aclose()
 
     async def send(self, message: str) -> None:
         command = json.loads(message)
@@ -159,27 +168,33 @@ class ElevenLabsPreviewTTS:
         assert self._client is not None
         try:
             total = 0
-            async with asyncio.timeout(30), self._client.stream(
-                "POST",
-                f"{ELEVENLABS_ENDPOINT}/v1/text-to-speech/{self._voice}/stream",
-                params={"output_format": "pcm_16000"},
-                headers={"xi-api-key": self._api_key, "accept-encoding": "identity"},
-                json={"text": text, "model_id": self._model},
-            ) as response:
-                if response.status_code != 200 or (
-                    response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-                    not in _PCM_TYPES
-                ):
-                    raise ValueError("Synthesis request failed")
-                async for piece in response.aiter_bytes(chunk_size=640):
-                    if generation != self._generation:
-                        return False
-                    total += len(piece)
-                    if total > _MAX_AUDIO_BYTES or len(piece) % 2:
-                        raise ValueError("Synthesis audio exceeded its limit or was not PCM16")
-                    await self._frames.put((generation, piece))
-                if not total:
-                    raise ValueError("Synthesis returned no audio")
+            async with asyncio.timeout(30):
+                # Queued phrases can outlive a settings change. Check the same
+                # credential when dispatching each POST, never when queuing text.
+                api_key = await asyncio.to_thread(self._read_api_key)
+                if generation != self._generation:
+                    return False
+                async with self._client.stream(
+                    "POST",
+                    f"{ELEVENLABS_ENDPOINT}/v1/text-to-speech/{self._voice}/stream",
+                    params={"output_format": "pcm_16000"},
+                    headers={"xi-api-key": api_key, "accept-encoding": "identity"},
+                    json={"text": text, "model_id": self._model},
+                ) as response:
+                    if response.status_code != 200 or (
+                        response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                        not in _PCM_TYPES
+                    ):
+                        raise ValueError("Synthesis request failed")
+                    async for piece in response.aiter_bytes(chunk_size=640):
+                        if generation != self._generation:
+                            return False
+                        total += len(piece)
+                        if total > _MAX_AUDIO_BYTES or len(piece) % 2:
+                            raise ValueError("Synthesis audio exceeded its limit or was not PCM16")
+                        await self._frames.put((generation, piece))
+                    if not total:
+                        raise ValueError("Synthesis returned no audio")
             return True
         except (TimeoutError, httpx.HTTPError, ValueError):
             if generation == self._generation:

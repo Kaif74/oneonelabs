@@ -24,8 +24,11 @@ If your deployment overrides `ONEONE_PROVIDER_ALLOWED_HOSTS`, include
 a custom speech base URL. A revoked, unchecked, or unavailable selected voice
 connection blocks the affected preview instead of replacing it with a different
 synthesizer. Existing preview sessions keep their assigned connection, voice and
-model. The next connection checks the referenced key's current verified status.
-Older snapshots without this field stay on their existing path.
+model. Before each new ElevenLabs request, the preview rechecks that the same
+verified credential is still active. Rotation or revocation blocks subsequent
+requests on that preview; a provider request already in flight can finish.
+Start a new preview after rechecking a rotated key. Older snapshots without
+this field stay on their existing path.
 
 During a private preview, eligible generated phrases are sent to ElevenLabs over
 HTTP with a 16 kHz PCM stream. The application can cancel and discard unsent

@@ -16,28 +16,27 @@ class UrlPolicyError(ValueError):
     """The URL is malformed or points at a disallowed network destination."""
 
 
-def is_private_host(hostname: str) -> bool:
-    lowered = hostname.lower()
+def _private_address(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+
+
+def is_private_host(hostname: str, *, resolve_dns: bool = True) -> bool:
+    lowered = hostname.lower().rstrip(".")
     if lowered in {"localhost", "localhost.localdomain"} or lowered.endswith(".local"):
         return True
+    if _private_address(lowered):
+        return True
+    if not resolve_dns:
+        return False
     try:
         addresses = socket.getaddrinfo(hostname, None)
     except socket.gaierror:
         return False
-    for address in addresses:
-        try:
-            ip = ipaddress.ip_address(address[4][0])
-        except ValueError:
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-        ):
-            return True
-    return False
+    return any(_private_address(address[4][0]) for address in addresses)
 
 
 def ensure_http_url(url: str, *, label: str = "URL") -> str:
@@ -52,11 +51,18 @@ def ensure_allowed_url(
     *,
     allow_private: bool,
     label: str = "URL",
+    resolve_dns: bool = True,
 ) -> str:
-    ensure_http_url(url, label=label)
-    hostname = urlparse(url).hostname or ""
+    try:
+        ensure_http_url(url, label=label)
+        parsed = urlparse(url)
+        hostname = parsed.hostname or ""
+        # Reading the parsed port rejects malformed or out-of-range values.
+        _ = parsed.port
+    except ValueError as exc:
+        raise UrlPolicyError(f"{label} must be an absolute http(s) URL") from exc
 
-    if not allow_private and is_private_host(hostname):
+    if not allow_private and is_private_host(hostname, resolve_dns=resolve_dns):
         raise UrlPolicyError(
             f"Private and loopback {label.lower()} destinations are disabled in this environment"
         )

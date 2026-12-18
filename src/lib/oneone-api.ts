@@ -1033,6 +1033,7 @@ interface ApiIntegration {
   status: string;
   config: Record<string, unknown>;
   has_credentials: boolean;
+  readiness?: { ready: boolean; reason: string | null };
   last_synced_at: string | null;
   created_at: string;
   updated_at: string;
@@ -2076,6 +2077,7 @@ function mapIntegration(integration: ApiIntegration): Integration {
     ),
     config: integration.config,
     hasCredentials: integration.has_credentials,
+    readiness: integration.readiness ?? null,
     lastSyncedAt: integration.last_synced_at
       ? ensureUtc(integration.last_synced_at)
       : null,

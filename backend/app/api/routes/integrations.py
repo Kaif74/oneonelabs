@@ -6,12 +6,18 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlmodel import select
 
 from app.api.deps import WorkspaceSessionDep
-from app.integrations import IntegrationCheckError, sync_integration, test_integration
+from app.integrations import (
+    IntegrationCheckError,
+    integration_readiness,
+    sync_integration,
+    test_integration,
+)
 from app.models import Integration, utcnow
 from app.schemas import (
     IntegrationCreate,
     IntegrationList,
     IntegrationRead,
+    IntegrationReadiness,
     IntegrationTestResult,
     IntegrationUpdate,
 )
@@ -38,13 +44,15 @@ class IntegrationSyncResult(BaseModel):
 
 
 def _read(integration: Integration) -> IntegrationRead:
+    readiness = integration_readiness(integration)
     return IntegrationRead(
         id=integration.id,
         provider=integration.provider,
         name=integration.name,
         status=integration.status,
         config=integration.config,
-        has_credentials=bool(integration.credentials_encrypted),
+        has_credentials=readiness.has_credentials,
+        readiness=IntegrationReadiness(ready=readiness.ready, reason=readiness.reason),
         last_synced_at=integration.last_synced_at,
         created_at=integration.created_at,
         updated_at=integration.updated_at,

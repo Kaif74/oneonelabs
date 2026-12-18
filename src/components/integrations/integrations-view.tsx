@@ -110,7 +110,7 @@ function readLastSync(config: Record<string, unknown>): LastSyncSummary | null {
 
 type IntegrationAction = "test" | "sync" | "disconnect" | "delete";
 
-export function IntegrationsView() {
+export function IntegrationsView({ canManage }: { canManage: boolean }) {
   const [items, setItems] = React.useState<Integration[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -154,6 +154,7 @@ export function IntegrationsView() {
   const other = filtered.filter((item) => item.status !== "connected");
 
   async function submitCreate() {
+    if (!canManage) return;
     if (!form.provider.trim() || !form.name.trim()) {
       toast.error("Provider and name are required.");
       return;
@@ -190,6 +191,7 @@ export function IntegrationsView() {
   }
 
   async function testConnection(item: Integration) {
+    if (!canManage || item.readiness?.ready !== true || busyId !== null) return;
     setBusyId(item.id);
     setBusyAction("test");
     try {
@@ -218,6 +220,7 @@ export function IntegrationsView() {
   }
 
   async function syncNow(item: Integration) {
+    if (!canManage || item.readiness?.ready !== true || busyId !== null) return;
     setBusyId(item.id);
     setBusyAction("sync");
     try {
@@ -248,6 +251,7 @@ export function IntegrationsView() {
   }
 
   async function disconnect(item: Integration) {
+    if (!canManage || busyId !== null) return;
     setBusyId(item.id);
     setBusyAction("disconnect");
     try {
@@ -268,6 +272,7 @@ export function IntegrationsView() {
   }
 
   async function remove(item: Integration) {
+    if (!canManage || busyId !== null) return;
     setBusyId(item.id);
     setBusyAction("delete");
     try {
@@ -297,7 +302,12 @@ export function IntegrationsView() {
                 <Code2 className="size-3.5" /> API access
               </a>
             </Button>
-            <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!canManage}
+              onClick={() => setCreateOpen(true)}
+            >
               <Plus className="size-3.5" /> New integration
             </Button>
           </>
@@ -421,6 +431,7 @@ export function IntegrationsView() {
 
       <IntegrationDialog
         item={selected}
+        canManage={canManage}
         busy={Boolean(busyId)}
         busyAction={busyAction}
         onOpenChange={(open) => !open && setSelected(null)}
@@ -536,6 +547,7 @@ function IntegrationCard({ item, onOpen }: { item: Integration; onOpen: () => vo
 
 function IntegrationDialog({
   item,
+  canManage,
   busy,
   busyAction,
   onOpenChange,
@@ -545,6 +557,7 @@ function IntegrationDialog({
   onDelete,
 }: {
   item: Integration | null;
+  canManage: boolean;
   busy: boolean;
   busyAction: IntegrationAction | null;
   onOpenChange: (open: boolean) => void;
@@ -554,6 +567,13 @@ function IntegrationDialog({
   onDelete: (item: Integration) => void;
 }) {
   const lastSync = item ? readLastSync(item.config) : null;
+  const canRun = canManage && item?.readiness?.ready === true;
+  const readinessMessage = !canManage
+    ? "Your role can view integrations but can’t test or sync them."
+    : item?.readiness?.ready === true
+      ? null
+      : item?.readiness?.reason ?? "Connection readiness is unavailable. Reload before retrying.";
+  const readinessId = React.useId();
   return (
     <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -581,7 +601,11 @@ function IntegrationDialog({
                 <div className="flex items-center justify-between gap-3 px-3 py-2">
                   <span className="text-[10px] text-muted-foreground">Credentials</span>
                   <span className="text-[11px]">
-                    {item.hasCredentials ? "Stored (encrypted)" : "Not configured"}
+                    {item.hasCredentials
+                      ? "Stored (encrypted)"
+                      : item.readiness?.ready
+                        ? "Not required"
+                        : "Not configured"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-3 px-3 py-2">
@@ -597,6 +621,11 @@ function IntegrationDialog({
                   </span>
                 </div>
               </div>
+              {readinessMessage ? (
+                <p id={readinessId} className="text-xs text-muted-foreground">
+                  {readinessMessage}
+                </p>
+              ) : null}
               <div className="rounded-lg border border-border bg-surface-subtle p-3">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
@@ -649,7 +678,7 @@ function IntegrationDialog({
                 variant="ghost"
                 size="sm"
                 className="mr-auto text-danger"
-                disabled={busy}
+                disabled={busy || !canManage}
                 onClick={() => onDelete(item)}
               >
                 <Trash2 className="size-3.5" /> Delete
@@ -658,7 +687,7 @@ function IntegrationDialog({
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={busy}
+                  disabled={busy || !canManage}
                   onClick={() => onDisconnect(item)}
                 >
                   Disconnect
@@ -667,7 +696,8 @@ function IntegrationDialog({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={busy}
+                disabled={busy || !canRun}
+                aria-describedby={readinessMessage ? readinessId : undefined}
                 onClick={() => onSync(item)}
               >
                 {busyAction === "sync" ? (
@@ -680,7 +710,8 @@ function IntegrationDialog({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={busy || !item.hasCredentials}
+                disabled={busy || !canRun}
+                aria-describedby={readinessMessage ? readinessId : undefined}
                 onClick={() => onTest(item)}
               >
                 {busyAction === "test" ? (

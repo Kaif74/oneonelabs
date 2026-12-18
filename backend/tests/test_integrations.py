@@ -1,10 +1,15 @@
 import base64
 import json
+import socket
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app import integrations
+from app.core.db import TenantSession
 from app.integrations import IntegrationCheckError
+from app.models import Integration
+from tests.conftest import ACME_WORKSPACE_ID, DEMO_WORKSPACE_ID, TEST_PASSWORD, VIEWER_EMAIL
 
 ZENDESK_AUTH = "Basic " + base64.b64encode(
     b"agent@acme.com/token:zd-token"
@@ -481,3 +486,166 @@ def test_get_sync_before_first_run_returns_404(client: TestClient) -> None:
     response = client.get(f"/api/v1/integrations/{integration['id']}/sync")
     assert response.status_code == 404
     assert "not been synced" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(("provider", "credentials", "config", "expected"), [
+    ("slack", {}, {}, "Slack token"),
+    ("hubspot", {"token": "   "}, {}, "HubSpot token"),
+    ("stripe", {"password": "unused"}, {}, "Stripe secret key"),
+    ("zendesk", {"email": "fixture@example.test", "token": "not-a-key"}, {
+        "subdomain": None,
+    }, "Zendesk subdomain"),
+    ("salesforce", {"access_token": "not-a-key"}, {"instance_url": "file:///invalid"},
+     "Salesforce instance URL"),
+    ("custom", {}, {}, "config.health_url"),
+    ("custom", {}, {"health_url": "https://example.test:bogus/status"}, "absolute http"),
+    ("webhook", {}, {"health_url": "http://[::1]/health"}, "loopback"),
+    ("unsupported", {"token": "not-a-key"}, {}, "not supported"),
+])
+def test_incomplete_integrations_explain_and_never_enter_either_adapter(
+    client, monkeypatch, provider, credentials, config, expected,
+):
+    def forbidden(*_, **__):
+        pytest.fail("Not-ready integration tried external I/O or entered an adapter")
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", forbidden)
+    monkeypatch.setattr(integrations, "_request", forbidden)
+    if provider in integrations.SUPPORTED_PROVIDERS:
+        monkeypatch.setitem(integrations._CHECKERS, provider, forbidden)
+        monkeypatch.setitem(integrations._SYNCS, provider, forbidden)
+    item = _create_integration(client, provider, credentials, config)
+    path = f"/api/v1/integrations/{item['id']}"
+    assert item["readiness"]["ready"] is False
+    assert expected in item["readiness"]["reason"]
+    if provider == "hubspot":
+        assert item["has_credentials"] is False
+
+    test = client.post(f"{path}/test")
+    assert test.status_code == 200, test.text
+    assert test.json()["ok"] is False
+    assert test.json()["detail"] == item["readiness"]["reason"]
+    sync = client.post(f"{path}/sync")
+    assert sync.status_code == 200, sync.text
+    assert sync.json()["sync"]["ok"] is False
+    assert sync.json()["sync"]["error"] == item["readiness"]["reason"]
+    listing = client.get("/api/v1/integrations")
+    reloaded = next(i for i in listing.json()["items"] if i["id"] == item["id"])
+    assert reloaded["readiness"] == item["readiness"]
+
+
+@pytest.mark.parametrize("provider", ["custom", "webhook"])
+def test_credentialless_health_url_passes_readiness_without_dialing_dns_on_reads(
+    client, monkeypatch, provider,
+):
+    requests, lookups = [], []
+    endpoint = "https://health.example.test/status"
+
+    def dns(host, port):
+        lookups.append(host)
+        assert host == "health.example.test"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 0))]
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", dns)
+    _install_fake_http(monkeypatch, {endpoint: {"status": "ok"}}, requests)
+    item = _create_integration(client, provider, {}, {"test_url": endpoint})
+    assert item["status"] == "disconnected"
+    assert item["has_credentials"] is False
+    assert item["readiness"] == {"ready": True, "reason": None}
+    path = f"/api/v1/integrations/{item['id']}"
+    assert client.get("/api/v1/integrations").status_code == 200
+    assert lookups == [] and requests == []
+
+    verify = client.post(f"{path}/test")
+    assert verify.status_code == 200 and verify.json()["ok"] is True
+    sync = client.post(f"{path}/sync")
+    assert sync.status_code == 200 and sync.json()["sync"]["ok"] is True
+    assert sync.json()["integration"]["readiness"] == {"ready": True, "reason": None}
+    assert lookups == ["health.example.test"] * 2
+    assert [(call["method"], call["url"], call["headers"]) for call in requests] == [
+        ("GET", endpoint, {}),
+        ("GET", endpoint, {}),
+    ]
+
+
+def test_corrupt_credentials_never_escape_and_reload_stays_unready(client, engine, monkeypatch):
+    def forbidden(*_, **__):
+        pytest.fail("Corrupt credentials must not reach the provider adapter")
+
+    monkeypatch.setitem(integrations._CHECKERS, "slack", forbidden)
+    monkeypatch.setitem(integrations._SYNCS, "slack", forbidden)
+    item = _create_integration(client, "slack", {"token": "synthetic-token"})
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        record = session.get(Integration, item["id"])
+        record.credentials_encrypted = "corrupt-test-ciphertext"
+        record.status = "connected"  # Historical status is not proof of current readiness.
+        session.add(record)
+        session.commit()
+
+    found = next(
+        i for i in client.get("/api/v1/integrations").json()["items"] if i["id"] == item["id"]
+    )
+    assert found["status"] == "connected"
+    assert found["readiness"]["ready"] is False
+    assert "could not be read" in found["readiness"]["reason"]
+    for action in ("test", "sync"):
+        response = client.post(f"/api/v1/integrations/{item['id']}/{action}")
+        assert response.status_code == 200
+        assert "could not be read" in response.text
+        assert "corrupt-test-ciphertext" not in response.text
+        assert "synthetic-token" not in response.text
+
+
+def test_ready_integrations_still_deny_anonymous_viewer_and_foreign_workspace(
+    client, anonymous_client, monkeypatch,
+):
+    def forbidden(*_, **__):
+        pytest.fail("Unauthorized caller reached a provider adapter")
+
+    monkeypatch.setitem(integrations._CHECKERS, "slack", forbidden)
+    monkeypatch.setitem(integrations._SYNCS, "slack", forbidden)
+    item = _create_integration(client, "slack", {"bot_token": "synthetic-token"})
+    assert item["readiness"]["ready"] is True
+    path = f"/api/v1/integrations/{item['id']}"
+    for action in ("test", "sync"):
+        assert anonymous_client.post(f"{path}/{action}").status_code == 401
+
+    signed = anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    )
+    assert signed.status_code == 200, signed.text
+    view = anonymous_client.get("/api/v1/integrations")
+    assert view.status_code == 200
+    assert any(i["id"] == item["id"] for i in view.json()["items"])
+    for action in ("test", "sync"):
+        assert anonymous_client.post(f"{path}/{action}").status_code == 403
+
+    switched = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switched.status_code == 200, switched.text
+    assert all(i["id"] != item["id"] for i in client.get("/api/v1/integrations").json()["items"])
+    for action in ("test", "sync"):
+        assert client.post(f"{path}/{action}").status_code == 404
+
+
+def test_configured_health_url_still_checks_dns_policy_before_any_transport(client, monkeypatch):
+    endpoint = "https://fixture.internal.example.test/health"
+    lookups = []
+
+    def private_lookup(host, _port):
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+
+    def forbidden(*_, **__):
+        pytest.fail("A private DNS result must stop the adapter before its transport")
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", private_lookup)
+    monkeypatch.setattr(integrations, "_request", forbidden)
+    item = _create_integration(client, "custom", {}, {"health_url": endpoint})
+    assert item["readiness"] == {"ready": True, "reason": None}
+    assert lookups == []
+    path = f"/api/v1/integrations/{item['id']}"
+    tested = client.post(f"{path}/test").json()
+    synced = client.post(f"{path}/sync").json()
+    assert tested["ok"] is False
+    assert synced["sync"]["ok"] is False
+    assert "loopback" in tested["detail"] and "loopback" in synced["sync"]["error"]
+    assert lookups == ["fixture.internal.example.test"] * 2

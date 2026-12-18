@@ -16,7 +16,7 @@ import base64
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from urllib.parse import urlencode
 
@@ -31,8 +31,34 @@ _TIMEOUT_SECONDS = 10.0
 _SUBDOMAIN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
+# A provider's credential aliases and required field are shared by
+# readiness, connection tests, and read-only data syncs.
+_TOKEN_INPUTS = {
+    "slack": (("token", "bot_token", "access_token"), "Slack token"),
+    "hubspot": (("token", "access_token", "api_key"), "HubSpot token"),
+    "intercom": (("token", "access_token"), "Intercom token"),
+    "stripe": (("secret_key", "api_key", "token"), "Stripe secret key"),
+    "notion": (("token", "access_token"), "Notion token"),
+}
+
+
 class IntegrationCheckError(ValueError):
     """The provider rejected the credentials or could not be reached."""
+
+
+@dataclass(frozen=True)
+class IntegrationReadinessState:
+    ready: bool
+    reason: str | None
+    has_credentials: bool
+
+
+@dataclass(frozen=True)
+class _IntegrationInputs:
+    provider: str
+    config: dict[str, object]
+    credentials: dict[str, str] = field(repr=False)
+    readiness: IntegrationReadinessState
 
 
 @dataclass(frozen=True)
@@ -80,6 +106,16 @@ def _required(value: str, label: str) -> str:
     if not value:
         raise IntegrationCheckError(f"{label} is required for this integration")
     return value
+
+
+def _config_text(config: dict[str, object], name: str) -> str:
+    value = config.get(name)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _provider_token(provider: str, credentials: dict[str, str]) -> str:
+    aliases, label = _TOKEN_INPUTS[provider]
+    return _required(_pick(credentials, *aliases), label)
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -170,11 +206,9 @@ def _slack_ok(payload: dict[str, object]) -> None:
 
 
 def _salesforce_target(
-    config: dict[str, object], credentials: dict[str, str]
+    config: dict[str, object], credentials: dict[str, str], *, resolve_dns: bool = True,
 ) -> tuple[str, str]:
-    instance_url = _pick(credentials, "instance_url") or str(
-        config.get("instance_url", "")
-    ).strip()
+    instance_url = _pick(credentials, "instance_url") or _config_text(config, "instance_url")
     instance_url = _required(instance_url, "Salesforce instance_url").rstrip("/")
     token = _required(
         _pick(credentials, "access_token", "token"), "Salesforce access token"
@@ -184,6 +218,7 @@ def _salesforce_target(
             instance_url,
             allow_private=get_settings().allow_private_webhooks,
             label="Salesforce instance URL",
+            resolve_dns=resolve_dns,
         )
     except UrlPolicyError as exc:
         raise IntegrationCheckError(str(exc)) from exc
@@ -193,9 +228,7 @@ def _salesforce_target(
 def _zendesk_target(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, str]]:
-    subdomain = _pick(credentials, "subdomain") or str(
-        config.get("subdomain", "")
-    ).strip()
+    subdomain = _pick(credentials, "subdomain") or _config_text(config, "subdomain")
     subdomain = _required(subdomain, "Zendesk subdomain").lower()
     if not _SUBDOMAIN.match(subdomain):
         raise IntegrationCheckError("Zendesk subdomain is not a valid hostname")
@@ -206,16 +239,15 @@ def _zendesk_target(
     return f"https://{subdomain}.zendesk.com", _basic(f"{email}/token", token)
 
 
-def _custom_url(config: dict[str, object]) -> str:
-    url = str(
-        config.get("health_url") or config.get("test_url") or ""
-    ).strip()
+def _custom_url(config: dict[str, object], *, resolve_dns: bool = True) -> str:
+    url = _config_text(config, "health_url") or _config_text(config, "test_url")
     url = _required(url, "config.health_url")
     try:
         ensure_allowed_url(
             url,
             allow_private=get_settings().allow_private_webhooks,
             label="Integration health URL",
+            resolve_dns=resolve_dns,
         )
     except UrlPolicyError as exc:
         raise IntegrationCheckError(str(exc)) from exc
@@ -223,14 +255,14 @@ def _custom_url(config: dict[str, object]) -> str:
 
 
 def _check_slack(config: dict[str, object], credentials: dict[str, str]) -> str:
-    token = _required(_pick(credentials, "token", "bot_token", "access_token"), "Slack token")
+    token = _provider_token("slack", credentials)
     payload = _post("https://slack.com/api/auth.test", _bearer(token), "Slack")
     _slack_ok(payload)
     return f"Authenticated as {payload.get('team', 'workspace')}"
 
 
 def _check_hubspot(config: dict[str, object], credentials: dict[str, str]) -> str:
-    token = _required(_pick(credentials, "token", "access_token", "api_key"), "HubSpot token")
+    token = _provider_token("hubspot", credentials)
     _get(
         "https://api.hubapi.com/crm/v3/objects/contacts?limit=1",
         _bearer(token),
@@ -253,19 +285,19 @@ def _check_zendesk(config: dict[str, object], credentials: dict[str, str]) -> st
 
 
 def _check_intercom(config: dict[str, object], credentials: dict[str, str]) -> str:
-    token = _required(_pick(credentials, "token", "access_token"), "Intercom token")
+    token = _provider_token("intercom", credentials)
     _get("https://api.intercom.io/me", _bearer(token), "Intercom")
     return "Intercom API accepted the token"
 
 
 def _check_stripe(config: dict[str, object], credentials: dict[str, str]) -> str:
-    token = _required(_pick(credentials, "secret_key", "api_key", "token"), "Stripe secret key")
+    token = _provider_token("stripe", credentials)
     _get("https://api.stripe.com/v1/balance", _bearer(token), "Stripe")
     return "Stripe API accepted the secret key"
 
 
 def _check_notion(config: dict[str, object], credentials: dict[str, str]) -> str:
-    token = _required(_pick(credentials, "token", "access_token"), "Notion token")
+    token = _provider_token("notion", credentials)
     headers = {**_bearer(token), "Notion-Version": "2022-06-28"}
     _get("https://api.notion.com/v1/users/me", headers, "Notion")
     return "Notion API accepted the token"
@@ -296,7 +328,7 @@ SUPPORTED_PROVIDERS = tuple(sorted(_CHECKERS))
 def _sync_slack(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, int]]:
-    token = _required(_pick(credentials, "token", "bot_token", "access_token"), "Slack token")
+    token = _provider_token("slack", credentials)
     headers = _bearer(token)
     users = _get("https://slack.com/api/users.list?limit=200", headers, "Slack")
     _slack_ok(users)
@@ -318,7 +350,7 @@ def _sync_slack(
 def _sync_hubspot(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, int]]:
-    token = _required(_pick(credentials, "token", "access_token", "api_key"), "HubSpot token")
+    token = _provider_token("hubspot", credentials)
     headers = _bearer(token)
     contacts = _get(
         "https://api.hubapi.com/crm/v3/objects/contacts?limit=100",
@@ -376,7 +408,7 @@ def _sync_zendesk(
 def _sync_intercom(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, int]]:
-    token = _required(_pick(credentials, "token", "access_token"), "Intercom token")
+    token = _provider_token("intercom", credentials)
     payload = _get(
         "https://api.intercom.io/contacts?per_page=1",
         _bearer(token),
@@ -389,7 +421,7 @@ def _sync_intercom(
 def _sync_stripe(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, int]]:
-    token = _required(_pick(credentials, "secret_key", "api_key", "token"), "Stripe secret key")
+    token = _provider_token("stripe", credentials)
     payload = _get(
         "https://api.stripe.com/v1/customers?limit=100",
         _bearer(token),
@@ -406,7 +438,7 @@ def _sync_stripe(
 def _sync_notion(
     config: dict[str, object], credentials: dict[str, str]
 ) -> tuple[str, dict[str, int]]:
-    token = _required(_pick(credentials, "token", "access_token"), "Notion token")
+    token = _provider_token("notion", credentials)
     headers = {**_bearer(token), "Notion-Version": "2022-06-28"}
     pages = _post(
         "https://api.notion.com/v1/search",
@@ -455,6 +487,48 @@ _SYNCS: dict[str, Callable[[dict[str, object], dict[str, str]], tuple[str, dict[
 SYNC_PROVIDERS = tuple(sorted(_SYNCS))
 
 
+def _inspect_inputs(integration: Integration) -> _IntegrationInputs:
+    """Check saved inputs without authenticating, resolving DNS or calling a provider."""
+    provider = integration.provider.strip().lower()
+    config = integration.config or {}
+    if provider not in _CHECKERS or provider not in _SYNCS:
+        return _IntegrationInputs(provider, config, {}, IntegrationReadinessState(
+            False,
+            "Automatic connection checks and data sync are not supported for this provider.",
+            bool(integration.credentials_encrypted),
+        ))
+    try:
+        credentials = parse_credentials(decrypt_secret(integration.credentials_encrypted))
+    except RuntimeError:
+        return _IntegrationInputs(provider, config, {}, IntegrationReadinessState(
+            False,
+            "Stored integration credentials could not be read. Save them again before retrying.",
+            bool(integration.credentials_encrypted),
+        ))
+    has_credentials = any(credentials.values())
+    reason = None
+    try:
+        if provider in _TOKEN_INPUTS:
+            _provider_token(provider, credentials)
+        elif provider == "salesforce":
+            _salesforce_target(config, credentials, resolve_dns=False)
+        elif provider == "zendesk":
+            _zendesk_target(config, credentials)
+        else:
+            # Custom and webhook health checks intentionally permit no auth.
+            _custom_url(config, resolve_dns=False)
+    except IntegrationCheckError as exc:
+        reason = str(exc)
+    return _IntegrationInputs(
+        provider, config, credentials,
+        IntegrationReadinessState(reason is None, reason, has_credentials),
+    )
+
+
+def integration_readiness(integration: Integration) -> IntegrationReadinessState:
+    return _inspect_inputs(integration).readiness
+
+
 def _outcome(
     provider: str,
     started: float,
@@ -476,45 +550,20 @@ def _outcome(
 
 def sync_integration(integration: Integration) -> SyncOutcome:
     """Read a small amount of real provider data and return a non-secret summary."""
-    provider = integration.provider.strip().lower()
     started = time.perf_counter()
-    syncer = _SYNCS.get(provider)
-    if syncer is None:
-        supported = ", ".join(SYNC_PROVIDERS)
-        return _outcome(
-            provider,
-            started,
-            error=(
-                f"Automatic data sync is not supported for "
-                f"'{integration.provider}'. Supported providers: {supported}."
-            ),
-        )
+    inputs = _inspect_inputs(integration)
+    if inputs.readiness.reason is not None:
+        return _outcome(inputs.provider, started, error=inputs.readiness.reason)
     try:
-        credentials = parse_credentials(
-            decrypt_secret(integration.credentials_encrypted)
-        )
-    except RuntimeError as exc:
-        return _outcome(provider, started, error=str(exc))
-    try:
-        summary, counts = syncer(integration.config or {}, credentials)
+        summary, counts = _SYNCS[inputs.provider](inputs.config, inputs.credentials)
     except IntegrationCheckError as exc:
-        return _outcome(provider, started, error=str(exc))
-    return _outcome(provider, started, summary=summary, counts=counts)
+        return _outcome(inputs.provider, started, error=str(exc))
+    return _outcome(inputs.provider, started, summary=summary, counts=counts)
 
 
 def test_integration(integration: Integration) -> str:
     """Verify an integration and return a human-readable success detail."""
-    checker = _CHECKERS.get(integration.provider.lower())
-    if checker is None:
-        supported = ", ".join(SUPPORTED_PROVIDERS)
-        raise IntegrationCheckError(
-            f"Automatic connection checks are not supported for "
-            f"'{integration.provider}'. Supported providers: {supported}."
-        )
-    try:
-        credentials = parse_credentials(
-            decrypt_secret(integration.credentials_encrypted)
-        )
-    except RuntimeError as exc:
-        raise IntegrationCheckError(str(exc)) from exc
-    return checker(integration.config or {}, credentials)
+    inputs = _inspect_inputs(integration)
+    if inputs.readiness.reason is not None:
+        raise IntegrationCheckError(inputs.readiness.reason)
+    return _CHECKERS[inputs.provider](inputs.config, inputs.credentials)

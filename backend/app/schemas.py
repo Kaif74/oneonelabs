@@ -177,6 +177,22 @@ class ConversationSummary(BaseModel):
     summary: str
 
 
+class ConversationInboxItem(ConversationSummary):
+    user_email: str
+    sentiment: Sentiment
+    llm_cost: float
+    tags: list[str]
+    score: float
+    evaluation: Evaluation
+
+
+class ConversationInboxPage(BaseModel):
+    items: list[ConversationInboxItem]
+    total: int
+    limit: int
+    offset: int
+
+
 DocumentType = Literal["PDF", "URL", "CSV", "Markdown", "Text", "HTML"]
 DocumentStatus = Literal["indexed", "processing", "failed"]
 KnowledgeJobStatus = Literal["queued", "running", "completed", "failed"]

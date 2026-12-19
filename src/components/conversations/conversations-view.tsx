@@ -11,9 +11,13 @@ import {
   Star,
 } from "lucide-react";
 import { toast } from "sonner";
-import { getConversationTranscript, type ConversationListFilters } from "@/lib/oneone-api";
-import type { ConversationInspectionPage } from "@/lib/conversation-transcripts";
-import type { Conversation, TranscriptItem } from "@/lib/types";
+import {
+  getConversationTranscript,
+  type ConversationInboxItem,
+  type ConversationListFilters,
+  type ConversationPage,
+} from "@/lib/oneone-api";
+import type { TranscriptItem } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -51,7 +55,7 @@ const sentimentDot = {
   negative: "bg-danger",
 };
 
-function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: Conversation }) {
+function TranscriptLine({ item, agent }: { item: TranscriptItem; agent?: ConversationInboxItem }) {
   if (item.role === "system") {
     return (
       <div className="my-2 flex items-center justify-center gap-2 text-[10px] text-subtle-foreground">
@@ -178,7 +182,7 @@ export function ConversationsView({
   filters,
   agentId,
 }: {
-  page: ConversationInspectionPage;
+  page: ConversationPage<ConversationInboxItem>;
   filters: ConversationListFilters;
   agentId?: string;
 }) {
@@ -195,16 +199,14 @@ export function ConversationsView({
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   const id = selected?.id;
   const transcriptRequest = React.useMemo<TranscriptRequest | null>(
-    () => id && page.deferredTranscriptIds?.includes(id) ? { id } : null,
+    () => id ? { id } : null,
     [page, id],
   );
   const [transcriptAttempt, retryTranscript] = React.useReducer((attempt: number) => attempt + 1, 0);
   const [transcriptReply, setTranscriptReply] = React.useState<TranscriptReply | null>(null);
   const currentReply = transcriptReply?.request === transcriptRequest &&
     transcriptReply.attempt === transcriptAttempt ? transcriptReply : null;
-  const transcript = transcriptRequest
-    ? currentReply?.state === "loaded" ? currentReply.items : undefined
-    : selected?.transcript;
+  const transcript = currentReply?.state === "loaded" ? currentReply.items : undefined;
 
   React.useEffect(() => {
     if (!transcriptRequest) return;
@@ -637,6 +639,8 @@ export function ConversationsView({
                         ) : (
                           <p role="status" className="text-[11px] text-muted-foreground">Loading transcript…</p>
                         )
+                      ) : transcript.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">No transcript was recorded.</p>
                       ) : (
                         transcript.map((item) => (
                           <TranscriptLine key={item.id} item={item} agent={selected} />

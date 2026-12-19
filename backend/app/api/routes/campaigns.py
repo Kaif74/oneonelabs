@@ -913,7 +913,8 @@ def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Campai
         name=f"{source.name} (copy)"[:120],
         agent_id=source.agent_id,
         status="draft",
-        contacts=source.contacts,
+        # Duplicate settings, not the source campaign's contacts.
+        contacts=0,
         completed=0,
         connected=0,
         connect_rate=0,

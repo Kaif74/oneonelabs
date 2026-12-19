@@ -136,6 +136,7 @@ function CreateWorkspaceDialog({
   onCreated: (workspaceId: string) => Promise<void>;
 }) {
   const [name, setName] = React.useState("");
+  const nameId = React.useId();
   const [busy, setBusy] = React.useState(false);
 
   async function handleCreate() {
@@ -165,8 +166,9 @@ function CreateWorkspaceDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
-          <Field label="Workspace name">
+          <Field label="Workspace name" htmlFor={nameId}>
             <Input
+              id={nameId}
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="Acme Support"

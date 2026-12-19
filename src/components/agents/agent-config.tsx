@@ -42,6 +42,9 @@ const llmProviders: Record<string, string[]> = {
 export function AgentConfig({ agent }: { agent: Agent }) {
   const router = useRouter();
   const [name, setName] = React.useState(agent.name);
+  const [nameError, setNameError] = React.useState<string | null>(null);
+  const nameId = React.useId();
+  const nameInput = React.useRef<HTMLInputElement>(null);
   const [description, setDescription] = React.useState(agent.description);
   const [firstMessage, setFirstMessage] = React.useState(agent.firstMessage);
   const [systemPrompt, setSystemPrompt] = React.useState(agent.systemPrompt);
@@ -120,6 +123,7 @@ export function AgentConfig({ agent }: { agent: Agent }) {
 
   function reset() {
     setName(agent.name);
+    setNameError(null);
     setDescription(agent.description);
     setFirstMessage(agent.firstMessage);
     setSystemPrompt(agent.systemPrompt);
@@ -139,7 +143,8 @@ export function AgentConfig({ agent }: { agent: Agent }) {
 
   async function save() {
     if (!name.trim()) {
-      toast.error("The agent needs a name.");
+      setNameError("The agent needs a name.");
+      nameInput.current?.focus();
       return;
     }
     setSaving(true);
@@ -214,15 +219,23 @@ export function AgentConfig({ agent }: { agent: Agent }) {
               />
             </CardHeader>
             <CardContent className="grid gap-4 sm:grid-cols-2">
-              <Field label="Agent name">
-                <Input
-                  value={name}
-                  onChange={(event) => {
-                    setName(event.target.value);
-                    mark();
-                  }}
-                />
-              </Field>
+              <Field
+                label="Agent name"
+                htmlFor={nameId}
+                error={nameError}
+                renderControl={(controlProps) => (
+                  <Input
+                    {...controlProps}
+                    ref={nameInput}
+                    value={name}
+                    onChange={(event) => {
+                      setName(event.target.value);
+                      setNameError(null);
+                      mark();
+                    }}
+                  />
+                )}
+              />
               <Field label="Language">
                 <Select
                   value={language}

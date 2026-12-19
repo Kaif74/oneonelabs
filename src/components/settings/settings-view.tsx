@@ -292,6 +292,9 @@ function Panel({
 function GeneralSettings() {
   const [settings, setSettings] = React.useState<WorkspaceSettings | null>(null);
   const [name, setName] = React.useState("");
+  const [nameError, setNameError] = React.useState<string | null>(null);
+  const nameId = React.useId();
+  const nameInput = React.useRef<HTMLInputElement>(null);
   const [timezone, setTimezone] = React.useState("UTC");
   const [region, setRegion] = React.useState("us");
   const [retentionDays, setRetentionDays] = React.useState("90");
@@ -304,6 +307,7 @@ function GeneralSettings() {
   const apply = React.useCallback((next: WorkspaceSettings) => {
     setSettings(next);
     setName(next.name);
+    setNameError(null);
     setTimezone(next.timezone || "UTC");
     setRegion(next.region || "us");
     setRetentionDays(String(next.retentionDays));
@@ -329,7 +333,8 @@ function GeneralSettings() {
 
   async function save() {
     if (!name.trim()) {
-      toast.error("The workspace needs a name.");
+      setNameError("The workspace needs a name.");
+      nameInput.current?.focus();
       return;
     }
     const parsedRetention = Number(retentionDays);
@@ -416,9 +421,22 @@ function GeneralSettings() {
           </div>
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Workspace name">
-            <Input value={name} onChange={(event) => setName(event.target.value)} />
-          </Field>
+          <Field
+            label="Workspace name"
+            htmlFor={nameId}
+            error={nameError}
+            renderControl={(controlProps) => (
+              <Input
+                {...controlProps}
+                ref={nameInput}
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setNameError(null);
+                }}
+              />
+            )}
+          />
           <Field label="Workspace URL">
             <div className="flex items-center gap-1 rounded-lg border border-border bg-surface-subtle px-2.5">
               <span className="shrink-0 text-[11px] text-subtle-foreground">oneone.dev/</span>

@@ -1428,7 +1428,7 @@ function CampaignContactsDialog({
                           ) : attempt.status === "ambiguous" ||
                           attempt.status === "dialing" ||
                           attempt.status === "claimed" ? (
-                            <span className="ml-auto flex gap-1">
+                            <span className="ml-auto flex max-w-full flex-wrap justify-end gap-1">
                               <Button
                                 variant="ghost"
                                 size="xs"

@@ -42,6 +42,7 @@ class AgentConnection(SQLModel, table=True):
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     llm_connection_id: str | None = Field(default=None, max_length=64)
     speech_connection_id: str | None = Field(default=None, max_length=64)
+    tts_connection_id: str | None = Field(default=None, max_length=64)
 
 
 class ConnectionTicket(SQLModel, table=True):

@@ -154,3 +154,51 @@ test("preserves safe provider error codes for actionable UI without displaying r
     });
   }
 });
+
+const ELEVENLABS = {
+  ...OPENAI, id: "elevenlabs", label: "ElevenLabs", kind: "tts", endpoint: "https://api.elevenlabs.io",
+  verify_and_connect: true, default_model: "eleven_flash_v2_5", models: ["eleven_flash_v2_5"],
+};
+
+const TEST_VOICE = "JBFqnCBsd6RMkjVDRZzb";
+
+function checkedVoice(voice = TEST_VOICE) {
+  return {
+    connection: {
+      ...verified(ELEVENLABS).connection,
+      kind: "tts",
+      voice,
+      status: "connected",
+    },
+    verification: {
+      state: "verified", capability: "tts", mode: "voice_metadata",
+      model: ELEVENLABS.default_model, voice,
+    },
+  };
+}
+
+test("ElevenLabs pins the voice and treats metadata evidence separately from inference", async () => {
+  const { client, calls } = harness(response(checkedVoice()));
+  assert.equal(client.isVerifiablePreset(ELEVENLABS), true);
+  assert.equal(client.isVerifiablePreset({ ...ELEVENLABS, endpoint: "https://wrong.example" }), false);
+  const result = await client.verifyAndConnectProvider(ELEVENLABS, API_KEY, {});
+  assert.equal(result.verification.mode, "voice_metadata");
+  assert.deepEqual(JSON.parse(calls[0].body), {
+    provider: "elevenlabs", api_key: API_KEY, model: ELEVENLABS.default_model, voice: TEST_VOICE,
+  });
+});
+
+test("ElevenLabs rejects metadata for a different voice and uses safe error copy", async () => {
+  const { client } = harness(response(checkedVoice("abcdefghijklmnopqrst")));
+  await assert.rejects(client.verifyAndConnectProvider(ELEVENLABS, API_KEY, {}));
+
+  const { client: denied } = harness(response({
+    detail: { code: "provider_voice_unavailable", message: API_KEY },
+  }, 422));
+  await assert.rejects(denied.verifyAndConnectProvider(ELEVENLABS, API_KEY, { voice: TEST_VOICE }), (error) => {
+    const message = denied.verificationErrorMessage(error);
+    assert.match(message, /voice ID/);
+    assert.ok(!message.includes(API_KEY));
+    return true;
+  });
+});

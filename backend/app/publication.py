@@ -266,6 +266,15 @@ def capture_config(session, agent, *, require_ready_index: bool = False):
             if record
             else None
         )
+    # Optional preview-only synthesis. Older snapshots have no key, which
+    # keeps their exact Deepgram path. The runtime ignores it on other channels.
+    if binding and binding.tts_connection_id:
+        tts = session.get(ProviderConnection, binding.tts_connection_id)
+        providers["tts"] = (
+            {key: getattr(tts, key) for key in ("id", "endpoint", "model", "voice", "kind")}
+            if tts and tts.kind == "tts"
+            else {"id": binding.tts_connection_id, "kind": "tts"}
+        )
     workflows = rows(AgentWorkflow, select(AgentWorkflow).where(AgentWorkflow.agent_id == agent.id))
     workflow_data = workflows[0] if workflows else None
     if workflow_data:

@@ -20,18 +20,22 @@ from contextlib import AsyncExitStack, aclosing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
+from hashlib import sha256
 from typing import Protocol
 from urllib.parse import urlencode
 
 from anyio import CancelScope
 from fastapi import WebSocket
+from sqlalchemy.exc import SQLAlchemyError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app import telemetry, voice_metrics, voice_playback_metrics
 from app.core.config import get_settings
 from app.core.db import TenantSession
+from app.elevenlabs_tts import ELEVENLABS_ENDPOINT, ELEVENLABS_SAMPLE_RATE, ElevenLabsPreviewTTS
 from app.execution_config import execution_config
+from app.models import ProviderConnection
 from app.provider_connections import runtime_connection
 from app.provider_models import FLUX_STT_MODELS, NOVA_STT_LANGUAGES
 from app.provider_network import public_address
@@ -412,7 +416,31 @@ class BrowserVoiceIO:
         return await self.websocket.receive()
 
 
-def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
+def _preview_tts_key(
+    engine, workspace_id: str, connection_id: str, credential_fingerprint: str
+) -> str:
+    # Release/preview metadata is pinned, but a workspace can withdraw access
+    # while a preview is open. Never swap in a rotated key mid-preview.
+    try:
+        with TenantSession(engine, workspace_id=workspace_id) as session:
+            row = session.get(ProviderConnection, connection_id)
+            if (
+                row is None
+                or row.kind != "tts"
+                or row.endpoint != ELEVENLABS_ENDPOINT
+                or row.status != "connected"
+                or not row.credentials_encrypted
+                or sha256(row.credentials_encrypted.encode()).hexdigest() != credential_fingerprint
+            ):
+                raise ValueError("The assigned preview synthesis connection changed")
+            return decrypt_secret(row.credentials_encrypted)
+    except (SQLAlchemyError, RuntimeError):
+        raise ValueError("The assigned preview synthesis connection is unavailable") from None
+
+
+def speech_config(
+    engine, session_id: str, workspace_id: str, *, browser_preview: bool = False
+) -> dict | None:
     with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         with execution_config(runtime.execution_snapshot):
@@ -422,21 +450,41 @@ def speech_config(engine, session_id: str, workspace_id: str) -> dict | None:
             ):
                 raise ValueError("Assign an LLM connection before starting a voice preview")
             record = runtime_connection(session, runtime.agent_id, "speech")
+            tts = (
+                runtime_connection(session, runtime.agent_id, "tts")
+                if browser_preview and runtime.preview
+                else None
+            )
         if record is None:
+            if tts is not None:
+                raise ValueError("ElevenLabs preview speech requires Deepgram recognition")
             return None
-        return {
+        config = {
             "key": decrypt_secret(record.credentials_encrypted),
             "model": record.model,
             "voice": record.voice,
             "agent_voice": (runtime.execution_snapshot or {}).get("agent", {}).get("voice_id", ""),
         }
+        if tts is not None:
+            config["browser_tts"] = {
+                "read_api_key": partial(
+                    _preview_tts_key,
+                    engine,
+                    workspace_id,
+                    tts.id,
+                    sha256(tts.credentials_encrypted.encode()).hexdigest(),
+                ),
+                "model": tts.model,
+                "voice": tts.voice,
+            }
+        return config
 
 
 def session_voice_readiness(engine, session_id: str, workspace_id: str):
     with TenantSession(engine, workspace_id=workspace_id) as session:
         runtime = resolve_runtime(session, session_id)
         with execution_config(runtime.execution_snapshot):
-            return preview_readiness(session, runtime.agent_id)
+            return preview_readiness(session, runtime.agent_id, include_browser_tts=runtime.preview)
 
 
 def finish_audio(engine, session_id, workspace_id, outcome: str | None = None):
@@ -723,13 +771,18 @@ async def stream_deepgram(
         if requested.startswith("aura-") or requested.startswith("flux-")
         else (connection_voice or "aura-2-asteria-en")
     )
-    aura = voice.startswith("aura-")
+    browser_tts = config.get("browser_tts") if channel != "carrier" else None
+    # The adapter emits the shared Aura-style PCM, flush and clear events.
+    aura = bool(browser_tts) or voice.startswith("aura-")
+    tts_provider = "elevenlabs" if browser_tts else ("deepgram-aura-2" if aura else "deepgram-flux")
     interrupt_message = {"type": "Clear"} if aura else {"type": "Interrupt"}
     interrupt_ack = "Cleared" if aura else "SpeechInterrupted"
     completion_message = "Flushed" if aura else "SpeechMetadata"
     aura_flushes: deque[float] = deque()
     output_rate = config.get("output_rate", 16000)
-    if not aura:
+    if browser_tts:
+        output_rate = ELEVENLABS_SAMPLE_RATE
+    elif not aura:
         output_rate = min(output_rate, 24000)
     tts_url = (
         "wss://api.deepgram.com/v1/speak?" if aura else "wss://api.deepgram.com/v2/speak?"
@@ -760,7 +813,15 @@ async def stream_deepgram(
                         )
                     )
 
-            # STT and TTS sockets open in parallel, so this is an STT-first proxy
+            async def open_synthesis():
+                if browser_tts is not None:
+                    with observe_failure(_FailureStage.TTS_CONNECT):
+                        return await sockets.enter_async_context(
+                            ElevenLabsPreviewTTS(**browser_tts)
+                        )
+                return await open_socket(tts_url, _FailureStage.TTS_CONNECT)
+
+            # STT and synthesis preparation run in parallel. This is an STT-first proxy
             # for the combined connect stage (spec lists it under the shared open).
             connect_started = time.monotonic()
             with telemetry.span(
@@ -771,7 +832,7 @@ async def stream_deepgram(
             ):
                 async with asyncio.TaskGroup() as setup:
                     recognition = setup.create_task(open_socket(stt_url, _FailureStage.STT_CONNECT))
-                    synthesis = setup.create_task(open_socket(tts_url, _FailureStage.TTS_CONNECT))
+                    synthesis = setup.create_task(open_synthesis())
                     session_data = setup.create_task(
                         asyncio.to_thread(load_payload, engine, session_id, workspace_id)
                     )
@@ -793,7 +854,7 @@ async def stream_deepgram(
                 "sample_rate": 16000,
                 "channels": 1,
                 "stt_provider": f"deepgram-{stt_model}",
-                "tts_provider": "deepgram-aura-2" if aura else "deepgram-flux",
+                "tts_provider": tts_provider,
                 # Modern browsers echo render progress so the server can tell
                 # speaker echo from a deliberate interruption. Older clients
                 # simply ignore the flag and fall back to time estimates.
@@ -822,7 +883,7 @@ async def stream_deepgram(
 
             async def flush_tts(*, terminal=False, stage: _FailureStage = _FailureStage.TTS_WRITE):
                 nonlocal pending_flushes, unflushed_tts
-                if unflushed_tts and aura:
+                if unflushed_tts and aura and not browser_tts:
                     while aura_flushes:
                         remaining = aura_flushes[0] + _AURA_FLUSH_WINDOW_SECONDS - time.monotonic()
                         if remaining <= 0:
@@ -1331,14 +1392,14 @@ async def stream_deepgram(
                     elif kind == "Error":
                         voice_metrics.increment(
                             "voice.provider.errors",
-                            provider="deepgram",
+                            provider="elevenlabs" if browser_tts else "deepgram",
                             stage="tts",
                             **metric_labels,
                         )
                         provider_failure = True
                         remember_failure(_SessionFailure(_FailureStage.TTS_READ, "provider_error"))
                         raise _SynthesisFailure("Speech synthesis failed")
-                    elif kind == "Warning" and aura and "flush" in raw.lower():
+                    elif kind == "Warning" and aura and not browser_tts and "flush" in raw.lower():
                         voice_metrics.increment(
                             "voice.provider.errors",
                             provider="deepgram",

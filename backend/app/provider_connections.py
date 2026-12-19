@@ -19,6 +19,12 @@ from sqlmodel import select
 from app.api.deps import AdminDep, WorkspaceSessionDep
 from app.api.provider_verify_limit import VerifyConnectionBodyLimitRoute
 from app.core.config import get_settings
+from app.elevenlabs_tts import (
+    ELEVENLABS_DEFAULT_VOICE,
+    ELEVENLABS_ENDPOINT,
+    ELEVENLABS_VOICE_PATTERN,
+    probe_elevenlabs_voice,
+)
 from app.execution_config import current_config
 from app.limits import shared_limit
 from app.models import Agent, AgentConnection, ProviderConnection, ProviderEvent, utcnow
@@ -67,20 +73,22 @@ class ConnectionRead(BaseModel):
 class VerifyConnectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["openai", "groq"]
+    provider: Literal["openai", "groq", "elevenlabs"]
     api_key: SecretStr = Field(min_length=1, max_length=4096)
     model: str | None = Field(
         default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:-]*$"
     )
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    voice: str | None = Field(default=None, pattern=ELEVENLABS_VOICE_PATTERN)
 
     @model_validator(mode="before")
     @classmethod
     def _reject_unexpected_fields(cls, value):
         # The global validation handler suppresses input values but returns
         # field paths. Avoid echoing a user-supplied key as an unknown field name.
-        if isinstance(value, dict) and value.keys() - {"provider", "api_key", "model", "name"}:
-            raise ValueError("Only provider, API key, model and connection name are allowed")
+        permitted = {"provider", "api_key", "model", "name", "voice"}
+        if isinstance(value, dict) and value.keys() - permitted:
+            raise ValueError("Unexpected provider configuration fields")
         return value
 
     @field_validator("api_key")
@@ -99,9 +107,17 @@ class TextVerificationRead(BaseModel):
     model: str
 
 
+class TtsVerificationRead(BaseModel):
+    state: Literal["verified"] = "verified"
+    capability: Literal["tts"] = "tts"
+    mode: Literal["voice_metadata"] = "voice_metadata"
+    model: str
+    voice: str
+
+
 class VerifyConnectionRead(BaseModel):
     connection: ConnectionRead
-    verification: TextVerificationRead
+    verification: TextVerificationRead | TtsVerificationRead
 
 
 class RotateRequest(BaseModel):
@@ -120,6 +136,7 @@ class ModelSelection(BaseModel):
 class BindingRequest(BaseModel):
     llm_connection_id: str | None = None
     speech_connection_id: str | None = None
+    tts_connection_id: str | None = None
 
 
 class ProviderEventRead(BaseModel):
@@ -133,7 +150,7 @@ class ProviderEventRead(BaseModel):
 class ProviderCatalogEntry(BaseModel):
     id: str
     label: str
-    kind: Literal["llm", "speech"]
+    kind: Literal["llm", "speech", "tts"]
     endpoint: str
     models: tuple[str, ...] = ()
     docs_url: str | None = None
@@ -164,6 +181,8 @@ def _allowed_endpoint(endpoint: str, kind: str) -> str:
         )
     if kind == "speech" and endpoint.rstrip("/") != DEEPGRAM_ENDPOINT:
         raise ValueError(f"Speech connections require {DEEPGRAM_ENDPOINT}")
+    if kind == "tts" and endpoint.rstrip("/") != ELEVENLABS_ENDPOINT:
+        raise ValueError("Preview TTS connections require the ElevenLabs endpoint")
     settings = get_settings()
     if (
         not settings.provider_allow_any_host
@@ -291,8 +310,18 @@ def verify_and_connect(
     if admin.is_api_key or admin.session_id is None:
         raise HTTPException(403, "An interactive administrator session is required")
     preset = verification_preset(payload.provider)
-    if preset is None or preset.id != "groq" or preset.verification_default_model is None:
+    if (
+        preset is None
+        or preset.id not in {"groq", "elevenlabs"}
+        or preset.verification_default_model is None
+    ):
         raise _verify_error(422, "provider_disabled", "This provider cannot be verified here.")
+    is_tts = preset.id == "elevenlabs"
+    if not is_tts and payload.voice is not None:
+        raise _verify_error(
+            422, "provider_model_unsupported", "This provider does not use a voice ID."
+        )
+    voice = (payload.voice or ELEVENLABS_DEFAULT_VOICE) if is_tts else None
     try:
         # The network transport resolves and pins at the actual connection, inside
         # a total deadline. Only check static URL policy here; no duplicate DNS.
@@ -328,15 +357,18 @@ def verify_and_connect(
                 503, "verification_unavailable", "Verification is temporarily unavailable."
             ) from None
         try:
-            # Check that encrypted storage is configured before making the paid
-            # inference request. The ciphertext is not persisted yet.
+            # Check encrypted storage before any provider request. The
+            # ciphertext is not persisted yet.
             credentials = encrypt_secret(raw_key)
         except RuntimeError:
             raise _verify_error(
                 503, "verification_unavailable", "Credential storage is not configured."
             ) from None
         try:
-            from_thread.run(partial(probe_groq_chat_completion, endpoint, model, raw_key))
+            if voice is not None:
+                from_thread.run(partial(probe_elevenlabs_voice, voice, raw_key))
+            else:
+                from_thread.run(partial(probe_groq_chat_completion, endpoint, model, raw_key))
         except ProviderProbeError as exc:
             raise _verify_error(
                 exc.status, exc.code, str(exc), retry_after=exc.retry_after
@@ -354,10 +386,12 @@ def verify_and_connect(
         model=model,
         credentials_encrypted=credentials,
         status="connected",
+        **({"voice": voice} if voice is not None else {}),
     )
     session.add(record)
     audit(session, record, "created", admin.user.id)
-    audit(session, record, "verified:llm_inference", admin.user.id)
+    action = "verified:tts_metadata" if is_tts else "verified:llm_inference"
+    audit(session, record, action, admin.user.id)
     try:
         session.flush()
         view = read_connection(record)
@@ -368,7 +402,12 @@ def verify_and_connect(
             503, "verification_unavailable", "The verified connection could not be saved."
         ) from None
     response.headers["Cache-Control"] = "no-store"
-    return VerifyConnectionRead(connection=view, verification=TextVerificationRead(model=model))
+    verification = (
+        TtsVerificationRead(model=model, voice=voice)
+        if voice is not None
+        else TextVerificationRead(model=model)
+    )
+    return VerifyConnectionRead(connection=view, verification=verification)
 
 
 router.add_api_route(
@@ -400,6 +439,8 @@ def update_models(
     connection_id: str, payload: ModelSelection, session: WorkspaceSessionDep, admin: AdminDep
 ):
     record = connection_or_404(session, connection_id)
+    if record.kind == "tts":
+        raise HTTPException(422, "Create a verified ElevenLabs connection for a different voice")
     _validate_model(record.kind, payload.model)
     if payload.voice is not None:
         if record.kind != "speech":
@@ -443,16 +484,23 @@ def test_connection(connection_id: str, session: WorkspaceSessionDep, admin: Adm
     try:
         validate_endpoint(record.endpoint, record.kind)
         key = decrypt_secret(tested_credentials)
-        path = "/models" if record.kind == "llm" else "/v1/projects"
-        auth = "Bearer" if record.kind == "llm" else "Token"
-        with httpx.Client(
-            timeout=10, follow_redirects=False, trust_env=False, transport=PublicProviderTransport()
-        ) as client:
-            with client.stream(
-                "GET", record.endpoint + path, headers={"Authorization": f"{auth} {key}"}
-            ) as response:
-                status = "connected" if response.is_success else "error"
-    except (httpx.HTTPError, ValueError, RuntimeError):
+        if record.kind == "tts":
+            from_thread.run(partial(probe_elevenlabs_voice, record.voice, key))
+            status = "connected"
+        else:
+            path = "/models" if record.kind == "llm" else "/v1/projects"
+            auth = "Bearer" if record.kind == "llm" else "Token"
+            with httpx.Client(
+                timeout=10,
+                follow_redirects=False,
+                trust_env=False,
+                transport=PublicProviderTransport(),
+            ) as client:
+                with client.stream(
+                    "GET", record.endpoint + path, headers={"Authorization": f"{auth} {key}"}
+                ) as response:
+                    status = "connected" if response.is_success else "error"
+    except (httpx.HTTPError, ValueError, RuntimeError, ProviderProbeError):
         status = "error"
 
     updated = session.execute(
@@ -507,18 +555,29 @@ def bind_connections(
 ):
     if session.get(Agent, agent_id) is None:
         raise HTTPException(404, "Agent not found")
-    for kind, connection_id in (
-        ("llm", payload.llm_connection_id),
-        ("speech", payload.speech_connection_id),
-    ):
-        if connection_id and connection_or_404(session, connection_id).kind != kind:
-            raise HTTPException(422, "Provider connection kind does not match")
     binding = session.get(AgentConnection, agent_id) or AgentConnection(agent_id=agent_id)
-    for field, value in payload.model_dump().items():
+    changes = payload.model_dump()
+    # Older clients cannot set this field; they must not clear it by omission.
+    if "tts_connection_id" not in payload.model_fields_set:
+        changes.pop("tts_connection_id")
+    for kind in ("llm", "speech", "tts"):
+        connection_id = changes.get(f"{kind}_connection_id")
+        if not connection_id:
+            continue
+        record = connection_or_404(session, connection_id)
+        if record.kind != kind:
+            raise HTTPException(422, "Provider connection kind does not match")
+        if kind == "tts" and (record.status != "connected" or not record.credentials_encrypted):
+            raise HTTPException(422, "Check ElevenLabs voice access before assigning it")
+    effective_tts = changes.get("tts_connection_id", binding.tts_connection_id)
+    if effective_tts and not payload.speech_connection_id:
+        raise HTTPException(422, "Assign Deepgram recognition alongside ElevenLabs preview speech")
+    for field, value in changes.items():
         setattr(binding, field, value)
     session.add(binding)
+    view = BindingRequest(**binding.model_dump())
     session.commit()
-    return payload
+    return view
 
 
 def runtime_connection(session, agent_id: str, kind: str) -> ProviderConnection | None:
@@ -531,7 +590,10 @@ def runtime_connection(session, agent_id: str, kind: str) -> ProviderConnection 
     if not connection_id:
         return None
     record = session.get(ProviderConnection, connection_id)
-    if record is None or record.kind != kind or not record.credentials_encrypted:
+    if (
+        record is None or record.kind != kind or not record.credentials_encrypted
+        or (kind == "tts" and record.status != "connected")
+    ):
         raise RuntimeError("Assigned provider connection is unavailable")
     if pinned is not None:
         record = record.model_copy(

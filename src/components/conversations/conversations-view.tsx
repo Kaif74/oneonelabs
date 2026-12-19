@@ -337,7 +337,7 @@ export function ConversationsView({
             </Button>
             {!agentId ? (
               <Button variant="secondary" size="sm" asChild>
-                <Link href="/agents">
+                <Link href="/#conversation-analytics">
                   <BarChart3 className="size-3.5" /> Analytics
                 </Link>
               </Button>

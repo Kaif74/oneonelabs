@@ -21,6 +21,7 @@ function load(path, stubs = {}) {
   new Function("require", "exports", outputText)((id) => {
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
     if (id === "react") return stubs.react ?? hooks;
+    if (id === "@/lib/preview-model") return load("lib/preview-model.ts");
     return stubs[id] ?? new Proxy({}, { get: (_, key) => key });
   }, exports);
   return exports;
@@ -58,6 +59,7 @@ test("both preview starts are unavailable to viewers or unknown roles without re
     const preview = AgentPreviewProvider(provider.props);
     assert.equal(Boolean(find(preview, (node) => node.props["aria-label"] === "Preview mode")), allowed, String(role));
     assert.equal(content(preview).includes("Start text preview"), allowed, String(role));
+    assert.equal(content(preview).includes("Preview model not confirmed"), allowed, String(role));
     assert.equal(content(preview).includes("your workspace role can’t start a preview"), !allowed, String(role));
   }
 });

@@ -5,7 +5,16 @@ import logging
 from typing import Annotated
 
 from anyio import CancelScope
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from sqlalchemy import func
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
@@ -161,6 +170,7 @@ def runtime_status(session: WorkspaceSessionDep) -> RuntimeStatus:
 
 @router.get("/voice-readiness")
 def voice_readiness(
+    response: Response,
     session: WorkspaceSessionDep,
     agent_id: Annotated[str, Query(min_length=1, max_length=64)],
 ):
@@ -173,6 +183,7 @@ def voice_readiness(
     handled correctly.
     """
 
+    response.headers["Cache-Control"] = "private, no-store"
     get_agent_or_404(session, agent_id)
     from app.voice_readiness import preview_readiness
 

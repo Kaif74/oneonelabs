@@ -586,6 +586,11 @@ class RuntimeReply(BaseModel):
     guardrails: list[RuntimeGuardrailEvent] = Field(default_factory=list)
     provider: RuntimeProvider
     provider_error: str | None
+    # A completed interactive preview sent this model ID in the request. The
+    # vendor's serving model may be an alias, so this is not a vendor assertion.
+    preview_requested_model: str | None = Field(
+        default=None, max_length=100, exclude_if=lambda value: value is None
+    )
     took_ms: float
     session_status: RuntimeSessionStatus
     workflow_state: dict[str, Any] = Field(default_factory=dict)

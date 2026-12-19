@@ -19,7 +19,7 @@ export default async function AgentLayout({
   const canStartPreview = session.role === "member" || session.role === "admin" || session.role === "owner";
   return (
     <AgentDirectoryProvider key={`${session.user.id}:${session.workspace.id}`} directory={getNavigationDirectory(100)}>
-      <AgentPreviewProvider agent={agent} canStartPreview={canStartPreview}>
+      <AgentPreviewProvider key={agent.id} agent={agent} canStartPreview={canStartPreview}>
         <div className="min-h-dvh">
           <AgentSidebar agentId={agent.id} session={session} agent={agent} />
           <div className="lg:pl-[248px]">

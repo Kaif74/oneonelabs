@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
+from sqlalchemy import update
 from sqlmodel import select
 
 from app.api.deps import AdminDep, WorkspaceSessionDep
@@ -25,10 +26,22 @@ def _agent_or_404(session: WorkspaceSessionDep, agent_id: str) -> Agent:
     return agent
 
 
+def _find_workflow(session: WorkspaceSessionDep, agent_id: str) -> AgentWorkflow | None:
+    return session.exec(select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)).first()
+
+
+def _revision_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "workflow_revision_conflict",
+            "message": "A newer workflow was saved after you opened this draft.",
+        },
+    )
+
+
 def _workflow_for(session: WorkspaceSessionDep, agent_id: str) -> AgentWorkflow:
-    workflow = session.exec(
-        select(AgentWorkflow).where(AgentWorkflow.agent_id == agent_id)
-    ).first()
+    workflow = _find_workflow(session, agent_id)
     if workflow is None:
         workflow = AgentWorkflow(
             id=f"wf_{uuid4().hex}",
@@ -59,6 +72,7 @@ def _workflow_read(
         id=workflow.id,
         agent_id=workflow.agent_id,
         schema_version=workflow.schema_version,
+        revision=workflow.revision,
         nodes=workflow.nodes,
         edges=workflow.edges,
         validation_issues=[
@@ -91,13 +105,41 @@ def update_workflow(
             status_code=422,
             detail="; ".join(issue.message for issue in exc.issues),
         ) from exc
-    workflow = _workflow_for(session, agent_id)
-    workflow.schema_version = 2
-    workflow.nodes = nodes
-    workflow.edges = edges
-    workflow.updated_by = admin.user.id
-    workflow.updated_at = utcnow()
-    session.add(workflow)
-    session.commit()
+    if payload.expected_revision is None:
+        # Older developer API callers may intentionally replace the graph with
+        # a complete payload. Their writes still advance the revision.
+        workflow = _workflow_for(session, agent_id)
+    else:
+        workflow = _find_workflow(session, agent_id)
+        if workflow is None:
+            raise _revision_conflict()
+
+    statement = update(AgentWorkflow).where(
+        AgentWorkflow.id == workflow.id,
+        AgentWorkflow.workspace_id == workflow.workspace_id,
+    )
+    if payload.expected_revision is not None:
+        statement = statement.where(AgentWorkflow.revision == payload.expected_revision)
+
+    # Check and increment the token in the same database statement; comparing
+    # the preloaded ORM object and then flushing would still race another PUT.
+    result = session.exec(
+        statement.values(
+            schema_version=2,
+            nodes=nodes,
+            edges=edges,
+            updated_by=admin.user.id,
+            updated_at=utcnow(),
+            revision=AgentWorkflow.revision + 1,
+        ).execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        session.rollback()
+        raise _revision_conflict()
+
+    # Build the receipt in this transaction so an immediately following writer
+    # cannot change the graph and revision returned for this successful save.
     session.refresh(workflow)
-    return _workflow_read(session, agent_id, workflow)
+    receipt = _workflow_read(session, agent_id, workflow)
+    session.commit()
+    return receipt

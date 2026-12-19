@@ -96,13 +96,14 @@ export type WorkflowDraftState<T> = Readonly<{
   loading: boolean;
   saving: boolean;
   dirty: boolean;
-  error: { kind: "load" | "save"; message: string } | null;
+  error: { kind: "load" | "save" | "conflict"; message: string } | null;
 }>;
 
 type DraftValue = { nodes: unknown[]; edges: unknown[] };
 type DraftSaveResult<T> =
   | { kind: "saved" | "edited"; workflow: T }
   | { kind: "failed"; message: string }
+  | { kind: "conflict"; message: string }
   | { kind: "ignored" };
 
 const INITIAL_DRAFT = Object.freeze({
@@ -158,27 +159,49 @@ export function createWorkflowEditor<T extends DraftValue>(onStateChange = () =>
       tracker.edit();
       publish({ ...state, workflow: update(state.workflow), dirty: true });
     },
-    async save(write: (workflow: T) => Promise<T>): Promise<DraftSaveResult<T>> {
-      if (!state.workflow || !state.dirty || state.loading) return { kind: "ignored" };
+    async discardConflict(read: () => Promise<T>) {
+      const draft = state.workflow;
+      if (!draft || state.error?.kind !== "conflict" || state.saving) return false;
+      const latest = await read();
+      // A failed or superseded read must not erase unsaved edits.
+      if (state.workflow !== draft || state.error?.kind !== "conflict") return false;
+      tracker.reset();
+      publish({ ...INITIAL_DRAFT, workflow: latest, loading: false });
+      return true;
+    },
+    async save(
+      write: (workflow: T) => Promise<T>,
+      isConflict: (cause: unknown) => boolean = () => false,
+    ): Promise<DraftSaveResult<T>> {
+      if (!state.workflow || !state.dirty || state.loading || state.error?.kind === "conflict") {
+        return { kind: "ignored" };
+      }
       const ticket = tracker.beginSave();
       if (!ticket) return { kind: "ignored" };
       const draft = state.workflow;
       publish({ ...state, saving: true });
 
-      let response: { workflow: T } | { message: string };
+      let response: { workflow: T } | { message: string; conflict: boolean };
       try {
         response = { workflow: await write(draft) };
       } catch (cause) {
         response = {
           message: cause instanceof Error ? cause.message : "Check the API connection.",
+          conflict: isConflict(cause),
         };
       }
 
       const outcome = tracker.finishSave(ticket);
       if (outcome === "superseded") return { kind: "ignored" };
       if ("message" in response) {
-        publish({ ...state, saving: false, error: { kind: "save", message: response.message } });
-        return { kind: "failed", message: response.message };
+        publish({
+          ...state,
+          saving: false,
+          error: { kind: response.conflict ? "conflict" : "save", message: response.message },
+        });
+        return response.conflict
+          ? { kind: "conflict", message: response.message }
+          : { kind: "failed", message: response.message };
       }
 
       const { workflow } = response;

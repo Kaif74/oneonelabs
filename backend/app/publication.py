@@ -266,8 +266,12 @@ def capture_config(session, agent, *, require_ready_index: bool = False):
             if record
             else None
         )
-    workflows = rows(AgentWorkflow, select(AgentWorkflow).where(AgentWorkflow.agent_id == agent.id))
-    workflow_data = workflows[0] if workflows else None
+    workflow = session.exec(
+        select(AgentWorkflow).where(AgentWorkflow.agent_id == agent.id)
+    ).first()
+    # The optimistic concurrency counter belongs to the mutable draft, not
+    # immutable release configuration or its execution fingerprint.
+    workflow_data = workflow.model_dump(mode="json", exclude={"revision"}) if workflow else None
     if workflow_data:
         from app.workflow_engine import (
             WorkflowContractError,

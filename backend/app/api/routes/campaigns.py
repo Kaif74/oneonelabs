@@ -616,7 +616,7 @@ def list_campaigns(
 
 
 @router.get("/stats", response_model=CampaignStats)
-def campaign_stats(session: WorkspaceSessionDep) -> CampaignStats:
+def campaign_stats(session: WorkspaceSessionDep, principal: PrincipalDep) -> CampaignStats:
     campaigns = session.exec(select(OutboundCampaign)).all()
     metrics = [campaign_call_metrics(session, campaign.id) for campaign in campaigns]
     with_calls = [metric for metric in metrics if metric[0] > 0]
@@ -640,6 +640,7 @@ def campaign_stats(session: WorkspaceSessionDep) -> CampaignStats:
         ),
         meetings_booked=sum(metric[3] for metric in metrics),
         dnc_entries=dnc_entries,
+        workspace_timezone=principal.workspace.timezone,
     )
 
 

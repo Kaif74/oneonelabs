@@ -134,6 +134,15 @@ def test_list_campaigns_stats_and_filters(client: TestClient) -> None:
     assert stats_body["dnc_entries"] == 4
 
 
+def test_campaign_stats_include_the_current_workspace_timezone(client: TestClient) -> None:
+    updated = client.patch("/api/v1/auth/workspace", json={"timezone": "America/New_York"})
+    assert updated.status_code == 200, updated.text
+
+    stats = client.get("/api/v1/campaigns/stats")
+    assert stats.status_code == 200, stats.text
+    assert stats.json()["workspace_timezone"] == "America/New_York"
+
+
 def test_campaign_lifecycle(client: TestClient) -> None:
     payload = {
         "id": "camp_test",

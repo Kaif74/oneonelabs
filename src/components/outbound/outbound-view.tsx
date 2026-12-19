@@ -1134,6 +1134,7 @@ function CampaignContactsDialog({
   const [loading, setLoading] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const [preflightFor, setPreflightFor] = React.useState<string | null>(null);
+  const [mappedImporting, setMappedImporting] = React.useState(false);
   const previewTrigger = React.useRef<HTMLButtonElement>(null);
   const previewOpen = canPreviewCsv && campaign !== null && preflightFor === campaign.id;
 
@@ -1269,7 +1270,9 @@ function CampaignContactsDialog({
   }, {});
 
   return (
-    <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
+    <Dialog open={Boolean(campaign)} onOpenChange={(open) => {
+      if (open || !mappedImporting) onOpenChange(open);
+    }}>
       <DialogContent className="sm:max-w-2xl">
         {campaign ? (
           <>
@@ -1283,7 +1286,15 @@ function CampaignContactsDialog({
             </DialogHeader>
             <DialogBody className="space-y-4">
               {previewOpen ? (
-                <CampaignCsvPreflight key={campaign.id} campaignId={campaign.id} onClose={closePreview} />
+                <CampaignCsvPreflight
+                  key={campaign.id}
+                  campaignId={campaign.id}
+                  onClose={closePreview}
+                  onWritePending={setMappedImporting}
+                  onImported={async () => {
+                    await Promise.all([onChanged(), load()]);
+                  }}
+                />
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
                   {canPreviewCsv ? (
@@ -1534,7 +1545,7 @@ function CampaignContactsDialog({
               </p>
             </DialogBody>
             <DialogFooter>
-              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              <Button variant="ghost" size="sm" disabled={mappedImporting} onClick={() => onOpenChange(false)}>
                 Close
               </Button>
             </DialogFooter>

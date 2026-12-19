@@ -4,6 +4,7 @@ import re
 from typing import Annotated
 from uuid import uuid4
 
+import sqlalchemy as sa
 from fastapi import (
     APIRouter,
     File,
@@ -19,8 +20,14 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
-from app.api.campaign_csv_limit import CsvPreviewBodyLimitRoute
+from app.api.campaign_csv_limit import CsvMappedImportBodyLimitRoute, CsvPreviewBodyLimitRoute
 from app.api.deps import PaginationDep, PrincipalDep, WorkspaceSessionDep
+from app.auth import Principal, as_utc
+from app.campaign_csv_review import (
+    CsvReviewScope,
+    issue_csv_review_receipt,
+    verify_csv_review_receipt,
+)
 from app.campaign_dispatch import (
     CampaignDispatchError,
     EnqueuedDispatch,
@@ -40,8 +47,12 @@ from app.campaign_dispatch import (
 )
 from app.campaign_import_preview import (
     MAX_CSV_BYTES,
+    ConsentStatus,
     CsvPreflightError,
     CsvPreflightResult,
+    campaign_csv_consent,
+    mapped_campaign_csv_rows,
+    parse_campaign_csv_mapping,
     preview_campaign_csv,
 )
 from app.compliance import is_on_dnc, normalize_phone
@@ -282,9 +293,11 @@ def _import_contacts(
     session: Session,
     campaign: OutboundCampaign,
     rows: list[tuple[str, str]],
+    *,
+    invalid_rows: int = 0,
 ) -> CampaignContactImportResult:
     existing = {
-        contact.phone
+        normalize_phone(contact.phone)
         for contact in session.exec(
             select(CampaignContact).where(CampaignContact.campaign_id == campaign.id)
         ).all()
@@ -293,7 +306,8 @@ def _import_contacts(
         normalize_phone(entry.phone)
         for entry in session.exec(select(DoNotCallEntry)).all()
     }
-    imported = skipped = invalid = dnc = 0
+    imported = skipped = dnc = 0
+    invalid = invalid_rows
     for raw_phone, raw_name in rows:
         phone = normalize_phone(str(raw_phone or ""))
         if not 10 <= len(phone) <= 15:
@@ -397,6 +411,19 @@ async def import_contacts_csv(
     return _import_contacts(session, campaign, rows)
 
 
+def _csv_review_scope(campaign: OutboundCampaign, principal: Principal) -> CsvReviewScope:
+    if principal.session_id is None:
+        raise HTTPException(status_code=403, detail="An interactive session is required")
+    return CsvReviewScope(
+        workspace_id=campaign.workspace_id,
+        campaign_id=campaign.id,
+        # Normalize the immutable creation timestamp as returned by either DB.
+        campaign_created_at=as_utc(campaign.created_at).isoformat(timespec="microseconds"),
+        operator_id=principal.user.id,
+        session_id=principal.session_id,
+    )
+
+
 def preview_campaign_csv_import(
     campaign_id: str,
     session: WorkspaceSessionDep,
@@ -404,6 +431,7 @@ def preview_campaign_csv_import(
     response: Response,
     file: Annotated[UploadFile, File()],
     mapping: Annotated[str, Form()],
+    review: Annotated[str | None, Form()] = None,
 ) -> CsvPreflightResult:
     """Inspect the CSV without importing contacts, changing consent or queuing work."""
 
@@ -418,7 +446,12 @@ def preview_campaign_csv_import(
     campaign = get_campaign_or_404(session, campaign_id)
     try:
         raw = file.file.read(MAX_CSV_BYTES + 1)
-        result = preview_campaign_csv(session, campaign, raw, mapping)
+        columns = parse_campaign_csv_mapping(mapping)
+        result = preview_campaign_csv(session, campaign, raw, columns)
+        if review == "true":
+            result.review_receipt = issue_csv_review_receipt(
+                _csv_review_scope(campaign, principal), raw, columns
+            )
     except CsvPreflightError as exc:
         raise HTTPException(
             status_code=exc.status_code, detail=str(exc), headers=headers,
@@ -435,6 +468,79 @@ router.add_api_route(
     methods=["POST"],
     response_model=CsvPreflightResult,
     route_class_override=CsvPreviewBodyLimitRoute,
+)
+
+
+class MappedCsvImportResult(CampaignContactImportResult):
+    campaign_consent: ConsentStatus
+
+
+def import_mapped_campaign_csv(
+    campaign_id: str,
+    session: WorkspaceSessionDep,
+    principal: PrincipalDep,
+    response: Response,
+    file: Annotated[UploadFile, File()],
+    mapping: Annotated[str, Form()],
+    confirm: Annotated[str | None, Form()] = None,
+    review_receipt: Annotated[str | None, Form()] = None,
+) -> MappedCsvImportResult:
+    """Save a confirmed mapping, without changing consent or scheduling work."""
+
+    headers = {"Cache-Control": "no-store"}
+    try:
+        if principal.is_api_key:
+            raise HTTPException(status_code=403, detail="An interactive session is required")
+        if confirm != "true":
+            raise HTTPException(
+                status_code=422, detail="Confirm the mapped import to save contacts"
+            )
+        campaign = get_campaign_or_404(session, campaign_id)
+        raw = file.file.read(MAX_CSV_BYTES + 1)
+        columns = parse_campaign_csv_mapping(mapping)
+        verify_csv_review_receipt(
+            review_receipt, _csv_review_scope(campaign, principal), raw, columns
+        )
+        rows, invalid = mapped_campaign_csv_rows(raw, columns)
+        # Hold this exact generation through commit, also on SQLite where
+        # SELECT FOR UPDATE is ignored. A recycled ID must not inherit imports.
+        guard = session.exec(
+            sa.update(OutboundCampaign)
+            .where(
+                OutboundCampaign.id == campaign.id,
+                OutboundCampaign.workspace_id == campaign.workspace_id,
+                OutboundCampaign.created_at == campaign.created_at,
+            )
+            .values(updated_at=OutboundCampaign.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if guard.rowcount != 1:
+            raise HTTPException(
+                status_code=409, detail="Campaign changed. Run the preview again before importing"
+            )
+        session.refresh(campaign)
+        # Review current policy again, not the preview's receipt. Import itself
+        # never grants consent; existing per-contact and dispatch checks remain.
+        consent = campaign_csv_consent(campaign)
+        result = _import_contacts(session, campaign, rows, invalid_rows=invalid)
+    except CsvPreflightError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc), headers=headers) from exc
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        raise
+    finally:
+        file.file.close()
+    response.headers.update(headers)
+    return MappedCsvImportResult(**result.model_dump(), campaign_consent=consent)
+
+
+router.add_api_route(
+    "/{campaign_id}/contacts/import/mapped",
+    import_mapped_campaign_csv,
+    methods=["POST"],
+    response_model=MappedCsvImportResult,
+    route_class_override=CsvMappedImportBodyLimitRoute,
+    status_code=status.HTTP_201_CREATED,
 )
 
 

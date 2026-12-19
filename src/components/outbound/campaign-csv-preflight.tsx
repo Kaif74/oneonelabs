@@ -11,9 +11,12 @@ import {
   readCampaignCsvColumns,
   suggestedCampaignCsvMapping,
   type CampaignCsvColumn,
+  type CampaignCsvMapping,
   type CampaignCsvPreview,
 } from "@/lib/campaign-csv-preview";
-import { ApiError, previewCampaignContactsCsv } from "@/lib/oneone-api";
+import {
+  ApiError, importMappedCampaignContactsCsv, previewCampaignContactsCsv, type MappedCampaignCsvReceipt,
+} from "@/lib/oneone-api";
 
 const uploadLimit =
   "The preview request must stay under 2 MB, including upload overhead. Choose a smaller file.";
@@ -39,18 +42,37 @@ function previewError(error: unknown): string {
   return "Could not finish the preview. Check the connection and try again.";
 }
 
+type ReviewedCsv = { file: File; mapping: CampaignCsvMapping; result: CampaignCsvPreview };
+
+function mappedImportError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 401 || error.status === 403) return "Sign in as a workspace operator to import contacts.";
+    if (error.status === 404) return "This campaign is no longer available in this workspace.";
+    if (error.status === 413) return "Choose a smaller CSV, then preview it again before importing.";
+    if (error.status === 409) return "The review expired or no longer matches. Run the preview again before importing.";
+    if (error.status === 422) return "Check the selected columns and preview the CSV again.";
+  }
+  return "Could not confirm the import. Refresh the contacts and preview again before retrying.";
+}
+
 export function CampaignCsvPreflight({
   campaignId,
   onClose,
+  onImported,
+  onWritePending,
 }: {
   campaignId: string;
   onClose: () => void;
+  onImported: () => Promise<void>;
+  onWritePending: (pending: boolean) => void;
 }) {
   const uid = React.useId();
   const input = React.useRef<HTMLInputElement>(null);
   const resultTitle = React.useRef<HTMLHeadingElement>(null);
   const fileVersion = React.useRef(0);
   const request = React.useRef<AbortController | null>(null);
+  const writeInFlight = React.useRef(false);
+  const confirmPanel = React.useRef<HTMLDivElement>(null);
   const [file, setFile] = React.useState<File | null>(null);
   const [columns, setColumns] = React.useState<CampaignCsvColumn[]>([]);
   const [phoneId, setPhoneId] = React.useState("");
@@ -58,7 +80,20 @@ export function CampaignCsvPreflight({
   const [reading, setReading] = React.useState(false);
   const [running, setRunning] = React.useState(false);
   const [error, setError] = React.useState("");
-  const [result, setResult] = React.useState<CampaignCsvPreview | null>(null);
+  const [reviewed, setReviewed] = React.useState<ReviewedCsv | null>(null);
+  const [confirming, setConfirming] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [receipt, setReceipt] = React.useState<MappedCampaignCsvReceipt | null>(null);
+  const [refreshWarning, setRefreshWarning] = React.useState("");
+  const result = reviewed?.result ?? null;
+  const busy = running || saving;
+
+  function resetReview() {
+    setReviewed(null);
+    setConfirming(false);
+    setReceipt(null);
+    setRefreshWarning("");
+  }
 
   React.useEffect(() => {
     input.current?.focus();
@@ -72,10 +107,14 @@ export function CampaignCsvPreflight({
     if (result) resultTitle.current?.focus();
   }, [result]);
 
+  React.useEffect(() => {
+    if (confirming) confirmPanel.current?.focus();
+  }, [confirming]);
+
   async function chooseFile(selection: File | null) {
     const current = ++fileVersion.current;
     setError("");
-    setResult(null);
+    resetReview();
     setFile(null);
     setColumns([]);
     setPhoneId("");
@@ -113,25 +152,49 @@ export function CampaignCsvPreflight({
     event.preventDefault();
     const phone = columns.find((column) => column.id === phoneId);
     const name = columns.find((column) => column.id === nameId);
-    if (!file || !phone || phoneId === nameId || request.current) return;
+    if (!file || !phone || phoneId === nameId || request.current || writeInFlight.current) return;
     const controller = new AbortController();
     request.current = controller;
     setRunning(true);
     setError("");
-    setResult(null);
+    resetReview();
+    const mapping = { phone: phone.name, name: name?.name ?? null };
     try {
       const preview = await previewCampaignContactsCsv(
-        campaignId,
-        file,
-        { phone: phone.name, name: name?.name ?? null },
-        controller.signal
+        campaignId, file, mapping, controller.signal, { requestReceipt: true },
       );
-      if (!controller.signal.aborted) setResult(preview);
+      if (!controller.signal.aborted) setReviewed({ file, mapping, result: preview });
     } catch (cause) {
       if (!controller.signal.aborted) setError(previewError(cause));
     } finally {
       if (request.current === controller) request.current = null;
       if (!controller.signal.aborted) setRunning(false);
+    }
+  }
+
+  async function confirmMappedImport() {
+    const proof = reviewed?.result.review_receipt;
+    if (!confirming || !reviewed || !proof || request.current || writeInFlight.current) return;
+    writeInFlight.current = true;
+    setSaving(true);
+    onWritePending(true);
+    setError("");
+    try {
+      setReceipt(await importMappedCampaignContactsCsv(campaignId, reviewed.file, reviewed.mapping, proof));
+    } catch (cause) {
+      setError(mappedImportError(cause));
+      return;
+    } finally {
+      setReviewed(null);
+      setConfirming(false);
+      setSaving(false);
+      onWritePending(false);
+      writeInFlight.current = false;
+    }
+    try {
+      await onImported();
+    } catch {
+      setRefreshWarning("Contacts were saved. Refresh this campaign to see the updated totals.");
     }
   }
 
@@ -157,7 +220,7 @@ export function CampaignCsvPreflight({
             Passing is not permission to dial.
           </p>
         </div>
-        <Button type="button" size="sm" variant="ghost" onClick={onClose}>Close preview</Button>
+        <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={onClose}>Close preview</Button>
       </div>
       <form onSubmit={runPreview} aria-describedby={`${uid}-purpose`} className="space-y-3">
         <div>
@@ -167,7 +230,7 @@ export function CampaignCsvPreflight({
             ref={input}
             type="file"
             accept=".csv,text/csv"
-            disabled={running}
+            disabled={busy}
             aria-describedby={`${uid}-limits`}
             className="h-auto min-h-9 py-1.5 text-xs file:mr-2 file:rounded file:border-0 file:bg-surface-strong file:px-2 file:py-0.5"
             onChange={(event) => void chooseFile(event.target.files?.[0] ?? null)}
@@ -180,12 +243,12 @@ export function CampaignCsvPreflight({
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label htmlFor={`${uid}-phone`} className="mb-1 block text-xs font-medium">Phone column</label>
-              <select id={`${uid}-phone`} className={selectClass} value={phoneId} disabled={running}
+              <select id={`${uid}-phone`} className={selectClass} value={phoneId} disabled={busy}
                 onChange={(event) => {
                   const next = event.target.value;
                   setPhoneId(next);
                   if (nameId === next) setNameId("");
-                  setResult(null);
+                  resetReview();
                   setError("");
                 }}>
                 <option value="">Choose a column</option>
@@ -194,10 +257,10 @@ export function CampaignCsvPreflight({
             </div>
             <div>
               <label htmlFor={`${uid}-name`} className="mb-1 block text-xs font-medium">Name column (optional)</label>
-              <select id={`${uid}-name`} className={selectClass} value={nameId} disabled={running}
+              <select id={`${uid}-name`} className={selectClass} value={nameId} disabled={busy}
                 onChange={(event) => {
                   setNameId(event.target.value);
-                  setResult(null);
+                  resetReview();
                   setError("");
                 }}>
                 <option value="">Do not map a name</option>
@@ -209,7 +272,7 @@ export function CampaignCsvPreflight({
           </div>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="submit" variant="secondary" size="sm" disabled={!file || !phoneId || reading || running}>
+          <Button type="submit" variant="secondary" size="sm" disabled={!file || !phoneId || reading || busy}>
             {running ? <Loader2 aria-hidden="true" className="size-3.5 animate-spin" /> : <FileCheck2 aria-hidden="true" className="size-3.5" />}
             Run preview
           </Button>
@@ -237,11 +300,9 @@ export function CampaignCsvPreflight({
             Current campaign consent: <strong className="text-foreground">{csvConsentLabels[result.campaign_consent] ?? "Unknown"}</strong>.
             Each record appears in at most one issue category.
           </p>
-          <p className="rounded-md border border-border bg-surface-subtle p-2.5 text-xs leading-relaxed">
-            {result.legacy_import_matches_mapping
-              ? "Your selections match the legacy importer’s header rules. The preview still checks rows differently; import is a separate action."
-              : "Your selections do not match the legacy importer. It ignores this mapping and uses phone, number, or to_number, plus name or full_name. Rename the headers before importing if you want it to select the same columns."}
-          </p>
+          {!result.legacy_import_matches_mapping && <p className="rounded-md border border-border bg-surface-subtle p-2.5 text-xs leading-relaxed">
+            These selections differ from the standard Import CSV button. Use the mapped import below to keep your selected columns.
+          </p>}
           {result.sample_issues.length ? (
             <div>
               <h5 className="text-xs font-medium">Issue examples</h5>
@@ -261,8 +322,35 @@ export function CampaignCsvPreflight({
             </div>
           ) : null}
           <p className="text-xs text-muted-foreground">This check did not import contacts or queue calls.</p>
+          {confirming ? (
+            <div ref={confirmPanel} tabIndex={-1} role="group" aria-label="Confirm mapped CSV import"
+              className="space-y-2 rounded-md border border-border p-2.5">
+              <p className="text-xs leading-relaxed">
+                Save contacts using these columns? The server checks the file, existing contacts, and do-not-call list again.
+                Invalid or duplicate rows won’t be added. Do-not-call contacts remain blocked. This won’t grant consent, schedule, or place calls.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={saving}
+                  onClick={() => setConfirming(false)}>Cancel import</Button>
+                <Button type="button" size="sm" disabled={saving}
+                  onClick={() => void confirmMappedImport()}>{saving ? "Importing…" : "Confirm mapped import"}</Button>
+              </div>
+            </div>
+          ) : result.review_receipt ? <Button
+            type="button" variant="outline" size="sm" onClick={() => setConfirming(true)}
+          >
+            Review mapped import
+          </Button> : <p className="text-xs text-muted-foreground">
+            This preview is read-only. Mapped import is unavailable right now.
+          </p>}
         </div>
       ) : null}
+      {receipt && <div role="status" className="space-y-1 rounded-md border border-border bg-surface p-3 text-xs">
+        <p className="font-medium">Mapped import finished: {receipt.imported.toLocaleString()} added.</p>
+        <p>{receipt.skipped.toLocaleString()} duplicates skipped · {receipt.invalid.toLocaleString()} invalid skipped · {receipt.dnc.toLocaleString()} added as do not call.</p>
+        <p>Campaign consent at import: {csvConsentLabels[receipt.campaignConsent] ?? "Unknown"}. No consent was granted and no calls were queued.</p>
+      </div>}
+      {refreshWarning && <p role="status" className="text-xs text-muted-foreground">{refreshWarning}</p>}
     </section>
   );
 }

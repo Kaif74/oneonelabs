@@ -277,7 +277,7 @@ export function OutboundView({
       await refreshStats();
       setTab("all");
       toast.success("Campaign duplicated", {
-        description: `${copy.name} is a draft with a fresh audience.`,
+        description: `${copy.name} is a draft. No contacts or consent records were copied.`,
       });
     } catch (cause) {
       toast.error("Campaign could not be duplicated", {

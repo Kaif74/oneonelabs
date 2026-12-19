@@ -907,6 +907,7 @@ def resume_campaign(
 
 @router.post("/{campaign_id}/duplicate", response_model=CampaignRead, status_code=201)
 def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> CampaignRead:
+    """Copy campaign settings without carrying the source audience's consent."""
     source = get_campaign_or_404(session, campaign_id)
     copy = OutboundCampaign(
         id=f"camp_{uuid4().hex}",
@@ -924,11 +925,6 @@ def duplicate_campaign(campaign_id: str, session: WorkspaceSessionDep) -> Campai
         calling_window_end=source.calling_window_end,
         max_attempts=source.max_attempts,
         retry_delays_minutes=source.retry_delays_minutes,
-        consent_confirmed=source.consent_confirmed,
-        consent_source=source.consent_source,
-        consent_confirmed_at=source.consent_confirmed_at,
-        consent_confirmed_by=source.consent_confirmed_by,
-        consent_withdrawn_at=source.consent_withdrawn_at,
         dnc_synced_at=utcnow(),
     )
     session.add(copy)

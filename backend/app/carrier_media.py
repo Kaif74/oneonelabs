@@ -555,6 +555,7 @@ class TwilioMediaStreamIO:
         self.silence_exceeded = False
         self.outcome: str | None = None
         self.assignment_generation: int | None = None
+        self.voice_agent_ready_at: datetime | None = None
         self.received_speech = False
         self.confirmed_reply = False
         self.diagnostic_digits = ""
@@ -708,7 +709,12 @@ class TwilioMediaStreamIO:
 
     async def send_json(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
-        if event_type == "transcript.user" and event.get("final") and event.get("text"):
+        if event_type == "audio.ready":
+            # Emitted by the authorized runtime after its STT and TTS sockets
+            # are ready, not by Twilio and not when a worker slot is reserved.
+            if self.voice_agent_ready_at is None:
+                self.voice_agent_ready_at = utcnow()
+        elif event_type == "transcript.user" and event.get("final") and event.get("text"):
             self._recognized_turn = True
         elif event_type == "assistant.completed" and self._recognized_turn:
             self._completed_reply = True
@@ -993,6 +999,36 @@ async def _monitor(io: TwilioMediaStreamIO) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _record_media_startup(
+    call: Call,
+    *,
+    carrier_connected_at: datetime,
+    voice_agent_ready_at: datetime | None,
+) -> None:
+    """Merge observations from one authorized stream without reopening a call."""
+
+    if call.carrier_unanswered_at is not None:
+        return
+    cutoff = None
+    if call.status in TERMINAL_CALL_STATUSES:
+        # A terminal row without an end timestamp gives us no ordering proof.
+        if call.ended_at is None:
+            return
+        cutoff = as_utc(call.ended_at)
+    connected = as_utc(carrier_connected_at)
+    if cutoff is not None and connected > cutoff:
+        return
+    if call.carrier_answered_at is None or connected < as_utc(call.carrier_answered_at):
+        call.carrier_answered_at = connected
+    if voice_agent_ready_at is None:
+        return
+    ready = as_utc(voice_agent_ready_at)
+    if ready < connected or (cutoff is not None and ready > cutoff):
+        return
+    if call.voice_agent_ready_at is None or ready < as_utc(call.voice_agent_ready_at):
+        call.voice_agent_ready_at = ready
+
+
 def finalize_carrier_call(
     engine: Engine,
     target: MediaTarget,
@@ -1001,6 +1037,8 @@ def finalize_carrier_call(
     generation: int | None = None,
     diagnostic_digits: str = "",
     audio_exchanged: bool = False,
+    carrier_connected_at: datetime | None = None,
+    voice_agent_ready_at: datetime | None = None,
 ) -> None:
     """Persist the final carrier-call state and end the runtime session once."""
 
@@ -1021,6 +1059,17 @@ def finalize_carrier_call(
             call = session.exec(
                 select(Call).where(Call.id == target.call_id).with_for_update()
             ).first()
+            if (
+                call is not None
+                and call.workspace_id == target.workspace_id
+                and call.runtime_session_id == target.session_id
+                and carrier_connected_at is not None
+            ):
+                _record_media_startup(
+                    call,
+                    carrier_connected_at=carrier_connected_at,
+                    voice_agent_ready_at=voice_agent_ready_at,
+                )
             if call is not None and call.status not in TERMINAL_CALL_STATUSES:
                 ended = utcnow()
                 # A REST redirect replaces <Connect><Stream>. Its socket close
@@ -1105,6 +1154,10 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
         await _reject(websocket, exc)
         return
 
+    # A signed, validated, single-use Media Stream start proves carrier
+    # connection. Retain it in memory and write with existing finalization so
+    # reporting cannot delay greeting, capacity admission or stream startup.
+    carrier_connected_at = utcnow()
     io = TwilioMediaStreamIO(
         websocket,
         stream_sid=start["stream_sid"],
@@ -1164,6 +1217,8 @@ async def run_carrier_media_stream(websocket: WebSocket, engine: Engine) -> None
                 engine, target, outcome=outcome, generation=io.assignment_generation,
                 diagnostic_digits=io.diagnostic_digits,
                 audio_exchanged=io.received_speech and io.confirmed_reply,
+                carrier_connected_at=carrier_connected_at,
+                voice_agent_ready_at=io.voice_agent_ready_at,
             )
         finally:
             release_socket(target.session_id, claims.jti)

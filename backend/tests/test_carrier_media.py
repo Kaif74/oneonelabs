@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
+from starlette.websockets import WebSocketDisconnect
 
 from app import carrier_media, telemetry
 from app.call_control import VerifiedInboundNumber, create_inbound_call
@@ -441,6 +443,10 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
         message = await io.receive()
         captured["inbound"] = message.get("bytes")
         await io.send_json({"type": "audio.ready", "format": "pcm16", "sample_rate": 16000})
+        first_ready = io.voice_agent_ready_at
+        await io.send_json({"type": "audio.ready", "format": "pcm16", "sample_rate": 16000})
+        assert io.voice_agent_ready_at == first_ready
+        captured["first_ready"] = first_ready
         await io.send_bytes(b"\x00\x10" * 160)
         await io.send_json({"type": "audio.interrupted"})
         # A second inbound frame forces the adapter to process the queued DTMF
@@ -477,6 +483,13 @@ def test_carrier_stream_bridges_audio_and_clears_on_interrupt(
     assert call.status == "completed"
     assert call.outcome == "Completed"
     assert runtime.status == "ended"
+    assert call.carrier_answered_at is not None
+    assert call.carrier_unanswered_at is None
+    assert as_utc(call.voice_agent_ready_at) == captured["first_ready"]
+    assert as_utc(call.carrier_answered_at) <= as_utc(call.voice_agent_ready_at)
+    report = client.get(f"/api/v1/telephony/calls/{call.id}").json()["voice_startup"]
+    assert report["state"] == "agent_ready"
+    assert report["carrier_answered_at"] and report["voice_agent_ready_at"]
     # DTMF was recorded as a bounded typed event.
     with TenantSession(engine, workspace_id=WORKSPACE_ID) as session:
         from app.models import Conversation
@@ -1805,6 +1818,69 @@ def test_carrier_stream_relay_failure_finalizes_state(
     assert call.status == "completed"
     assert call.ended_at is not None
     assert runtime.status == "ended"
+    evidence = client.get(f"/api/v1/telephony/calls/{call.id}").json()["voice_startup"]
+    assert evidence["state"] == "answered"
+    assert evidence["carrier_answered_at"]
+    assert evidence["voice_agent_ready_at"] is None
+
+
+def test_media_handshake_timeout_keeps_startup_unobserved(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch
+):
+    result, _ = _create_bound_call(engine, twilio_number, call_sid="CA_no_start")
+    original_start = carrier_media._await_start
+
+    async def quick_fixture_timeout(socket):
+        return await original_start(socket, timeout_seconds=0.01)
+
+    def unexpected_provider(*_args):
+        raise AssertionError("No provider should be invoked without media Start")
+
+    monkeypatch.setattr(carrier_media, "_await_start", quick_fixture_timeout)
+    monkeypatch.setattr(carrier_media, "speech_config", unexpected_provider)
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
+        assert "timed out" in ws.receive_json()["detail"]
+    evidence = client.get(f"/api/v1/telephony/calls/{result.call.id}").json()["voice_startup"]
+    assert evidence["state"] == "unobserved"
+    assert all(evidence[key] is None for key in (
+        "carrier_answered_at", "carrier_unanswered_at", "voice_agent_ready_at"
+    ))
+
+
+def test_late_audio_ready_cannot_add_agent_startup_after_carrier_terminal(
+    client, engine, twilio_number, published_media_agent, media_settings, monkeypatch
+):
+    sid = "CA_late_ready"
+    result, token = _create_bound_call(engine, twilio_number, call_sid=sid)
+    started = threading.Event()
+
+    async def fake_stream(io, *_args, **_kwargs):
+        started.set()
+        assert (await io.receive())["bytes"]
+        await io.send_json({"type": "audio.ready", "format": "pcm16", "sample_rate": 16000})
+
+    monkeypatch.setattr(carrier_media, "speech_config", lambda *_args: {"key": "test"})
+    monkeypatch.setattr(carrier_media, "stream_deepgram", fake_stream)
+    carrier_path = "/api/v1/telephony/twilio/status"
+    terminal = {"AccountSid": ACCOUNT_SID, "CallSid": sid, "CallStatus": "completed"}
+    signature = twilio_signature(AUTH_TOKEN, BASE_URL + carrier_path, terminal)
+    inbound = base64.b64encode(b"\xff" * 160).decode("ascii")
+    with client.websocket_connect(STREAM_PATH, headers=_media_headers()) as ws:
+        ws.send_json(_start_message(token, call_sid=sid, call_id=result.call.id))
+        assert started.wait(3), "did not reach authorized voice stream"
+        response = client.post(
+            carrier_path, data=terminal, headers={"X-Twilio-Signature": signature}
+        )
+        assert response.status_code == 204
+        ws.send_json({"event": "media", "media": {"track": "inbound", "payload": inbound}})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1000
+
+    summary = client.get(f"/api/v1/telephony/calls/{result.call.id}").json()
+    assert summary["status"] == "completed"
+    assert summary["voice_startup"]["state"] == "answered"
+    assert summary["voice_startup"]["voice_agent_ready_at"] is None
 
 
 def test_carrier_stream_rejects_cross_workspace_token(
@@ -1828,6 +1904,8 @@ def test_carrier_stream_rejects_cross_workspace_token(
         ws.send_json(_start_message(forged, call_sid="CA_cross_ws", call_id=result.call.id))
         payload = ws.receive_json()
     assert payload["type"] == "error"
+    report = client.get(f"/api/v1/telephony/calls/{result.call.id}").json()["voice_startup"]
+    assert report["state"] == "unobserved"
 
 
 def test_unsigned_twiml_cannot_issue_media_token(
@@ -1982,10 +2060,17 @@ def test_replaced_generation_cannot_finalize_live_call(
         runtime.voice_worker_id = "replacement"
         session.add(runtime)
         session.commit()
-    carrier_media.finalize_carrier_call(engine, target, outcome="stale", generation=1)
+    observed = datetime.now(UTC)
+    carrier_media.finalize_carrier_call(
+        engine, target, outcome="stale", generation=1,
+        carrier_connected_at=observed, voice_agent_ready_at=observed,
+    )
     with Session(engine) as session:
         assert session.get(RuntimeSession, target.session_id).status == "active"
-        assert session.get(Call, target.call_id).status == "in_progress"
+        call = session.get(Call, target.call_id)
+        assert call.status == "in_progress"
+        assert call.carrier_answered_at is None
+        assert call.voice_agent_ready_at is None
     with pytest.raises(MediaAuthorizationError):
         carrier_media.resolve_media_target(engine, claims, stream_sid="MZ_old")
 

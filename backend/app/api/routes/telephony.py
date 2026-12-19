@@ -63,6 +63,7 @@ from app.schemas import (
     TelephonyCarrierList,
     TelephonyStats,
     TestCallRequest,
+    TwilioVoiceStartupRead,
 )
 from app.telephony_media import run_twilio_media_stream
 from app.twilio_transfer import read_transfer_state
@@ -166,6 +167,22 @@ def number_payload(number: PhoneNumber, agents: dict[str, Agent]) -> dict[str, A
     }
 
 
+def _twilio_voice_startup(call: Call, number: PhoneNumber | None) -> TwilioVoiceStartupRead | None:
+    if number is None or number.provider != "Twilio":
+        return None
+    return TwilioVoiceStartupRead(
+        state=(
+            "agent_ready" if call.voice_agent_ready_at is not None
+            else "answered" if call.carrier_answered_at is not None
+            else "not_answered" if call.carrier_unanswered_at is not None
+            else "unobserved"
+        ),
+        carrier_answered_at=call.carrier_answered_at,
+        carrier_unanswered_at=call.carrier_unanswered_at,
+        voice_agent_ready_at=call.voice_agent_ready_at,
+    )
+
+
 def call_payload(
     call: Call,
     numbers: dict[str, PhoneNumber],
@@ -192,6 +209,7 @@ def call_payload(
         "conversation_id": call.conversation_id,
         "provider_call_id": call.provider_call_id,
         "carrier_request_state": call.carrier_request_state,
+        "voice_startup": _twilio_voice_startup(call, number),
         "transfer": read_transfer_state(call),
         "started_at": call.started_at,
         "ended_at": call.ended_at,

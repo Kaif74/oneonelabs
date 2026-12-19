@@ -708,7 +708,8 @@ def apply_carrier_status(
     cannot change an already-terminal call.
     """
 
-    mapped = TWILIO_STATUS_MAP.get(normalized.get("CallStatus", "").lower())
+    carrier_status = normalized.get("CallStatus", "").lower()
+    mapped = TWILIO_STATUS_MAP.get(carrier_status)
     if mapped is None:
         return False
     new_status, new_outcome = mapped
@@ -723,6 +724,19 @@ def apply_carrier_status(
         # dial response that was lost can be reconciled from the callback alone.
         call.carrier_request_state = "accepted"
     call.last_carrier_event_at = received_at
+    # Only this signature-validated callback path supplies these observations.
+    # Twilio CallStatus=completed specifically means connected and ended; it
+    # is distinct from the callback event named "completed" for any outcome.
+    if (
+        carrier_status in {"in-progress", "completed"}
+        and call.carrier_answered_at is None
+        and call.carrier_unanswered_at is None
+        and (
+            not is_terminal(call.status)
+            or (carrier_status == "completed" and call.status == "completed")
+        )
+    ):
+        call.carrier_answered_at = received_at
     if is_terminal(new_status) and call.transfer_state.get("status") == "pending":
         # Parent termination is not destination evidence. A delayed signed Dial
         # disposition can still resolve this attempt.
@@ -748,6 +762,12 @@ def apply_carrier_status(
     if new_status not in CALL_TRANSITIONS.get(call.status, frozenset()):
         return False
     if is_terminal(new_status):
+        if (
+            carrier_status in {"no-answer", "busy", "canceled"}
+            and call.carrier_answered_at is None
+            and call.carrier_unanswered_at is None
+        ):
+            call.carrier_unanswered_at = received_at
         call.status = new_status
         call.outcome = new_outcome[:40]
         if call.ended_at is None:

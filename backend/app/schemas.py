@@ -2041,6 +2041,13 @@ class IntegrationUpdate(BaseModel):
     status: Literal["connected", "disconnected", "error"] | None = None
 
 
+class IntegrationReadiness(BaseModel):
+    """Local prerequisites only. A ready integration has not necessarily passed a provider check."""
+
+    ready: bool
+    reason: str | None = None
+
+
 class IntegrationRead(BaseModel):
     id: str
     provider: str
@@ -2048,6 +2055,7 @@ class IntegrationRead(BaseModel):
     status: str
     config: dict[str, Any]
     has_credentials: bool
+    readiness: IntegrationReadiness
     last_synced_at: datetime | None
     created_at: datetime
     updated_at: datetime

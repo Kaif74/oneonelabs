@@ -1,9 +1,9 @@
-import { notFound, redirect } from "next/navigation";
+import { notFound } from "next/navigation";
 import { AgentSidebar } from "@/components/shell/sidebars";
 import { AgentTopbar } from "@/components/shell/agent-topbar";
 import { AgentPreviewProvider } from "@/components/agents/agent-preview";
 import { AgentDirectoryProvider } from "@/components/shell/agent-directory";
-import { getNavigationDirectory, getServerAgent, getServerAuthSession } from "@/lib/oneone-api-server";
+import { getNavigationDirectory, getServerAgent, requireServerAuthSession } from "@/lib/oneone-api-server";
 
 export default async function AgentLayout({
   children,
@@ -13,13 +13,9 @@ export default async function AgentLayout({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const [{ session, unauthorized }, agent] = await Promise.all([
-    getServerAuthSession(),
-    getServerAgent(agentId),
-  ]);
-  if (unauthorized) redirect("/login");
+  const session = await requireServerAuthSession(`/agents/${agentId}`);
+  const agent = await getServerAgent(agentId);
   if (!agent) notFound();
-  if (!session) redirect("/login");
   const canStartPreview = session.role === "member" || session.role === "admin" || session.role === "owner";
   return (
     <AgentDirectoryProvider key={`${session.user.id}:${session.workspace.id}`} directory={getNavigationDirectory(100)}>

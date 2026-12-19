@@ -47,7 +47,7 @@ test("both preview starts are unavailable to viewers or unknown roles without re
     const { default: AgentLayout } = load("app/(agent)/agents/[agentId]/layout.tsx", {
       "@/components/agents/agent-preview": { AgentPreviewProvider },
       "@/lib/oneone-api-server": {
-        getServerAuthSession: async () => ({ session: { role, user: { id: "u" }, workspace: { id: "w" } } }),
+        requireServerAuthSession: async () => ({ role, user: { id: "u" }, workspace: { id: "w" } }),
         getServerAgent: async () => agent,
         getNavigationDirectory: async () => [],
       },
@@ -62,6 +62,22 @@ test("both preview starts are unavailable to viewers or unknown roles without re
   }
 });
 
+
+test("the agent layout does not fetch agent data before the session gate succeeds", async () => {
+  const denied = new Error("redirect from the auth guard");
+  let agentReads = 0;
+  const { default: AgentLayout } = load("app/(agent)/agents/[agentId]/layout.tsx", {
+    "@/lib/oneone-api-server": {
+      requireServerAuthSession: async () => { throw denied; },
+      getServerAgent: async () => { agentReads++; },
+    },
+  });
+  await assert.rejects(
+    AgentLayout({ children: null, params: Promise.resolve({ agentId: "fixture" }) }),
+    (err) => err === denied,
+  );
+  assert.equal(agentReads, 0);
+});
 
 test("a denied role immediately loses controls, transcript and composer even with live state", () => {
   const { AgentPreviewProvider } = load("components/agents/agent-preview.tsx", {

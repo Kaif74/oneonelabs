@@ -17,12 +17,12 @@ from app.models import Agent, AgentWorkflow, WorkflowRoutingTest
 from app.publication import AgentRelease
 from app.workflow_routing_tests import (
     MAX_SAVED_TESTS,
-    ExpectedTransition,
     RoutingTestCreate,
     RoutingTestRead,
     RoutingTestResult,
     RoutingTestRun,
     check_assertion,
+    stored_expectation,
 )
 from app.workflow_simulation import (
     MAX_SIMULATION_BODY,
@@ -229,10 +229,14 @@ def _case_or_404(
 
 
 def _read_case(row: WorkflowRoutingTest) -> RoutingTestRead:
+    expected = row.expected_transitions
     return RoutingTestRead(
         id=row.id,
         created_at=row.created_at,
         name=row.name,
+        expected_terminal_status=(
+            expected.get("expected_terminal_status") if isinstance(expected, dict) else None
+        ),
     )
 
 
@@ -266,7 +270,10 @@ def create_routing_test(
         id=uuid4().hex,
         workspace_id=workspace_id,
         agent_id=owned_agent_id,
-        **payload.model_dump(mode="json"),
+        name=payload.name,
+        turns=[turn.model_dump(mode="json") for turn in payload.turns],
+        expected_end_node_id=payload.expected_end_node_id,
+        expected_transitions=payload.to_storage(),
     )
     session.add(row)
     session.commit()
@@ -293,10 +300,12 @@ def run_routing_test(
             turns=[SimulationTurn.model_validate(turn) for turn in row.turns],
         ),
     )
+    expectation = stored_expectation(row.expected_transitions)
     return check_assertion(
-        [ExpectedTransition.model_validate(transition) for transition in row.expected_transitions],
+        expectation.expected_transitions,
         row.expected_end_node_id,
         simulation,
+        expected_terminal_status=expectation.expected_terminal_status,
     )
 
 

@@ -170,6 +170,15 @@ def _dump(model: Any, *, exclude: set[str] | None = None) -> dict[str, Any]:
     return model.model_dump(mode="json", exclude=exclude)
 
 
+def _workflow_routing_test(row: WorkflowRoutingTest) -> dict[str, Any]:
+    data = _dump(row)
+    expected = data["expected_transitions"]
+    if isinstance(expected, dict):
+        data["expected_terminal_status"] = expected["expected_terminal_status"]
+        data["expected_transitions"] = expected["expected_transitions"]
+    return data
+
+
 def _workspace_metadata(workspace: Any) -> dict[str, Any]:
     return {
         "id": workspace.id,
@@ -315,7 +324,7 @@ _SECTIONS: tuple[tuple[str, Any, tuple[str, ...], Callable[[Any], Any]], ...] = 
     ("guardrails", Guardrail, ("created_at",), _dump),
     ("procedures", Procedure, ("created_at",), _dump),
     ("workflow", AgentWorkflow, ("created_at",), _dump),
-    ("workflow_routing_tests", WorkflowRoutingTest, ("created_at",), _dump),
+    ("workflow_routing_tests", WorkflowRoutingTest, ("created_at",), _workflow_routing_test),
     ("tools", Tool, ("created_at",), _tool_metadata),
     ("tests", AgentTest, ("created_at",), _dump),
     ("test_runs", TestRun, ("created_at",), _dump),

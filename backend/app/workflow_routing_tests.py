@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from itertools import zip_longest
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -36,11 +36,31 @@ class ExpectedTransition(BaseModel):
     to_node_id: TraceID
 
 
-class RoutingTestCreate(BaseModel):
+ExpectedTerminalStatus = Literal["end_reached", "input_exhausted"]
+
+
+class RoutingExpectation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    expected_transitions: list[ExpectedTransition] = Field(max_length=256)
+    expected_terminal_status: ExpectedTerminalStatus | None = None
+
+    def to_storage(self) -> list[dict[str, Any]] | dict[str, Any]:
+        # Keep the original array for cases that do not check the outcome.
+        data = self.model_dump(
+            mode="json", include={"expected_transitions", "expected_terminal_status"}
+        )
+        return data if self.expected_terminal_status is not None else data["expected_transitions"]
+
+
+def stored_expectation(value: list[dict[str, Any]] | dict[str, Any]) -> RoutingExpectation:
+    return RoutingExpectation.model_validate(
+        {"expected_transitions": value} if isinstance(value, list) else value
+    )
+
+
+class RoutingTestCreate(RoutingExpectation):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     turns: list[SimulationTurn] = Field(min_length=1, max_length=MAX_TURNS)
-    expected_transitions: list[ExpectedTransition] = Field(max_length=256)
     expected_end_node_id: TraceID | None
 
     @model_validator(mode="after")
@@ -56,6 +76,9 @@ class RoutingTestRead(BaseModel):
     id: str
     name: str
     created_at: datetime
+    expected_terminal_status: ExpectedTerminalStatus | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RoutingTestRun(BaseModel):
@@ -74,16 +97,26 @@ class RoutingDivergence(BaseModel):
     actual_transition: ExpectedTransition | None = None
 
 
+class TerminalMismatch(BaseModel):
+    expected: ExpectedTerminalStatus
+    actual: ExpectedTerminalStatus
+
+
 class RoutingTestResult(BaseModel):
     passed: bool
     simulation: SimulationResult
     first_divergence: RoutingDivergence | None
+    terminal_mismatch: TerminalMismatch | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def check_assertion(
     expected_transitions: list[ExpectedTransition],
     expected_end_node_id: str | None,
     result: SimulationResult,
+    *,
+    expected_terminal_status: ExpectedTerminalStatus | None = None,
 ) -> RoutingTestResult:
     expected_final = expected_end_node_id
     actual_final = result.final_node_id
@@ -119,8 +152,21 @@ def check_assertion(
             expected_end_node_id=expected_final,
             actual_end_node_id=actual_final,
         )
+    terminal_mismatch = None
+    if (
+        divergence is None
+        and expected_terminal_status is not None
+        and result.status != "transition_limit"
+        and result.status != expected_terminal_status
+    ):
+        terminal_mismatch = TerminalMismatch(
+            expected=expected_terminal_status, actual=result.status
+        )
     return RoutingTestResult(
-        passed=divergence is None and result.status != "transition_limit",
+        passed=(
+            divergence is None and terminal_mismatch is None and result.status != "transition_limit"
+        ),
         simulation=result,
         first_divergence=divergence,
+        terminal_mismatch=terminal_mismatch,
     )

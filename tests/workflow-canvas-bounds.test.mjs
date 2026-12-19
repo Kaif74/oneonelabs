@@ -10,6 +10,7 @@ new Function("exports", ts.transpileModule(
 ).outputText)(exports);
 
 const {
+  getAvailableWorkflowNodePosition,
   getRenderableWorkflowNodes,
   getWorkflowCanvasBounds,
   getWorkflowCanvasLayout,
@@ -135,4 +136,71 @@ test("zoom keeps the visible world center across a shifted origin", () => {
 test("empty or not measured fit returns the default workspace and zoom", () => {
   assert.deepEqual(getWorkflowGraphBounds([]), getWorkflowCanvasBounds([]));
   assert.equal(getWorkflowFitZoom(getWorkflowGraphBounds([]), { width: 0, height: 0 }), 1);
+});
+
+
+function assertSeparate(spot, nodes) {
+  assert.ok(spot);
+  for (const node of nodes) {
+    assert.ok(
+      Math.abs(spot.x - node.x) >= WORKFLOW_NODE_WIDTH ||
+      Math.abs(spot.y - node.y) >= WORKFLOW_NODE_HEIGHT,
+      `${JSON.stringify(spot)} overlaps ${JSON.stringify(node)}`,
+    );
+  }
+}
+
+test("repeated Add positions cards in stable rows with a gap", () => {
+  const nodes = [];
+  for (let i = 0; i < 7; i++) {
+    const spot = getAvailableWorkflowNodePosition(nodes);
+    assertSeparate(spot, nodes);
+    nodes.push(spot);
+  }
+  assert.deepEqual(nodes, [
+    { x: 80, y: 60 }, { x: 320, y: 60 }, { x: 560, y: 60 },
+    { x: 800, y: 60 }, { x: 1040, y: 60 }, { x: 80, y: 170 }, { x: 320, y: 170 },
+  ]);
+});
+
+test("Add avoids irregular and overlapping imports without changing them", () => {
+  const nodes = Object.freeze([
+    Object.freeze({ x: -90.5, y: 50.25 }),
+    Object.freeze({ x: 97, y: 132 }),
+    Object.freeze({ x: 157, y: 60 }),
+  ]);
+  const spot = getAvailableWorkflowNodePosition(nodes);
+  assert.deepEqual(spot, { x: 560, y: 60 });
+  assertSeparate(spot, nodes);
+});
+
+test("Duplicate tries nearby clear positions and wraps the last grid column", () => {
+  const source = { x: 320, y: 60 };
+  assert.deepEqual(getAvailableWorkflowNodePosition([source], source), { x: 560, y: 60 });
+  const occupiedRight = { x: 530, y: 45 };
+  const below = getAvailableWorkflowNodePosition([source, occupiedRight], source);
+  assert.deepEqual(below, { x: 320, y: 170 });
+  assertSeparate(below, [source, occupiedRight]);
+  const rowEnd = { x: 1040, y: 60 };
+  assert.deepEqual(getAvailableWorkflowNodePosition([rowEnd], rowEnd), { x: 1040, y: 170 });
+});
+
+test("Duplicate falls back to a clear grid slot when its neighboring positions are occupied", () => {
+  const source = { x: 560, y: 170 };
+  const nodes = [source, { x: 320, y: 170 }, { x: 800, y: 170 }, { x: 560, y: 60 }, { x: 560, y: 280 }];
+  const spot = getAvailableWorkflowNodePosition(nodes, source);
+  assert.deepEqual(spot, { x: 80, y: 60 });
+  assertSeparate(spot, nodes);
+});
+
+test("placement respects normalized legacy display positions and the display coordinate limits", () => {
+  const extreme = { id: "legacy", x: 1e12, y: -1e12 };
+  const rendered = getRenderableWorkflowNodes([extreme]);
+  const legacyCopy = getAvailableWorkflowNodePosition(rendered, rendered[0]);
+  assertSeparate(legacyCopy, getRenderableWorkflowNodes([extreme, legacyCopy]).slice(0, 1));
+  assert.deepEqual(extreme, { id: "legacy", x: 1e12, y: -1e12 });
+  const boundary = { x: -100_000, y: 100_000 };
+  const copy = getAvailableWorkflowNodePosition([boundary], boundary);
+  assert.deepEqual(copy, { x: -99_760, y: 100_000 });
+  assertSeparate(copy, [boundary]);
 });

@@ -43,6 +43,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -56,19 +57,22 @@ from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from sqlmodel import Session, select
 
 from app.call_control import (
+    ACCOUNT_REJECTED,
+    ACCOUNT_REJECTION_CONFLICT,
     apply_dial_accepted,
     is_terminal,
     mark_call_ambiguous,
     mark_call_failed,
 )
 from app.carrier import (
+    CarrierAccountRejectedError,
     CarrierAmbiguousError,
     CarrierRequestError,
     CarrierUnavailableError,
 )
 from app.compliance import is_on_dnc, normalize_phone
 from app.core.config import get_settings
-from app.core.db import TenantSession, get_engine
+from app.core.db import TenantSession, begin_sqlite_write, get_engine
 from app.licensing.admission import (
     LicenseAdmissionError,
     admission_error,
@@ -111,6 +115,9 @@ TERMINAL_JOB_STATUSES = ("terminal", "cancelled", "blocked")
 ACTIVE_ATTEMPT_STATUSES = ("claimed", "dialing", "accepted", "ambiguous")
 TERMINAL_ATTEMPT_STATUSES = ("terminal", "cancelled")
 TERMINAL_CONTACT_STATUSES = ("completed", "dnc", "failed")
+ACCOUNT_CONFLICT_REVIEW = "review"
+ACCOUNT_CONFLICT_REASON = "carrier_rejection_conflict"
+ACCOUNT_CONFLICT_DETAIL = "Carrier reported a call after account rejection. Review before redial."
 CONSENT_HOLD_REASONS = ("consent_missing", "consent_unverified", "consent_withdrawn")
 RESUME_TERMINAL_EXCLUSIONS = {
     "dnc": ("dnc", "dnc", "Destination is on DNC"),
@@ -980,8 +987,9 @@ def _abort_attempt(
     retryable: bool,
     now: datetime,
     terminal: bool = False,
+    preserve_due: bool = False,
 ) -> str:
-    """Undo an attempt that provably never reached the carrier request."""
+    """Undo a counted attempt when there is definite evidence no dial occurred."""
 
     job = _locked_dispatch_job(session, job_id)
     attempt = session.exec(
@@ -1012,7 +1020,7 @@ def _abort_attempt(
         session.add(attempt)
     if contact is not None:
         was_first_attempt = contact.attempts == 1
-        retry_at = None
+        retry_at = job.eligible_at if preserve_due and not was_first_attempt else None
         if retryable:
             retry_at = now + timedelta(
                 seconds=_settings().campaign_capacity_retry_seconds
@@ -1097,6 +1105,73 @@ def _mark_ambiguous(
     session.flush()
 
 
+def _account_rejection_held(session: Session, contact: CampaignContact) -> bool:
+    return session.exec(
+        select(CampaignAttempt.id)
+        .join(Call, Call.campaign_attempt_id == CampaignAttempt.id)
+        .where(
+            CampaignAttempt.contact_id == contact.id,
+            CampaignAttempt.campaign_id == contact.campaign_id,
+            CampaignAttempt.workspace_id == contact.workspace_id,
+            CampaignAttempt.status == ACCOUNT_CONFLICT_REVIEW,
+            Call.workspace_id == contact.workspace_id,
+            Call.carrier_request_state == ACCOUNT_REJECTION_CONFLICT,
+        )
+        .limit(1)
+    ).first() is not None
+
+
+def _hold_conflicting_account_rejection(
+    session: Session,
+    call: Call,
+    attempt: CampaignAttempt,
+    contact: CampaignContact,
+    now: datetime,
+) -> None:
+    """A validated late receipt proves a call may exist; never release a retry."""
+    # Keep the locally ended runtime and Call status untouched. Older terminal
+    # attempts unrelated to a typed account reject never enter this path.
+    call.carrier_request_state = ACCOUNT_REJECTION_CONFLICT
+    call.outcome = "Carrier status conflicts with rejection"
+    attempt.provider_call_id = call.provider_call_id
+    # A review hold is not an active carrier attempt. Keep the unique active
+    # slot available to any newer worker that already owns it.
+    attempt.status = ACCOUNT_CONFLICT_REVIEW
+    attempt.outcome = call.outcome
+    attempt.error = ACCOUNT_CONFLICT_DETAIL
+    attempt.updated_at = now
+    session.add(call)
+    session.add(attempt)
+    with session.no_autoflush:
+        session.execute(
+            update(CampaignDispatchJob)
+            .where(
+                CampaignDispatchJob.workspace_id == attempt.workspace_id,
+                CampaignDispatchJob.campaign_id == attempt.campaign_id,
+                CampaignDispatchJob.contact_id == attempt.contact_id,
+                CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
+            )
+            .values(
+                status="blocked",
+                claim_token=None,
+                claimed_by=None,
+                lease_expires_at=None,
+                pause_reason=ACCOUNT_CONFLICT_REASON,
+                last_error=ACCOUNT_CONFLICT_DETAIL,
+                updated_at=now,
+            )
+        )
+    # A new attempt may already have crossed the dialing boundary. Preserve
+    # its job/token and any terminal contact decision; only block future work.
+    session.refresh(contact)
+    if contact.status not in TERMINAL_CONTACT_STATUSES:
+        contact.status = "ambiguous"
+        contact.next_attempt_at = None
+        contact.last_outcome = call.outcome
+        contact.updated_at = now
+        session.add(contact)
+
+
 def _schedule_retry(
     session: Session,
     *,
@@ -1109,6 +1184,12 @@ def _schedule_retry(
 ) -> str | None:
     """Persist the next retry from the attempt count and configured delays."""
 
+    if _account_rejection_held(session, contact):
+        contact.status = "ambiguous"
+        contact.next_attempt_at = None
+        contact.updated_at = now
+        session.add(contact)
+        return None
     retryable = force_retry or _retryable_outcome(outcome)
     if not retryable or contact.attempts >= campaign.max_attempts:
         contact.status = "completed"
@@ -1282,6 +1363,21 @@ def sync_attempt_for_call(
     contact = session.get(CampaignContact, attempt.contact_id)
     campaign = session.get(OutboundCampaign, attempt.campaign_id)
     now = received_at or utcnow()
+    if call.carrier_request_state == ACCOUNT_REJECTION_CONFLICT:
+        return "ambiguous"
+    if (
+        call.carrier_request_state == ACCOUNT_REJECTED
+        and attempt.status == "cancelled"
+        and attempt.call_id == call.id
+        and call.campaign_id == attempt.campaign_id
+        and call.provider_call_id
+        and call.last_carrier_event_at is not None
+        and contact is not None
+        and contact.workspace_id == call.workspace_id
+        and contact.campaign_id == attempt.campaign_id
+    ):
+        _hold_conflicting_account_rejection(session, call, attempt, contact, now)
+        return "ambiguous"
     if attempt.status in TERMINAL_ATTEMPT_STATUSES:
         if is_terminal(call.status):
             _release_call_reservation(call)
@@ -1329,7 +1425,9 @@ def sync_attempt_for_call(
             job.updated_at = now
             session.add(job)
             changed = True
-        if contact is not None:
+        if contact is not None and not (
+            contact.status == "ambiguous" and _account_rejection_held(session, contact)
+        ):
             contact.status = "dialed"
             contact.last_call_id = call.id
             contact.last_outcome = call.outcome[:80]
@@ -1634,6 +1732,66 @@ def process_job(
             session.commit()
             return {"status": "blocked", "reason": "phone_number"}
 
+        # Lock the claim before the campaign, matching the pause path. The
+        # bulk hold may not have seen a job enqueued concurrently. A refreshed
+        # campaign check at the boundary makes that job honor the pause too.
+        owned = session.exec(
+            select(CampaignDispatchJob)
+            .where(
+                CampaignDispatchJob.id == job_id,
+                CampaignDispatchJob.workspace_id == workspace_id,
+                CampaignDispatchJob.status == "claimed",
+                CampaignDispatchJob.claim_token == token,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
+        boundary_at = now or utcnow()
+        if (
+            owned is None
+            or owned.status != "claimed"
+            or owned.claim_token != token
+            or owned.lease_expires_at is None
+            or _as_utc(owned.lease_expires_at) <= _as_utc(boundary_at)
+        ):
+            return {"status": "cancelled", "reason": "claim_invalidated"}
+        job = owned
+        _lock_campaign_state(session, campaign)
+        if campaign.status == "paused":
+            _block_job(
+                session, job, reason=campaign.pause_reason or "campaign_paused",
+                now=boundary_at, error="Campaign is paused",
+            )
+            session.commit()
+            return {"status": "blocked", "reason": "campaign_not_running"}
+        if campaign.status != "running":
+            _cancel_job(
+                session, job, reason="campaign_not_running",
+                now=boundary_at, error="Campaign is not running",
+            )
+            session.commit()
+            return {"status": "cancelled", "reason": "campaign_not_running"}
+
+        # A signed receipt can invalidate a previously held contact between
+        # the initial snapshot and this transaction's request boundary.
+        session.refresh(contact, with_for_update=True)
+        if contact.status in {"completed", "dnc"}:
+            _cancel_job(
+                session, job, reason="contact_not_eligible", now=boundary_at,
+                error="Contact is already complete or on DNC",
+            )
+            session.commit()
+            return {"status": "cancelled", "reason": "contact_not_eligible"}
+        if contact.status in {"ambiguous", "dialing", "in_progress"} or _account_rejection_held(
+            session, contact,
+        ):
+            _block_job(
+                session, job, reason="contact_in_progress", now=boundary_at,
+                error="Contact has unresolved carrier evidence; reconcile before dialing",
+            )
+            session.commit()
+            return {"status": "blocked", "reason": "contact_in_progress"}
+
         last_attempt_number = (
             session.exec(
                 select(func.max(CampaignAttempt.attempt_number)).where(
@@ -1826,6 +1984,55 @@ def process_job(
                 now=current,
             )
             return {"status": status, "reason": "carrier_unavailable"}
+        except CarrierAccountRejectedError as exc:
+            failure_at = now or utcnow()
+            begin_sqlite_write(session)
+            observed = _observed_carrier_result(session, prepared.call, failure_at)
+            if observed is not None:
+                return observed
+            owned = _locked_dispatch_job(session, job_id)
+            if (
+                owned is None
+                or owned.status != "dialing"
+                or owned.claim_token != token
+                or owned.attempt_id != attempt_id
+            ):
+                # A completed or reconciled attempt belongs to the newer owner.
+                # Do not use a stale receipt to rewrite it or the campaign.
+                session.rollback()
+                return {"status": "cancelled", "reason": "claim_invalidated"}
+            pause_campaign(
+                session,
+                campaign,
+                reason=exc.reason,
+                now=failure_at,
+                commit=False,
+                running_only=True,
+            )
+            # Save the failed Call, campaign hold, and uncounted attempt
+            # together, before runtime cleanup (which commits separately).
+            mark_call_failed(session, prepared.call, "Carrier account rejected")
+            prepared.call.carrier_request_state = ACCOUNT_REJECTED
+            status = _abort_attempt(
+                session,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                contact_id=contact.id,
+                campaign_id=campaign.id,
+                error=str(exc),
+                reason=exc.reason,
+                retryable=False,
+                now=failure_at,
+                preserve_due=True,
+            )
+            if status != "blocked":
+                return {"status": status, "reason": "claim_invalidated"}
+            begin_sqlite_write(session)
+            session.refresh(prepared.call, with_for_update=True)
+            if prepared.call.carrier_request_state == ACCOUNT_REJECTED:
+                discard_prepared_call(session, prepared, outcome="Carrier account rejected")
+            session.commit()
+            return {"status": status, "reason": exc.reason}
         except CarrierRequestError as exc:
             observed = _observed_carrier_result(session, prepared.call, now or utcnow())
             if observed is not None:
@@ -1902,36 +2109,50 @@ def pause_campaign(
     now: datetime | None = None,
     block_pending: bool = True,
     commit: bool = True,
+    running_only: bool = False,
 ) -> dict[str, int]:
     """Hold pre-dial jobs in place, preserving their deadlines and history.
 
     The guarded update cannot overwrite a job that crossed the dialing boundary
     after the pause began. Explicit deletion uses cancellation instead.
+    A carrier hold never overwrites a concurrent operator or automated pause.
     """
-    current = now or utcnow()
-    with session.no_autoflush:
-        pending = session.execute(
-            update(CampaignDispatchJob)
-            .where(
-                CampaignDispatchJob.campaign_id == campaign.id,
-                CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
-            )
-            .values(
-                status="blocked" if block_pending else "cancelled",
-                claim_token=None,
-                claimed_by=None,
-                lease_expires_at=None,
-                pause_reason=reason[:40],
-                last_error="Campaign paused",
-                updated_at=current,
-            )
-        )
 
-    campaign.status = "paused"
-    campaign.pause_reason = reason[:40]
-    campaign.paused_at = current
-    campaign.updated_at = current
-    session.add(campaign)
+    current = now or utcnow()
+    if running_only:
+        begin_sqlite_write(session)
+
+    with (session.begin_nested() if running_only else nullcontext()) as guard:
+        with session.no_autoflush:
+            pending = session.execute(
+                update(CampaignDispatchJob)
+                .where(
+                    CampaignDispatchJob.workspace_id == campaign.workspace_id,
+                    CampaignDispatchJob.campaign_id == campaign.id,
+                    CampaignDispatchJob.status.in_(PENDING_JOB_STATUSES),
+                )
+                .values(
+                    status="blocked" if block_pending else "cancelled",
+                    claim_token=None,
+                    claimed_by=None,
+                    lease_expires_at=None,
+                    pause_reason=reason[:40],
+                    last_error="Campaign paused",
+                    updated_at=current,
+                )
+            )
+        if guard is not None:
+            # Pending job locks precede the campaign lock, as at the worker's
+            # dialing boundary. Roll back provisional holds if another pause won.
+            _lock_campaign_state(session, campaign)
+            if campaign.status != "running":
+                guard.rollback()
+                return {"jobs": 0}
+        campaign.status = "paused"
+        campaign.pause_reason = reason[:40]
+        campaign.paused_at = current
+        campaign.updated_at = current
+        session.add(campaign)
     if commit:
         session.commit()
     return {"jobs": pending.rowcount}
@@ -2157,11 +2378,12 @@ def reconcile_attempt(
     """
 
     current = now or utcnow()
-    if attempt.status not in {"ambiguous", "dialing"}:
+    if attempt.status not in {"ambiguous", "dialing", ACCOUNT_CONFLICT_REVIEW}:
         raise CampaignDispatchError(
-            "Only ambiguous or uncertain attempts can be reconciled",
+            "Only uncertain or carrier-review attempts can be reconciled",
             code="attempt_not_reconcilable",
         )
+    begin_sqlite_write(session)
     # Carrier callbacks lock the call before updating the attempt/job. Use the
     # same order so reconciliation cannot deadlock against an arriving callback.
     call = session.exec(
@@ -2172,7 +2394,13 @@ def reconcile_attempt(
     ).first()
     job = _locked_dispatch_job(session, attempt.job_id)
     session.refresh(attempt)
-    if attempt.status not in {"ambiguous", "dialing"}:
+    account_conflict = (
+        attempt.status == ACCOUNT_CONFLICT_REVIEW
+        and call is not None
+        and call.id == attempt.call_id
+        and call.carrier_request_state == ACCOUNT_REJECTION_CONFLICT
+    )
+    if attempt.status not in {"ambiguous", "dialing"} and not account_conflict:
         raise CampaignDispatchError(
             "Attempt was already reconciled", code="attempt_not_reconcilable"
         )
@@ -2191,6 +2419,32 @@ def reconcile_attempt(
     campaign = session.get(OutboundCampaign, attempt.campaign_id)
     if job is None or contact is None or campaign is None:
         raise CampaignDispatchError("Attempt relationships are missing", code="attempt_missing")
+
+    if account_conflict:
+        if resolution != "cancelled":
+            raise CampaignDispatchError(
+                "Signed carrier evidence exists. Review the carrier call, then cancel the hold.",
+                code=ACCOUNT_CONFLICT_REASON,
+            )
+        other_in_flight = session.exec(
+            select(CampaignDispatchJob.id)
+            .where(
+                CampaignDispatchJob.workspace_id == attempt.workspace_id,
+                CampaignDispatchJob.campaign_id == attempt.campaign_id,
+                CampaignDispatchJob.contact_id == attempt.contact_id,
+                CampaignDispatchJob.status.in_(IN_FLIGHT_JOB_STATUSES),
+                or_(
+                    CampaignDispatchJob.id != attempt.job_id,
+                    CampaignDispatchJob.attempt_id != attempt.id,
+                ),
+            )
+            .limit(1)
+        ).first()
+        if other_in_flight is not None:
+            raise CampaignDispatchError(
+                "A different attempt is in flight; wait for its carrier outcome before resolving.",
+                code="dispatch_in_progress",
+            )
 
     attempt.reconciled_at = current
     attempt.reconciled_by = actor[:64]
@@ -2261,12 +2515,13 @@ def reconcile_attempt(
         attempt.outcome = "Reconciled: cancelled"[:80]
         attempt.ended_at = current
         _release_call_reservation(call)
-        job.status = "terminal"
-        job.claim_token = None
-        job.claimed_by = None
-        job.lease_expires_at = None
-        job.updated_at = current
-        session.add(job)
+        if not account_conflict or job.attempt_id == attempt.id:
+            job.status = "terminal"
+            job.claim_token = None
+            job.claimed_by = None
+            job.lease_expires_at = None
+            job.updated_at = current
+            session.add(job)
         contact.status = "completed"
         contact.next_attempt_at = None
         contact.last_outcome = "Reconciled: cancelled"
@@ -2532,8 +2787,8 @@ def cleanup_dispatch_records(
 ) -> dict[str, int]:
     """Remove expired request records and terminal job/attempt history.
 
-    Ambiguous attempts are retained until reconciled. Calls are never deleted by
-    campaign retention; only dispatch bookkeeping is removed.
+    Unresolved attempts and their jobs stay until reconciled. Calls are never
+    deleted by campaign retention; only dispatch bookkeeping is removed.
     """
 
     current = now or utcnow()
@@ -2552,6 +2807,7 @@ def cleanup_dispatch_records(
     record_cutoff = current - timedelta(days=max(1, record_days))
     counts = {"runs": 0, "jobs": 0, "attempts": 0}
 
+    begin_sqlite_write(session)
     stale_jobs = session.exec(
         select(CampaignDispatchJob).where(
             CampaignDispatchJob.status.in_(TERMINAL_JOB_STATUSES),
@@ -2564,22 +2820,49 @@ def cleanup_dispatch_records(
                     OutboundCampaign.status == "paused",
                 ).exists(),
             ),
+            # A carrier review can remain blocked even in a running campaign.
+            ~select(CampaignAttempt.id).where(
+                CampaignAttempt.workspace_id == CampaignDispatchJob.workspace_id,
+                CampaignAttempt.job_id == CampaignDispatchJob.id,
+                CampaignAttempt.status == ACCOUNT_CONFLICT_REVIEW,
+            ).exists(),
         )
+        .order_by(CampaignDispatchJob.id)
+        .with_for_update(skip_locked=True)
     ).all()
     job_ids = [job.id for job in stale_jobs]
     if job_ids:
-        attempts = session.exec(
-            select(CampaignAttempt).where(
-                CampaignAttempt.job_id.in_(job_ids),
-                CampaignAttempt.status.in_(TERMINAL_ATTEMPT_STATUSES),
-            )
+        # Callbacks and reconciliation may already be locking a child. Never
+        # wait on that child while holding its parent or delete the parent
+        # based on a stale child state. Limit both checks to the selected tenant
+        # jobs; FK key-share conflicts with the parent locks prevent new links.
+        child_ids = session.exec(
+            select(CampaignAttempt.id, CampaignAttempt.job_id)
+            .where(CampaignAttempt.job_id.in_(job_ids))
         ).all()
+        attempts = session.exec(
+            select(CampaignAttempt)
+            .where(CampaignAttempt.job_id.in_(job_ids))
+            .order_by(CampaignAttempt.id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        ).all()
+        locked_ids = {attempt.id for attempt in attempts}
+        kept_jobs = {child.job_id for child in child_ids if child.id not in locked_ids}
+        kept_jobs.update(
+            attempt.job_id for attempt in attempts
+            if attempt.status not in TERMINAL_ATTEMPT_STATUSES
+        )
         for attempt in attempts:
-            session.delete(attempt)
-        counts["attempts"] = len(attempts)
+            if attempt.job_id not in kept_jobs:
+                session.delete(attempt)
+                counts["attempts"] += 1
+        # Explicitly delete children before their non-cascading parent FK.
+        session.flush()
         for job in stale_jobs:
-            session.delete(job)
-        counts["jobs"] = len(stale_jobs)
+            if job.id not in kept_jobs:
+                session.delete(job)
+                counts["jobs"] += 1
         session.flush()
 
     stale_runs = session.exec(

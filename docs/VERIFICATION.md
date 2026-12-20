@@ -392,3 +392,19 @@ bound. Stop the database/Redis services and repeat `check` to confirm bounded `u
 results; do not run these checks against customer data. `KNOWLEDGE-001` performs a bounded
 Celery liveness ping, so a running `knowledge-worker` (or the Compose stack) is required for
 it to report `healthy`; otherwise it reports `unavailable`.
+
+### Workflow conflict keyboard recovery (opt-in)
+
+With Playwright available, run the test against a **disposable local** backend
+and frontend database. It registers a fictional workspace and creates one workflow.
+It accepts only a literal HTTP loopback origin and blocks other browser destinations.
+
+```sh
+ONEONE_UAT_WORKFLOW_WRITE_FIXTURES=1 ONEONE_UAT_WORKFLOW_ORIGIN=http://127.0.0.1:3000 \
+  node scripts/workflow_conflict_browser.mjs
+```
+
+Set `CHROMIUM_BIN` or `PLAYWRIGHT_MODULE` if your local Playwright installation
+needs an explicit browser or module path. The script exercises two editors,
+the keyboard Cancel/Escape paths, a mocked load failure, draft preservation and
+focus after replacing the draft with the saved workflow.

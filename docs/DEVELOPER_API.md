@@ -89,6 +89,21 @@ curl -sS "${auth[@]}" -X POST "$BASE/agents/$AGENT_ID/publish" -d '{"label":"v1"
 This sequence is exercised by
 [`backend/tests/test_developer_api.py`](../backend/tests/test_developer_api.py).
 
+
+### Protect read-modify-write workflow edits
+
+`GET /agents/{agent_id}/workflow` returns the current draft `revision`. Include
+that value as `expected_revision` in the full-graph `PUT` that you build from
+the read. A successful save returns the new revision. If another editor has
+saved first, the API returns HTTP 409 with code `workflow_revision_conflict`
+and leaves the saved graph unchanged. Fetch the latest graph and reapply your
+changes before retrying; do not simply swap in the new revision and resend an
+older full graph.
+
+Existing clients may omit `expected_revision` for an unconditional replacement.
+Those writes also advance the draft revision. The revision is independent of
+the workflow schema version and is not part of a published release.
+
 ## Coding-agent prompt
 
 ```text

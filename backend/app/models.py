@@ -1819,6 +1819,7 @@ class AgentWorkflow(SQLModel, table=True):
     workspace_id: str = Field(foreign_key="workspaces.id", max_length=64, index=True)
     agent_id: str = Field(foreign_key="agents.id", max_length=64, index=True)
     schema_version: int = Field(default=1, ge=1, le=2)
+    revision: int = Field(default=1, sa_column_kwargs={"server_default": "1"})
     nodes: list[dict[str, Any]] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False)
     )

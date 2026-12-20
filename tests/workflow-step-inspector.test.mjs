@@ -160,3 +160,62 @@ test("failed save retries the current graph instead of calling load", async () =
   assert.deepEqual(retried.workflow.nodes, ["still here"]);
   assert.equal(editor.getSnapshot().error, null);
 });
+
+test("a conflicting save retains nodes, edges and baseline revision and blocks a blind retry", async () => {
+  const editor = createWorkflowEditor();
+  const original = { revision: 1, nodes: ["original"], edges: ["old edge"] };
+  await editor.load(async () => original);
+  editor.edit((draft) => ({ ...draft, nodes: ["my edit"], edges: ["my edge"] }));
+  const local = editor.getSnapshot().workflow;
+  const cause = new Error("Newer revision");
+  const failure = await editor.save(async () => { throw cause; }, (error) => error === cause);
+  assert.deepEqual(failure, { kind: "conflict", message: "Newer revision" });
+  assert.equal(editor.getSnapshot().workflow, local);
+  assert.equal(editor.getSnapshot().dirty, true);
+  assert.equal(editor.getSnapshot().saving, false);
+  assert.equal(editor.getSnapshot().error.kind, "conflict");
+  const ignored = await editor.save(async () => assert.fail("must not send a stale retry"));
+  assert.equal(ignored.kind, "ignored");
+  await editor.load(async () => assert.fail("soft navigation must not erase a conflicted draft"));
+  assert.equal(editor.getSnapshot().workflow, local);
+});
+
+test("discarding requires a successful read and cannot remove edits made while waiting", async () => {
+  const editor = createWorkflowEditor();
+  await editor.load(async () => ({ revision: 1, nodes: [], edges: [] }));
+  editor.edit((draft) => ({ ...draft, nodes: ["mine"] }));
+  await editor.save(async () => { throw new Error("conflict"); }, () => true);
+  await assert.rejects(() => editor.discardConflict(async () => { throw new Error("offline"); }));
+  assert.deepEqual(editor.getSnapshot().workflow.nodes, ["mine"]);
+  let accept;
+  const pending = editor.discardConflict(() => new Promise((resolve) => { accept = resolve; }));
+  editor.edit((draft) => ({ ...draft, nodes: ["newer edit"] }));
+  const latest = { revision: 2, nodes: ["saved remote"], edges: [] };
+  accept(latest);
+  assert.equal(await pending, false);
+  assert.deepEqual(editor.getSnapshot().workflow.nodes, ["newer edit"]);
+  assert.equal(await editor.discardConflict(async () => latest), true);
+  assert.deepEqual(editor.getSnapshot().workflow, latest);
+  assert.equal(editor.getSnapshot().dirty, false);
+  assert.equal(editor.getSnapshot().error, null);
+});
+
+test("new local edits after an earlier accepted save use its new server revision", async () => {
+  const editor = createWorkflowEditor();
+  await editor.load(async () => ({ revision: 4, nodes: ["baseline"], edges: [] }));
+  editor.edit((draft) => ({ ...draft, nodes: ["first edit"] }));
+  let accept;
+  const save = editor.save((sent) => {
+    assert.equal(sent.revision, 4);
+    return new Promise((resolve) => { accept = resolve; });
+  });
+  editor.edit((draft) => ({ ...draft, nodes: ["another edit"] }));
+  accept({ revision: 5, nodes: ["first edit"], edges: [] });
+  assert.equal((await save).kind, "edited");
+  await editor.save(async (sent) => {
+    assert.equal(sent.revision, 5);
+    assert.deepEqual(sent.nodes, ["another edit"]);
+    return { ...sent, revision: 6 };
+  });
+  assert.equal(editor.getSnapshot().workflow.revision, 6);
+});

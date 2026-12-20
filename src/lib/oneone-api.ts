@@ -987,6 +987,7 @@ interface ApiWorkflow {
   id: string;
   agent_id: string;
   schema_version: number;
+  revision: number;
   nodes: Array<Record<string, unknown>>;
   edges: Array<Record<string, unknown>>;
   validation_issues: ApiWorkflowValidationIssue[];
@@ -3564,6 +3565,7 @@ export interface Workflow {
   id: string;
   agentId: string;
   schemaVersion: number;
+  revision: number;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   validationIssues: WorkflowValidationIssue[];
@@ -3576,6 +3578,7 @@ function mapWorkflow(workflow: ApiWorkflow): Workflow {
     id: workflow.id,
     agentId: workflow.agent_id,
     schemaVersion: workflow.schema_version,
+    revision: workflow.revision,
     nodes: workflow.nodes.map(mapWorkflowNode),
     edges: workflow.edges.map(mapWorkflowEdge),
     validationIssues: (workflow.validation_issues ?? []).map(mapWorkflowValidationIssue),
@@ -3594,12 +3597,16 @@ export async function getAgentWorkflow(agentId: string): Promise<Workflow> {
 export async function updateAgentWorkflow(
   agentId: string,
   nodes: WorkflowNode[],
-  edges: WorkflowEdge[]
+  edges: WorkflowEdge[],
+  expectedRevision: number,
 ): Promise<Workflow> {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+    throw new ApiError("The workflow revision is unavailable. Update the API before saving.", 412);
+  }
   const data = await apiSend<ApiWorkflow>(
     `/agents/${encodeURIComponent(agentId)}/workflow`,
     "PUT",
-    { schema_version: 2, nodes, edges }
+    { schema_version: 2, nodes, edges, expected_revision: expectedRevision }
   );
   return mapWorkflow(data);
 }

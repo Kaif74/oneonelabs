@@ -65,6 +65,22 @@ Create an API key from **Settings → Developers → API keys** and follow the
 [developer quickstart](docs/DEVELOPER_API.md). The installed schema is served at
 `/api/v1/openapi.json` and coding-agent instructions are at `/llms.txt`.
 
+If a previously auto-created local SQLite file needs a schema update, stop
+the local backend. Preview the supported additive changes, then create a
+separate upgraded database with a new filename:
+
+```powershell
+cd backend
+uv run python -m app.sqlite_local_upgrade --source oneone-dev.db --preview
+uv run python -m app.sqlite_local_upgrade --source oneone-dev.db --output oneone-dev-updated.db
+$env:ONEONE_DATABASE_URL = 'sqlite:///./oneone-dev-updated.db'
+```
+
+Validate the copy and keep the original available for rollback. The command
+neither replaces the source nor stamps a migration history; it refuses
+unrecognized schemas and databases with an Alembic history. For a database
+managed by Alembic, use the normal backup and migration process.
+
 Use Compose for the full stack with PostgreSQL/pgvector, Redis, Caddy and dedicated
 workers for voice, knowledge, campaigns and recordings.
 

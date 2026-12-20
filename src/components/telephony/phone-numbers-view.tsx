@@ -24,6 +24,7 @@ import type {
   PhoneNumber,
   TelephonyCarrier,
   TelephonyStats,
+  TwilioVoiceStartupState,
 } from "@/lib/types";
 import { PageShell } from "@/components/common/page-shell";
 import { PageHeader } from "@/components/common/page-header";
@@ -89,6 +90,13 @@ const carrierMeta: Record<
     icon: Radio,
     tone: "bg-[#eef3ff] text-[#2d5bb8]",
   },
+};
+
+const voiceStartupLabel: Record<TwilioVoiceStartupState, string> = {
+  unobserved: "AI startup not observed",
+  not_answered: "Carrier did not connect",
+  answered: "Carrier answered · AI readiness not recorded",
+  agent_ready: "Carrier answered · AI engine ready",
 };
 
 const callStatusVariant: Record<
@@ -604,6 +612,11 @@ export function PhoneNumbersView({
                   <td className="px-3 py-3">
                     <div className="max-w-[220px]">
                       <div className="text-[11px]">{call.outcome}</div>
+                      {call.voiceStartup && (
+                        <div className="text-[10px] text-muted-foreground">
+                          {voiceStartupLabel[call.voiceStartup]}
+                        </div>
+                      )}
                       <div
                         className="truncate text-[9px] text-subtle-foreground"
                         title={call.summary}

@@ -406,6 +406,7 @@ interface ApiCall {
   summary: string;
   recording_url: string;
   conversation_id: string | null;
+  voice_startup?: { state: string } | null;
   started_at: string;
 }
 
@@ -1272,6 +1273,10 @@ function mapCall(call: ApiCall): PhoneCall {
     summary: call.summary,
     recordingUrl: call.recording_url,
     conversationId: call.conversation_id,
+    voiceStartup: call.voice_startup
+      ? oneOf(["unobserved", "not_answered", "answered", "agent_ready"] as const,
+          call.voice_startup.state, "unobserved")
+      : undefined,
     startedAt: ensureUtc(call.started_at),
   };
 }

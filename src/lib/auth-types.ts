@@ -28,6 +28,11 @@ export function canManageWorkspaceCredentials(session?: Pick<AuthSession, "authM
   return session?.authMode === "session" && (session.role === "owner" || session.role === "admin");
 }
 
+// Content editing is available to interactive workspace editors (member), admins, and owners.
+export function canEditWorkspaceContent(session?: Pick<AuthSession, "authMode" | "role"> | null): boolean {
+  return session?.authMode === "session" && ["owner", "admin", "member"].includes(session.role);
+}
+
 export interface WorkspaceSettings {
   id: string;
   name: string;

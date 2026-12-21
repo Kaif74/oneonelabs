@@ -885,6 +885,7 @@ function NewCampaignDialog({
     file?: File | null
   ) => Promise<Campaign | null>;
 }) {
+  const campaignNameId = React.useId();
   const [name, setName] = React.useState("");
   const [agentId, setAgentId] = React.useState("");
   const [file, setFile] = React.useState<File | null>(null);
@@ -961,8 +962,9 @@ function NewCampaignDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
-          <Field label="Campaign name">
+          <Field label="Campaign name" htmlFor={campaignNameId}>
             <Input
+              id={campaignNameId}
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="November renewal reminders"
@@ -1715,6 +1717,7 @@ function DncDialog({
   onOpenChange: (open: boolean) => void;
   onChanged: () => Promise<void>;
 }) {
+  const dncPhoneId = React.useId();
   const [entries, setEntries] = React.useState<DncEntry[]>([]);
   const [phone, setPhone] = React.useState("");
   const [reason, setReason] = React.useState("Requested removal");
@@ -1779,8 +1782,9 @@ function DncDialog({
         <DialogBody className="space-y-3">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
             <div className="flex-1">
-              <Field label="Phone number">
+              <Field label="Phone number" htmlFor={dncPhoneId}>
                 <Input
+                  id={dncPhoneId}
                   value={phone}
                   onChange={(event) => setPhone(event.target.value)}
                   placeholder="+1 (415) 555-0100"

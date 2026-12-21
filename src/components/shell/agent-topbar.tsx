@@ -27,7 +27,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { AgentSidebarContent } from "./sidebars";
 import { UserMenu } from "./user-menu";
 import { useAgentPreview } from "@/components/agents/agent-preview";
@@ -37,10 +37,23 @@ import { duplicateAgent, updateAgent } from "@/lib/oneone-api";
 export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSession }) {
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const mobileNavigationTrigger = React.useRef<HTMLButtonElement>(null);
+  const agentHeading = React.useRef<HTMLHeadingElement>(null);
   const [busy, setBusy] = React.useState(false);
   const publishing = useAgentPublishing(agent.id);
   const controlsBusy = busy || publishing;
   const { openPreview } = useAgentPreview();
+
+  function restoreMobileNavigationFocus(event: Event) {
+    event.preventDefault();
+    if (document.activeElement?.closest('[role="dialog"], [role="alertdialog"]')) return;
+    const trigger = mobileNavigationTrigger.current;
+    if (trigger?.isConnected) {
+      trigger.focus({ preventScroll: true });
+      if (document.activeElement === trigger) return;
+    }
+    agentHeading.current?.focus({ preventScroll: true });
+  }
 
   function copyId() {
     void navigator.clipboard
@@ -130,15 +143,22 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
     <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border bg-background/90 px-4 backdrop-blur-md lg:px-5">
       <div className="flex min-w-0 items-center gap-2.5">
         <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-          <button
-            type="button"
-            onClick={() => setMobileOpen(true)}
-            className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong lg:hidden"
-            aria-label="Open agent navigation"
+          <SheetTrigger asChild>
+            <button
+              type="button"
+              ref={mobileNavigationTrigger}
+              className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-strong lg:hidden"
+              aria-label="Open agent navigation"
+            >
+              <Menu className="size-4" />
+            </button>
+          </SheetTrigger>
+          <SheetContent
+            side="left"
+            className="max-w-[280px] p-0"
+            hideClose
+            onCloseAutoFocus={restoreMobileNavigationFocus}
           >
-            <Menu className="size-4" />
-          </button>
-          <SheetContent side="left" className="max-w-[280px] p-0" hideClose>
             <SheetTitle className="sr-only">Agent navigation</SheetTitle>
             <AgentSidebarContent
               agentId={agent.id}
@@ -155,7 +175,9 @@ export function AgentTopbar({ agent, session }: { agent: Agent; session: AuthSes
           status={agent.status}
           className="hidden sm:inline-grid"
         />
-        <span className="truncate text-[13px] font-medium">{agent.name}</span>
+        <h2 ref={agentHeading} tabIndex={-1} className="truncate text-[13px] font-medium">
+          {agent.name}
+        </h2>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button

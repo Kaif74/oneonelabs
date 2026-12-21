@@ -42,6 +42,8 @@ export interface NavSection {
   items: NavItem[];
 }
 
+export const workspaceUsersNavItem: NavItem = { label: "Users", href: "/users", icon: Users };
+
 const workspaceBaseNav: NavSection[] = [
   {
     items: [
@@ -67,7 +69,7 @@ const workspaceBaseNav: NavSection[] = [
     label: "Monitor",
     items: [
       { label: "Conversations", href: "/conversations", icon: MessageSquare },
-      { label: "Users", href: "/users", icon: Users },
+      workspaceUsersNavItem,
       { label: "Tests", href: "/tests", icon: FlaskConical },
     ],
   },

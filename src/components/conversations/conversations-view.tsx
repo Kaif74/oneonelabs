@@ -540,7 +540,7 @@ export function ConversationsView({
           </div>
 
           {selected ? (
-            <div className="flex min-h-[520px] flex-col">
+            <Tabs value={tab} onValueChange={setTab} className="flex min-h-[520px] flex-col">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 py-3">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <span className="grid size-9 shrink-0 place-items-center rounded-full bg-surface-strong text-[11px] font-semibold text-muted-foreground">
@@ -587,133 +587,129 @@ export function ConversationsView({
               </div>
 
               <div className="flex items-center justify-between border-b border-border px-4">
-                <Tabs value={tab} onValueChange={setTab}>
-                  <TabsList className="h-9 border-0 bg-transparent p-0">
-                    {[
-                      { value: "transcript", label: "Transcript" },
-                      { value: "analysis", label: "Analysis" },
-                      { value: "metadata", label: "Metadata" },
-                    ].map((item) => (
-                      <TabsTrigger
-                        key={item.value}
-                        value={item.value}
-                        className="h-9 rounded-none border-b-2 border-transparent px-3 text-[11px] data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none"
-                      >
-                        {item.label}
-                      </TabsTrigger>
-                    ))}
-                  </TabsList>
-                </Tabs>
+                <TabsList aria-label="Conversation details" className="h-9 border-0 bg-transparent p-0">
+                  {[
+                    { value: "transcript", label: "Transcript" },
+                    { value: "analysis", label: "Analysis" },
+                    { value: "metadata", label: "Metadata" },
+                  ].map((item) => (
+                    <TabsTrigger
+                      key={item.value}
+                      value={item.value}
+                      className="h-9 rounded-none border-b-2 border-transparent px-3 text-[11px] data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none"
+                    >
+                      {item.label}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
                 <span className="font-mono text-[9px] text-subtle-foreground">
                   Score {selected.score}/100
                 </span>
               </div>
 
               <div className="flex-1 overflow-y-auto px-4 py-4 lg:max-h-[calc(100dvh-24rem)]">
-                <Tabs value={tab} onValueChange={setTab}>
-                  <TabsContent value="transcript" className="mt-0">
-                    <div className="mb-4 rounded-lg border border-border bg-surface-subtle px-3 py-2.5">
-                      <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-subtle-foreground">
-                        <Star className="size-3" /> Summary
-                      </div>
-                      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                        {selected.summary}
-                      </p>
-                      <div className="mt-2 flex flex-wrap gap-1">
-                        {selected.tags.map((tag) => (
-                          <Badge key={tag} variant="outline">
-                            {tag}
-                          </Badge>
-                        ))}
-                      </div>
+                <TabsContent value="transcript" className="mt-0">
+                  <div className="mb-4 rounded-lg border border-border bg-surface-subtle px-3 py-2.5">
+                    <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-subtle-foreground">
+                      <Star className="size-3" /> Summary
                     </div>
-                    <div className="space-y-4">
-                      {transcript === undefined ? (
-                        currentReply?.state === "error" ? (
-                          <div className="space-y-2 text-[11px] text-muted-foreground">
-                            <p role="alert">Couldn’t load this transcript.</p>
-                            <Button variant="secondary" size="xs" onClick={retryTranscript}>
-                              Retry transcript
-                            </Button>
-                          </div>
-                        ) : (
-                          <p role="status" className="text-[11px] text-muted-foreground">Loading transcript…</p>
-                        )
-                      ) : transcript.length === 0 ? (
-                        <p className="text-[11px] text-muted-foreground">No transcript was recorded.</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                      {selected.summary}
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {selected.tags.map((tag) => (
+                        <Badge key={tag} variant="outline">
+                          {tag}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-4">
+                    {transcript === undefined ? (
+                      currentReply?.state === "error" ? (
+                        <div className="space-y-2 text-[11px] text-muted-foreground">
+                          <p role="alert">Couldn’t load this transcript.</p>
+                          <Button variant="secondary" size="xs" onClick={retryTranscript}>
+                            Retry transcript
+                          </Button>
+                        </div>
                       ) : (
-                        transcript.map((item) => (
-                          <TranscriptLine key={item.id} item={item} agent={selected} />
-                        ))
-                      )}
-                    </div>
-                  </TabsContent>
+                        <p role="status" className="text-[11px] text-muted-foreground">Loading transcript…</p>
+                      )
+                    ) : transcript.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground">No transcript was recorded.</p>
+                    ) : (
+                      transcript.map((item) => (
+                        <TranscriptLine key={item.id} item={item} agent={selected} />
+                      ))
+                    )}
+                  </div>
+                </TabsContent>
 
-                  <TabsContent value="analysis" className="mt-0 space-y-4">
-                    <div className="grid gap-3 sm:grid-cols-3">
-                      {[
-                        { label: "Task completion", value: selected.evaluation.taskCompletion },
-                        { label: "Tone", value: selected.evaluation.tone },
-                        { label: "Accuracy", value: selected.evaluation.accuracy },
-                      ].map((score) => (
-                        <div
-                          key={score.label}
-                          className="rounded-lg border border-border bg-surface-subtle p-3"
-                        >
-                          <div className="text-[10px] text-muted-foreground">{score.label}</div>
-                          <div className="mt-1 text-xl font-semibold tracking-[-0.03em]">
-                            {score.value}%
-                          </div>
-                          <div className="mt-2 h-1 overflow-hidden rounded-full bg-surface-strong">
-                            <div
-                              className="h-full rounded-full bg-foreground"
-                              style={{ width: `${score.value}%` }}
-                            />
-                          </div>
+                <TabsContent value="analysis" className="mt-0 space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    {[
+                      { label: "Task completion", value: selected.evaluation.taskCompletion },
+                      { label: "Tone", value: selected.evaluation.tone },
+                      { label: "Accuracy", value: selected.evaluation.accuracy },
+                    ].map((score) => (
+                      <div
+                        key={score.label}
+                        className="rounded-lg border border-border bg-surface-subtle p-3"
+                      >
+                        <div className="text-[10px] text-muted-foreground">{score.label}</div>
+                        <div className="mt-1 text-xl font-semibold tracking-[-0.03em]">
+                          {score.value}%
                         </div>
-                      ))}
-                    </div>
-                    <div className="rounded-lg border border-border p-4">
-                      <h3 className="text-xs font-semibold">Outcome</h3>
-                      <div className="mt-2 flex flex-wrap gap-2">
-                        <Badge variant={outcomeVariant[selected.outcome] ?? "neutral"}>
-                          {selected.outcome}
-                        </Badge>
-                        <Badge variant={selected.sentiment === "positive" ? "success" : selected.sentiment === "negative" ? "danger" : "neutral"}>
-                          {selected.sentiment} sentiment
-                        </Badge>
-                        <Badge variant="outline">score {selected.score}/100</Badge>
+                        <div className="mt-2 h-1 overflow-hidden rounded-full bg-surface-strong">
+                          <div
+                            className="h-full rounded-full bg-foreground"
+                            style={{ width: `${score.value}%` }}
+                          />
+                        </div>
                       </div>
-                      <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-                        Evaluation scores are produced by the analysis module from the conversation
-                        outcome, tone, and task completion signals.
-                      </p>
+                    ))}
+                  </div>
+                  <div className="rounded-lg border border-border p-4">
+                    <h3 className="text-xs font-semibold">Outcome</h3>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Badge variant={outcomeVariant[selected.outcome] ?? "neutral"}>
+                        {selected.outcome}
+                      </Badge>
+                      <Badge variant={selected.sentiment === "positive" ? "success" : selected.sentiment === "negative" ? "danger" : "neutral"}>
+                        {selected.sentiment} sentiment
+                      </Badge>
+                      <Badge variant="outline">score {selected.score}/100</Badge>
                     </div>
-                  </TabsContent>
+                    <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
+                      Evaluation scores are produced by the analysis module from the conversation
+                      outcome, tone, and task completion signals.
+                    </p>
+                  </div>
+                </TabsContent>
 
-                  <TabsContent value="metadata" className="mt-0">
-                    <div className="divide-y divide-border rounded-lg border border-border">
-                      {[
-                        ["Conversation ID", selected.id],
-                        ["Agent", selected.agentName],
-                        ["Channel", selected.channel],
-                        ["Started", selected.startedAt],
-                        ["Duration", formatDuration(selected.durationSec)],
-                        ["Cost", formatCurrency(selected.cost)],
-                        ["LLM cost", formatCurrency(selected.llmCost)],
-                        ["Sentiment", selected.sentiment],
-                        ["Evaluation", `${selected.score}/100`],
-                      ].map(([label, value]) => (
-                        <div key={label} className="flex items-center justify-between gap-4 px-3 py-2">
-                          <span className="text-[10px] text-muted-foreground">{label}</span>
-                          <span className="font-mono text-[10px] text-foreground">{value}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </TabsContent>
-                </Tabs>
+                <TabsContent value="metadata" className="mt-0">
+                  <div className="divide-y divide-border rounded-lg border border-border">
+                    {[
+                      ["Conversation ID", selected.id],
+                      ["Agent", selected.agentName],
+                      ["Channel", selected.channel],
+                      ["Started", selected.startedAt],
+                      ["Duration", formatDuration(selected.durationSec)],
+                      ["Cost", formatCurrency(selected.cost)],
+                      ["LLM cost", formatCurrency(selected.llmCost)],
+                      ["Sentiment", selected.sentiment],
+                      ["Evaluation", `${selected.score}/100`],
+                    ].map(([label, value]) => (
+                      <div key={label} className="flex items-center justify-between gap-4 px-3 py-2">
+                        <span className="text-[10px] text-muted-foreground">{label}</span>
+                        <span className="font-mono text-[10px] text-foreground">{value}</span>
+                      </div>
+                    ))}
+                  </div>
+                </TabsContent>
               </div>
-            </div>
+            </Tabs>
           ) : (
             <div className="grid min-h-[520px] place-items-center p-8">
               <div className="text-center">

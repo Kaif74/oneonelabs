@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   ArrowRight,
   AudioLines,
@@ -23,6 +23,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { AgentAvatar } from "@/components/common/agent-avatar";
+import { protectedReturnTo } from "@/lib/auth-navigation";
+import { workspaceUsersNavItem } from "@/lib/nav";
 import { listAgents } from "@/lib/oneone-api";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
@@ -35,7 +37,10 @@ interface CommandItem {
   icon: React.ReactNode;
   keywords?: string;
   shortcut?: string;
+  workspaceOnly?: boolean;
 }
+
+const WorkspaceUsersIcon = workspaceUsersNavItem.icon;
 
 const baseItems: CommandItem[] = [
   {
@@ -58,6 +63,14 @@ const baseItems: CommandItem[] = [
     group: "Navigate",
     href: "/conversations",
     icon: <MessageSquare className="size-3.5" />,
+  },
+  {
+    id: "users",
+    label: workspaceUsersNavItem.label,
+    group: "Navigate",
+    href: workspaceUsersNavItem.href,
+    icon: <WorkspaceUsersIcon className="size-3.5" />,
+    workspaceOnly: true,
   },
   {
     id: "knowledge",
@@ -144,6 +157,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
   const [selected, setSelected] = React.useState(0);
   const [agents, setAgents] = React.useState<Awaited<ReturnType<typeof listAgents>>>([]);
   const router = useRouter();
+  const onWorkspaceRoute = protectedReturnTo(usePathname()) !== null;
 
   React.useEffect(() => {
     let cancelled = false;
@@ -186,7 +200,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
 
   const items = React.useMemo<CommandItem[]>(() => {
     return [
-      ...baseItems,
+      ...baseItems.filter((item) => !item.workspaceOnly || onWorkspaceRoute),
       ...agents.map((agent) => ({
         id: `agent-${agent.id}`,
         label: agent.name,
@@ -196,7 +210,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
         keywords: agent.description,
       })),
     ];
-  }, [agents]);
+  }, [agents, onWorkspaceRoute]);
 
   const filtered = React.useMemo(() => {
     const normalized = query.trim().toLowerCase();

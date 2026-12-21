@@ -2,7 +2,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import load_only
 from sqlmodel import Session, col, select
 
@@ -325,13 +325,20 @@ def _summary(
         session.exec(select(Agent).where(Agent.status == "active")).all()
     )
     tests_statement = select(AgentTest)
-    tool_calls_statement = select(ToolCall).where(
+    # These cards need counts, not tool payloads or full historical calls.
+    tool_calls_statement = select(
+        func.count(),
+        func.count(case((ToolCall.status == "error", 1))),
+    ).select_from(ToolCall).where(
         ToolCall.created_at >= _day_start(window.current_start),
         ToolCall.created_at < _day_start(window.end),
     )
     channels_statement = select(ChannelDeployment)
     campaigns_statement = select(OutboundCampaign)
-    campaign_calls_statement = select(Call).where(
+    campaign_calls_statement = select(
+        func.count(case((Call.status == "completed", 1))),
+        func.count(case((col(Call.outcome).in_(sorted(MEETING_OUTCOMES)), 1))),
+    ).select_from(Call).where(
         Call.summary.like(f"{CAMPAIGN_SUMMARY_PREFIX}%")  # type: ignore[attr-defined]
     )
     tools_statement = select(Tool)
@@ -348,11 +355,10 @@ def _summary(
             Call.agent_id == agent_id
         )
     tests = session.exec(tests_statement).all()
-    tool_calls = session.exec(tool_calls_statement).all()
-    tool_errors = sum(1 for call in tool_calls if call.status == "error")
+    tool_call_count, tool_errors = session.exec(tool_calls_statement).one()
     channels = session.exec(channels_statement).all()
     campaigns = session.exec(campaigns_statement).all()
-    campaign_calls = session.exec(campaign_calls_statement).all()
+    campaign_reached, campaign_meetings = session.exec(campaign_calls_statement).one()
     tools = session.exec(tools_statement).all()
     if agent_id:
         tools = [tool for tool in tools if agent_id in tool.agent_ids]
@@ -402,7 +408,7 @@ def _summary(
         test_pass_rate=avg_pass_rate,
         tools=len(tools),
         tool_error_rate=(
-            round(tool_errors / len(tool_calls) * 100, 1) if tool_calls else 0
+            round(tool_errors / tool_call_count * 100, 1) if tool_call_count else 0
         ),
         channels=len(channels),
         channel_conversations_24h=sum(
@@ -411,12 +417,8 @@ def _summary(
         campaigns_active=sum(
             1 for campaign in campaigns if campaign.status == "running"
         ),
-        campaign_reached=sum(
-            1 for call in campaign_calls if call.status == "completed"
-        ),
-        campaign_meetings=sum(
-            1 for call in campaign_calls if call.outcome in MEETING_OUTCOMES
-        ),
+        campaign_reached=campaign_reached,
+        campaign_meetings=campaign_meetings,
     )
 
 

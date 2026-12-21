@@ -42,6 +42,7 @@ from app.models import (
     WebhookDelivery,
     WebhookDeliveryAttempt,
     WebhookDeliveryJob,
+    Workspace,
     WorkspacePurgeMarker,
     utcnow,
 )
@@ -56,10 +57,17 @@ PURGE_SCOPES = ("conversations", "end_users", "campaigns", "knowledge", "all")
 
 
 class PurgeRequest(BaseModel):
-    """Explicit, destructive request. ``confirmation`` must match the workspace."""
+    """An explicit confirmation for the authenticated workspace's selected data scope."""
 
-    confirmation: str = Field(min_length=1, max_length=240)
+    confirmation: str = Field(
+        min_length=1, max_length=240,
+        description="Exact purge_confirmation_phrase returned by GET /data/retention.",
+    )
     scope: str = Field(min_length=1, max_length=32)
+    workspace_id: str | None = Field(
+        default=None, min_length=1, max_length=64,
+        description="Optional expected workspace ID; does not select or authorize a workspace.",
+    )
 
 
 class PurgeResponse(BaseModel):
@@ -74,6 +82,7 @@ class PurgeResponse(BaseModel):
 class RetentionRead(BaseModel):
     workspace_id: str
     workspace_name: str
+    purge_confirmation_phrase: str
     retention_days: int
     recording_enabled: bool
     recording_consent_mode: str
@@ -553,6 +562,13 @@ def _purge_all(
     return deleted, unlinked
 
 
+def _purge_confirmation_phrase(workspace: Workspace) -> str:
+    # A single-line phrase is typeable even for older names containing newlines
+    # or surrounding whitespace. The browser renders the server's exact string.
+    label = " ".join(workspace.name.split()) or workspace.slug
+    return f"PURGE {label}"
+
+
 @router.post("/purge", response_model=PurgeResponse)
 def purge_workspace_data(
     payload: PurgeRequest,
@@ -566,15 +582,17 @@ def purge_workspace_data(
             detail=f"Unknown purge scope '{payload.scope}'. Allowed: {', '.join(PURGE_SCOPES)}",
         )
 
-    workspace_name = principal.workspace.name.strip()
-    expected = {workspace_name.lower(), f"purge {workspace_name}".lower()}
-    if payload.confirmation.strip().lower() not in expected:
+    workspace = principal.workspace
+    if payload.workspace_id is not None and payload.workspace_id != workspace.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Active workspace changed. Reopen the purge dialog in the intended workspace.",
+        )
+    expected = _purge_confirmation_phrase(workspace)
+    if payload.confirmation != expected:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "Confirmation phrase does not match this workspace. Type the workspace "
-                f"name or 'PURGE {workspace_name}'."
-            ),
+            detail=f'Confirmation phrase does not match this workspace. Type "{expected}" exactly.',
         )
 
     if scope == "conversations":
@@ -615,10 +633,11 @@ def purge_workspace_data(
     )
 
 
-def _retention_read(workspace: Any) -> RetentionRead:
+def _retention_read(workspace: Workspace) -> RetentionRead:
     return RetentionRead(
         workspace_id=workspace.id,
         workspace_name=workspace.name,
+        purge_confirmation_phrase=_purge_confirmation_phrase(workspace),
         retention_days=workspace.retention_days,
         recording_enabled=workspace.recording_enabled,
         recording_consent_mode=workspace.recording_consent_mode,

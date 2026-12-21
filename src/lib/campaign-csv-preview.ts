@@ -29,6 +29,7 @@ export interface CampaignCsvPreview {
   legacy_import_matches_mapping: boolean;
   sample_issues: { record: number; code: CampaignCsvIssue }[];
   omitted_issues: number;
+  review_receipt?: string;
 }
 
 export interface CampaignCsvMapping {

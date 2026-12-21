@@ -10,6 +10,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 interface ApiRetention {
   workspace_id: string;
   workspace_name: string;
+  purge_confirmation_phrase?: string;
   retention_days: number;
   recording_enabled: boolean;
   recording_consent_mode: string;
@@ -27,10 +28,15 @@ interface ApiPurgeResult {
   purged_at: string;
 }
 
-function mapRetention(retention: ApiRetention): DataRetention {
+export interface DataRetentionWithPurgeConfirmation extends DataRetention {
+  purgeConfirmationPhrase: string | null;
+}
+
+function mapRetention(retention: ApiRetention): DataRetentionWithPurgeConfirmation {
   return {
     workspaceId: retention.workspace_id,
     workspaceName: retention.workspace_name,
+    purgeConfirmationPhrase: retention.purge_confirmation_phrase || null,
     retentionDays: retention.retention_days,
     recordingEnabled: retention.recording_enabled,
     recordingConsentMode: retention.recording_consent_mode,
@@ -84,7 +90,7 @@ async function dataRequest<T>(
   }
 }
 
-export async function getDataRetention(): Promise<DataRetention> {
+export async function getDataRetention(): Promise<DataRetentionWithPurgeConfirmation> {
   return mapRetention(await dataRequest<ApiRetention>("/data/retention"));
 }
 
@@ -98,7 +104,7 @@ export interface RetentionPatch {
 
 export async function updateDataRetention(
   patch: RetentionPatch | number
-): Promise<DataRetention> {
+): Promise<DataRetentionWithPurgeConfirmation> {
   const body: Record<string, unknown> = {};
   const normalized = typeof patch === "number" ? { retentionDays: patch } : patch;
   if (normalized.retentionDays !== undefined) {
@@ -125,13 +131,18 @@ export async function updateDataRetention(
 }
 
 export async function purgeWorkspaceData(input: {
+  workspaceId: string;
   confirmation: string;
   scope: DataPurgeScope;
 }): Promise<DataPurgeResult> {
   return mapPurgeResult(
     await dataRequest<ApiPurgeResult>("/data/purge", {
       method: "POST",
-      body: { confirmation: input.confirmation, scope: input.scope },
+      body: {
+        workspace_id: input.workspaceId,
+        confirmation: input.confirmation,
+        scope: input.scope,
+      },
     })
   );
 }

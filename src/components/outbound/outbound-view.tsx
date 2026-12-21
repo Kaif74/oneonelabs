@@ -82,6 +82,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  createCampaignPlanLabel,
+  getCampaignPlanningTimeZone,
+  tomorrowCampaignPlan,
+} from "@/lib/campaign-planning";
 import { cn } from "@/lib/utils";
 import { CampaignCsvPreflight } from "@/components/outbound/campaign-csv-preflight";
 
@@ -91,16 +96,10 @@ const statusMeta: Record<
 > = {
   running: { label: "Running", variant: "success" },
   paused: { label: "Paused", variant: "warning" },
-  scheduled: { label: "Scheduled", variant: "info" },
+  scheduled: { label: "Planned", variant: "info" },
   completed: { label: "Completed", variant: "neutral" },
   draft: { label: "Draft", variant: "warning" },
 };
-
-const dateFormatter = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  timeZone: "UTC",
-});
 
 function requestKey(prefix: string): string {
   const random =
@@ -108,20 +107,6 @@ function requestKey(prefix: string): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return `${prefix}-${random}`;
-}
-
-function dateLabel(iso: string | null): string {
-  if (!iso) return "Not scheduled";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "Not scheduled";
-  return dateFormatter.format(date);
-}
-
-function startLabel(campaign: Campaign): string {
-  if (campaign.status === "draft") return "Draft · not scheduled";
-  if (!campaign.startDate) return "Not scheduled";
-  if (campaign.status === "scheduled") return `Starts ${dateLabel(campaign.startDate)}`;
-  return `Started ${dateLabel(campaign.startDate)}`;
 }
 
 function hourLabel(hour: number): string {
@@ -195,6 +180,11 @@ export function OutboundView({
     campaigns.find((campaign) => campaign.status === "scheduled") ??
     campaigns[0];
   const consented = campaigns.filter((campaign) => campaign.consentConfirmed).length;
+  const workspaceTimeZone = React.useMemo(
+    () => getCampaignPlanningTimeZone(summary.workspaceTimezone),
+    [summary.workspaceTimezone]
+  );
+  const planLabel = React.useMemo(() => createCampaignPlanLabel(workspaceTimeZone), [workspaceTimeZone]);
 
   function replaceCampaign(updated: Campaign) {
     setCampaigns((current) =>
@@ -304,7 +294,7 @@ export function OutboundView({
       await refreshStats();
       setTab("all");
       toast.success("Campaign duplicated", {
-        description: `${copy.name} is a draft with a fresh audience.`,
+        description: `${copy.name} is a draft. No contacts or consent records were copied.`,
       });
     } catch (cause) {
       toast.error("Campaign could not be duplicated", {
@@ -410,7 +400,7 @@ export function OutboundView({
           {
             label: "Active campaigns",
             value: summary.active,
-            detail: `${summary.scheduled} scheduled`,
+            detail: `${summary.scheduled} planned`,
           },
           {
             label: "Contacts reached",
@@ -445,7 +435,7 @@ export function OutboundView({
               {[
                 ["all", "All"],
                 ["running", "Running"],
-                ["scheduled", "Scheduled"],
+                ["scheduled", "Planned"],
                 ["paused", "Paused"],
                 ["draft", "Drafts"],
                 ["completed", "Completed"],
@@ -501,7 +491,9 @@ export function OutboundView({
                         </Badge>
                       </div>
                       <div className="mt-0.5 text-[10px] text-muted-foreground">
-                        {campaign.agentName ?? "Unassigned agent"} · {startLabel(campaign)}
+                        {[campaign.agentName ?? "Unassigned agent", planLabel(campaign)]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </div>
                       {campaign.pauseReason ? (
                         <div className="mt-1 text-[10px] text-warning">
@@ -770,6 +762,7 @@ export function OutboundView({
         onOpenChange={setCreateOpen}
         onCloseAutoFocus={(event) => restoreDialogFocus(event, createOpener.current)}
         agents={agentItems}
+        workspaceTimeZone={workspaceTimeZone}
         onCreate={addCampaign}
       />
 
@@ -777,6 +770,7 @@ export function OutboundView({
         campaign={reportCampaign}
         calls={reportCalls}
         loading={reportLoading}
+        planLabel={reportCampaign ? planLabel(reportCampaign) : null}
         onOpenChange={(open) => {
           if (!open) setReportCampaign(null);
         }}
@@ -878,12 +872,14 @@ function NewCampaignDialog({
   onOpenChange,
   onCloseAutoFocus,
   agents,
+  workspaceTimeZone,
   onCreate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus: (event: Event) => void;
   agents: Agent[];
+  workspaceTimeZone: string | null;
   onCreate: (
     input: Parameters<typeof createCampaign>[0],
     file?: File | null
@@ -893,7 +889,7 @@ function NewCampaignDialog({
   const [agentId, setAgentId] = React.useState("");
   const [file, setFile] = React.useState<File | null>(null);
   const [contactCount, setContactCount] = React.useState(0);
-  const [schedule, setSchedule] = React.useState("now");
+  const [schedule, setSchedule] = React.useState("manual");
   const [windowStart, setWindowStart] = React.useState("9");
   const [windowEnd, setWindowEnd] = React.useState("17");
   const [consent, setConsent] = React.useState(false);
@@ -906,7 +902,7 @@ function NewCampaignDialog({
     setAgentId(agents[0]?.id ?? "");
     setFile(null);
     setContactCount(0);
-    setSchedule("now");
+    setSchedule("manual");
     setWindowStart("9");
     setWindowEnd("17");
     setConsent(false);
@@ -920,16 +916,19 @@ function NewCampaignDialog({
       toast.error("Consent source is required");
       return;
     }
+    const startDate = schedule === "tomorrow" ? tomorrowCampaignPlan(workspaceTimeZone) : null;
+    if (schedule === "tomorrow" && !startDate) {
+      toast.error("Could not resolve tomorrow at 9:00 AM in your workspace timezone", {
+        description: "Create without a planned time, or check the workspace timezone in Settings.",
+      });
+      return;
+    }
     setSubmitting(true);
-    const startDate =
-      schedule === "tomorrow"
-        ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-        : null;
     const created = await onCreate(
       {
         name: name.trim(),
         agentId,
-        status: schedule === "tomorrow" ? "scheduled" : "draft",
+        status: startDate ? "scheduled" : "draft",
         contacts: 0,
         startDate,
         callingWindowStart: Number(windowStart),
@@ -946,11 +945,9 @@ function NewCampaignDialog({
     onOpenChange(false);
     toast.success("Campaign created", {
       description:
-        schedule === "tomorrow"
-          ? "It is scheduled. Launch it when you are ready to dial."
-          : file
-            ? "Contacts are queued. Launch it when you're ready to dial."
-            : "Open Contacts & imports to add an audience before dialing.",
+        startDate
+          ? "Planned time saved. Use Launch when you are ready to dial."
+          : "Review your audience in Contacts & imports, then launch manually when ready.",
     });
   }
 
@@ -960,7 +957,7 @@ function NewCampaignDialog({
         <DialogHeader>
           <DialogTitle>New outbound campaign</DialogTitle>
           <DialogDescription>
-            Pick an agent, import contacts, and choose when to start dialing.
+            Pick an agent and import contacts. Campaigns must be launched manually.
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
@@ -985,14 +982,23 @@ function NewCampaignDialog({
               </SelectContent>
             </Select>
           </Field>
-          <Field label="Start">
+          <Field
+            label="Planned launch time"
+            description={
+              workspaceTimeZone
+                ? `Workspace time: ${workspaceTimeZone}. This is a plan only; it does not start dialing.`
+                : "Workspace timezone unavailable. Create without a planned time and launch manually."
+            }
+          >
             <Select value={schedule} onValueChange={setSchedule}>
-              <SelectTrigger>
+              <SelectTrigger aria-label="Planned launch time">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="now">When launched</SelectItem>
-                <SelectItem value="tomorrow">Tomorrow, 9:00 AM</SelectItem>
+                <SelectItem value="manual">No planned time</SelectItem>
+                <SelectItem value="tomorrow" disabled={!workspaceTimeZone}>
+                  Tomorrow, 9:00 AM
+                </SelectItem>
               </SelectContent>
             </Select>
           </Field>
@@ -1114,7 +1120,7 @@ function NewCampaignDialog({
             </div>
             <div className="flex items-center gap-1.5">
               <CalendarDays className="size-3 text-muted-foreground" />{" "}
-              {schedule === "now" ? "Manual launch" : "Tomorrow"}
+              {schedule === "tomorrow" ? "Planned for tomorrow" : "No planned time"}
             </div>
           </div>
         </DialogBody>
@@ -1173,6 +1179,7 @@ function CampaignContactsDialog({
   const [loading, setLoading] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const [preflightFor, setPreflightFor] = React.useState<string | null>(null);
+  const [mappedImporting, setMappedImporting] = React.useState(false);
   const previewTrigger = React.useRef<HTMLButtonElement>(null);
   const previewOpen = canPreviewCsv && campaign !== null && preflightFor === campaign.id;
 
@@ -1207,6 +1214,7 @@ function CampaignContactsDialog({
     resolution: "no_call" | "call_placed" | "cancelled"
   ) {
     if (!campaign || reconcilingId !== null) return;
+    if (attempt.carrierRequestState === "reject_conflict" && resolution !== "cancelled") return;
     const providerCallId =
       resolution === "call_placed"
         ? (window.prompt(
@@ -1307,7 +1315,9 @@ function CampaignContactsDialog({
   }, {});
 
   return (
-    <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
+    <Dialog open={Boolean(campaign)} onOpenChange={(open) => {
+      if (open || !mappedImporting) onOpenChange(open);
+    }}>
       <DialogContent className="sm:max-w-2xl" onCloseAutoFocus={onCloseAutoFocus}>
         {campaign ? (
           <>
@@ -1321,7 +1331,15 @@ function CampaignContactsDialog({
             </DialogHeader>
             <DialogBody className="space-y-4">
               {previewOpen ? (
-                <CampaignCsvPreflight key={campaign.id} campaignId={campaign.id} onClose={closePreview} />
+                <CampaignCsvPreflight
+                  key={campaign.id}
+                  campaignId={campaign.id}
+                  onClose={closePreview}
+                  onWritePending={setMappedImporting}
+                  onImported={async () => {
+                    await Promise.all([onChanged(), load()]);
+                  }}
+                />
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
                   {canPreviewCsv ? (
@@ -1427,20 +1445,35 @@ function CampaignContactsDialog({
                           </span>
                           <Badge
                             variant={
-                              attempt.status === "ambiguous" ? "warning" : "neutral"
+                              attempt.status === "ambiguous" ||
+                              attempt.carrierRequestState === "reject_conflict"
+                                ? "warning"
+                                : "neutral"
                             }
                           >
-                            {attempt.status}
+                            {attempt.carrierRequestState === "reject_conflict"
+                              ? "Review carrier"
+                              : attempt.status}
                           </Badge>
                           {attempt.outcome ? (
                             <span className="truncate text-muted-foreground">
                               {attempt.outcome}
                             </span>
                           ) : null}
-                          {attempt.status === "ambiguous" ||
+                          {attempt.carrierRequestState === "reject_conflict" ? (
+                            <Button
+                              className="ml-auto"
+                              variant="ghost"
+                              size="xs"
+                              disabled={reconcilingId === attempt.id}
+                              onClick={() => void resolveAttempt(attempt, "cancelled")}
+                            >
+                              Close contact without redial
+                            </Button>
+                          ) : attempt.status === "ambiguous" ||
                           attempt.status === "dialing" ||
                           attempt.status === "claimed" ? (
-                            <span className="ml-auto flex gap-1">
+                            <span className="ml-auto flex max-w-full flex-wrap justify-end gap-1">
                               <Button
                                 variant="ghost"
                                 size="xs"
@@ -1557,7 +1590,7 @@ function CampaignContactsDialog({
               </p>
             </DialogBody>
             <DialogFooter>
-              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              <Button variant="ghost" size="sm" disabled={mappedImporting} onClick={() => onOpenChange(false)}>
                 Close
               </Button>
             </DialogFooter>
@@ -1572,12 +1605,14 @@ function CampaignReportDialog({
   campaign,
   calls,
   loading,
+  planLabel,
   onOpenChange,
   onCloseAutoFocus,
 }: {
   campaign: Campaign | null;
   calls: CampaignCall[];
   loading: boolean;
+  planLabel: string | null;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus: (event: Event) => void;
 }) {
@@ -1589,7 +1624,8 @@ function CampaignReportDialog({
             <DialogHeader>
               <DialogTitle>{campaign.name}</DialogTitle>
               <DialogDescription>
-                {campaign.agentName ?? "Unassigned agent"} · {startLabel(campaign)}
+                {campaign.agentName ?? "Unassigned agent"} ·{" "}
+                {planLabel ?? statusMeta[campaign.status].label}
               </DialogDescription>
             </DialogHeader>
             <DialogBody className="space-y-4">
@@ -1808,8 +1844,8 @@ function DncDialog({
             )}
           </div>
           <p className="text-[10px] leading-relaxed text-muted-foreground">
-            Entries are deduped by number. Syncing with a regulatory list keeps existing manual
-            opt-outs intact.
+            New entries are saved as digits. Different formatting does not create a second
+            entry for the same number.
           </p>
         </DialogBody>
         <DialogFooter>

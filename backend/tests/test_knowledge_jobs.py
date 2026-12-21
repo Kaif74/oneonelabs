@@ -587,7 +587,7 @@ def test_knowledge_purge_cleans_jobs_and_uploads(client, engine):
     job = read_job(engine, body["job"]["id"])
     source_path = job.source_path
     result = client.post(
-        "/api/v1/data/purge", json={"scope": "knowledge", "confirmation": "Inni's workspace"}
+        "/api/v1/data/purge", json={"scope": "knowledge", "confirmation": "PURGE Inni's workspace"}
     )
     assert result.status_code == 200, result.text
     # Rows are gone immediately; the bytes wait for the durable worker.

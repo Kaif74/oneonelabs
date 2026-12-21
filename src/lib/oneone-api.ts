@@ -74,7 +74,7 @@ import type {
   WorkflowValidationIssue,
   WorkspaceAnalytics,
 } from "./types";
-import type { CampaignCsvMapping, CampaignCsvPreview } from "./campaign-csv-preview";
+import type { CampaignCsvConsent, CampaignCsvMapping, CampaignCsvPreview } from "./campaign-csv-preview";
 
 export const API_BASE = (
   typeof window === "undefined"
@@ -275,18 +275,21 @@ interface ApiConversationSummary {
   summary: string;
 }
 
-interface ApiConversation extends ApiConversationSummary {
+interface ApiConversationInboxItem extends ApiConversationSummary {
   user_email: string;
   sentiment: string;
   llm_cost: number;
   tags: string[];
   score: number;
-  transcript: ApiTranscriptItem[];
   evaluation: {
     task_completion: number;
     tone: number;
     accuracy: number;
   };
+}
+
+interface ApiConversation extends ApiConversationInboxItem {
+  transcript: ApiTranscriptItem[];
 }
 
 interface ApiList<T> {
@@ -604,6 +607,7 @@ interface ApiCampaign {
 }
 
 interface ApiCampaignStats {
+  workspace_timezone?: string;
   total: number;
   active: number;
   scheduled: number;
@@ -1033,6 +1037,7 @@ interface ApiIntegration {
   status: string;
   config: Record<string, unknown>;
   has_credentials: boolean;
+  readiness?: { ready: boolean; reason: string | null };
   last_synced_at: string | null;
   created_at: string;
   updated_at: string;
@@ -1879,7 +1884,7 @@ function mapConversationSummary(conversation: ApiConversationSummary) {
   };
 }
 
-function mapConversation(conversation: ApiConversation): Conversation {
+function mapConversationInboxItem(conversation: ApiConversationInboxItem): ConversationInboxItem {
   return {
     ...mapConversationSummary(conversation),
     userEmail: conversation.user_email,
@@ -1887,12 +1892,18 @@ function mapConversation(conversation: ApiConversation): Conversation {
     llmCost: conversation.llm_cost,
     tags: conversation.tags,
     score: conversation.score,
-    transcript: conversation.transcript.map(mapTranscriptItem),
     evaluation: {
       taskCompletion: conversation.evaluation.task_completion,
       tone: conversation.evaluation.tone,
       accuracy: conversation.evaluation.accuracy,
     },
+  };
+}
+
+function mapConversation(conversation: ApiConversation): Conversation {
+  return {
+    ...mapConversationInboxItem(conversation),
+    transcript: conversation.transcript.map(mapTranscriptItem),
   };
 }
 
@@ -2076,6 +2087,7 @@ function mapIntegration(integration: ApiIntegration): Integration {
     ),
     config: integration.config,
     hasCredentials: integration.has_credentials,
+    readiness: integration.readiness ?? null,
     lastSyncedAt: integration.last_synced_at
       ? ensureUtc(integration.last_synced_at)
       : null,
@@ -2179,8 +2191,10 @@ export interface ConversationListFilters {
   sortOrder: "newest" | "oldest";
 }
 
-export interface ConversationPage {
-  items: Conversation[];
+export type ConversationInboxItem = Omit<Conversation, "transcript">;
+
+export interface ConversationPage<Item = Conversation> {
+  items: Item[];
   total: number;
   limit: number;
   offset: number;
@@ -2207,11 +2221,11 @@ export function parseConversationListFilters(params: ConversationSearchParams): 
   };
 }
 
-export async function listConversationsPage(
+function conversationListQuery(
   filters: ConversationListFilters,
-  agentId?: string,
-  limit = 50,
-): Promise<ConversationPage> {
+  agentId: string | undefined,
+  limit: number,
+): URLSearchParams {
   const query = new URLSearchParams({
     limit: String(limit),
     offset: String((filters.page - 1) * limit),
@@ -2222,10 +2236,29 @@ export async function listConversationsPage(
   if (filters.q) query.set("q", filters.q);
   if (filters.channel !== "all") query.set("channel", filters.channel);
   if (filters.outcome !== "all") query.set("outcome", filters.outcome);
-  const data = await apiGet<Omit<ConversationPage, "items"> & { items: ApiConversation[] }>(
-    `/conversations?${query}`,
-  );
+  return query;
+}
+
+export async function listConversationsPage(
+  filters: ConversationListFilters,
+  agentId?: string,
+  limit = 50,
+): Promise<ConversationPage> {
+  const query = conversationListQuery(filters, agentId, limit);
+  const data = await apiGet<ConversationPage<ApiConversation>>(`/conversations?${query}`);
   return { ...data, items: data.items.map(mapConversation) };
+}
+
+export async function listConversationInboxPage(
+  filters: ConversationListFilters,
+  agentId?: string,
+  limit = 50,
+): Promise<ConversationPage<ConversationInboxItem>> {
+  const query = conversationListQuery(filters, agentId, limit);
+  const data = await apiGet<ConversationPage<ApiConversationInboxItem>>(
+    `/conversations/inbox/summaries?${query}`,
+  );
+  return { ...data, items: data.items.map(mapConversationInboxItem) };
 }
 
 export async function listConversations(agentId?: string): Promise<Conversation[]> {
@@ -2916,6 +2949,7 @@ export async function getCampaignStats(): Promise<CampaignStats> {
     avgConnectRate: data.avg_connect_rate,
     meetingsBooked: data.meetings_booked,
     dncEntries: data.dnc_entries,
+    workspaceTimezone: data.workspace_timezone ?? null,
   };
 }
 
@@ -3138,16 +3172,40 @@ export async function previewCampaignContactsCsv(
   campaignId: string,
   file: File,
   mapping: CampaignCsvMapping,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { requestReceipt?: boolean } = {},
 ): Promise<CampaignCsvPreview> {
   const formData = new FormData();
   // The endpoint does not use the original filename. Avoid sending that metadata.
   formData.append("file", file, "contacts.csv");
   formData.append("mapping", JSON.stringify(mapping));
+  if (options.requestReceipt) formData.append("review", "true");
   return request<CampaignCsvPreview>(
     `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/preview`,
     { method: "POST", formData, timeoutMs: 60_000, signal }
   );
+}
+
+export type MappedCampaignCsvReceipt = CampaignContactImportResult & {
+  campaignConsent: CampaignCsvConsent;
+};
+
+export async function importMappedCampaignContactsCsv(
+  campaignId: string,
+  file: File,
+  mapping: CampaignCsvMapping,
+  reviewReceipt: string,
+): Promise<MappedCampaignCsvReceipt> {
+  const formData = new FormData();
+  formData.append("file", file, "contacts.csv");
+  formData.append("mapping", JSON.stringify(mapping));
+  formData.append("confirm", "true");
+  formData.append("review_receipt", reviewReceipt);
+  const data = await request<ApiCampaignContactImportResult & { campaign_consent: CampaignCsvConsent }>(
+    `/campaigns/${encodeURIComponent(campaignId)}/contacts/import/mapped`,
+    { method: "POST", formData, timeoutMs: 60_000 },
+  );
+  return { ...mapCampaignContactImport(data), campaignConsent: data.campaign_consent };
 }
 
 export async function listCampaignContacts(

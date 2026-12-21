@@ -37,6 +37,7 @@ function CreateAgentDialog({
   initialTemplate: string;
 }) {
   const [name, setName] = React.useState("");
+  const nameId = React.useId();
   const [description, setDescription] = React.useState("");
   const [template, setTemplate] = React.useState(initialTemplate);
   const [voice, setVoice] = React.useState("");
@@ -106,8 +107,9 @@ function CreateAgentDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
-          <Field label="Agent name">
+          <Field label="Agent name" htmlFor={nameId}>
             <Input
+              id={nameId}
               autoFocus
               value={name}
               onChange={(event) => setName(event.target.value)}

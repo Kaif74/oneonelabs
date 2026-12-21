@@ -1,16 +1,20 @@
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, or_
 from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from app.api.deps import PaginationDep, WorkspaceSessionDep
 from app.models import Agent, Conversation
 from app.schemas import (
     Channel,
     ConversationCreate,
+    ConversationInboxItem,
+    ConversationInboxPage,
     ConversationList,
     ConversationRead,
     ConversationSummary,
@@ -37,8 +41,15 @@ def _has_preview_tag(session: Session):
     return select(tags.c.value).where(tags.c.value == "preview").exists()
 
 
-@router.get("", response_model=ConversationList)
-def list_conversations(
+@dataclass(frozen=True)
+class ConversationPageQuery:
+    statement: SelectOfScalar[Conversation]
+    total: int
+    limit: int
+    offset: int
+
+
+def _conversation_page_query(
     session: WorkspaceSessionDep,
     pagination: PaginationDep,
     agent_id: Annotated[str | None, Query(max_length=64)] = None,
@@ -50,7 +61,7 @@ def list_conversations(
         bool, Query(description="Include preview conversations (default for existing clients).")
     ] = True,
     sort_order: Annotated[Literal["newest", "oldest"], Query()] = "newest",
-) -> ConversationList:
+) -> ConversationPageQuery:
     limit, offset = pagination
 
     filters = []
@@ -89,8 +100,56 @@ def list_conversations(
         .offset(offset)
         .limit(limit)
     )
-    conversations = session.exec(statement).all()
-    return ConversationList(items=list(conversations), total=total, limit=limit, offset=offset)
+    return ConversationPageQuery(statement, total, limit, offset)
+
+
+ConversationPageDep = Annotated[ConversationPageQuery, Depends(_conversation_page_query)]
+
+
+@router.get("", response_model=ConversationList)
+def list_conversations(session: WorkspaceSessionDep, page: ConversationPageDep) -> ConversationList:
+    return ConversationList(
+        items=list(session.exec(page.statement)),
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+@router.get("/inbox/summaries", response_model=ConversationInboxPage)
+def list_inbox_summaries(
+    session: WorkspaceSessionDep, page: ConversationPageDep, response: Response
+) -> ConversationInboxPage:
+    # Project only the inbox, inspector metadata, and CSV columns. Do not load
+    # or serialize transcript bodies until an authorized detail request.
+    statement = page.statement.options(
+        load_only(
+            Conversation.id,
+            Conversation.agent_id,
+            Conversation.agent_name,
+            Conversation.user_name,
+            Conversation.user_email,
+            Conversation.channel,
+            Conversation.outcome,
+            Conversation.sentiment,
+            Conversation.duration_sec,
+            Conversation.cost,
+            Conversation.llm_cost,
+            Conversation.started_at,
+            Conversation.summary,
+            Conversation.tags,
+            Conversation.score,
+            Conversation.evaluation,
+            raiseload=True,
+        )
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return ConversationInboxPage(
+        items=[ConversationInboxItem.model_validate(item) for item in session.exec(statement)],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
 
 
 @router.get("/recent/summaries", response_model=list[ConversationSummary])

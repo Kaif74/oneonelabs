@@ -1,5 +1,4 @@
 import { ApiError, request } from "./oneone-api";
-import type { AuthSession } from "./auth-types";
 
 export interface ProviderConnection {
   id: string;
@@ -49,10 +48,6 @@ export interface ProviderCatalog {
 }
 
 export type VerifiablePreset = ProviderCatalogEntry & { id: "groq"; default_model: string };
-
-export function canUseProviderSetup(session?: Pick<AuthSession, "authMode" | "role"> | null): boolean {
-  return session?.authMode === "session" && (session.role === "owner" || session.role === "admin");
-}
 
 export function isVerifiablePreset(entry?: ProviderCatalogEntry): entry is VerifiablePreset {
   return !!entry && entry.known === true && entry.kind === "llm" &&

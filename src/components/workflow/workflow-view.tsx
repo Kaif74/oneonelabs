@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import {
+  getAvailableWorkflowNodePosition,
   getRenderableWorkflowNodes,
   getWorkflowCanvasBounds,
   getWorkflowCanvasLayout,
@@ -175,17 +176,6 @@ function edgePath(source: WorkflowNode, target: WorkflowNode) {
     labelX: midX,
     labelY: (y1 + y2) / 2 - 7,
   };
-}
-
-function nextNodePosition(nodes: readonly WorkflowNode[]) {
-  if (nodes.length === 0) return { x: 80, y: 60 };
-  const maxY = Math.max(...nodes.map((node) => node.y));
-  const sameRow = nodes.filter((node) => node.y === maxY);
-  const maxX = Math.max(...sameRow.map((node) => node.x));
-  if (maxX + NODE_WIDTH + 80 < 1200) {
-    return { x: maxX + 80, y: maxY };
-  }
-  return { x: 80, y: maxY + 130 };
 }
 
 function readCondition(value: unknown): WorkflowCondition | null {
@@ -607,6 +597,22 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
     editor.edit((state) => ({ ...state, nodes: update(state.nodes) }));
   }
 
+  function insertNode(node: Omit<WorkflowNode, "x" | "y">, nearId?: string) {
+    // Read the current editor snapshot so consecutive insertions also reserve
+    // cards added since the last React render.
+    const draft = editor.getSnapshot();
+    if (!draft.workflow || draft.loading) return;
+    const rendered = getRenderableWorkflowNodes(draft.workflow.nodes);
+    const near = nearId === undefined ? undefined : rendered.find((candidate) => candidate.id === nearId);
+    const position = getAvailableWorkflowNodePosition(rendered, near);
+    if (!position) {
+      toast.error("No space to add another node to this workflow.");
+      return;
+    }
+    setNodes((current) => [...current, { ...node, ...position }]);
+    setSelectedId(node.id);
+  }
+
   function setEdges(update: (current: WorkflowEdge[]) => WorkflowEdge[]) {
     editor.edit((state) => ({ ...state, edges: update(state.edges) }));
   }
@@ -713,33 +719,23 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
 
   function addNode(kind: WorkflowNodeKind) {
     const style = kindStyles[kind];
-    const position = nextNodePosition(canvasNodes);
-    const node: WorkflowNode = {
+    insertNode({
       id: `${kind}_${Math.random().toString(36).slice(2, 8)}`,
       kind,
       title: `New ${style.label.toLowerCase()}`,
       subtitle: "",
-      x: position.x,
-      y: position.y,
       config: {},
-    };
-    setNodes((current) => [...current, node]);
-    setSelectedId(node.id);
+    });
   }
 
   function duplicateSelected() {
     if (!selected) return;
-    const position = nodeById.get(selected.id) ?? selected;
-    const node: WorkflowNode = {
+    insertNode({
       ...selected,
       id: `${selected.kind}_${Math.random().toString(36).slice(2, 8)}`,
       title: `${selected.title} copy`,
-      x: position.x + 40,
-      y: position.y + 40,
       config: { ...selected.config },
-    };
-    setNodes((current) => [...current, node]);
-    setSelectedId(node.id);
+    }, selected.id);
   }
 
   function deleteSelected() {
@@ -1019,13 +1015,14 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
                         type="button"
                         onClick={() => setSelectedId(node.id)}
                         className={cn(
-                          "absolute w-[200px] rounded-xl border bg-surface px-3 py-2.5 text-left shadow-[0_2px_6px_-2px_rgba(20,20,19,0.08)] transition hover:-translate-y-px hover:shadow-[0_8px_18px_-8px_rgba(20,20,19,0.2)]",
+                          "absolute rounded-xl border bg-surface px-3 py-2.5 text-left shadow-[0_2px_6px_-2px_rgba(20,20,19,0.08)] transition hover:-translate-y-px hover:shadow-[0_8px_18px_-8px_rgba(20,20,19,0.2)]",
                           style.border,
                           active && "ring-2 ring-foreground/70 ring-offset-2 ring-offset-[#fbfaf7]"
                         )}
                         style={{
                           left: node.x - canvasBounds.minX,
                           top: node.y - canvasBounds.minY,
+                          width: NODE_WIDTH,
                           height: NODE_HEIGHT,
                         }}
                       >

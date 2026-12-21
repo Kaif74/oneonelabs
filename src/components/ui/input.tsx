@@ -30,37 +30,56 @@ export function Label({
   className,
   children,
   hint,
+  hintId,
   ...props
-}: React.ComponentProps<"label"> & { hint?: string }) {
+}: React.ComponentProps<"label"> & { hint?: string; hintId?: string }) {
   return (
     <div className="mb-1.5 flex items-center justify-between gap-3">
       <label className={cn("text-xs font-medium text-foreground", className)} {...props}>
         {children}
       </label>
-      {hint ? <span className="text-[11px] text-subtle-foreground">{hint}</span> : null}
+      {hint ? <span id={hintId} className="text-[11px] text-subtle-foreground">{hint}</span> : null}
     </div>
   );
 }
 
-export function Field({
-  label,
-  hint,
-  description,
-  children,
-  className,
-}: {
+type FieldControlProps = {
+  id: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: true;
+};
+
+type FieldProps = {
   label: string;
   hint?: string;
   description?: string;
-  children: React.ReactNode;
+  error?: string | null;
   className?: string;
-}) {
+} & (
+  | { htmlFor?: string; children: React.ReactNode; renderControl?: never }
+  | { htmlFor: string; children?: never; renderControl: (props: FieldControlProps) => React.ReactNode }
+);
+
+export function Field(props: FieldProps) {
+  const { label, hint, description, error, className, htmlFor } = props;
+  const hintId = hint && htmlFor ? `${htmlFor}-hint` : undefined;
+  const descriptionId = description && htmlFor ? `${htmlFor}-description` : undefined;
+  const errorId = error && htmlFor ? `${htmlFor}-error` : undefined;
   return (
     <div className={className}>
-      <Label hint={hint}>{label}</Label>
-      {children}
+      <Label htmlFor={htmlFor} hint={hint} hintId={hintId}>{label}</Label>
+      {props.renderControl
+        ? props.renderControl({
+          id: props.htmlFor,
+          "aria-describedby": [hintId, descriptionId, errorId].filter(Boolean).join(" ") || undefined,
+          "aria-invalid": error ? true : undefined,
+        })
+        : props.children}
       {description ? (
-        <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">{description}</p>
+        <p id={descriptionId} className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">{description}</p>
+      ) : null}
+      {error ? (
+        <p id={errorId} role="alert" className="mt-1.5 text-[11px] leading-relaxed text-danger">{error}</p>
       ) : null}
     </div>
   );

@@ -1,7 +1,9 @@
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlmodel import select
 
+from app.api.routes import data as data_routes
 from app.core.db import TenantSession
 from app.models import (
     Agent,
@@ -135,29 +137,109 @@ def test_export_is_scoped_to_the_current_workspace(
     )
 
 
-def test_purge_requires_matching_confirmation(
-    client: TestClient, engine: Engine
+@pytest.fixture()
+def purge_spy(monkeypatch):
+    """Prove routing/validation without running a deletion or cleaning up media."""
+    calls = []
+
+    def spy(scope):
+        def invoke(session):
+            calls.append((scope, session.workspace_id))
+            return {}, {}
+
+        return invoke
+
+    for scope in ("conversations", "end_users", "campaigns", "knowledge", "all"):
+        monkeypatch.setattr(data_routes, f"_purge_{scope}", spy(scope))
+    monkeypatch.setattr(data_routes, "touch_index", lambda *_, **__: None)
+    return calls
+
+
+def test_purge_requires_exact_server_phrase_before_side_effects(
+    client: TestClient, engine: Engine, purge_spy,
 ) -> None:
+    endpoint = "/api/v1/data/purge"
+    config = client.get("/api/v1/data/retention").json()
+    phrase = config["purge_confirmation_phrase"]
+    assert phrase == "PURGE Inni's workspace"
+
+    for invalid in (
+        config["workspace_name"], "PURGE", phrase.lower(),
+        f" {phrase}", f"{phrase} ", "PURGE Acme", "PURGE Inni's  workspace",
+    ):
+        rejected = client.post(
+            endpoint, json={"confirmation": invalid, "scope": "conversations"},
+        )
+        assert rejected.status_code == 400, (invalid, rejected.text)
+        assert phrase in rejected.json()["detail"]
+
+    unknown = client.post(endpoint, json={"confirmation": phrase, "scope": "everything"})
+    assert unknown.status_code == 400
+    assert "Unknown purge scope" in unknown.json()["detail"]
+    assert purge_spy == []
+
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         before = len(session.exec(select(Conversation)).all())
     assert before > 0
-
-    rejected = client.post(
-        "/api/v1/data/purge",
-        json={"confirmation": "not the workspace", "scope": "conversations"},
+    valid = client.post(
+        endpoint,
+        json={"confirmation": phrase, "scope": "conversations", "workspace_id": DEMO_WORKSPACE_ID},
     )
-    assert rejected.status_code == 400
-    assert "Confirmation phrase" in rejected.json()["detail"]
-
-    unknown = client.post(
-        "/api/v1/data/purge",
-        json={"confirmation": "Inni's workspace", "scope": "everything"},
-    )
-    assert unknown.status_code == 400
-    assert "Unknown purge scope" in unknown.json()["detail"]
-
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["deleted_total"] == 0  # No-op spy, not a real purge.
+    assert purge_spy == [("conversations", DEMO_WORKSPACE_ID)]
     with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
         assert len(session.exec(select(Conversation)).all()) == before
+
+
+def test_stale_workspace_id_is_rejected_even_when_two_workspaces_share_the_phrase(
+    client: TestClient, engine: Engine, purge_spy,
+) -> None:
+    endpoint = "/api/v1/data/purge"
+    source = client.get("/api/v1/data/retention").json()
+    with TenantSession(engine) as session:
+        other = session.get(Workspace, ACME_WORKSPACE_ID)
+        other.name = source["workspace_name"]
+        session.add(other)
+        session.commit()
+    switched = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switched.status_code == 200, switched.text
+    target = client.get("/api/v1/data/retention").json()
+    assert target["workspace_id"] == ACME_WORKSPACE_ID
+    assert source["purge_confirmation_phrase"] == target["purge_confirmation_phrase"]
+
+    response = client.post(endpoint, json={
+        "workspace_id": source["workspace_id"],
+        "confirmation": source["purge_confirmation_phrase"],
+        "scope": "conversations",
+    })
+    assert response.status_code == 409, response.text
+    assert "Active workspace changed" in response.json()["detail"]
+    assert purge_spy == []
+
+    valid = client.post(endpoint, json={
+        "workspace_id": target["workspace_id"],
+        "confirmation": target["purge_confirmation_phrase"],
+        "scope": "campaigns",
+    })
+    assert valid.status_code == 200, valid.text
+    assert purge_spy == [("campaigns", ACME_WORKSPACE_ID)]
+
+
+def test_confirmation_is_typeable_for_legacy_workspace_names(
+    client: TestClient, purge_spy,
+) -> None:
+    renamed = client.patch("/api/v1/auth/workspace", json={"name": "  Café\t Team\nΔ  "})
+    assert renamed.status_code == 200, renamed.text
+    config = client.get("/api/v1/data/retention").json()
+    assert config["purge_confirmation_phrase"] == "PURGE Café Team Δ"
+
+    result = client.post("/api/v1/data/purge", json={
+        "confirmation": config["purge_confirmation_phrase"],
+        "scope": "conversations",
+    })
+    assert result.status_code == 200  # Older exact-phrase clients omit the optional ID.
+    assert purge_spy == [("conversations", DEMO_WORKSPACE_ID)]
 
 
 def test_purge_deletes_real_rows_and_keeps_configuration(
@@ -211,17 +293,17 @@ def test_retention_read_and_update(client: TestClient, engine: Engine) -> None:
     assert invalid.status_code == 422
 
 
-def test_viewer_cannot_export_or_purge(client: TestClient) -> None:
-    login(client, "viewer@oneonelabs.dev")
+def test_viewer_cannot_export_or_purge(
+    client: TestClient, anonymous_client: TestClient, purge_spy,
+) -> None:
+    phrase = client.get("/api/v1/data/retention").json()["purge_confirmation_phrase"]
+    payload = {"confirmation": phrase, "scope": "conversations", "workspace_id": DEMO_WORKSPACE_ID}
+    assert anonymous_client.post("/api/v1/data/purge", json=payload).status_code == 401
 
+    login(client, "viewer@oneonelabs.dev")
     assert client.get("/api/v1/data/export").status_code == 403
-    assert (
-        client.post(
-            "/api/v1/data/purge",
-            json={"confirmation": "Inni's workspace", "scope": "conversations"},
-        ).status_code
-        == 403
-    )
+    assert client.post("/api/v1/data/purge", json=payload).status_code == 403
+    assert purge_spy == []
 
 
 def _seed_campaign_purge_fixture(engine: Engine) -> tuple[str, tuple[int, ...]]:
@@ -600,7 +682,7 @@ def test_campaign_purge_cancels_dispatch_and_preserves_calls(
     # A repeat purge removes nothing and reports zero counts.
     repeat = client.post(
         "/api/v1/data/purge",
-        json={"confirmation": "Inni's workspace", "scope": "campaigns"},
+        json={"confirmation": "PURGE Inni's workspace", "scope": "campaigns"},
     )
     assert repeat.status_code == 200, repeat.text
     repeat_deleted = repeat.json()["deleted"]
@@ -649,7 +731,7 @@ def test_knowledge_purge_records_revocation_without_clearing_webhook_cutoff(
 
     purged = client.post(
         "/api/v1/data/purge",
-        json={"confirmation": "Inni's workspace", "scope": "knowledge"},
+        json={"confirmation": "PURGE Inni's workspace", "scope": "knowledge"},
     )
     assert purged.status_code == 200, purged.text
     assert purged.json()["deleted"]["knowledge_documents"] >= 1
@@ -665,7 +747,7 @@ def test_knowledge_purge_records_revocation_without_clearing_webhook_cutoff(
     assert (
         client.post(
             "/api/v1/data/purge",
-            json={"confirmation": "Inni's workspace", "scope": "conversations"},
+            json={"confirmation": "PURGE Inni's workspace", "scope": "conversations"},
         ).status_code
         == 200
     )

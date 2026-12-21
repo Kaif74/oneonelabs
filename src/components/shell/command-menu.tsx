@@ -112,6 +112,32 @@ export function useCommandMenu() {
   return React.useContext(CommandContext);
 }
 
+const commandViewportStyle: React.CSSProperties = {
+  top: "calc(var(--command-viewport-offset, 0px) + 0.16 * var(--command-viewport-height, 100dvh))",
+  maxHeight: "max(0px, calc(0.84 * var(--command-viewport-height, 100dvh) - 1rem))",
+};
+
+function observeCommandViewport(element: HTMLDivElement | null) {
+  if (!element) return;
+  const viewport = element.ownerDocument.defaultView?.visualViewport;
+  if (!viewport) return;
+
+  // On-screen keyboards and zoom can resize or pan only the visual viewport.
+  function update() {
+    if (!element || !viewport || viewport.height <= 0) return;
+    element.style.setProperty("--command-viewport-offset", `${viewport.offsetTop}px`);
+    element.style.setProperty("--command-viewport-height", `${viewport.height}px`);
+  }
+
+  update();
+  viewport.addEventListener("resize", update);
+  viewport.addEventListener("scroll", update);
+  return () => {
+    viewport.removeEventListener("resize", update);
+    viewport.removeEventListener("scroll", update);
+  };
+}
+
 export function CommandMenuProvider({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
@@ -220,11 +246,13 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
       {children}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent
+          ref={observeCommandViewport}
           hideClose
-          className="top-[16%] max-w-[580px] translate-y-0 gap-0 overflow-hidden p-0"
+          style={commandViewportStyle}
+          className="top-[16%] flex max-w-[580px] translate-y-0 flex-col gap-0 overflow-hidden p-0"
         >
           <DialogTitle className="sr-only">Search and create</DialogTitle>
-          <div className="flex items-center gap-2.5 border-b border-border px-4">
+          <div className="flex shrink-0 items-center gap-2.5 border-b border-border px-4">
             <Search className="size-4 shrink-0 text-muted-foreground" />
             <input
               autoFocus
@@ -241,7 +269,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
               ESC
             </kbd>
           </div>
-          <div className="max-h-[380px] overflow-y-auto p-2">
+          <div className="min-h-0 max-h-[380px] overflow-y-auto p-2">
             {groups.length === 0 ? (
               <div className="px-3 py-10 text-center text-xs text-muted-foreground">
                 No results for “{query}”
@@ -282,7 +310,7 @@ export function CommandMenuProvider({ children }: { children: React.ReactNode })
               ))
             )}
           </div>
-          <div className="flex items-center justify-between border-t border-border bg-surface-subtle px-4 py-2 text-[10px] text-muted-foreground">
+          <div className="flex shrink-0 items-center justify-between border-t border-border bg-surface-subtle px-4 py-2 text-[10px] text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <Command className="size-3" />K to open anywhere
             </span>

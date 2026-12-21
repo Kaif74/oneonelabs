@@ -703,8 +703,8 @@ workspace + campaign + action + key. A replay with the same request payload retu
 the stored response and `replayed=true`; a different payload returns `409`
 `idempotency_conflict`. Request rows are retained for
 `ONEONE_CAMPAIGN_REQUEST_RETENTION_DAYS` (default 7). Terminal job/attempt history is
-retained for `ONEONE_CAMPAIGN_RECORD_RETENTION_DAYS` (default 365); ambiguous attempts
-and their calls are retained until an operator resolves them.
+retained for `ONEONE_CAMPAIGN_RECORD_RETENTION_DAYS` (default 365); unresolved attempts, their dispatch jobs and their calls are kept until an operator
+resolves the review; record retention can then remove the dispatch bookkeeping.
 
 ### Capacity
 
@@ -724,6 +724,19 @@ worker slots.
 * License denial pauses the campaign with `pause_reason="license"` and blocks pending
   work. Renewal requires an explicit authorized `resume`; the worker then rechecks
   consent, DNC, window, capacity and license before the next dial.
+* A Twilio dial explicitly rejected for account access (HTTP 401 or HTTP 403
+  with error 20003) or an inactive account (error 20005) pauses only that campaign
+  with the reason "carrier authentication" or "carrier account inactive". Check
+  the selected number's carrier connection, permissions, and account/billing status
+  before manually resuming. Pending jobs keep their due times; the rejected request
+  stays in history but does not spend a contact attempt. Accepted or ambiguous calls
+  stay untouched. Generic destination/permission errors, throttles, timeouts, and
+  5xx responses do not trigger this hold. No credential change or recovery task
+  resumes a campaign automatically. If a later signed callback reports a
+  call for the rejected attempt, the carrier ID is retained and that contact
+  is held for review. This does not reopen the closed runtime or take over a
+  newer in-flight worker. Review the carrier's record before cancelling the
+  held contact; the conflicting receipt cannot be treated as "no call placed".
 * Restore quarantine marks active dispatch jobs `blocked` with
   `pause_reason="restore_review"`, active attempts ambiguous, matching contacts
   ambiguous, and running campaigns paused. Restored jobs never dial until an operator

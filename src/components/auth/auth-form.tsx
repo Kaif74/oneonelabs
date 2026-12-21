@@ -19,7 +19,13 @@ import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
 import { login, register } from "@/lib/oneone-auth";
 
-export function AuthForm({ mode = "login" }: { mode?: "login" | "register" }) {
+export function AuthForm({
+  mode = "login",
+  returnTo = "/",
+}: {
+  mode?: "login" | "register";
+  returnTo?: string;
+}) {
   const isRegister = mode === "register";
   const router = useRouter();
   const [name, setName] = React.useState("");
@@ -30,7 +36,7 @@ export function AuthForm({ mode = "login" }: { mode?: "login" | "register" }) {
   const [error, setError] = React.useState<string | null>(null);
 
   function finish() {
-    router.push("/");
+    router.push(returnTo);
     router.refresh();
   }
 

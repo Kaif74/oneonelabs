@@ -38,6 +38,49 @@ export function getRenderableWorkflowNodes<T extends CanvasPosition>(nodes: read
   });
 }
 
+const NEW_NODE_ORIGIN = { x: 80, y: 60 };
+const NEW_NODE_COLUMNS = 5;
+const NEW_NODE_STEP_X = WORKFLOW_NODE_WIDTH + 40;
+const NEW_NODE_STEP_Y = WORKFLOW_NODE_HEIGHT + 36;
+
+// Work in canvas coordinates, not scaled viewport pixels. Only the incoming
+// card gets a new position; even overlapping or imported cards stay as drawn.
+export function getAvailableWorkflowNodePosition(
+  renderedNodes: readonly CanvasPosition[],
+  near?: CanvasPosition,
+): CanvasPosition | null {
+  const available = (x: number, y: number) =>
+    Math.abs(x) <= MAX_DISPLAY_COORDINATE && Math.abs(y) <= MAX_DISPLAY_COORDINATE &&
+    renderedNodes.every((node) =>
+      Math.abs(node.x - x) >= NEW_NODE_STEP_X || Math.abs(node.y - y) >= NEW_NODE_STEP_Y
+    );
+
+  if (near) {
+    const { x, y } = near;
+    const neighbors = [
+      { x: x + NEW_NODE_STEP_X, y },
+      { x, y: y + NEW_NODE_STEP_Y },
+      { x: x - NEW_NODE_STEP_X, y },
+      { x, y: y - NEW_NODE_STEP_Y },
+    ];
+    // Wrap duplicates below instead of indefinitely widening an ordinary row.
+    if (neighbors[0].x > NEW_NODE_ORIGIN.x + (NEW_NODE_COLUMNS - 1) * NEW_NODE_STEP_X) {
+      [neighbors[0], neighbors[1]] = [neighbors[1], neighbors[0]];
+    }
+    const spot = neighbors.find((neighbor) => available(neighbor.x, neighbor.y));
+    if (spot) return spot;
+  }
+
+  for (let y = NEW_NODE_ORIGIN.y; y <= MAX_DISPLAY_COORDINATE; y += NEW_NODE_STEP_Y) {
+    for (let column = 0; column < NEW_NODE_COLUMNS; column++) {
+      const x = NEW_NODE_ORIGIN.x + column * NEW_NODE_STEP_X;
+      if (available(x, y)) return { x, y };
+    }
+  }
+
+  return null;
+}
+
 export function getWorkflowCanvasBounds(nodes: readonly CanvasPosition[]) {
   let minX = 0;
   let minY = 0;

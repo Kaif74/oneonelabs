@@ -21,6 +21,7 @@ from app.execution_config import current_config, execution_config
 from app.guardrails import evaluate_guardrails
 from app.knowledge import search_knowledge
 from app.limits import runtime_turn_lock
+from app.model_labels import preview_model_label
 from app.models import (
     Agent,
     Conversation,
@@ -748,7 +749,7 @@ def generate_reply(
     *,
     delivery_note: str | None = None,
     interactive_preview: bool,
-) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]]]:
+) -> tuple[str, list[RuntimeToolEvent], list[dict[str, Any]], str | None]:
     settings = get_settings()
     from app.provider_connections import runtime_connection
 
@@ -825,7 +826,11 @@ def generate_reply(
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise RuntimeProviderError("LLM provider returned an empty reply")
-            return content.strip(), events, tool_items
+            requested_model = (
+                preview_model_label(settings.llm_model, api_key=settings.llm_api_key)
+                if interactive_preview else None
+            )
+            return content.strip(), events, tool_items, requested_model
 
         messages.append(
             {
@@ -962,6 +967,7 @@ def _process_message(
     )
     terminal = bool(turn.terminal) if turn is not None else False
     delivery_note = session.info.pop("voice_delivery_note", None)
+    preview_requested_model = None
 
     if input_outcome.blocked:
         reply_text = input_outcome.text
@@ -1010,7 +1016,7 @@ def _process_message(
             runtime.id,
         )
         generate_started = time.perf_counter()
-        reply_text, tool_events, tool_items = generate_reply(
+        reply_text, tool_events, tool_items, preview_requested_model = generate_reply(
             session,
             agent,
             conversation.id,
@@ -1078,6 +1084,7 @@ def _process_message(
         guardrails=guardrail_events,
         provider=provider,
         provider_error=None,
+        preview_requested_model=preview_requested_model,
         took_ms=round((time.perf_counter() - started) * 1000, 2),
         session_status=runtime.status,
         workflow_state=json.loads(json.dumps(runtime.workflow_state)),

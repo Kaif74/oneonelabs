@@ -1,17 +1,14 @@
-import { redirect } from "next/navigation";
 import { GlobalSidebar } from "@/components/shell/sidebars";
 import { GlobalTopbar } from "@/components/shell/global-topbar";
 import { AgentDirectoryProvider } from "@/components/shell/agent-directory";
-import { getNavigationDirectory, getServerAuthSession } from "@/lib/oneone-api-server";
+import { getNavigationDirectory, requireServerAuthSession } from "@/lib/oneone-api-server";
 
 export default async function WorkspaceLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  const { session, unauthorized } = await getServerAuthSession();
-  if (unauthorized) redirect("/login");
-  if (!session) redirect("/login");
+  const session = await requireServerAuthSession();
   return (
     <AgentDirectoryProvider key={`${session.user.id}:${session.workspace.id}`} directory={getNavigationDirectory(2)}>
       <div className="min-h-dvh">

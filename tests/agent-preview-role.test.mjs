@@ -21,6 +21,7 @@ function load(path, stubs = {}) {
   new Function("require", "exports", outputText)((id) => {
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
     if (id === "react") return stubs.react ?? hooks;
+    if (id === "@/lib/preview-model") return load("lib/preview-model.ts");
     return stubs[id] ?? new Proxy({}, { get: (_, key) => key });
   }, exports);
   return exports;
@@ -47,7 +48,7 @@ test("both preview starts are unavailable to viewers or unknown roles without re
     const { default: AgentLayout } = load("app/(agent)/agents/[agentId]/layout.tsx", {
       "@/components/agents/agent-preview": { AgentPreviewProvider },
       "@/lib/oneone-api-server": {
-        getServerAuthSession: async () => ({ session: { role, user: { id: "u" }, workspace: { id: "w" } } }),
+        requireServerAuthSession: async () => ({ role, user: { id: "u" }, workspace: { id: "w" } }),
         getServerAgent: async () => agent,
         getNavigationDirectory: async () => [],
       },
@@ -58,10 +59,27 @@ test("both preview starts are unavailable to viewers or unknown roles without re
     const preview = AgentPreviewProvider(provider.props);
     assert.equal(Boolean(find(preview, (node) => node.props["aria-label"] === "Preview mode")), allowed, String(role));
     assert.equal(content(preview).includes("Start text preview"), allowed, String(role));
+    assert.equal(content(preview).includes("Preview model not confirmed"), allowed, String(role));
     assert.equal(content(preview).includes("your workspace role can’t start a preview"), !allowed, String(role));
   }
 });
 
+
+test("the agent layout does not fetch agent data before the session gate succeeds", async () => {
+  const denied = new Error("redirect from the auth guard");
+  let agentReads = 0;
+  const { default: AgentLayout } = load("app/(agent)/agents/[agentId]/layout.tsx", {
+    "@/lib/oneone-api-server": {
+      requireServerAuthSession: async () => { throw denied; },
+      getServerAgent: async () => { agentReads++; },
+    },
+  });
+  await assert.rejects(
+    AgentLayout({ children: null, params: Promise.resolve({ agentId: "fixture" }) }),
+    (err) => err === denied,
+  );
+  assert.equal(agentReads, 0);
+});
 
 test("a denied role immediately loses controls, transcript and composer even with live state", () => {
   const { AgentPreviewProvider } = load("components/agents/agent-preview.tsx", {

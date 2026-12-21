@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -51,7 +52,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Field, Input } from "@/components/ui/input";
+import { Field, Input, Label } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -75,6 +76,7 @@ import {
   updateWebhookEndpoint,
 } from "@/lib/oneone-api";
 import {
+  AuthApiError,
   createApiKey as createAuthApiKey,
   getApiKeyCatalog,
   getWorkspaceSettings,
@@ -97,11 +99,11 @@ import {
   getDataRetention,
   purgeWorkspaceData,
   updateDataRetention,
+  type DataRetentionWithPurgeConfirmation,
 } from "@/lib/oneone-data";
 import type {
   DataPurgeResult,
   DataPurgeScope,
-  DataRetention,
   WebhookDelivery,
   WebhookEndpoint,
   WebhookEventInfo,
@@ -137,10 +139,13 @@ const sections: {
   { id: "developer-api", label: "Developer API", icon: Code2, group: "Developers" },
 ];
 
-export function SettingsView({ initialSection, providerSetupAllowed }: {
+export function SettingsView({ initialSection, canManageCredentials }: {
   initialSection?: string;
-  providerSetupAllowed: boolean;
+  canManageCredentials: boolean;
 }) {
+  const router = useRouter();
+  // A different admin may have changed this session's workspace role.
+  const refreshCredentialAccess = React.useCallback(() => router.refresh(), [router]);
   const [active, setActive] = React.useState<SectionId>(
     () => sections.find(({ id }) => id === initialSection)?.id ?? "general",
   );
@@ -224,8 +229,10 @@ export function SettingsView({ initialSection, providerSetupAllowed }: {
         <div className="min-w-0">
           {active === "providers" ? (
             <ProviderSettings
+              key={String(canManageCredentials)}
               data={providerData}
-              providerSetupAllowed={providerSetupAllowed}
+              canManageCredentials={canManageCredentials}
+              onAccessDenied={refreshCredentialAccess}
               reload={reloadProviders}
               busy={providerBusy}
               runAction={runProviderAction}
@@ -236,7 +243,15 @@ export function SettingsView({ initialSection, providerSetupAllowed }: {
           {active === "members" ? <MembersSettings /> : null}
           {active === "billing" ? <BillingSettings /> : null}
           {active === "data" ? <DataSettings /> : null}
-          {active === "api-keys" ? <ApiKeysSettings /> : null}
+          {active === "api-keys" ? (
+            canManageCredentials ? <ApiKeysSettings onAccessDenied={refreshCredentialAccess} /> : (
+              <Panel title="API keys" description="Scoped credentials for the Developer API.">
+                <p className="text-xs text-muted-foreground">
+                  Only workspace owners and admins can manage API keys.
+                </p>
+              </Panel>
+            )
+          ) : null}
           {active === "webhooks" ? <WebhooksSettings /> : null}
           {active === "developer-api" ? <DeveloperApiSettings /> : null}
         </div>
@@ -277,6 +292,9 @@ function Panel({
 function GeneralSettings() {
   const [settings, setSettings] = React.useState<WorkspaceSettings | null>(null);
   const [name, setName] = React.useState("");
+  const [nameError, setNameError] = React.useState<string | null>(null);
+  const nameId = React.useId();
+  const nameInput = React.useRef<HTMLInputElement>(null);
   const [timezone, setTimezone] = React.useState("UTC");
   const [region, setRegion] = React.useState("us");
   const [retentionDays, setRetentionDays] = React.useState("90");
@@ -289,6 +307,7 @@ function GeneralSettings() {
   const apply = React.useCallback((next: WorkspaceSettings) => {
     setSettings(next);
     setName(next.name);
+    setNameError(null);
     setTimezone(next.timezone || "UTC");
     setRegion(next.region || "us");
     setRetentionDays(String(next.retentionDays));
@@ -314,7 +333,8 @@ function GeneralSettings() {
 
   async function save() {
     if (!name.trim()) {
-      toast.error("The workspace needs a name.");
+      setNameError("The workspace needs a name.");
+      nameInput.current?.focus();
       return;
     }
     const parsedRetention = Number(retentionDays);
@@ -401,9 +421,22 @@ function GeneralSettings() {
           </div>
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Workspace name">
-            <Input value={name} onChange={(event) => setName(event.target.value)} />
-          </Field>
+          <Field
+            label="Workspace name"
+            htmlFor={nameId}
+            error={nameError}
+            renderControl={(controlProps) => (
+              <Input
+                {...controlProps}
+                ref={nameInput}
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setNameError(null);
+                }}
+              />
+            )}
+          />
           <Field label="Workspace URL">
             <div className="flex items-center gap-1 rounded-lg border border-border bg-surface-subtle px-2.5">
               <span className="shrink-0 text-[11px] text-subtle-foreground">oneone.dev/</span>
@@ -535,7 +568,7 @@ const purgeScopes: {
 ];
 
 function DataSettings() {
-  const [retention, setRetention] = React.useState<DataRetention | null>(null);
+  const [retention, setRetention] = React.useState<DataRetentionWithPurgeConfirmation | null>(null);
   const [retentionDays, setRetentionDays] = React.useState("90");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -549,7 +582,7 @@ function DataSettings() {
   const [purgeOpen, setPurgeOpen] = React.useState(false);
   const [lastPurge, setLastPurge] = React.useState<DataPurgeResult | null>(null);
 
-  const apply = React.useCallback((next: DataRetention) => {
+  const apply = React.useCallback((next: DataRetentionWithPurgeConfirmation) => {
     setRetention(next);
     setRetentionDays(String(next.retentionDays));
     setRecordingEnabled(next.recordingEnabled);
@@ -642,6 +675,7 @@ function DataSettings() {
   }
 
   async function handlePurge(input: {
+    workspaceId: string;
     confirmation: string;
     scope: DataPurgeScope;
   }): Promise<DataPurgeResult | null> {
@@ -835,6 +869,7 @@ function DataSettings() {
           <Button
             variant="danger"
             size="sm"
+            disabled={!retention.purgeConfirmationPhrase}
             onClick={() => setPurgeOpen(true)}
           >
             <Trash2 className="size-3.5" /> Purge data
@@ -845,9 +880,14 @@ function DataSettings() {
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-danger" />
           <div className="text-[10px] leading-relaxed text-danger">
             Workspace members, users, API keys, agents, tools, and workspace settings are never
-            deleted. Every purge requires the confirmation phrase shown in the dialog.
+            deleted. Every purge requires the exact confirmation phrase shown in the dialog.
           </div>
         </div>
+        {!retention.purgeConfirmationPhrase ? (
+          <p className="text-xs text-muted-foreground">
+            Purge confirmation is unavailable. Reload Settings after updating the backend.
+          </p>
+        ) : null}
         <div className="grid gap-2 sm:grid-cols-2">
           {purgeScopes.map((scope) => (
             <div key={scope.value} className="rounded-lg border border-border px-3 py-2.5">
@@ -871,9 +911,12 @@ function DataSettings() {
       </Panel>
 
       <PurgeDataDialog
+        key={retention.workspaceId}
         open={purgeOpen}
         onOpenChange={setPurgeOpen}
+        workspaceId={retention.workspaceId}
         workspaceName={retention.workspaceName}
+        confirmationPhrase={retention.purgeConfirmationPhrase}
         onPurge={handlePurge}
       />
     </div>
@@ -883,13 +926,18 @@ function DataSettings() {
 function PurgeDataDialog({
   open,
   onOpenChange,
+  workspaceId,
   workspaceName,
+  confirmationPhrase,
   onPurge,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  workspaceId: string;
   workspaceName: string;
+  confirmationPhrase: string | null;
   onPurge: (input: {
+    workspaceId: string;
     confirmation: string;
     scope: DataPurgeScope;
   }) => Promise<DataPurgeResult | null>;
@@ -905,10 +953,8 @@ function PurgeDataDialog({
     }
   }, [open]);
 
-  const expected = `PURGE ${workspaceName}`;
-  const normalized = confirmation.trim().toLowerCase();
-  const matches =
-    normalized === workspaceName.trim().toLowerCase() || normalized === expected.toLowerCase();
+  const inputId = React.useId();
+  const matches = confirmationPhrase !== null && confirmation === confirmationPhrase;
 
   return (
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
@@ -924,6 +970,7 @@ function PurgeDataDialog({
           <Field label="Scope">
             <Select
               value={scope}
+              disabled={busy}
               onValueChange={(value) => setScope(value as DataPurgeScope)}
             >
               <SelectTrigger>
@@ -941,20 +988,30 @@ function PurgeDataDialog({
           <p className="text-[10px] leading-relaxed text-muted-foreground">
             {purgeScopes.find((option) => option.value === scope)?.detail}
           </p>
-          <Field
-            label="Type the confirmation phrase"
-            description={`Type ${expected} to continue.`}
-          >
+          <div>
+            <Label htmlFor={inputId}>Type the confirmation phrase</Label>
             <Input
+              id={inputId}
               value={confirmation}
               onChange={(event) => setConfirmation(event.target.value)}
-              placeholder={expected}
+              aria-describedby={inputId + "-instructions " + inputId + "-phrase"}
+              placeholder={confirmationPhrase ?? ""}
               autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={busy}
             />
-          </Field>
-          <div className="rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 font-mono text-[10px] text-danger">
-            {expected}
+            <p id={inputId + "-instructions"} className="mt-1.5 text-xs text-muted-foreground">
+              Type the phrase exactly as shown, including capital letters.
+            </p>
           </div>
+          <code
+            id={inputId + "-phrase"}
+            className="block break-words rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger"
+          >
+            {confirmationPhrase}
+          </code>
         </DialogBody>
         <DialogFooter>
           <Button
@@ -972,7 +1029,7 @@ function PurgeDataDialog({
             onClick={() => {
               if (busy || !matches) return;
               setBusy(true);
-              void onPurge({ confirmation: confirmation.trim(), scope })
+              void onPurge({ workspaceId, confirmation, scope })
                 .then((result) => {
                   if (result) onOpenChange(false);
                 })
@@ -1582,7 +1639,10 @@ function DeveloperApiSettings() {
   );
 }
 
-function ApiKeysSettings() {
+function ApiKeysSettings({ onAccessDenied }: { onAccessDenied: () => void }) {
+  const refreshIfForbidden = React.useCallback((cause: unknown) => {
+    if (cause instanceof AuthApiError && cause.status === 403) onAccessDenied();
+  }, [onAccessDenied]);
   const [keys, setKeys] = React.useState<ApiKey[]>(initialKeys);
   const [catalog, setCatalog] = React.useState<AuthApiKeyCatalog | null>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
@@ -1602,11 +1662,12 @@ function ApiKeysSettings() {
       setCatalog(scopeCatalog);
       setError(null);
     } catch (cause) {
+      refreshIfForbidden(cause);
       setError(cause instanceof Error ? cause.message : "Could not load API keys.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshIfForbidden]);
 
   React.useEffect(() => {
     void load();
@@ -1620,6 +1681,7 @@ function ApiKeysSettings() {
       setKeys((current) => current.filter((item) => item.id !== key.id));
       toast.success(`${key.name} revoked`);
     } catch (cause) {
+      refreshIfForbidden(cause);
       toast.error("Could not revoke the key", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
@@ -1639,6 +1701,7 @@ function ApiKeysSettings() {
         description: "Verify the new key, then revoke the old one.",
       });
     } catch (cause) {
+      refreshIfForbidden(cause);
       toast.error("Could not rotate the key", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });
@@ -1665,6 +1728,7 @@ function ApiKeysSettings() {
       setCreateOpen(false);
       return true;
     } catch (cause) {
+      refreshIfForbidden(cause);
       toast.error("Could not create the key", {
         description: cause instanceof Error ? cause.message : "Check the API connection.",
       });

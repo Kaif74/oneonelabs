@@ -177,6 +177,22 @@ class ConversationSummary(BaseModel):
     summary: str
 
 
+class ConversationInboxItem(ConversationSummary):
+    user_email: str
+    sentiment: Sentiment
+    llm_cost: float
+    tags: list[str]
+    score: float
+    evaluation: Evaluation
+
+
+class ConversationInboxPage(BaseModel):
+    items: list[ConversationInboxItem]
+    total: int
+    limit: int
+    offset: int
+
+
 DocumentType = Literal["PDF", "URL", "CSV", "Markdown", "Text", "HTML"]
 DocumentStatus = Literal["indexed", "processing", "failed"]
 KnowledgeJobStatus = Literal["queued", "running", "completed", "failed"]
@@ -570,6 +586,11 @@ class RuntimeReply(BaseModel):
     guardrails: list[RuntimeGuardrailEvent] = Field(default_factory=list)
     provider: RuntimeProvider
     provider_error: str | None
+    # A completed interactive preview sent this model ID in the request. The
+    # vendor's serving model may be an alias, so this is not a vendor assertion.
+    preview_requested_model: str | None = Field(
+        default=None, max_length=100, exclude_if=lambda value: value is None
+    )
     took_ms: float
     session_status: RuntimeSessionStatus
     workflow_state: dict[str, Any] = Field(default_factory=dict)
@@ -1173,6 +1194,7 @@ class CampaignStats(BaseModel):
     avg_connect_rate: float
     meetings_booked: int
     dnc_entries: int
+    workspace_timezone: str
 
 
 class CampaignCallRead(BaseModel):
@@ -2025,6 +2047,13 @@ class IntegrationUpdate(BaseModel):
     status: Literal["connected", "disconnected", "error"] | None = None
 
 
+class IntegrationReadiness(BaseModel):
+    """Local prerequisites only. A ready integration has not necessarily passed a provider check."""
+
+    ready: bool
+    reason: str | None = None
+
+
 class IntegrationRead(BaseModel):
     id: str
     provider: str
@@ -2032,6 +2061,7 @@ class IntegrationRead(BaseModel):
     status: str
     config: dict[str, Any]
     has_credentials: bool
+    readiness: IntegrationReadiness
     last_synced_at: datetime | None
     created_at: datetime
     updated_at: datetime

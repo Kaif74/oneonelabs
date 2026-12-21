@@ -6,7 +6,7 @@ from sqlmodel import Session, select
 
 from app.campaign_dispatch import process_job, sync_attempt_for_call
 from app.carrier import DialResult
-from app.models import Call, CampaignDispatchJob, OutboundCampaign
+from app.models import Call, CampaignDispatchJob, DoNotCallEntry, OutboundCampaign
 from tests.conftest import DEMO_WORKSPACE_ID
 from tests.test_licensing import (
     _install_entitlement,
@@ -134,6 +134,15 @@ def test_list_campaigns_stats_and_filters(client: TestClient) -> None:
     assert stats_body["dnc_entries"] == 4
 
 
+def test_campaign_stats_include_the_current_workspace_timezone(client: TestClient) -> None:
+    updated = client.patch("/api/v1/auth/workspace", json={"timezone": "America/New_York"})
+    assert updated.status_code == 200, updated.text
+
+    stats = client.get("/api/v1/campaigns/stats")
+    assert stats.status_code == 200, stats.text
+    assert stats.json()["workspace_timezone"] == "America/New_York"
+
+
 def test_campaign_lifecycle(client: TestClient) -> None:
     payload = {
         "id": "camp_test",
@@ -192,6 +201,56 @@ def test_campaign_lifecycle(client: TestClient) -> None:
     assert client.get("/api/v1/campaigns/camp_test").status_code == 404
     copied_delete = client.delete(f"/api/v1/campaigns/{copy['id']}")
     assert copied_delete.status_code == 204
+
+
+def test_duplicate_campaign_starts_with_no_contacts(client: TestClient) -> None:
+    campaign_path = "/api/v1/campaigns"
+    source_path = f"{campaign_path}/camp_04"
+    imported = client.post(
+        f"{source_path}/contacts",
+        json={
+            "contacts": [
+                {"phone": "+1 202-555-0101", "name": "Fixture One"},
+                {"phone": "+1 202-555-0102", "name": "Fixture Two"},
+            ]
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["total"] == 2
+    source = client.get(source_path).json()
+    source_audience = client.get(f"{source_path}/contacts").json()
+    old_stats = client.get(f"{campaign_path}/stats").json()
+    assert source["contacts"] == source_audience["total"] == 2
+
+    response = client.post(f"{source_path}/duplicate")
+    assert response.status_code == 201, response.text
+    copy = response.json()
+    copy_path = f"{campaign_path}/{copy['id']}"
+    assert copy["id"] != source["id"]
+    assert copy["status"] == "draft"
+    assert copy["contacts"] == copy["completed"] == 0
+    assert copy["start_date"] is None
+    for setting in (
+        "agent_id", "calling_window_start", "calling_window_end",
+        "max_attempts", "retry_delays_minutes",
+    ):
+        assert copy[setting] == source[setting]
+
+    reloaded = client.get(copy_path).json()
+    copied_audience = client.get(f"{copy_path}/contacts").json()
+    assert reloaded["contacts"] == copied_audience["total"] == 0
+    assert copied_audience["items"] == []
+    listing = client.get(campaign_path, params={"q": copy["name"]}).json()
+    assert [(item["id"], item["contacts"]) for item in listing["items"]] == [
+        (copy["id"], 0)
+    ]
+    new_stats = client.get(f"{campaign_path}/stats").json()
+    assert new_stats["total"] == old_stats["total"] + 1
+    assert new_stats["contacts"] == old_stats["contacts"]
+    dispatch = client.get(f"{copy_path}/dispatch").json()
+    assert dispatch["jobs"] == dispatch["attempts"] == []
+    assert client.get(source_path).json() == source
+    assert client.get(f"{source_path}/contacts").json() == source_audience
 
 
 def test_campaign_dial_logs_call_and_updates_progress(
@@ -298,13 +357,17 @@ def test_campaign_dnc_crud(client: TestClient) -> None:
     )
     assert created.status_code == 201
     entry = created.json()
-    assert entry["phone"] == "+1 (718) 555-0110"
+    assert entry["phone"] == "7185550110"
 
-    duplicate = client.post(
-        "/api/v1/campaigns/dnc",
-        json={"phone": "+1 (718) 555-0110"},
-    )
-    assert duplicate.status_code == 409
+    for variant in ("+1 (718) 555-0110", "1 718 555 0110", "718.555.0110"):
+        duplicate = client.post(
+            "/api/v1/campaigns/dnc",
+            json={"phone": variant, "reason": "Attempted replacement"},
+        )
+        assert duplicate.status_code == 409
+    matching = client.get("/api/v1/campaigns/dnc", params={"q": "+1 (718) 555-0110"})
+    assert matching.status_code == 200
+    assert matching.json()["items"] == [entry]
 
     stats = client.get("/api/v1/campaigns/stats").json()
     assert stats["dnc_entries"] == 5
@@ -312,6 +375,69 @@ def test_campaign_dnc_crud(client: TestClient) -> None:
     deleted = client.delete(f"/api/v1/campaigns/dnc/{entry['id']}")
     assert deleted.status_code == 204
     assert client.get("/api/v1/campaigns/dnc").json()["total"] == 4
+
+
+def test_dnc_preserves_legacy_entries_and_rejects_format_variants(
+    client: TestClient, engine
+) -> None:
+    forms = ("+1 (718) 555-0191", "718.555.0191")
+    with Session(engine) as session:
+        session.add_all([
+            DoNotCallEntry(workspace_id=DEMO_WORKSPACE_ID, phone=phone, reason=f"Legacy {index}")
+            for index, phone in enumerate(forms)
+        ])
+        session.commit()
+
+    before = client.get("/api/v1/campaigns/dnc").json()
+    duplicate = client.post("/api/v1/campaigns/dnc", json={"phone": "17185550191"})
+    assert duplicate.status_code == 409
+    after = client.get("/api/v1/campaigns/dnc").json()
+    assert after == before
+    legacy_phones = {row["phone"] for row in after["items"] if row["reason"].startswith("Legacy ")}
+    assert legacy_phones == set(forms)
+
+
+def test_dnc_unique_constraint_rejects_conflict_after_precheck(
+    client: TestClient, monkeypatch
+) -> None:
+    path = "/api/v1/campaigns/dnc"
+    created = client.post(path, json={"phone": "+1 (718) 555-0192"})
+    assert created.status_code == 201
+    # Model a competing commit between the precheck and the insert.
+    monkeypatch.setattr("app.api.routes.campaigns.is_on_dnc", lambda *_: False)
+    raced = client.post(path, json={"phone": "718.555.0192"})
+    assert raced.status_code == 409
+    listed = client.get(path, params={"q": "7185550192"}).json()
+    assert listed["items"] == [created.json()]
+
+
+def test_dnc_normalized_entries_are_workspace_local(client: TestClient) -> None:
+    original = client.get("/api/v1/auth/me").json()["workspace"]["id"]
+    path = "/api/v1/campaigns/dnc"
+    number = "7185550193"
+    first = client.post(path, json={"phone": "+1 (718) 555-0193"})
+    assert first.status_code == 201
+
+    separate = client.post("/api/v1/auth/workspaces", json={"name": "Fictional DNC workspace"})
+    assert separate.status_code == 201
+    switched = client.post("/api/v1/auth/workspace", json={"workspace_id": separate.json()["id"]})
+    assert switched.status_code == 200
+    assert client.get(path, params={"q": number}).json()["total"] == 0
+    second = client.post(path, json={"phone": "718.555.0193"})
+    assert second.status_code == 201
+    assert second.json()["id"] != first.json()["id"]
+    assert second.json()["phone"] == number
+
+    assert client.post("/api/v1/auth/workspace", json={"workspace_id": original}).status_code == 200
+    assert client.get(path, params={"q": number}).json()["items"] == [first.json()]
+
+
+def test_dnc_rejects_an_entry_without_digits(client: TestClient) -> None:
+    path = "/api/v1/campaigns/dnc"
+    before = client.get(path).json()["total"]
+    created = client.post(path, json={"phone": "+---"})
+    assert created.status_code == 422
+    assert client.get(path).json()["total"] == before
 
 
 def test_campaign_contact_import_json(client: TestClient) -> None:

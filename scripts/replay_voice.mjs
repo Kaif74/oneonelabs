@@ -905,4 +905,4 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   await main();
 }
 
-export { runScenario, buildReport, simulate, analyze, makeSignal, buildSchedule, idealRender, WORKLET_SHA256, loopbackScenarios };
+export { createProcessor, runScenario, buildReport, simulate, analyze, makeSignal, buildSchedule, idealRender, WORKLET_SHA256, loopbackScenarios };

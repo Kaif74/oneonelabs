@@ -10,6 +10,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { PageShell } from "@/components/common/page-shell";
+import { AnchoredCardTitle } from "@/components/common/anchored-card-title";
 import { LinkTabs, type NavTab } from "@/components/common/nav-tabs";
 import { AreaChart, Sparkline } from "@/components/common/charts";
 import { AgentAvatar } from "@/components/common/agent-avatar";
@@ -218,7 +219,9 @@ export default async function HomePage() {
         <Card className="min-w-0">
           <CardHeader className="pb-2">
             <div>
-              <CardTitle>Number of conversations</CardTitle>
+              <AnchoredCardTitle id="conversation-analytics">
+                Number of conversations
+              </AnchoredCardTitle>
               <CardDescription>
                 {totalConversations} conversations in the last {analytics.days} days across all agents
               </CardDescription>

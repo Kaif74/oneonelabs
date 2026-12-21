@@ -1,7 +1,6 @@
 import { ConversationsView } from "@/components/conversations/conversations-view";
-import { deferOffscreenConversationTranscripts } from "@/lib/conversation-transcripts";
 import {
-  listConversationsPage,
+  listConversationInboxPage,
   parseConversationListFilters,
   type ConversationSearchParams,
 } from "@/lib/oneone-api";
@@ -12,6 +11,6 @@ export default async function ConversationsPage({
   searchParams: Promise<ConversationSearchParams>;
 }) {
   const filters = parseConversationListFilters(await searchParams);
-  const page = await listConversationsPage(filters);
-  return <ConversationsView page={deferOffscreenConversationTranscripts(page)} filters={filters} />;
+  const page = await listConversationInboxPage(filters);
+  return <ConversationsView page={page} filters={filters} />;
 }

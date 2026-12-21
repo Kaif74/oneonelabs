@@ -29,6 +29,7 @@ from sqlmodel import select
 
 from app.core.config import Settings, get_settings
 from app.core.db import TenantSession, get_engine
+from app.integration_config import public_integration_config
 from app.models import (
     Agent,
     AgentTest,
@@ -169,6 +170,15 @@ def _dump(model: Any, *, exclude: set[str] | None = None) -> dict[str, Any]:
     return model.model_dump(mode="json", exclude=exclude)
 
 
+def _workflow_routing_test(row: WorkflowRoutingTest) -> dict[str, Any]:
+    data = _dump(row)
+    expected = data["expected_transitions"]
+    if isinstance(expected, dict):
+        data["expected_terminal_status"] = expected["expected_terminal_status"]
+        data["expected_transitions"] = expected["expected_transitions"]
+    return data
+
+
 def _workspace_metadata(workspace: Any) -> dict[str, Any]:
     return {
         "id": workspace.id,
@@ -228,7 +238,7 @@ def _integration_metadata(integration: Integration) -> dict[str, Any]:
         "provider": integration.provider,
         "name": integration.name,
         "status": integration.status,
-        "config": _redact(integration.config),
+        "config": public_integration_config(integration.config or {}, integration.provider),
         "has_credentials": bool(integration.credentials_encrypted),
         "last_synced_at": integration.last_synced_at,
         "created_at": integration.created_at,
@@ -314,7 +324,7 @@ _SECTIONS: tuple[tuple[str, Any, tuple[str, ...], Callable[[Any], Any]], ...] = 
     ("guardrails", Guardrail, ("created_at",), _dump),
     ("procedures", Procedure, ("created_at",), _dump),
     ("workflow", AgentWorkflow, ("created_at",), _dump),
-    ("workflow_routing_tests", WorkflowRoutingTest, ("created_at",), _dump),
+    ("workflow_routing_tests", WorkflowRoutingTest, ("created_at",), _workflow_routing_test),
     ("tools", Tool, ("created_at",), _tool_metadata),
     ("tests", AgentTest, ("created_at",), _dump),
     ("test_runs", TestRun, ("created_at",), _dump),

@@ -1,4 +1,4 @@
-"""Read-only, data-minimizing preflight for a campaign contact CSV."""
+"""Read-only preflight and shared mapped-row parsing for campaign contact CSVs."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import io
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlmodel import Session, select
@@ -66,6 +66,7 @@ class CsvPreflightResult(BaseModel):
     legacy_import_matches_mapping: bool
     sample_issues: list[CsvRowIssue]
     omitted_issues: int
+    review_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 @dataclass(frozen=True)
@@ -73,9 +74,10 @@ class _ParsedRow:
     record: int
     phone: str | None
     invalid: IssueCode | None = None
+    name: str = ""
 
 
-def _parse_mapping(raw: str) -> CsvFieldMapping:
+def parse_campaign_csv_mapping(raw: str) -> CsvFieldMapping:
     if len(raw.encode("utf-8")) > MAX_MAPPING_BYTES:
         raise CsvPreflightError("The field mapping is too large")
     try:
@@ -104,7 +106,9 @@ def _legacy_import_matches(headers: list[str], *, phone_index: int, name_index: 
     return (phone_index, name_index) == (legacy_phone, legacy_name)
 
 
-def _parse_csv(raw: bytes, mapping: CsvFieldMapping) -> tuple[list[_ParsedRow], bool]:
+def _parse_csv(
+    raw: bytes, mapping: CsvFieldMapping, *, keep_names: bool = False
+) -> tuple[list[_ParsedRow], bool]:
     if len(raw) > MAX_CSV_BYTES:
         raise CsvPreflightError("The contact file is too large", status_code=413)
     try:
@@ -129,7 +133,8 @@ def _parse_csv(raw: bytes, mapping: CsvFieldMapping) -> tuple[list[_ParsedRow], 
             if not row:
                 continue
             if len(rows) >= MAX_CSV_ROWS:
-                raise CsvPreflightError("Preview at most 5000 contacts at a time")
+                action = "Import" if keep_names else "Preview"
+                raise CsvPreflightError(f"{action} at most 5000 contacts at a time")
             if len(row) != len(headers):
                 rows.append(_ParsedRow(record=record, phone=None, invalid="malformed_row"))
                 continue
@@ -142,13 +147,28 @@ def _parse_csv(raw: bytes, mapping: CsvFieldMapping) -> tuple[list[_ParsedRow], 
             ):
                 rows.append(_ParsedRow(record=record, phone=None, invalid="invalid_phone"))
             else:
-                rows.append(_ParsedRow(record=record, phone=phone))
+                name = row[name_index] if keep_names and name_index is not None else ""
+                rows.append(_ParsedRow(record=record, phone=phone, name=name))
     except csv.Error as exc:
         raise CsvPreflightError("The contact file is not valid CSV") from exc
 
     if not rows:
         raise CsvPreflightError("The CSV file has no contacts")
     return rows, _legacy_import_matches(headers, phone_index=phone_index, name_index=name_index)
+
+
+def mapped_campaign_csv_rows(
+    raw: bytes, mapping: CsvFieldMapping
+) -> tuple[list[tuple[str, str]], int]:
+    """Recheck the submitted bytes and headers; never trust a prior preview result."""
+    rows, _ = _parse_csv(raw, mapping, keep_names=True)
+    contacts = [(row.phone, row.name) for row in rows if row.phone is not None]
+    return contacts, len(rows) - len(contacts)
+
+
+def campaign_csv_consent(campaign: OutboundCampaign) -> ConsentStatus:
+    allowed, reason = campaign_consent(campaign, None)
+    return "confirmed" if allowed else cast(ConsentStatus, reason)
 
 
 def _matching_phones(session: Session, statement, uploaded: set[str]) -> set[str]:
@@ -166,11 +186,11 @@ def preview_campaign_csv(
     session: Session,
     campaign: OutboundCampaign,
     raw: bytes,
-    mapping_json: str,
+    mapping: CsvFieldMapping,
 ) -> CsvPreflightResult:
     """Classify distinct new contacts. This is never consent or dispatch authorization."""
 
-    rows, same_mapping = _parse_csv(raw, _parse_mapping(mapping_json))
+    rows, same_mapping = _parse_csv(raw, mapping)
     uploaded = {row.phone for row in rows if row.phone is not None}
     existing = _matching_phones(
         session,
@@ -187,7 +207,7 @@ def preview_campaign_csv(
         ),
         uploaded,
     )
-    consent_ok, consent_reason = campaign_consent(campaign, None)
+    consent = campaign_csv_consent(campaign)
 
     counts: Counter[IssueCode] = Counter()
     seen: set[str] = set()
@@ -202,7 +222,7 @@ def preview_campaign_csv(
                 code = "duplicate_existing"
             elif phone in dnc:
                 code = "dnc"
-            elif not consent_ok:
+            elif consent != "confirmed":
                 code = "consent_blocked"
             seen.add(phone)
         if code is not None:
@@ -217,7 +237,7 @@ def preview_campaign_csv(
         duplicates_in_file=counts["duplicate_in_file"],
         duplicates_existing=counts["duplicate_existing"],
         dnc=counts["dnc"],
-        campaign_consent="confirmed" if consent_ok else consent_reason,
+        campaign_consent=consent,
         consent_blocked=counts["consent_blocked"],
         passes_contact_checks=len(rows) - issues,
         legacy_import_matches_mapping=same_mapping,

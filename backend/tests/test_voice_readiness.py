@@ -173,3 +173,155 @@ def test_disabled_audio_reports_not_ready(client, monkeypatch, provider_http):
     assert not body["ready"]
     assert body["code"] == "audio_disabled"
     assert body["llm_model"] == "test-model"
+
+
+def test_revoked_bound_model_does_not_show_installation_default_when_audio_is_off(
+    client, monkeypatch, provider_http,
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("ONEONE_ALLOW_INSTALLATION_LLM", "true")
+    monkeypatch.setenv("ONEONE_LLM_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("ONEONE_LLM_MODEL", "unused-installation-default")
+    get_settings.cache_clear()
+    llm = create_connection(client)
+    _bind(client, llm=llm["id"])
+    client.post(f"{BASE}/{llm['id']}/revoke").raise_for_status()
+
+    before = _readiness(client)
+    assert before["code"] == "llm_unavailable" and before["llm_model"] is None
+    monkeypatch.setenv("ONEONE_AUDIO_ENABLED", "false")
+    get_settings.cache_clear()
+    disabled = _readiness(client)
+    assert disabled["code"] == "audio_disabled" and disabled["llm_model"] is None
+
+
+def test_readiness_model_is_scoped_to_each_workspace_and_not_the_agent_default(
+    client, engine, provider_http,
+):
+    from tests.conftest import ACME_WORKSPACE_ID
+
+    alpha = create_connection(client)
+    _bind(client, llm=alpha["id"])
+    assert _readiness(client)["llm_model"] == "test-model"
+
+    client.post(
+        "/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID},
+    ).raise_for_status()
+    assert client.get(f"/api/v1/runtime/voice-readiness?agent_id={AGENT}").status_code == 404
+    agent = client.post(
+        "/api/v1/agents", json={"name": "Fictional beta", "llm_model": "Stale Qwen"},
+    )
+    agent.raise_for_status()
+    agent_id = agent.json()["id"]
+    beta = create_connection(client)
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, beta["id"])
+        assert record is not None
+        record.model = "lab/beta-12b"
+        session.commit()
+    client.put(
+        f"{BASE}/agents/{agent_id}", json={"llm_connection_id": beta["id"]},
+    ).raise_for_status()
+    assert _readiness(client, agent_id)["llm_model"] == "lab/beta-12b"
+
+
+def test_preview_socket_reports_only_the_pinned_model_requested_for_completed_reply(
+    client, engine, monkeypatch, provider_http,
+):
+    from tests.test_byok import ORIGIN, start, ticket
+
+    sent = []
+
+    def complete(payload, settings, on_delta):
+        sent.append(payload["model"])
+        return {"content": "Synthetic reply", "model": "never-echo-provider-payload"}
+
+    monkeypatch.setattr("app.runtime._post_completion", complete)
+    llm = create_connection(client)
+    _bind(client, llm=llm["id"])
+    session_id = start(client)
+
+    # The draft assignment changed after this preview captured its snapshot.
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, llm["id"])
+        assert record is not None
+        record.model = "next-configured-alias"
+        session.commit()
+    assert _readiness(client)["llm_model"] == "next-configured-alias"
+
+    with client.websocket_connect(
+        f"/api/v1/runtime/sessions/{session_id}/stream",
+        headers=ORIGIN.copy(),
+        subprotocols=ticket(client, session_id),
+    ) as socket:
+        ready = socket.receive_json()
+        assert ready["type"] == "session.ready"
+        assert "preview_requested_model" not in ready["session"]
+        socket.send_json({"type": "user_message", "text": "A synthetic question"})
+        for _ in range(5):
+            reply = socket.receive_json()
+            if reply["type"] == "assistant.completed":
+                break
+        else:
+            pytest.fail("No completed preview reply")
+        assert reply["preview_requested_model"] == "test-model"
+        assert reply["session_id"] == session_id
+        assert sent == ["test-model"]
+        assert "never-echo-provider-payload" not in str(reply)
+        socket.send_json({"type": "end"})
+        assert socket.receive_json()["type"] == "session.ended"
+
+    ordinary = client.post("/api/v1/runtime/sessions", json={"agent_id": AGENT, "preview": False})
+    ordinary.raise_for_status()
+    ordinary_id = ordinary.json()["id"]
+    reply = client.post(
+        f"/api/v1/runtime/sessions/{ordinary_id}/messages", json={"text": "Fixture"},
+    )
+    reply.raise_for_status()
+    assert "preview_requested_model" not in reply.json()
+    assert sent == ["test-model", "next-configured-alias"]
+
+
+def test_preview_model_labels_do_not_render_urls_or_credentials():
+    from app.model_labels import preview_model_label
+
+    assert preview_model_label("org/qwen3-8b:fp16") == "org/qwen3-8b:fp16"
+    assert preview_model_label("https://provider.invalid/model") is None
+    assert preview_model_label("sk-fictional-key-xyz") is None
+    assert preview_model_label("arbitrary-credential", api_key="arbitrary-credential") is None
+
+
+def test_bound_model_label_excludes_own_custom_credential_or_unreadable_ciphertext(
+    client, engine, provider_http,
+):
+    credential = "SyntheticCustomWorkspaceMarker42"
+    llm = create_connection(client, key=credential)
+    speech = create_connection(client, "speech")
+    _bind(client, llm=llm["id"], speech=speech["id"])
+    path = f"/api/v1/runtime/voice-readiness?agent_id={AGENT}"
+
+    def read():
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert credential not in response.text
+        payload = response.json()
+        assert payload["ready"] is True and payload["code"] is None
+        return payload
+
+    assert read()["llm_model"] == "test-model"
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, llm["id"])
+        assert record is not None
+        record.model = "lab/" + credential
+        session.commit()
+    assert read()["llm_model"] is None
+
+    with Session(engine) as session:
+        record = session.get(ProviderConnection, llm["id"])
+        assert record is not None
+        record.model = "lab/other-model"
+        record.credentials_encrypted = "unreadable-synthetic-ciphertext"
+        session.commit()
+    assert read()["llm_model"] is None

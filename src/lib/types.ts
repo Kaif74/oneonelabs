@@ -483,6 +483,7 @@ export interface Integration {
   status: "connected" | "disconnected" | "error";
   config: Record<string, unknown>;
   hasCredentials: boolean;
+  readiness: { ready: boolean; reason: string | null } | null;
   lastSyncedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -530,6 +531,7 @@ export interface CampaignStats {
   avgConnectRate: number;
   meetingsBooked: number;
   dncEntries: number;
+  workspaceTimezone: string | null;
 }
 
 export interface CampaignCall {

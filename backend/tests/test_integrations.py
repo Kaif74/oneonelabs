@@ -1,10 +1,20 @@
 import base64
 import json
+import logging
+import socket
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from httpcore._backends.sync import SyncBackend
 
+from app import integrations
+from app.core.db import TenantSession
+from app.integration_config import CREDENTIAL_FORMAT_ERROR, MISPLACED_CREDENTIALS, REDACTED
 from app.integrations import IntegrationCheckError
+from app.models import Integration
+from app.security import encrypt_secret
+from tests.conftest import ACME_WORKSPACE_ID, DEMO_WORKSPACE_ID, TEST_PASSWORD, VIEWER_EMAIL
 
 ZENDESK_AUTH = "Basic " + base64.b64encode(
     b"agent@acme.com/token:zd-token"
@@ -481,3 +491,427 @@ def test_get_sync_before_first_run_returns_404(client: TestClient) -> None:
     response = client.get(f"/api/v1/integrations/{integration['id']}/sync")
     assert response.status_code == 404
     assert "not been synced" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(("provider", "credentials", "config", "expected"), [
+    ("slack", {}, {}, "Slack token"),
+    ("hubspot", {"token": "   "}, {}, "HubSpot token"),
+    ("stripe", {"password": "unused"}, {}, "Stripe secret key"),
+    ("zendesk", {"email": "fixture@example.test", "token": "not-a-key"}, {
+        "subdomain": None,
+    }, "Zendesk subdomain"),
+    ("salesforce", {"access_token": "not-a-key"}, {"instance_url": "file:///invalid"},
+     "Salesforce instance URL"),
+    ("custom", {}, {}, "config.health_url"),
+    ("custom", {}, {"health_url": "https://example.test:bogus/status"}, "absolute http"),
+    ("custom", {}, {"health_url": "https://bad host.example.test/health"}, "absolute http"),
+    ("custom", {}, {"health_url": "https://a..example.test/health"}, "absolute http"),
+    ("custom", {}, {"health_url": "https://example.test:/health"}, "absolute http"),
+    ("custom", {}, {"health_url": "https://example.test:0/health"}, "absolute http"),
+    ("custom", {}, {"health_url": "https://[2606:4700::1111]invalid/health"}, "absolute http"),
+    ("salesforce", {"access_token": "fixture"}, {
+        "instance_url": "https://salesforce fixture.example.test",
+    }, "absolute http"),
+    ("webhook", {}, {"health_url": "http://[::1]/health"}, "loopback"),
+    ("unsupported", {"token": "not-a-key"}, {}, "not supported"),
+])
+def test_incomplete_integrations_explain_and_never_enter_either_adapter(
+    client, monkeypatch, provider, credentials, config, expected,
+):
+    def forbidden(*_, **__):
+        pytest.fail("Not-ready integration tried external I/O or entered an adapter")
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", forbidden)
+    monkeypatch.setattr(integrations, "_request", forbidden)
+    if provider in integrations.SUPPORTED_PROVIDERS:
+        monkeypatch.setitem(integrations._CHECKERS, provider, forbidden)
+        monkeypatch.setitem(integrations._SYNCS, provider, forbidden)
+    item = _create_integration(client, provider, credentials, config)
+    path = f"/api/v1/integrations/{item['id']}"
+    assert item["readiness"]["ready"] is False
+    assert expected in item["readiness"]["reason"]
+    if provider == "hubspot":
+        assert item["has_credentials"] is False
+
+    test = client.post(f"{path}/test")
+    assert test.status_code == 200, test.text
+    assert test.json()["ok"] is False
+    assert test.json()["detail"] == item["readiness"]["reason"]
+    sync = client.post(f"{path}/sync")
+    assert sync.status_code == 200, sync.text
+    assert sync.json()["sync"]["ok"] is False
+    assert sync.json()["sync"]["error"] == item["readiness"]["reason"]
+    listing = client.get("/api/v1/integrations")
+    reloaded = next(i for i in listing.json()["items"] if i["id"] == item["id"])
+    assert reloaded["readiness"] == item["readiness"]
+
+
+@pytest.mark.parametrize("provider", ["custom", "webhook"])
+def test_credentialless_health_url_passes_readiness_without_dialing_dns_on_reads(
+    client, monkeypatch, provider,
+):
+    requests, lookups = [], []
+    endpoint = "https://health.example.test/status"
+
+    def dns(host, port):
+        lookups.append(host)
+        assert host == "health.example.test"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 0))]
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", dns)
+    _install_fake_http(monkeypatch, {endpoint: {"status": "ok"}}, requests)
+    item = _create_integration(client, provider, {}, {"test_url": endpoint})
+    assert item["status"] == "disconnected"
+    assert item["has_credentials"] is False
+    assert item["readiness"] == {"ready": True, "reason": None}
+    path = f"/api/v1/integrations/{item['id']}"
+    assert client.get("/api/v1/integrations").status_code == 200
+    assert lookups == [] and requests == []
+
+    verify = client.post(f"{path}/test")
+    assert verify.status_code == 200 and verify.json()["ok"] is True
+    sync = client.post(f"{path}/sync")
+    assert sync.status_code == 200 and sync.json()["sync"]["ok"] is True
+    assert sync.json()["integration"]["readiness"] == {"ready": True, "reason": None}
+    assert lookups == ["health.example.test"] * 2
+    assert [(call["method"], call["url"], call["headers"]) for call in requests] == [
+        ("GET", endpoint, {}),
+        ("GET", endpoint, {}),
+    ]
+
+
+def test_corrupt_credentials_never_escape_and_reload_stays_unready(client, engine, monkeypatch):
+    def forbidden(*_, **__):
+        pytest.fail("Corrupt credentials must not reach the provider adapter")
+
+    monkeypatch.setitem(integrations._CHECKERS, "slack", forbidden)
+    monkeypatch.setitem(integrations._SYNCS, "slack", forbidden)
+    item = _create_integration(client, "slack", {"token": "synthetic-token"})
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        record = session.get(Integration, item["id"])
+        record.credentials_encrypted = "corrupt-test-ciphertext"
+        record.status = "connected"  # Historical status is not proof of current readiness.
+        session.add(record)
+        session.commit()
+
+    found = next(
+        i for i in client.get("/api/v1/integrations").json()["items"] if i["id"] == item["id"]
+    )
+    assert found["status"] == "connected"
+    assert found["readiness"]["ready"] is False
+    assert "could not be read" in found["readiness"]["reason"]
+    for action in ("test", "sync"):
+        response = client.post(f"/api/v1/integrations/{item['id']}/{action}")
+        assert response.status_code == 200
+        assert "could not be read" in response.text
+        assert "corrupt-test-ciphertext" not in response.text
+        assert "synthetic-token" not in response.text
+
+
+def test_ready_integrations_still_deny_anonymous_viewer_and_foreign_workspace(
+    client, anonymous_client, monkeypatch,
+):
+    def forbidden(*_, **__):
+        pytest.fail("Unauthorized caller reached a provider adapter")
+
+    monkeypatch.setitem(integrations._CHECKERS, "slack", forbidden)
+    monkeypatch.setitem(integrations._SYNCS, "slack", forbidden)
+    item = _create_integration(client, "slack", {"bot_token": "synthetic-token"})
+    assert item["readiness"]["ready"] is True
+    path = f"/api/v1/integrations/{item['id']}"
+    for action in ("test", "sync"):
+        assert anonymous_client.post(f"{path}/{action}").status_code == 401
+
+    signed = anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    )
+    assert signed.status_code == 200, signed.text
+    view = anonymous_client.get("/api/v1/integrations")
+    assert view.status_code == 200
+    assert any(i["id"] == item["id"] for i in view.json()["items"])
+    for action in ("test", "sync"):
+        assert anonymous_client.post(f"{path}/{action}").status_code == 403
+
+    switched = client.post("/api/v1/auth/workspace", json={"workspace_id": ACME_WORKSPACE_ID})
+    assert switched.status_code == 200, switched.text
+    assert all(i["id"] != item["id"] for i in client.get("/api/v1/integrations").json()["items"])
+    for action in ("test", "sync"):
+        assert client.post(f"{path}/{action}").status_code == 404
+
+
+def test_configured_health_url_still_checks_dns_policy_before_any_transport(client, monkeypatch):
+    endpoint = "https://fixture.internal.example.test/health"
+    lookups = []
+
+    def private_lookup(host, _port):
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+
+    def forbidden(*_, **__):
+        pytest.fail("A private DNS result must stop the adapter before its transport")
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", private_lookup)
+    monkeypatch.setattr(integrations, "_request", forbidden)
+    item = _create_integration(client, "custom", {}, {"health_url": endpoint})
+    assert item["readiness"] == {"ready": True, "reason": None}
+    assert lookups == []
+    path = f"/api/v1/integrations/{item['id']}"
+    tested = client.post(f"{path}/test").json()
+    synced = client.post(f"{path}/sync").json()
+    assert tested["ok"] is False
+    assert synced["sync"]["ok"] is False
+    assert "loopback" in tested["detail"] and "loopback" in synced["sync"]["error"]
+    assert lookups == ["fixture.internal.example.test"] * 2
+
+
+def _deny_fixture_io(monkeypatch, provider: str) -> None:
+    def forbidden(*_, **__):
+        pytest.fail("Rejected integration attempted I/O or entered an adapter")
+
+    monkeypatch.setattr("app.net.socket.getaddrinfo", forbidden)
+    monkeypatch.setattr(integrations, "_request", forbidden)
+    monkeypatch.setitem(integrations._CHECKERS, provider, forbidden)
+    monkeypatch.setitem(integrations._SYNCS, provider, forbidden)
+
+
+@pytest.mark.parametrize("bad_config", [
+    {"bot_token": "synthetic-plaintext-marker"},
+    {"nested": [{"x-API-Key": "synthetic-plaintext-marker", "channel": "#general"}]},
+    {"health_url": "https://fixture:synthetic-plaintext-marker@health.example.test/status"},
+    {"health_url": "https://health.example.test/status?api%5FKey=synthetic-plaintext-marker"},
+])
+def test_config_credentials_rejected_on_owner_writes_and_viewer_cannot_write(
+    client, anonymous_client, engine, monkeypatch, bad_config,
+):
+    _deny_fixture_io(monkeypatch, "custom")
+    safe_config = {"health_url": "https://health.example.test/status?region=west"}
+    existing = _create_integration(client, "custom", {}, safe_config)
+    path = f"/api/v1/integrations/{existing['id']}"
+    body = {"provider": "custom", "name": "Fixture", "config": bad_config}
+    marker = "synthetic-plaintext-marker"
+
+    for response in (client.post("/api/v1/integrations", json=body),
+                     client.patch(path, json={"config": bad_config})):
+        assert response.status_code == 400
+        assert response.json()["detail"] == MISPLACED_CREDENTIALS
+        assert marker not in response.text
+
+    login = anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    )
+    assert login.status_code == 200
+    assert anonymous_client.post("/api/v1/integrations", json=body).status_code == 403
+    assert anonymous_client.patch(path, json={"config": bad_config}).status_code == 403
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(Integration, existing["id"]).config == safe_config
+    assert marker not in client.get("/api/v1/integrations").text
+
+
+def test_legacy_config_and_sync_errors_are_safe_in_all_readers_and_remain_stored(
+    client, anonymous_client, engine, monkeypatch, caplog,
+):
+    _deny_fixture_io(monkeypatch, "custom")
+    marker = "synthetic-legacy-private-marker"
+    item = _create_integration(client, "custom", {})
+    path = f"/api/v1/integrations/{item['id']}"
+    legacy = {
+        "channel": "#operations",
+        "webhooks": [{"authorization": marker, "label": "Public profile"}],
+        "health_url": f"https://fixture.test/status?token={marker}",
+        "last_sync": {
+            "provider": "custom", "ok": False, "summary": marker,
+            "counts": {"latency_ms": 5, marker: 8}, "duration_ms": 21,
+            "finished_at": "2026-01-01T00:00:00+00:00",
+            "error": f"Could not reach The integration endpoint: Illegal header value: {marker}",
+            "Authorization": marker,
+        },
+    }
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        record = session.get(Integration, item["id"])
+        record.config = legacy
+        session.add(record)
+        session.commit()
+
+    login = anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    )
+    assert login.status_code == 200
+    for actor in (client, anonymous_client):
+        listing = actor.get("/api/v1/integrations")
+        fetched = actor.get(f"{path}/sync")
+        assert listing.status_code == fetched.status_code == 200
+        assert marker not in listing.text and marker not in fetched.text
+        view = next(row for row in listing.json()["items"] if row["id"] == item["id"])
+        assert view["readiness"] == {"ready": False, "reason": MISPLACED_CREDENTIALS}
+        summary = fetched.json()["sync"]
+        assert summary["ok"] is False and summary["duration_ms"] == 21
+        assert summary["counts"] == {"latency_ms": 5}
+        assert summary["error"] == "Could not reach The integration endpoint."
+        assert view["config"]["channel"] == "#operations"
+        assert view["config"]["health_url"] == REDACTED
+        assert view["config"]["webhooks"] == [
+            {"authorization": REDACTED, "label": "Public profile"},
+        ]
+        assert view["config"]["last_sync"]["error"] == summary["error"]
+
+    # The read projection is also used in the owner-authorized workspace export.
+    export = client.get("/api/v1/data/export")
+    assert export.status_code == 200
+    assert marker not in export.text
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        assert session.get(Integration, item["id"]).config == legacy
+
+    verification = client.post(f"{path}/test")
+    sync = client.post(f"{path}/sync")
+    assert verification.json()["detail"] == sync.json()["sync"]["error"] == MISPLACED_CREDENTIALS
+    assert marker not in verification.text and marker not in sync.text and marker not in caplog.text
+
+
+def test_edit_preserves_server_sync_metadata_and_ignores_client_authored_copy(client, monkeypatch):
+    calls = []
+    _install_fake_http(monkeypatch, {
+        "https://slack.com/api/users.list?limit=200": {"ok": True, "members": [{"id": "U1"}]},
+        "https://slack.com/api/conversations.list?limit=200&types=public_channel,private_channel":
+            {"ok": True, "channels": []},
+    }, calls)
+    item = _create_integration(client, "slack", {"token": "synthetic-safe-token"})
+    path = f"/api/v1/integrations/{item['id']}"
+    synced = client.post(f"{path}/sync").json()["integration"]["config"]["last_sync"]
+    edit = client.patch(path, json={"config": {
+        "channel": "#triage",
+        "last_sync": {"ok": False, "error": "untrusted client text"},
+    }})
+    assert edit.status_code == 200
+    assert edit.json()["config"] == {"channel": "#triage", "last_sync": synced}
+    assert len(calls) == 2
+
+
+def test_control_char_in_saved_credential_is_rejected_before_network_and_never_reflected(
+    client, anonymous_client, engine, monkeypatch, caplog,
+):
+    caplog.set_level(logging.DEBUG)
+    _deny_fixture_io(monkeypatch, "slack")
+    marker = "synthetic-invalid-header-marker"
+    invalid = f"{marker}\x00suffix"
+    body = {"provider": "slack", "name": "Fixture", "credentials": {"token": invalid}}
+    rejected = client.post("/api/v1/integrations", json=body)
+    assert rejected.status_code == 400
+    assert rejected.json()["detail"] == CREDENTIAL_FORMAT_ERROR
+    assert marker not in rejected.text
+
+    item = _create_integration(client, "slack", {})
+    path = f"/api/v1/integrations/{item['id']}"
+    patch = client.patch(path, json={"credentials": {"token": invalid}})
+    assert patch.status_code == 400 and marker not in patch.text
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        record = session.get(Integration, item["id"])
+        assert not record.credentials_encrypted
+        record.credentials_encrypted = encrypt_secret(f"token={invalid}")
+        session.add(record)
+        session.commit()
+
+    assert anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    ).status_code == 200
+    for action in ("test", "sync"):
+        assert anonymous_client.post(f"{path}/{action}").status_code == 403
+        response = client.post(f"{path}/{action}")
+        assert response.status_code == 200
+        assert CREDENTIAL_FORMAT_ERROR in response.text and marker not in response.text
+    public = anonymous_client.get(f"{path}/sync")
+    assert public.status_code == 200 and marker not in public.text
+    assert public.json()["sync"]["error"] == CREDENTIAL_FORMAT_ERROR
+    assert marker not in anonymous_client.get("/api/v1/integrations").text
+    assert marker not in caplog.text
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        record = session.get(Integration, item["id"])
+        assert record.config["last_sync"]["error"] == CREDENTIAL_FORMAT_ERROR
+        assert marker not in repr(record.config) and marker not in record.credentials_encrypted
+
+
+def test_real_httpx_local_header_error_sends_no_bytes_or_raw_diagnostic(monkeypatch, caplog):
+    # Exercise the real HTTP/1.1 client validation, but use an in-memory stream.
+    # Neither this test nor its error message depends on a real socket or vendor.
+    writes = []
+    connects = []
+
+    class NoWire:
+        def get_extra_info(self, _):
+            return None
+
+        def write(self, buffer, **_):
+            writes.append(buffer)
+            pytest.fail("The invalid header was written to the network stream")
+
+        def close(self):
+            pass
+
+    def fake_connect(_, host, port, **kwargs):
+        connects.append((host, port))
+        return NoWire()
+
+    real_client = httpx.Client
+    monkeypatch.setattr(SyncBackend, "connect_tcp", fake_connect)
+    monkeypatch.setattr(
+        integrations.httpx, "Client", lambda **kw: real_client(trust_env=False, **kw),
+    )
+
+    marker = "synthetic-wire-error-marker"
+    with pytest.raises(IntegrationCheckError) as caught:
+        integrations._request(
+            "GET", "http://fixture.example.test/status",
+            {"Authorization": f"Bearer {marker}\x00"}, "The integration endpoint",
+        )
+    assert isinstance(caught.value.__context__, httpx.LocalProtocolError)
+    assert marker in str(caught.value.__context__)  # The library's internal error is sensitive.
+    assert caught.value.__suppress_context__ is True
+    assert str(caught.value) == (
+        "The integration endpoint request could not be sent. Check the saved connection settings."
+    )
+    assert marker not in caplog.text
+    assert connects == [("fixture.example.test", 80)]
+    assert writes == []
+
+
+@pytest.mark.parametrize("has_more", [False, True])
+def test_stripe_first_page_summary_survives_authorized_api_and_export(
+    client, anonymous_client, monkeypatch, has_more,
+):
+    marker = "synthetic-stripe-readback-marker"
+    item = _create_integration(client, "stripe", {"secret_key": marker})
+    calls = []
+    _install_fake_http(monkeypatch, {
+        "https://api.stripe.com/v1/customers?limit=100": {
+            "data": [{"id": "synthetic-customer"}], "has_more": has_more,
+        },
+    }, calls)
+    path = f"/api/v1/integrations/{item['id']}"
+    suffix = " (more available)" if has_more else ""
+    expected = f"Stripe: 1 customers on the first page{suffix}"
+    sync = client.post(f"{path}/sync")
+    assert sync.status_code == 200
+    assert sync.json()["sync"]["summary"] == expected
+    assert sync.json()["integration"]["config"]["last_sync"]["summary"] == expected
+    assert marker not in sync.text
+
+    assert anonymous_client.post(
+        "/api/v1/auth/login", json={"email": VIEWER_EMAIL, "password": TEST_PASSWORD},
+    ).status_code == 200
+    for reader in (client, anonymous_client):
+        stored = reader.get(f"{path}/sync")
+        assert stored.status_code == 200
+        assert stored.json()["sync"]["summary"] == expected
+        assert stored.json()["sync"]["counts"] == {"customers": 1}
+        listing = reader.get("/api/v1/integrations")
+        found = next(row for row in listing.json()["items"] if row["id"] == item["id"])
+        assert found["config"]["last_sync"]["summary"] == expected
+        assert marker not in stored.text and marker not in listing.text
+
+    export = client.get("/api/v1/data/export")
+    assert export.status_code == 200
+    exported = next(row for row in export.json()["integrations"] if row["id"] == item["id"])
+    assert exported["config"]["last_sync"]["summary"] == expected
+    assert marker not in export.text
+    assert len(calls) == 1

@@ -6,21 +6,30 @@ import {
 
 type RouteStep = Pick<SimulationResult["transitions"][number], "turn" | "edge_id" | "from_node_id" | "to_node_id">;
 
+export type RoutingTerminalStatus = "end_reached" | "input_exhausted";
+
+export function isRoutingTerminalStatus(value: unknown): value is RoutingTerminalStatus {
+  return value === "end_reached" || value === "input_exhausted";
+}
+
 type StoredInput = {
   name: string;
   turns: SimulationRequest["turns"];
   expected_transitions: RouteStep[];
   expected_end_node_id: string | null;
+  expected_terminal_status?: RoutingTerminalStatus;
 };
 
 export type RoutingTest = {
   id: string;
   name: string;
+  expected_terminal_status?: RoutingTerminalStatus;
 };
 
 export type RoutingTestRun = {
   passed: boolean;
   simulation: SimulationResult;
+  terminal_mismatch?: { expected: RoutingTerminalStatus; actual: RoutingTerminalStatus };
   first_divergence: null | {
     edge_index: number | null;
     expected_edge_id: string | null;
@@ -39,12 +48,14 @@ function path(agentId: string, testId?: string) {
 function routingTest(value: unknown): RoutingTest {
   if (!value || typeof value !== "object") throw new FixtureInputError("The runtime returned an invalid saved routing test.");
   const test = value as RoutingTest;
+  const outcome = test.expected_terminal_status;
   if (typeof test.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(test.id) ||
-      typeof test.name !== "string" || !test.name.trim() || test.name.length > 80) {
+      typeof test.name !== "string" || !test.name.trim() || test.name.length > 80 ||
+      (outcome !== undefined && !isRoutingTerminalStatus(outcome))) {
     throw new FixtureInputError("The runtime returned an invalid saved routing test.");
   }
   // Keep only data required by the list. Stored fixtures are never echoed in this panel.
-  return { id: test.id, name: test.name };
+  return { id: test.id, name: test.name, ...(outcome ? { expected_terminal_status: outcome } : {}) };
 }
 
 export async function listRoutingTests(agentId: string): Promise<RoutingTest[]> {
@@ -78,13 +89,19 @@ export async function runRoutingTest(agentId: string, testId: string, source: Si
   if (!value || typeof value !== "object") throw new FixtureInputError("The runtime returned an invalid saved routing test run.");
   const run = value as RoutingTestRun;
   const diff = run.first_divergence;
+  const outcome = run.terminal_mismatch;
   if (typeof run.passed !== "boolean" || !isSimulationResult(run.simulation, source) ||
       (diff !== null && (!diff || typeof diff !== "object" ||
         (diff.edge_index !== null && (!Number.isInteger(diff.edge_index) || diff.edge_index < 0 || diff.edge_index > 512)) ||
         !nullableTraceId(diff.expected_edge_id) || !nullableTraceId(diff.actual_edge_id) ||
         !nullableTraceId(diff.expected_end_node_id) || !nullableTraceId(diff.actual_end_node_id) ||
         !isNullableRouteStep(diff.expected_transition) || !isNullableRouteStep(diff.actual_transition))) ||
-      (run.passed && diff !== null)) {
+      (outcome !== undefined && (
+        !outcome || typeof outcome !== "object" ||
+        !isRoutingTerminalStatus(outcome.expected) || !isRoutingTerminalStatus(outcome.actual) ||
+        outcome.expected === outcome.actual || outcome.actual !== run.simulation.status || diff !== null
+      )) ||
+      (run.passed && (diff !== null || outcome !== undefined))) {
     throw new FixtureInputError("The runtime did not confirm the test result for the selected workflow version.");
   }
   return run;

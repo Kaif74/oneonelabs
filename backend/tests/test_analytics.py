@@ -9,7 +9,16 @@ from sqlmodel import Session, SQLModel, create_engine
 from app import analytics
 from app.core.db import TenantSession, get_session
 from app.main import create_app
-from app.models import Agent, AnalyticsDaily, Call, Conversation, PhoneNumber, RuntimeSession
+from app.models import (
+    Agent,
+    AnalyticsDaily,
+    Call,
+    Conversation,
+    PhoneNumber,
+    RuntimeSession,
+    Tool,
+    ToolCall,
+)
 from app.seed import DEMO_WORKSPACE_ID
 from tests.conftest import ACME_WORKSPACE_ID, OWNER_EMAIL, TEST_PASSWORD, seed_test_accounts
 
@@ -389,3 +398,106 @@ def test_daily_windows_are_anchored_once_in_utc(unseeded_analytics, monkeypatch)
         == now.astimezone(UTC).date()
     )
     assert [(row["date"], row["conversations"]) for row in result["series"]] == [("2040-02-29", 1)]
+
+
+def test_tool_and_campaign_counters_keep_scope_without_loading_payloads(
+    unseeded_analytics, monkeypatch,
+):
+    client, engine = unseeded_analytics
+    now = datetime(2040, 3, 5, 14, tzinfo=UTC)
+    monkeypatch.setattr(analytics, "utcnow", lambda: now)
+    first_day = now.replace(hour=0) - timedelta(days=2)
+    end = now.replace(hour=0) + timedelta(days=1)
+    just_before = first_day - timedelta(microseconds=1)
+
+    def call(id, agent, start, outcome, *, status="completed", campaign=True):
+        return Call(
+            id=id,
+            agent_id=agent,
+            phone_number_id="main-line" if agent != "other" else "other-line",
+            started_at=start,
+            outcome=outcome,
+            status=status,
+            summary="Outbound campaign [fictional] result" if campaign else "Fictional inbound",
+            transfer_state={"fixture": "not needed for counters"},
+        )
+
+    def tool_call(agent, date, status, *, tool_id="main-tool"):
+        return ToolCall(
+            agent_id=agent, tool_id=tool_id, tool_name="Fictional tool", status=status,
+            created_at=date, arguments={"note": "synthetic input"},
+            response_json={"note": "synthetic output"},
+        )
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        session.add_all([
+            PhoneNumber(id="main-line", number="+12025550101", label="Fictional number"),
+            Tool(id="main-tool", name="Fictional tool"),
+        ])
+        session.flush()
+        session.add_all([
+            tool_call("alpha", first_day, "success"),
+            tool_call("alpha", now, "error"),
+            tool_call("beta", now, "success"),
+            tool_call("alpha", just_before, "error"),
+            tool_call("alpha", end, "error"),
+            # Campaign counters have always included historic records, and
+            # the meeting outcome is independent from completed call status.
+            call("historic", "alpha", now - timedelta(days=30), "Booked"),
+            call("status", "alpha", now, "Qualified", status="failed"),
+            call("case", "alpha", now, "booked"),
+            call("ordinary", "beta", now, "Booked", campaign=False),
+            call("meeting", "beta", now, "Meeting booked"),
+        ])
+        session.commit()
+    with TenantSession(engine, workspace_id=ACME_WORKSPACE_ID) as session:
+        session.add_all([
+            PhoneNumber(id="other-line", number="+12025550102", label="Fictional other number"),
+            Tool(id="other-tool", name="Fictional other tool"),
+        ])
+        session.flush()
+        session.add_all([
+            tool_call("other", now, "error", tool_id="other-tool"),
+            call("other-campaign", "other", now, "Booked"),
+        ])
+        session.commit()
+
+    queries = []
+
+    def observe(_conn, _cursor, statement, _parameters, _context, _executemany):
+        queries.append(" ".join(statement.lower().split()))
+
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        overview = client.get("/api/v1/analytics/overview", params={"days": 3})
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert overview.status_code == 200, overview.text
+    summary = overview.json()["summary"]
+    assert (
+        summary["tool_error_rate"], summary["campaign_reached"], summary["campaign_meetings"]
+    ) == (33.3, 3, 3)
+    detail = client.get("/api/v1/analytics/agents/alpha", params={"days": 3})
+    assert detail.status_code == 200, detail.text
+    summary = detail.json()["summary"]
+    assert (
+        summary["tool_error_rate"], summary["campaign_reached"], summary["campaign_meetings"]
+    ) == (50.0, 2, 2)
+    assert client.get("/api/v1/analytics/agents/other").status_code == 404
+
+    with TenantSession(engine, workspace_id=DEMO_WORKSPACE_ID) as session:
+        session.add(tool_call("beta", now, "error"))
+        session.commit()
+    updated = client.get("/api/v1/analytics/overview", params={"days": 3})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["summary"]["tool_error_rate"] == 50.0
+
+    tools = [sql for sql in queries if " from tool_calls " in sql]
+    campaigns = [sql for sql in queries if " from calls " in sql and "calls.summary like" in sql]
+    assert len(tools) == len(campaigns) == 1
+    for sql in (*tools, *campaigns):
+        projection = sql.split(" from ", 1)[0]
+        assert "count(" in projection
+        assert not {"arguments", "response_json", "response_body", "transfer_state"} & set(
+            projection.replace(".", " ").replace(",", " ").split()
+        )

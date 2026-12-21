@@ -25,9 +25,29 @@ from typing import Any
 
 from app.core.config import get_settings
 
-try:  # pragma: no cover - import guard for SDK-less deployments
-    from opentelemetry import metrics, trace
+try:  # pragma: no cover - API guard for deployments without OpenTelemetry
+    from opentelemetry import trace
     from opentelemetry.context import Context
+    from opentelemetry.trace import Link, Span
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+except ImportError:  # pragma: no cover - API absent, keep telemetry a no-op
+    trace = None  # type: ignore[assignment]
+    TraceContextTextMapPropagator = None  # type: ignore[misc,assignment]
+    Span = Any  # type: ignore[misc,assignment]
+
+    class Context:  # type: ignore[no-redef]
+        """Empty stand-in context when the OpenTelemetry API is absent."""
+
+    class Link:  # type: ignore[no-redef]
+        """Stand-in span link when the OpenTelemetry API is absent."""
+
+        def __init__(self, context: object = None, attributes: object = None) -> None:
+            self.context = context
+            self.attributes = attributes
+
+
+try:  # pragma: no cover - SDK guard, metrics stay off without it
+    from opentelemetry import metrics
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource
@@ -39,15 +59,8 @@ try:  # pragma: no cover - import guard for SDK-less deployments
         ParentBased,
         TraceIdRatioBased,
     )
-    from opentelemetry.trace import Link, Span
-    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 except ImportError:  # pragma: no cover - SDK absent, keep telemetry a no-op
     metrics = None  # type: ignore[assignment]
-    trace = None  # type: ignore[assignment]
-    Context = Any  # type: ignore[misc,assignment]
-    TraceContextTextMapPropagator = None  # type: ignore[misc,assignment]
-    Link = Any  # type: ignore[misc,assignment]
-    Span = Any  # type: ignore[misc,assignment]
     MeterProvider = None  # type: ignore[assignment,misc]
     PeriodicExportingMetricReader = None  # type: ignore[assignment,misc]
     Resource = None  # type: ignore[assignment,misc]
@@ -520,7 +533,7 @@ def get_tracer(name: str = "oneone") -> Any:
     """
     if _state.provider is not None:
         return _state.provider.get_tracer(name)
-    if trace is None:  # pragma: no cover - SDK absent
+    if trace is None or TracerProvider is None:  # pragma: no cover - SDK absent
         return _NULL_TRACER
     if _state.global_set:
         return _NULL_TRACER
@@ -539,7 +552,7 @@ def get_meter(name: str = "oneone") -> Any:
     """
     if _state.meter_provider is not None:
         return _state.meter_provider.get_meter(name)
-    if metrics is None:  # pragma: no cover - SDK absent
+    if metrics is None or MeterProvider is None:  # pragma: no cover - SDK absent
         return _NULL_METER
     if _state.global_set:
         return _NULL_METER
@@ -587,13 +600,6 @@ def log_event(event: str, *, severity: str = "INFO", **fields: object) -> None:
     _logger.log(level, event, extra={"telemetry": attributes})
 
 
-def _propagator() -> Any:
-    """Return the trace-context propagator, or raise when the API is absent."""
-    if _TRACE_CONTEXT_PROPAGATOR is None:  # pragma: no cover - propagation API absent
-        raise RuntimeError("OpenTelemetry propagation API is not installed")
-    return _TRACE_CONTEXT_PROPAGATOR
-
-
 def inject_trace_headers(
     headers: dict[str, str], *, context: Context | None = None
 ) -> dict[str, str]:
@@ -601,9 +607,12 @@ def inject_trace_headers(
 
     Only :class:`~opentelemetry.trace.propagation.tracecontext.TraceContextTextMapPropagator`
     is used, so the sole key written is lowercase ``traceparent``; baggage is
-    never injected. ``context`` defaults to the current active context.
+    never injected. ``context`` defaults to the current active context. When
+    the propagation API is absent the headers are returned unchanged.
     """
-    _propagator().inject(headers, context=context)
+    if _TRACE_CONTEXT_PROPAGATOR is None:  # pragma: no cover - propagation API absent
+        return headers
+    _TRACE_CONTEXT_PROPAGATOR.inject(headers, context=context)
     return headers
 
 
@@ -612,6 +621,9 @@ def extract_trace_context(headers: Mapping[str, str]) -> Context:
 
     Only the trace-context propagator is used, so ``baggage`` is ignored. A
     missing, unknown, or malformed ``traceparent`` yields a context whose span
-    is invalid rather than raising.
+    is invalid rather than raising. When the propagation API is absent an
+    empty context is returned.
     """
-    return _propagator().extract(carrier=headers)
+    if _TRACE_CONTEXT_PROPAGATOR is None:  # pragma: no cover - propagation API absent
+        return Context()
+    return _TRACE_CONTEXT_PROPAGATOR.extract(carrier=headers)

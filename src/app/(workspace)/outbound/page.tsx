@@ -1,15 +1,23 @@
 import { OutboundView } from "@/components/outbound/outbound-view";
+import { canEditWorkspaceContent } from "@/lib/auth-types";
 import { getCampaignStats, listAgents, listCampaigns } from "@/lib/oneone-api";
-import { getServerAuthSession } from "@/lib/oneone-api-server";
+import { requireServerAuthSession } from "@/lib/oneone-api-server";
 
 export default async function OutboundPage() {
-  const [campaigns, stats, agents, { session }] = await Promise.all([
+  const [campaigns, stats, agents, session] = await Promise.all([
     listCampaigns(),
     getCampaignStats(),
     listAgents(),
-    getServerAuthSession(),
+    requireServerAuthSession("/outbound"),
   ]);
-  const canPreviewCsv =
-    session?.authMode === "session" && ["owner", "admin", "member"].includes(session.role);
-  return <OutboundView items={campaigns} stats={stats} agentItems={agents} canPreviewCsv={canPreviewCsv} />;
+  const canEdit = canEditWorkspaceContent(session);
+  return (
+    <OutboundView
+      key={JSON.stringify([session.user.id, session.workspace.id, canEdit])}
+      items={campaigns}
+      stats={stats}
+      agentItems={agents}
+      canEdit={canEdit}
+    />
+  );
 }

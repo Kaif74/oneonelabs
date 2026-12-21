@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { UsersView } from "@/components/users/users-view";
-import { getServerAgent } from "@/lib/oneone-api-server";
+import { canEditWorkspaceContent } from "@/lib/auth-types";
+import { getServerAgent, requireServerAuthSession } from "@/lib/oneone-api-server";
 
 export default async function AgentUsersPage({
   params,
@@ -8,7 +9,16 @@ export default async function AgentUsersPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
-  const agent = await getServerAgent(agentId);
+  const [agent, session] = await Promise.all([
+    getServerAgent(agentId),
+    requireServerAuthSession("/agents/" + encodeURIComponent(agentId) + "/users"),
+  ]);
   if (!agent) notFound();
-  return <UsersView />;
+  const canEdit = canEditWorkspaceContent(session);
+  return (
+    <UsersView
+      key={JSON.stringify([session.user.id, session.workspace.id, canEdit])}
+      canEdit={canEdit}
+    />
+  );
 }

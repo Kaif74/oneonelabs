@@ -136,12 +136,12 @@ export function OutboundView({
   items,
   stats,
   agentItems,
-  canPreviewCsv,
+  canEdit,
 }: {
   items: Campaign[];
   stats: CampaignStats;
   agentItems: Agent[];
-  canPreviewCsv: boolean;
+  canEdit: boolean;
 }) {
   const [campaigns, setCampaigns] = React.useState(items);
   const [summary, setSummary] = React.useState(stats);
@@ -202,7 +202,7 @@ export function OutboundView({
   }
 
   async function runBatch(campaign: Campaign) {
-    if (busyId) return;
+    if (!canEdit || busyId) return;
     setBusyId(campaign.id);
     try {
       const result = await runCampaign(campaign.id, 5, requestKey("run"));
@@ -238,7 +238,7 @@ export function OutboundView({
   }
 
   async function toggle(campaign: Campaign) {
-    if (busyId) return;
+    if (!canEdit || busyId) return;
     setBusyId(campaign.id);
     try {
       const updated =
@@ -260,7 +260,7 @@ export function OutboundView({
   }
 
   async function dial(campaign: Campaign, toNumber: string) {
-    if (busyId) return;
+    if (!canEdit || busyId) return;
     setBusyId(campaign.id);
     try {
       const result = await dialCampaign(
@@ -286,7 +286,7 @@ export function OutboundView({
   }
 
   async function duplicate(campaign: Campaign) {
-    if (busyId) return;
+    if (!canEdit || busyId) return;
     setBusyId(campaign.id);
     try {
       const copy = await duplicateCampaign(campaign.id);
@@ -324,6 +324,7 @@ export function OutboundView({
     input: Parameters<typeof createCampaign>[0],
     file?: File | null
   ) {
+    if (!canEdit) return null;
     try {
       const created = await createCampaign(input);
       setCampaigns((current) => [created, ...current]);
@@ -361,7 +362,9 @@ export function OutboundView({
     <PageShell>
       <PageHeader
         title={<span ref={outboundHeading} tabIndex={-1}>Outbound</span>}
-        description="Launch compliant outbound calling campaigns with imported contacts, retries, and calling windows."
+        description={canEdit
+          ? "Launch compliant outbound calling campaigns with imported contacts, retries, and calling windows."
+          : "View campaigns, contacts, and reports. Your workspace access is read-only."}
         actions={
           <>
             <Button
@@ -381,16 +384,18 @@ export function OutboundView({
             >
               <Download className="size-3.5" /> Import template
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={(event) => {
-                createOpener.current = event.currentTarget;
-                setCreateOpen(true);
-              }}
-            >
-              <Plus className="size-3.5" /> New campaign
-            </Button>
+            {canEdit ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={(event) => {
+                  createOpener.current = event.currentTarget;
+                  setCreateOpen(true);
+                }}
+              >
+                <Plus className="size-3.5" /> New campaign
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -505,7 +510,7 @@ export function OutboundView({
                       ) : null}
                     </div>
                     <div className="flex w-full flex-wrap items-center justify-end gap-1 sm:w-auto sm:justify-start">
-                      {campaign.status === "running" || campaign.status === "paused" ? (
+                      {canEdit && (campaign.status === "running" || campaign.status === "paused") ? (
                         <Button
                           variant="secondary"
                           size="xs"
@@ -522,7 +527,7 @@ export function OutboundView({
                           {campaign.status === "running" ? "Pause" : "Resume"}
                         </Button>
                       ) : null}
-                      {campaign.status === "running" ? (
+                      {canEdit && campaign.status === "running" ? (
                         <Button
                           variant="secondary"
                           size="xs"
@@ -537,7 +542,7 @@ export function OutboundView({
                           Run batch
                         </Button>
                       ) : null}
-                      {campaign.status === "draft" || campaign.status === "scheduled" ? (
+                      {canEdit && (campaign.status === "draft" || campaign.status === "scheduled") ? (
                         <Button
                           variant="secondary"
                           size="xs"
@@ -577,14 +582,18 @@ export function OutboundView({
                             contactsOpener.current = campaign.id;
                             setContactsTarget(campaign);
                           }}>
-                            <Users className="size-3.5" /> Contacts & imports
+                            <Users className="size-3.5" /> {canEdit ? "Contacts & imports" : "View contacts"}
                           </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => setDialTarget(campaign)}>
-                            <PhoneOutgoing className="size-3.5" /> Dial a number
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => duplicate(campaign)}>
-                            <Plus className="size-3.5" /> Duplicate
-                          </DropdownMenuItem>
+                          {canEdit ? (
+                            <>
+                              <DropdownMenuItem onSelect={() => setDialTarget(campaign)}>
+                                <PhoneOutgoing className="size-3.5" /> Dial a number
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onSelect={() => duplicate(campaign)}>
+                                <Plus className="size-3.5" /> Duplicate
+                              </DropdownMenuItem>
+                            </>
+                          ) : null}
                           <DropdownMenuSeparator />
                           <DropdownMenuItem onSelect={() => setDncOpen(true)}>
                             <ShieldCheck className="size-3.5" /> Do-not-call list
@@ -641,7 +650,7 @@ export function OutboundView({
               <Megaphone className="mx-auto size-5 text-subtle-foreground" />
               <p className="mt-2 text-xs font-medium">No campaigns here</p>
               <p className="mt-1 text-[11px] text-muted-foreground">
-                Create a campaign or switch tabs.
+                {canEdit ? "Create a campaign or switch tabs." : "Campaigns will appear here when available."}
               </p>
             </div>
           ) : null}
@@ -740,7 +749,8 @@ export function OutboundView({
                 className="mt-1 px-0"
                 onClick={() => setDncOpen(true)}
               >
-                Manage do-not-call list <ArrowUpRight className="size-3" />
+                {canEdit ? "Manage do-not-call list" : "View do-not-call list"}{" "}
+                <ArrowUpRight className="size-3" />
               </Button>
             </CardContent>
           </Card>
@@ -758,7 +768,7 @@ export function OutboundView({
       </div>
 
       <NewCampaignDialog
-        open={createOpen}
+        open={canEdit && createOpen}
         onOpenChange={setCreateOpen}
         onCloseAutoFocus={(event) => restoreDialogFocus(event, createOpener.current)}
         agents={agentItems}
@@ -768,6 +778,7 @@ export function OutboundView({
 
       <CampaignReportDialog
         campaign={reportCampaign}
+        canEdit={canEdit}
         calls={reportCalls}
         loading={reportLoading}
         planLabel={reportCampaign ? planLabel(reportCampaign) : null}
@@ -781,12 +792,13 @@ export function OutboundView({
 
       <DncDialog
         open={dncOpen}
+        canEdit={canEdit}
         onOpenChange={setDncOpen}
         onChanged={refreshStats}
       />
 
       <DialDialog
-        campaign={dialTarget}
+        campaign={canEdit ? dialTarget : null}
         busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setDialTarget(null)}
         onDial={dial}
@@ -794,7 +806,7 @@ export function OutboundView({
 
       <CampaignContactsDialog
         campaign={contactsTarget}
-        canPreviewCsv={canPreviewCsv}
+        canEdit={canEdit}
         busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setContactsTarget(null)}
         onCloseAutoFocus={(event) => restoreDialogFocus(
@@ -1159,7 +1171,7 @@ const contactStatusMeta: Record<
 
 function CampaignContactsDialog({
   campaign,
-  canPreviewCsv,
+  canEdit,
   busy,
   onOpenChange,
   onCloseAutoFocus,
@@ -1167,7 +1179,7 @@ function CampaignContactsDialog({
   onRun,
 }: {
   campaign: Campaign | null;
-  canPreviewCsv: boolean;
+  canEdit: boolean;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus: (event: Event) => void;
@@ -1181,7 +1193,7 @@ function CampaignContactsDialog({
   const [preflightFor, setPreflightFor] = React.useState<string | null>(null);
   const [mappedImporting, setMappedImporting] = React.useState(false);
   const previewTrigger = React.useRef<HTMLButtonElement>(null);
-  const previewOpen = canPreviewCsv && campaign !== null && preflightFor === campaign.id;
+  const previewOpen = canEdit && campaign !== null && preflightFor === campaign.id;
 
   function closePreview() {
     setPreflightFor(null);
@@ -1213,7 +1225,7 @@ function CampaignContactsDialog({
     attempt: CampaignAttempt,
     resolution: "no_call" | "call_placed" | "cancelled"
   ) {
-    if (!campaign || reconcilingId !== null) return;
+    if (!canEdit || !campaign || reconcilingId !== null) return;
     if (attempt.carrierRequestState === "reject_conflict" && resolution !== "cancelled") return;
     const providerCallId =
       resolution === "call_placed"
@@ -1262,7 +1274,7 @@ function CampaignContactsDialog({
   }, [campaign?.id]);
 
   async function importFile(file: File) {
-    if (!campaign || importing) return;
+    if (!canEdit || !campaign || importing) return;
     setImporting(true);
     try {
       const result = await importCampaignContactsCsv(campaign.id, file);
@@ -1287,7 +1299,7 @@ function CampaignContactsDialog({
   }
 
   async function remove(contact: CampaignContact) {
-    if (!campaign || removingId !== null) return;
+    if (!canEdit || !campaign || removingId !== null) return;
     setRemovingId(contact.id);
     try {
       await deleteCampaignContact(campaign.id, contact.id);
@@ -1304,7 +1316,7 @@ function CampaignContactsDialog({
   }
 
   async function run() {
-    if (!campaign) return;
+    if (!canEdit || !campaign) return;
     await onRun(campaign);
     await load();
   }
@@ -1324,7 +1336,7 @@ function CampaignContactsDialog({
             <DialogHeader>
               <DialogTitle>Contacts · {campaign.name}</DialogTitle>
               <DialogDescription>
-                {canPreviewCsv
+                {canEdit
                   ? "Preview a CSV without dialing, or manage the campaign audience and dispatch."
                   : "Review the campaign audience and dispatch."}
               </DialogDescription>
@@ -1342,51 +1354,53 @@ function CampaignContactsDialog({
                 />
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
-                  {canPreviewCsv ? (
-                    <Button asChild variant="secondary" size="sm">
-                      <button
-                        ref={previewTrigger}
-                        type="button"
-                        disabled={importing}
-                        onClick={() => setPreflightFor(campaign.id)}
+                  {canEdit ? (
+                    <>
+                      <Button asChild variant="secondary" size="sm">
+                        <button
+                          ref={previewTrigger}
+                          type="button"
+                          disabled={importing}
+                          onClick={() => setPreflightFor(campaign.id)}
+                        >
+                          <FileCheck2 aria-hidden="true" className="size-3.5" />
+                          Preview CSV
+                        </button>
+                      </Button>
+                      <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-3 py-2 text-[11px] font-medium transition hover:border-foreground/30">
+                        {importing ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="size-3.5" />
+                        )}
+                        Import CSV
+                        <input
+                          type="file"
+                          accept=".csv,text/csv"
+                          className="sr-only"
+                          disabled={importing}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = "";
+                            if (file) void importFile(file);
+                          }}
+                        />
+                      </label>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void run()}
+                        disabled={busy || campaign.status !== "running"}
                       >
-                        <FileCheck2 aria-hidden="true" className="size-3.5" />
-                        Preview CSV
-                      </button>
-                    </Button>
+                        {busy ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <PhoneOutgoing className="size-3.5" />
+                        )}
+                        Run next batch
+                      </Button>
+                    </>
                   ) : null}
-                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border-strong bg-surface-subtle/60 px-3 py-2 text-[11px] font-medium transition hover:border-foreground/30">
-                    {importing ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="size-3.5" />
-                    )}
-                    Import CSV
-                    <input
-                      type="file"
-                      accept=".csv,text/csv"
-                      className="sr-only"
-                      disabled={importing}
-                      onChange={(event) => {
-                        const file = event.target.files?.[0];
-                        event.target.value = "";
-                        if (file) void importFile(file);
-                      }}
-                    />
-                  </label>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void run()}
-                    disabled={busy || campaign.status !== "running"}
-                  >
-                    {busy ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <PhoneOutgoing className="size-3.5" />
-                    )}
-                    Run next batch
-                  </Button>
                   <span className="ml-auto text-[10px] text-muted-foreground">
                     {contacts.length} contacts · {counts.pending ?? 0} pending ·{" "}
                     {counts.dnc ?? 0} do-not-call
@@ -1460,7 +1474,7 @@ function CampaignContactsDialog({
                               {attempt.outcome}
                             </span>
                           ) : null}
-                          {attempt.carrierRequestState === "reject_conflict" ? (
+                          {canEdit && attempt.carrierRequestState === "reject_conflict" ? (
                             <Button
                               className="ml-auto"
                               variant="ghost"
@@ -1470,9 +1484,9 @@ function CampaignContactsDialog({
                             >
                               Close contact without redial
                             </Button>
-                          ) : attempt.status === "ambiguous" ||
+                          ) : canEdit && (attempt.status === "ambiguous" ||
                           attempt.status === "dialing" ||
-                          attempt.status === "claimed" ? (
+                          attempt.status === "claimed") ? (
                             <span className="ml-auto flex max-w-full flex-wrap justify-end gap-1">
                               <Button
                                 variant="ghost"
@@ -1514,7 +1528,9 @@ function CampaignContactsDialog({
                   </div>
                 ) : contacts.length === 0 ? (
                   <div className="px-3 py-8 text-center text-[11px] text-muted-foreground">
-                    No contacts yet. Import a CSV with a phone column to build the audience.
+                    {canEdit
+                      ? "No contacts yet. Import a CSV with a phone column to build the audience."
+                      : "No contacts yet."}
                   </div>
                 ) : (
                   contacts.map((contact) => {
@@ -1535,12 +1551,12 @@ function CampaignContactsDialog({
                               Last: {contact.lastOutcome}
                             </div>
                           ) : null}
-                          {contact.consentConfirmed === true ? null : (
+                          {canEdit && contact.consentConfirmed !== true ? (
                             <button
                               type="button"
                               className="mt-1 text-[9px] text-info underline"
                               onClick={() => void (async () => {
-                                if (!campaign) return;
+                                if (!canEdit || !campaign) return;
                                 try {
                                   await updateCampaignContactConsent(
                                     campaign.id,
@@ -1559,24 +1575,26 @@ function CampaignContactsDialog({
                             >
                               Confirm consent
                             </button>
-                          )}
+                          ) : null}
                         </div>
                         <Badge variant={meta.variant} dot>
                           {meta.label}
                         </Badge>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`Remove ${contact.phone}`}
-                          disabled={removingId === contact.id}
-                          onClick={() => void remove(contact)}
-                        >
-                          {removingId === contact.id ? (
-                            <Loader2 className="size-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="size-3.5" />
-                          )}
-                        </Button>
+                        {canEdit ? (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Remove ${contact.phone}`}
+                            disabled={removingId === contact.id}
+                            onClick={() => void remove(contact)}
+                          >
+                            {removingId === contact.id ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="size-3.5" />
+                            )}
+                          </Button>
+                        ) : null}
                       </div>
                     );
                   })
@@ -1603,6 +1621,7 @@ function CampaignContactsDialog({
 
 function CampaignReportDialog({
   campaign,
+  canEdit,
   calls,
   loading,
   planLabel,
@@ -1610,6 +1629,7 @@ function CampaignReportDialog({
   onCloseAutoFocus,
 }: {
   campaign: Campaign | null;
+  canEdit: boolean;
   calls: CampaignCall[];
   loading: boolean;
   planLabel: string | null;
@@ -1661,7 +1681,9 @@ function CampaignReportDialog({
                     </div>
                   ) : calls.length === 0 ? (
                     <div className="px-3 py-6 text-center text-[11px] text-muted-foreground">
-                      No calls yet. Launch the campaign and dial the first contact.
+                      {canEdit
+                        ? "No calls yet. Launch the campaign and dial the first contact."
+                        : "No calls yet."}
                     </div>
                   ) : (
                     calls.map((call) => (
@@ -1708,10 +1730,12 @@ function CampaignReportDialog({
 
 function DncDialog({
   open,
+  canEdit,
   onOpenChange,
   onChanged,
 }: {
   open: boolean;
+  canEdit: boolean;
   onOpenChange: (open: boolean) => void;
   onChanged: () => Promise<void>;
 }) {
@@ -1737,7 +1761,7 @@ function DncDialog({
   }, [open]);
 
   async function add() {
-    if (saving || !phone.trim()) return;
+    if (!canEdit || saving || !phone.trim()) return;
     setSaving(true);
     try {
       const entry = await createDncEntry({ phone: phone.trim(), reason });
@@ -1755,6 +1779,7 @@ function DncDialog({
   }
 
   async function remove(entry: DncEntry) {
+    if (!canEdit) return;
     try {
       await deleteDncEntry(entry.id);
       setEntries((current) => current.filter((item) => item.id !== entry.id));
@@ -1777,39 +1802,41 @@ function DncDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-            <div className="flex-1">
-              <Field label="Phone number">
-                <Input
-                  value={phone}
-                  onChange={(event) => setPhone(event.target.value)}
-                  placeholder="+1 (415) 555-0100"
-                />
-              </Field>
+          {canEdit ? (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <div className="flex-1">
+                <Field label="Phone number">
+                  <Input
+                    value={phone}
+                    onChange={(event) => setPhone(event.target.value)}
+                    placeholder="+1 (415) 555-0100"
+                  />
+                </Field>
+              </div>
+              <div className="flex-1">
+                <Field label="Reason">
+                  <Input
+                    value={reason}
+                    onChange={(event) => setReason(event.target.value)}
+                    placeholder="Requested removal"
+                  />
+                </Field>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={add}
+                disabled={saving || !phone.trim()}
+              >
+                {saving ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Plus className="size-3.5" />
+                )}
+                Add
+              </Button>
             </div>
-            <div className="flex-1">
-              <Field label="Reason">
-                <Input
-                  value={reason}
-                  onChange={(event) => setReason(event.target.value)}
-                  placeholder="Requested removal"
-                />
-              </Field>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={add}
-              disabled={saving || !phone.trim()}
-            >
-              {saving ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Plus className="size-3.5" />
-              )}
-              Add
-            </Button>
-          </div>
+          ) : null}
           <div className="max-h-72 overflow-y-auto rounded-lg border border-border">
             {loading ? (
               <div className="flex items-center gap-2 px-3 py-5 text-[11px] text-muted-foreground">
@@ -1831,22 +1858,26 @@ function DncDialog({
                       {entry.reason} · {entry.source}
                     </div>
                   </div>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Remove ${entry.phone}`}
-                    onClick={() => remove(entry)}
-                  >
-                    <Trash2 className="size-3.5" />
-                  </Button>
+                  {canEdit ? (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Remove ${entry.phone}`}
+                      onClick={() => remove(entry)}
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
+                  ) : null}
                 </div>
               ))
             )}
           </div>
-          <p className="text-[10px] leading-relaxed text-muted-foreground">
-            New entries are saved as digits. Different formatting does not create a second
-            entry for the same number.
-          </p>
+          {canEdit ? (
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              New entries are saved as digits. Different formatting does not create a second
+              entry for the same number.
+            </p>
+          ) : null}
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>

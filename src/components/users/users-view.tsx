@@ -63,7 +63,7 @@ function csvValue(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-export function UsersView() {
+export function UsersView({ canEdit }: { canEdit: boolean }) {
   const [users, setUsers] = React.useState<EndUser[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -105,6 +105,7 @@ export function UsersView() {
   const withPhone = users.filter((user) => user.phone).length;
 
   async function submit() {
+    if (!canEdit) return;
     if (!form.name.trim()) {
       toast.error("Give the user a name.");
       return;
@@ -134,6 +135,7 @@ export function UsersView() {
   }
 
   async function remove(user: EndUser) {
+    if (!canEdit) return;
     setDeletingId(user.id);
     try {
       await deleteEndUser(user.id);
@@ -178,7 +180,9 @@ export function UsersView() {
     <PageShell>
       <PageHeader
         title="Users"
-        description="People who have talked to your agents, stitched across channels."
+        description={canEdit
+          ? "People who have talked to your agents, stitched across channels."
+          : "View and export people who have talked to your agents. Your workspace access is read-only."}
         actions={
           <>
             <Button
@@ -189,9 +193,11 @@ export function UsersView() {
             >
               <Download className="size-3.5" /> Export
             </Button>
-            <Button variant="primary" size="sm" onClick={() => setDialogOpen(true)}>
-              <Plus className="size-3.5" /> New user
-            </Button>
+            {canEdit ? (
+              <Button variant="primary" size="sm" onClick={() => setDialogOpen(true)}>
+                <Plus className="size-3.5" /> New user
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -392,27 +398,29 @@ export function UsersView() {
                   </pre>
                 </div>
 
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="w-full text-danger"
-                  disabled={deletingId === selected.id}
-                  onClick={() => void remove(selected)}
-                >
-                  {deletingId === selected.id ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <Trash2 className="size-3.5" />
-                  )}
-                  Delete user
-                </Button>
+                {canEdit ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="w-full text-danger"
+                    disabled={deletingId === selected.id}
+                    onClick={() => void remove(selected)}
+                  >
+                    {deletingId === selected.id ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="size-3.5" />
+                    )}
+                    Delete user
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : null}
         </SheetContent>
       </Sheet>
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog open={canEdit && dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>New user</DialogTitle>

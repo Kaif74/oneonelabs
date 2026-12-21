@@ -158,6 +158,7 @@ export function OutboundView({
   const contactsOpener = React.useRef<string | null>(null);
   const reportOpener = React.useRef<string | null>(null);
   const createOpener = React.useRef<HTMLButtonElement | null>(null);
+  const dncOpener = React.useRef<string | HTMLButtonElement | null>(null);
   const outboundHeading = React.useRef<HTMLSpanElement>(null);
 
   function restoreDialogFocus(event: Event, opener: HTMLButtonElement | null | undefined) {
@@ -170,6 +171,16 @@ export function OutboundView({
       if (document.activeElement === opener) return;
     }
     outboundHeading.current?.focus();
+  }
+
+  function openDnc(opener: string | HTMLButtonElement) {
+    dncOpener.current = opener;
+    setDncOpen(true);
+  }
+
+  function restoreDncFocus(event: Event) {
+    const opener = dncOpener.current;
+    restoreDialogFocus(event, typeof opener === "string" ? campaignActions.current.get(opener) : opener);
   }
 
   const filtered = campaigns.filter(
@@ -586,7 +597,7 @@ export function OutboundView({
                             <Plus className="size-3.5" /> Duplicate
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
-                          <DropdownMenuItem onSelect={() => setDncOpen(true)}>
+                          <DropdownMenuItem onSelect={() => openDnc(campaign.id)}>
                             <ShieldCheck className="size-3.5" /> Do-not-call list
                           </DropdownMenuItem>
                         </DropdownMenuContent>
@@ -738,7 +749,7 @@ export function OutboundView({
                 variant="ghost"
                 size="xs"
                 className="mt-1 px-0"
-                onClick={() => setDncOpen(true)}
+                onClick={(event) => openDnc(event.currentTarget)}
               >
                 Manage do-not-call list <ArrowUpRight className="size-3" />
               </Button>
@@ -783,6 +794,7 @@ export function OutboundView({
         open={dncOpen}
         onOpenChange={setDncOpen}
         onChanged={refreshStats}
+        onCloseAutoFocus={restoreDncFocus}
       />
 
       <DialDialog
@@ -790,6 +802,9 @@ export function OutboundView({
         busy={Boolean(busyId)}
         onOpenChange={(open) => !open && setDialTarget(null)}
         onDial={dial}
+        onCloseAutoFocus={(event, campaignId) => restoreDialogFocus(
+          event, campaignActions.current.get(campaignId ?? ""),
+        )}
       />
 
       <CampaignContactsDialog
@@ -812,16 +827,21 @@ function DialDialog({
   busy,
   onOpenChange,
   onDial,
+  onCloseAutoFocus,
 }: {
   campaign: Campaign | null;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
   onDial: (campaign: Campaign, toNumber: string) => Promise<void>;
+  onCloseAutoFocus: (event: Event, campaignId: string | null) => void;
 }) {
   const [toNumber, setToNumber] = React.useState("");
+  const openerCampaignId = React.useRef<string | null>(null);
 
   React.useEffect(() => {
-    if (!campaign) setToNumber("");
+    // Radix restores focus after the controlled campaign has been cleared.
+    if (campaign) openerCampaignId.current = campaign.id;
+    else setToNumber("");
   }, [campaign]);
 
   async function submit() {
@@ -831,7 +851,10 @@ function DialDialog({
 
   return (
     <Dialog open={Boolean(campaign)} onOpenChange={onOpenChange}>
-      <DialogContent size="sm">
+      <DialogContent
+        size="sm"
+        onCloseAutoFocus={(event) => onCloseAutoFocus(event, openerCampaignId.current)}
+      >
         <DialogHeader>
           <DialogTitle>Dial the next contact</DialogTitle>
           <DialogDescription>
@@ -1710,10 +1733,12 @@ function DncDialog({
   open,
   onOpenChange,
   onChanged,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onChanged: () => Promise<void>;
+  onCloseAutoFocus: (event: Event) => void;
 }) {
   const [entries, setEntries] = React.useState<DncEntry[]>([]);
   const [phone, setPhone] = React.useState("");
@@ -1769,7 +1794,7 @@ function DncDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>Do-not-call list</DialogTitle>
           <DialogDescription>

@@ -36,6 +36,7 @@ from app.campaign_dispatch import (
     dispatch_progress,
     enqueue_dial,
     enqueue_run,
+    lock_campaign_admission,
     maybe_complete_campaign,
     reconcile_attempt,
 )
@@ -584,6 +585,9 @@ def delete_contact(
     session: WorkspaceSessionDep,
 ) -> Response:
     campaign = get_campaign_or_404(session, campaign_id)
+    # Recovery must not insert a job after the dependent-row read below.
+    # Use the separate admission lock rather than reversing worker row locks.
+    lock_campaign_admission(session, campaign.workspace_id, campaign.id)
     contact = session.get(CampaignContact, contact_id)
     if contact is None or contact.campaign_id != campaign.id:
         raise HTTPException(status_code=404, detail="Contact not found")

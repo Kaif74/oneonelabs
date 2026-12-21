@@ -14,6 +14,8 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from sqlmodel import Session, SQLModel, select
 
 from app import campaign_dispatch, webhook_delivery
+from app.api.routes.campaigns import delete_contact
+from app.core.config import get_settings
 from app.core.db import TenantSession
 from app.models import (
     Agent,
@@ -22,6 +24,7 @@ from app.models import (
     CampaignContact,
     CampaignDispatchJob,
     CampaignDispatchRun,
+    DoNotCallEntry,
     OutboundCampaign,
     PhoneNumber,
     Workspace,
@@ -43,7 +46,7 @@ def callback_postgres():
     engine = base.execution_options(schema_translate_map={None: schema})
     tables = [
         Workspace, Agent, PhoneNumber, OutboundCampaign, CampaignContact,
-        CampaignDispatchRun, CampaignDispatchJob, CampaignAttempt, Call,
+        CampaignDispatchRun, CampaignDispatchJob, CampaignAttempt, Call, DoNotCallEntry,
     ]
     try:
         SQLModel.metadata.create_all(engine, tables=[model.__table__ for model in tables])
@@ -323,3 +326,146 @@ def test_retention_skips_parent_with_concurrently_locked_attempt(callback_postgr
         )
         assert (counts["jobs"], counts["attempts"]) == (1, 1)
         assert sweep.get(Call, "call1") is not None
+
+
+@pytest.fixture
+def refill_postgres(callback_postgres, monkeypatch):
+    engine = callback_postgres
+    monkeypatch.setenv("ONEONE_CAMPAIGN_RESUME_BATCH_LIMIT", "1")
+    get_settings.cache_clear()
+    # The disposable subset schema does not include installation licensing.
+    monkeypatch.setattr(campaign_dispatch, "require_admission", lambda *_, **__: None)
+    monkeypatch.setattr(campaign_dispatch, "evaluate_admission", lambda *_, **__: None)
+    monkeypatch.setattr(campaign_dispatch, "decision_allows_admission", lambda _: True)
+    monkeypatch.setattr(campaign_dispatch, "_publish", lambda *_: True)
+    monkeypatch.setattr(campaign_dispatch, "dial_prepared_call", lambda *_: pytest.fail("carrier"))
+    with TenantSession(engine, workspace_id="ws") as session:
+        session.add(Workspace(id="ws", name="Test", slug="test"))
+        session.flush()
+        session.add(Agent(id="agent", name="Agent"))
+        session.flush()
+        session.add(PhoneNumber(
+            id="line", agent_id="agent", number="2025550128", label="Fixture", status="active",
+        ))
+        campaign = OutboundCampaign(
+            id="campaign", agent_id="agent", name="Refill race", status="draft",
+            contacts=3, consent_confirmed=True, consent_source="Synthetic",
+            consent_confirmed_at=NOW,
+        )
+        session.add(campaign)
+        session.flush()
+        for i in range(3):
+            session.add(CampaignContact(
+                campaign_id="campaign", phone=f"202555012{i}", created_at=NOW,
+            ))
+        session.commit()
+        contacts = session.exec(select(CampaignContact).order_by(CampaignContact.id)).all()
+        contact_ids = [contact.id for contact in contacts]
+        assert campaign_dispatch.resume_campaign(
+            session, campaign, now=NOW,
+        )["created"] == 1
+        initial = session.exec(select(CampaignDispatchJob)).one()
+        assert initial.contact_id == contact_ids[0]
+        initial.status = "terminal"
+        contacts[0].status = "completed"
+        session.add(initial)
+        session.add(contacts[0])
+        session.commit()
+    return engine, contact_ids
+
+
+def test_two_postgres_refill_workers_fill_only_one_slot(refill_postgres, monkeypatch):
+    engine, contacts = refill_postgres
+    locked = Event()
+    release = Event()
+    original = campaign_dispatch._refill_remaining_slots
+
+    def hold_admission(*args):
+        slots = original(*args)
+        locked.set()
+        assert release.wait(10), "refill lock not released"
+        return slots
+
+    monkeypatch.setattr(campaign_dispatch, "_refill_remaining_slots", hold_admission)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader = pool.submit(campaign_dispatch.recover_jobs, engine, now=NOW)
+        try:
+            assert locked.wait(10)
+            follower = pool.submit(campaign_dispatch.recover_jobs, engine, now=NOW)
+            assert follower.result(timeout=5)["refilled"] == 0
+        finally:
+            release.set()
+        assert leader.result(timeout=10)["refilled"] == 1
+    with TenantSession(engine, workspace_id="ws") as session:
+        assert session.exec(
+            select(CampaignDispatchJob.contact_id).where(CampaignDispatchJob.kind == "refill")
+        ).all() == [contacts[1]]
+        assert session.exec(select(Call)).all() == []
+
+
+@pytest.mark.parametrize("admission", ["manual", "refill"])
+def test_postgres_contact_delete_serializes_with_admission(refill_postgres, admission):
+    engine, contacts = refill_postgres
+    read_children = Event()
+    release = Event()
+    worker_pid = Queue()
+
+    def delete():
+        with TenantSession(engine, workspace_id="ws") as session:
+            original = session.exec
+
+            def hold_after_jobs(statement, **kwargs):
+                result = original(statement, **kwargs)
+                entities = getattr(statement, "column_descriptions", ())
+                if not read_children.is_set() and any(
+                    column.get("entity") is CampaignDispatchJob for column in entities
+                ):
+                    read_children.set()
+                    assert release.wait(10), "contact delete was not released"
+                return result
+
+            session.exec = hold_after_jobs
+            return delete_contact("campaign", contacts[1], session).status_code
+
+    def manual_run():
+        with TenantSession(engine, workspace_id="ws") as session:
+            worker_pid.put(session.exec(select(func.pg_backend_pid())).one())
+            campaign = session.get(OutboundCampaign, "campaign")
+            return campaign_dispatch.enqueue_run(session, campaign, limit=1, now=NOW)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deletion = pool.submit(delete)
+        try:
+            assert read_children.wait(10)
+            if admission == "refill":
+                worker = pool.submit(campaign_dispatch.recover_jobs, engine, now=NOW)
+                assert worker.result(timeout=5)["refilled"] == 0
+            else:
+                worker = pool.submit(manual_run)
+                pid = worker_pid.get(timeout=5)
+                deadline = time.monotonic() + 5
+                while True:
+                    with engine.connect() as connection:
+                        held = connection.exec_driver_sql(
+                            "SELECT EXISTS(SELECT 1 FROM pg_locks "
+                            "WHERE pid = %s AND locktype = 'advisory' AND NOT granted)",
+                            (pid,),
+                        ).scalar_one()
+                    if held:
+                        break
+                    assert time.monotonic() < deadline, "manual run did not wait for delete"
+                    time.sleep(0.02)
+        finally:
+            release.set()
+        assert deletion.result(timeout=10) == 204
+        if admission == "manual":
+            assert worker.result(timeout=10).enqueued == 1
+
+    if admission == "refill":
+        assert campaign_dispatch.recover_jobs(engine, now=NOW)["refilled"] == 1
+    with TenantSession(engine, workspace_id="ws") as session:
+        assert session.get(CampaignContact, contacts[1]) is None
+        assert session.exec(
+            select(CampaignDispatchJob.contact_id).where(CampaignDispatchJob.status == "queued")
+        ).all() == [contacts[2]]
+        assert session.exec(select(Call)).all() == []

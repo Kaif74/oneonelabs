@@ -5,9 +5,10 @@ Run this as a separate process from the API and the dispatch worker:
     python -m app.campaign_recovery --loop
 
 It re-publishes queued jobs, requeues claims whose lease expired before the
-dialing boundary, and marks expired in-flight dials ambiguous. It never issues a
-carrier request itself. The heartbeat file lets the container health check prove
-that a recovery pass completed recently.
+dialing boundary, marks expired in-flight dials ambiguous, and refills queued
+work from explicitly started campaigns. It never issues a carrier request
+itself. The heartbeat file lets the container health check prove that a
+recovery pass completed recently.
 """
 
 from __future__ import annotations

@@ -119,6 +119,7 @@ ACCOUNT_CONFLICT_REVIEW = "review"
 ACCOUNT_CONFLICT_REASON = "carrier_rejection_conflict"
 ACCOUNT_CONFLICT_DETAIL = "Carrier reported a call after account rejection. Review before redial."
 CONSENT_HOLD_REASONS = ("consent_missing", "consent_unverified", "consent_withdrawn")
+REFILL_RUN_ACTION = "refill"
 RESUME_TERMINAL_EXCLUSIONS = {
     "dnc": ("dnc", "dnc", "Destination is on DNC"),
     "attempt_limit": ("completed", None, "Attempt limit reached"),
@@ -196,6 +197,26 @@ def _lock_campaign_state(session: Session, campaign: OutboundCampaign) -> None:
     # PostgreSQL FOR NO KEY UPDATE serializes campaign state without blocking
     # foreign-key key-share checks from other attempts/retry-job inserts.
     session.refresh(campaign, with_for_update={"key_share": True})
+
+
+def lock_campaign_admission(
+    session: Session, workspace_id: str, campaign_id: str, *, wait: bool = True,
+) -> bool:
+    """Serialize contact admission/removal without taking the campaign row first.
+
+    Claim/transition paths already lock jobs before the campaign. A separate
+    transaction lock preserves that order and lets recovery skip busy campaigns.
+    Hash collisions only serialize unrelated campaigns, never share eligibility.
+    """
+    begin_sqlite_write(session)
+    if session.get_bind().dialect.name != "postgresql":
+        return True
+    namespace = 0x4F4E4543  # Reserved for OneOne campaign admission.
+    key = func.hashtext(f"{workspace_id}:{campaign_id}")
+    if wait:
+        session.exec(select(func.pg_advisory_xact_lock(namespace, key))).one()
+        return True
+    return bool(session.exec(select(func.pg_try_advisory_xact_lock(namespace, key))).one())
 
 
 def _refresh_paused_state(session: Session, campaign: OutboundCampaign) -> None:
@@ -573,6 +594,7 @@ def enqueue_run(
     """
 
     current = now or utcnow()
+    lock_campaign_admission(session, campaign.workspace_id, campaign.id)
     digest = request_hash({"action": "run", "limit": limit})
     existing = _find_run(
         session,
@@ -587,6 +609,7 @@ def enqueue_run(
             )
         return _replayed_dispatch(existing)
 
+    session.refresh(campaign)
     _preflight_campaign(session, campaign, now=current)
     _require_license(session, campaign, action="Run a campaign", now=current)
 
@@ -701,6 +724,7 @@ def enqueue_dial(
     """Queue one explicit campaign dial, reusing an active job for the contact."""
 
     current = now or utcnow()
+    lock_campaign_admission(session, campaign.workspace_id, campaign.id)
     phone = normalize_phone(to_number)
     digest = request_hash({"action": "dial", "to_number": phone})
     existing = _find_run(
@@ -722,6 +746,7 @@ def enqueue_dial(
             replayed=True,
         )
 
+    session.refresh(campaign)
     _preflight_campaign(session, campaign, now=current)
     if not _destination_valid(phone):
         raise CampaignDispatchError(
@@ -2110,6 +2135,7 @@ def pause_campaign(
     block_pending: bool = True,
     commit: bool = True,
     running_only: bool = False,
+    running_guard: Callable[[Session, OutboundCampaign], bool] | None = None,
 ) -> dict[str, int]:
     """Hold pre-dial jobs in place, preserving their deadlines and history.
 
@@ -2119,10 +2145,11 @@ def pause_campaign(
     """
 
     current = now or utcnow()
-    if running_only:
+    guarded = running_only or running_guard is not None
+    if guarded:
         begin_sqlite_write(session)
 
-    with (session.begin_nested() if running_only else nullcontext()) as guard:
+    with (session.begin_nested() if guarded else nullcontext()) as guard:
         with session.no_autoflush:
             pending = session.execute(
                 update(CampaignDispatchJob)
@@ -2145,7 +2172,9 @@ def pause_campaign(
             # Pending job locks precede the campaign lock, as at the worker's
             # dialing boundary. Roll back provisional holds if another pause won.
             _lock_campaign_state(session, campaign)
-            if campaign.status != "running":
+            if campaign.status != "running" or (
+                running_guard is not None and not running_guard(session, campaign)
+            ):
                 guard.rollback()
                 return {"jobs": 0}
         campaign.status = "paused"
@@ -2170,6 +2199,7 @@ def resume_campaign(
     current = now or utcnow()
     # Serialize repeated resumes; keep configuration changes from PATCH.
     # Resume touches only held/not-yet-dispatched rows, not active attempts.
+    lock_campaign_admission(session, campaign.workspace_id, campaign.id)
     _lock_campaign_state(session, campaign)
     if campaign.status == "running":
         return {"requeued": 0, "created": 0}
@@ -2187,6 +2217,16 @@ def resume_campaign(
         raise
     previous_pause_reason = campaign.pause_reason
     previous_paused_at = campaign.paused_at
+    session.execute(
+        update(CampaignDispatchRun)
+        .where(
+            CampaignDispatchRun.campaign_id == campaign.id,
+            CampaignDispatchRun.workspace_id == campaign.workspace_id,
+            CampaignDispatchRun.action == REFILL_RUN_ACTION,
+            CampaignDispatchRun.status == "active",
+        )
+        .values(status="closed", updated_at=current)
+    )
     campaign.status = "running"
     campaign.pause_reason = ""
     campaign.paused_at = None
@@ -2230,6 +2270,7 @@ def resume_campaign(
     has_consent_holds = False
     has_other_work = bool(active_contacts)
     due_ids: list[str] = []
+    refill_contacts: list[tuple[int, str]] = []
     limit = _settings().campaign_resume_batch_limit
     for contact in contacts:
         if contact.id in active_contacts or contact.status in TERMINAL_CONTACT_STATUSES:
@@ -2294,6 +2335,10 @@ def resume_campaign(
                 created += 1
                 if _as_utc(eligible_at) <= _as_utc(current):
                     due_ids.append(job.id)
+        elif _unattempted_refill_contact(contact) and contact.id is not None:
+            # Only the untouched tail of this deliberate start is authorized.
+            # The creation time fences an ID reused after deleting a contact.
+            refill_contacts.append((contact.id, _as_utc(contact.created_at).isoformat()))
 
     if has_consent_holds and not has_other_work:
         campaign.status = "paused"
@@ -2303,6 +2348,21 @@ def resume_campaign(
         )
     elif not maybe_complete_campaign(session, campaign, now=current):
         campaign.start_date = campaign.start_date or current
+
+    if (
+        campaign.status == "running"
+        and refill_contacts
+        and _select_number(session, campaign) is not None
+    ):
+        # Reuse durable dispatch bookkeeping rather than an implicit permission
+        # based on the campaign's status or a planning timestamp.
+        marker = _create_run(
+            session, campaign=campaign, action=REFILL_RUN_ACTION,
+            idempotency_key="", digest="", requested_by=requested_by, now=current,
+        )
+        marker.status = "active"
+        marker.response_body = {"contacts": refill_contacts, "cursor": 0}
+        session.add(marker)
 
     session.commit()
     publisher = publish or _publish
@@ -2546,6 +2606,200 @@ def reconcile_attempt(
 # ---------------------------------------------------------------------------
 
 
+def _unattempted_refill_contact(contact: CampaignContact) -> bool:
+    return (
+        contact.status == "pending"
+        and contact.attempts == 0
+        and contact.last_call_id is None
+        and contact.next_attempt_at is None
+    )
+
+
+def _open_refill_marker(campaign: OutboundCampaign):
+    return select(CampaignDispatchRun).where(
+        CampaignDispatchRun.campaign_id == campaign.id,
+        CampaignDispatchRun.workspace_id == campaign.workspace_id,
+        CampaignDispatchRun.action == REFILL_RUN_ACTION,
+        CampaignDispatchRun.status == "active",
+    )
+
+
+def _refill_remaining_slots(
+    session: TenantSession, campaign: OutboundCampaign, now: datetime,
+) -> int:
+    """Bound admitted work without consuming a slot for a scheduled future retry."""
+    occupied_job = (
+        CampaignDispatchJob.campaign_id == campaign.id,
+        CampaignDispatchJob.status.in_(ACTIVE_JOB_STATUSES),
+        or_(
+            CampaignDispatchJob.status != "queued",
+            CampaignDispatchJob.eligible_at <= now,
+            CampaignDispatchJob.kind != "retry",
+            # A retry already picked up and backed off for capacity (or other
+            # pre-dial reason) is admitted work, not a dormant scheduled retry.
+            CampaignDispatchJob.last_error != "",
+        ),
+    )
+    occupied = session.exec(
+        select(func.count()).select_from(CampaignDispatchJob).where(*occupied_job)
+    ).one()
+    # An unresolved attempt is not spare capacity even if its job is not in
+    # the ordinary ready/in-flight set (for example, a manual carrier review).
+    occupied += session.exec(
+        select(func.count()).select_from(CampaignAttempt).where(
+            CampaignAttempt.campaign_id == campaign.id,
+            CampaignAttempt.status.in_((*ACTIVE_ATTEMPT_STATUSES, ACCOUNT_CONFLICT_REVIEW)),
+            ~select(CampaignDispatchJob.id).where(
+                *occupied_job, CampaignDispatchJob.id == CampaignAttempt.job_id,
+            ).exists(),
+        )
+    ).one()
+    return max(0, _settings().campaign_resume_batch_limit - occupied)
+
+
+def _refill_one_campaign(
+    session: TenantSession, workspace_id: str, campaign_id: str, marker_id: str, now: datetime,
+) -> list[str]:
+    # Only one sweeper or manual batch admission may calculate this campaign's
+    # ready budget at a time; do not wait on a concurrent worker's parent lock.
+    if not lock_campaign_admission(session, workspace_id, campaign_id, wait=False):
+        return []
+    campaign = session.exec(
+        select(OutboundCampaign)
+        .where(OutboundCampaign.id == campaign_id)
+        .with_for_update(key_share=True, skip_locked=True)
+    ).first()
+    if campaign is None or campaign.status != "running" or campaign.pause_reason:
+        return []
+    marker = session.exec(
+        _open_refill_marker(campaign).where(CampaignDispatchRun.id == marker_id)
+    ).first()
+    if marker is None:
+        return []
+
+    def license_allows() -> bool:
+        return decision_allows_admission(evaluate_admission(session, now=now))
+
+    if not license_allows():
+        # Pause uses job -> campaign lock order. Drop our parent lock first;
+        # fence the same refill authorization and fresh license state after
+        # pause has acquired the job and parent locks in its normal order.
+        session.rollback()
+        begin_sqlite_write(session)
+        campaign = session.get(OutboundCampaign, campaign_id)
+        if campaign is not None:
+            pause_campaign(
+                session, campaign, reason="license", now=now, commit=False,
+                running_guard=lambda _, current: (
+                    session.exec(
+                        _open_refill_marker(current).where(
+                            CampaignDispatchRun.id == marker_id,
+                        )
+                    ).first() is not None
+                    and not license_allows()
+                ),
+            )
+            session.commit()
+        return []
+
+    slots = _refill_remaining_slots(session, campaign, now)
+    marker.updated_at = now
+    if not slots or not _calling_window_open(session, campaign, now) or (
+        _select_number(session, campaign) is None
+    ):
+        session.commit()
+        return []
+
+    scope = marker.response_body
+    refs = scope["contacts"]
+    cursor = scope["cursor"]
+    jobs: list[str] = []
+    # Bound even a run against a very large audience with many deletions or
+    # newly-ineligible contacts. A later pass resumes at the persisted cursor.
+    scan_until = min(len(refs), cursor + max(100, slots))
+    while cursor < scan_until and len(jobs) < slots:
+        contact_id, created_at = refs[cursor]
+        target = select(CampaignContact).where(
+            CampaignContact.id == contact_id, CampaignContact.campaign_id == campaign.id,
+        )
+        contact = session.exec(target.with_for_update(key_share=True, skip_locked=True)).first()
+        if contact is None:
+            if session.exec(target).first() is not None:
+                # A contact edit or removal holds the row now. Do not consume
+                # its place in the scope; a later tick can evaluate it safely.
+                break
+            cursor += 1
+            continue
+        cursor += 1
+        if not _unattempted_refill_contact(contact) or (
+            _as_utc(contact.created_at).isoformat() != created_at
+        ):
+            continue
+        has_history = session.exec(select(or_(
+            select(CampaignDispatchJob.id).where(
+                CampaignDispatchJob.contact_id == contact.id,
+            ).exists(),
+            select(CampaignAttempt.id).where(
+                CampaignAttempt.contact_id == contact.id,
+            ).exists(),
+        ))).one()
+        if has_history:
+            continue
+        decision = evaluate_contact(session, campaign, contact, now=now, terminal_first=True)
+        if not decision.eligible:
+            if decision.terminal and decision.reason in RESUME_TERMINAL_EXCLUSIONS:
+                status, outcome, _ = RESUME_TERMINAL_EXCLUSIONS[decision.reason]
+                contact.status = status
+                if outcome is not None:
+                    contact.last_outcome = outcome
+                contact.updated_at = now
+                session.add(contact)
+            continue
+        job = _add_job(
+            session, campaign=campaign, contact=contact, run_id=marker.id,
+            kind="refill", eligible_at=now, now=now,
+        )
+        if job is not None:
+            jobs.append(job.id)
+
+    marker.response_body = {**scope, "cursor": cursor}
+    if cursor == len(refs):
+        marker.status = "closed"
+        if not jobs:
+            maybe_complete_campaign(session, campaign, now=now)
+    session.commit()
+    return jobs
+
+
+def _refill_running_campaigns(engine: Engine, now: datetime, limit: int) -> list[tuple[str, str]]:
+    with Session(engine) as meta:
+        active = meta.exec(
+            select(OutboundCampaign.id, OutboundCampaign.workspace_id, CampaignDispatchRun.id)
+            .join(
+                CampaignDispatchRun,
+                (CampaignDispatchRun.campaign_id == OutboundCampaign.id)
+                & (CampaignDispatchRun.workspace_id == OutboundCampaign.workspace_id),
+            )
+            .where(
+                OutboundCampaign.status == "running",
+                OutboundCampaign.pause_reason == "",
+                CampaignDispatchRun.action == REFILL_RUN_ACTION,
+                CampaignDispatchRun.status == "active",
+            )
+            .order_by(CampaignDispatchRun.updated_at, CampaignDispatchRun.id)
+            .limit(limit)
+        ).all()
+    jobs = []
+    for campaign_id, workspace_id, marker_id in active:
+        with TenantSession(engine, workspace_id=workspace_id) as session:
+            jobs.extend(
+                (job_id, workspace_id) for job_id in _refill_one_campaign(
+                    session, workspace_id, campaign_id, marker_id, now,
+                )
+            )
+    return jobs
+
+
 def recover_jobs(
     engine: Engine | None = None,
     *,
@@ -2553,7 +2807,7 @@ def recover_jobs(
     publish: Callable[[str, str], bool] | None = None,
     limit: int = 200,
 ) -> dict[str, int]:
-    """Recover abandoned leases and re-publish queued work.
+    """Recover abandoned leases, refill authorized campaigns, and publish work.
 
     A claimed job that expired before the dialing boundary is safe to requeue. A
     dialing job is never requeued: if a call row exists, the attempt becomes
@@ -2573,6 +2827,7 @@ def recover_jobs(
         "published": 0,
         "publish_failed": 0,
         "cancelled": 0,
+        "refilled": 0,
     }
 
     with Session(active_engine) as meta:
@@ -2754,7 +3009,10 @@ def recover_jobs(
             if outcome.startswith("terminal") or outcome == "accepted":
                 counts["reconciled"] += 1
 
-    for job_id, workspace_id in [(job.id, job.workspace_id) for job in queued]:
+    refilled = _refill_running_campaigns(active_engine, current, limit)
+    counts["refilled"] = len(refilled)
+    queued_ids = [(job.id, job.workspace_id) for job in queued]
+    for job_id, workspace_id in queued_ids + refilled:
         try:
             delivered = publisher(job_id, workspace_id)
         except Exception as exc:  # noqa: BLE001 - recovery keeps retrying
@@ -2866,7 +3124,18 @@ def cleanup_dispatch_records(
         session.flush()
 
     stale_runs = session.exec(
-        select(CampaignDispatchRun).where(CampaignDispatchRun.updated_at < request_cutoff)
+        select(CampaignDispatchRun).where(
+            CampaignDispatchRun.updated_at < request_cutoff,
+            # Keep a live start's scope across long delays or recovery downtime.
+            or_(
+                CampaignDispatchRun.action != REFILL_RUN_ACTION,
+                CampaignDispatchRun.status != "active",
+                ~select(OutboundCampaign.id).where(
+                    OutboundCampaign.id == CampaignDispatchRun.campaign_id,
+                    OutboundCampaign.status == "running",
+                ).exists(),
+            ),
+        )
     ).all()
     for run in stale_runs:
         session.execute(

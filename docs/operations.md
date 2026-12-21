@@ -635,6 +635,27 @@ each dial:
 * license admission;
 * workspace (default 2) and installation (default 10) voice capacity.
 
+### Automatic refill after an explicit start
+
+Start/Resume explicitly admits the current audience. If the initial batch limit
+leaves eligible first attempts unqueued, recovery fills available ready slots on
+its normal tick without requiring another click. It records which contacts were
+left in that start; newly imported or replaced contacts are not silently added
+to it. A campaign already marked running before this change is not opted in:
+pause and explicitly Resume it to start the remaining audience. Run and Dial
+stay bounded, one-off requests and do not opt a campaign in.
+
+The configured resume batch limit also bounds refill. Queued (including
+capacity-deferred), claimed, in-flight and unresolved work consume slots.
+A not-yet-due scheduled retry retains its due time without taking a slot.
+Recovery only queues inside the calling
+window, checks current eligibility again, and never places a call itself. The
+same existing worker and capacity guards handle every job. Planning dates
+do not start campaigns. Paused or held campaigns require an explicit Resume;
+recovery does not treat a carrier failure, expired license, or missed plan as
+permission to start. The recovery heartbeat output includes a `refilled` count
+of newly persisted jobs.
+
 ### Queue, worker and recovery processes
 
 Compose runs three relevant services:

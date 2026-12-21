@@ -64,6 +64,7 @@ function csvValue(value: string): string {
 }
 
 export function UsersView() {
+  const fieldIds = React.useId();
   const [users, setUsers] = React.useState<EndUser[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -421,35 +422,44 @@ export function UsersView() {
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
-            <Field label="Name">
+            <Field label="Name" htmlFor={`${fieldIds}-name`}>
               <Input
+                id={`${fieldIds}-name`}
                 value={form.name}
                 onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
                 placeholder="Ada Lovelace"
               />
             </Field>
-            <Field label="Email">
+            <Field label="Email" htmlFor={`${fieldIds}-email`}>
               <Input
+                id={`${fieldIds}-email`}
                 type="email"
                 value={form.email}
                 onChange={(event) => setForm((current) => ({ ...current, email: event.target.value }))}
                 placeholder="ada@example.com"
               />
             </Field>
-            <Field label="Phone">
+            <Field label="Phone" htmlFor={`${fieldIds}-phone`}>
               <Input
+                id={`${fieldIds}-phone`}
                 value={form.phone}
                 onChange={(event) => setForm((current) => ({ ...current, phone: event.target.value }))}
                 placeholder="+15551234567"
               />
             </Field>
-            <Field label="Tags" description="Comma separated.">
-              <Input
-                value={form.tags}
-                onChange={(event) => setForm((current) => ({ ...current, tags: event.target.value }))}
-                placeholder="vip, returning"
-              />
-            </Field>
+            <Field
+              label="Tags"
+              htmlFor={`${fieldIds}-tags`}
+              description="Comma separated."
+              renderControl={(controlProps) => (
+                <Input
+                  {...controlProps}
+                  value={form.tags}
+                  onChange={(event) => setForm((current) => ({ ...current, tags: event.target.value }))}
+                  placeholder="vip, returning"
+                />
+              )}
+            />
           </DialogBody>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>

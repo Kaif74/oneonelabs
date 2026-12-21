@@ -488,6 +488,7 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
   const { nodes = EMPTY_WORKFLOW_NODES, edges = EMPTY_WORKFLOW_EDGES, schemaVersion = 1, validationIssues: issues = [] } = state.workflow ?? {};
   const ready = Boolean(state.workflow) && !loading;
   const saved = !state.dirty;
+  const titleId = React.useId();
   const instructionsId = React.useId();
   const toolId = React.useId();
 
@@ -1081,8 +1082,9 @@ export function WorkflowView({ agentId, draftScope, canSimulateRouting = false }
               <CardContent className="space-y-3">
                 {selected ? (
                   <>
-                    <Field label="Title">
+                    <Field label="Title" htmlFor={titleId}>
                       <Input
+                        id={titleId}
                         value={selected.title}
                         onChange={(event) => updateSelected({ title: event.target.value })}
                         className="h-8 text-xs"
